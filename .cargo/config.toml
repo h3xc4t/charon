@@ -1,0 +1,36 @@
+[alias]
+# Type-check and lint every target with a driver. Needs the targets
+# installed: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
+check-targets = [
+    "clippy", "--all-targets",
+    "--target", "x86_64-unknown-linux-gnu",
+    "--target", "x86_64-pc-windows-msvc",
+    "--target", "aarch64-apple-darwin",
+    "--target", "x86_64-unknown-freebsd",
+]
+
+# Global rustc flags
+#
+# The CPU is left at the target's baseline. To build for the machine you are
+# on, add the flag in your own `~/.cargo/config.toml`; cargo joins rustflags
+# arrays from all config files:
+#
+#   [target.'cfg(all())']
+#   rustflags = ["-Ctarget-cpu=native"]
+#
+# A `RUSTFLAGS` environment variable replaces this list entirely (it is not
+# merged), which silently drops the hardening flags below.
+[target.'cfg(all())']
+rustflags = [
+    # Static linking via target feature
+    # "-Ctarget-feature=+crt-static",
+
+    # PIE relocation model
+    "-Crelocation-model=pic",
+
+    # RELRO full (ignored on unsupported targets)
+    "-Crelro-level=full",
+
+    # Control Flow Guard (ignored on unsupported targets)
+    "-Ccontrol-flow-guard=true",
+]

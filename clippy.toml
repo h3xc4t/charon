@@ -1,0 +1,2 @@
+# Interface names that are written as identifiers in prose.
+doc-valid-idents = ["io_uring", "kqueue", "epoll", "eventfd", "IoRing", "DragonFly", "FreeBSD", "macOS", ".."]
