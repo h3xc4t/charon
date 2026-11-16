@@ -22,13 +22,14 @@ are adapted behind the same contract, inside the engine.
 
 | Term | Meaning |
 |---|---|
-| Operation | One request (`SyscallOp`): read, write, fsync, timeout |
+| Operation | One request (`SyscallOp`): read, write, fsync, timeout, or a node in an `OpGraph` |
+| Graph | A topologically ordered DAG of operations, dependencies and buffer handoffs |
 | Engine | The state machine that owns every in-flight operation (`engine::Engine`) |
 | Slot | An operation's entry in the engine's fixed-size in-flight table |
 | Cookie | 64-bit identifier of an operation: kind, slot, generation (`CompletionCookie`) |
 | Ticket | The caller's proof of an accepted operation (`Ticket<Running>`, `Ticket<Canceling>`) |
-| Completion | The one terminal result of an accepted operation, buffer included |
-| Backend | A kernel interface or the blocking pool, one bit in `BackendMask` |
+| Completion | The one terminal result of an accepted operation, outcome and buffer included |
+| Backend | A kernel interface, `Inline`, `CpuBound`, or `BlockingPool`, one bit in `BackendMask` |
 | Driver | The code that runs operations on one backend (`sys/`, `pool.rs`) |
 | Primary | The one driver that owns the engine thread's wait |
 | Decline | A driver's "not for me, nothing happened"; the next backend is offered the operation |
@@ -45,19 +46,20 @@ optional layer over it, not the foundation.
       |                          |
       | async/await              | explicit calls
       v                          |
- task::Driver / Operation        |   Future frontend: an adapter, holds no
- (Future, Waker, block_on)       |   buffers and adds no guarantees
+ task::Driver / executor hooks   |   Future frontend & feature-gated runtime
+ (Future, Waker, block_on)       |   adapters: hold no buffers, add no guarantees
       |                          |
       v                          v
- engine::Engine   submit -> Ticket    cancel -> Ticket<Canceling>
-                  reap / wait -> Completion (exactly one per accepted operation)
+ engine::Engine   submit / submit_graph -> Ticket   cancel -> Ticket<Canceling>
+                  reap / wait -> Completion (with TerminalOutcome + buffers)
+                  (planned: DAG scheduler, KTLS/protocol lowering, HardwareCaps)
       |
       v
- drivers (sys/, pool.rs)   start -> Accepted | Declined | Rejected
-                           cancel, poll -> terminal events
+ drivers   Inline -> kernel async/readiness (sys/) -> CpuBound (Rayon) -> BlockingPool
+           start -> Accepted | Declined | Rejected; cancel, poll -> terminal events
       |
       v
- kernel interfaces and worker threads
+ kernel interfaces, CPU/SIMD/crypto offloads, Rayon & blocking worker threads
 ```
 
 **The state machine.** The engine is plain data plus methods. Every call does
@@ -135,21 +137,31 @@ What the engine promises, whatever the backend:
   still runs. If teardown cannot reach quiescence, buffers are leaked, never
   freed.
 - **Every accepted operation has room for its terminal result.** Under
-  io_uring an operation produces at most two completion entries (its own, and
-  one for a cancel request); in-flight operations are capped at half the
-  completion queue, minus room for the wakeup poll. `Busy` is also the
-  backpressure signal.
+  io_uring a single-shot operation produces at most two completion entries
+  (its own, and one for a cancel request), or an additional `IORING_CQE_F_NOTIF`
+  entry for zero-copy sends; in-flight operations are capped at half the
+  completion queue, minus room for the wakeup poll. Multishot streams reserve
+  explicit CQ headroom and bounded provided buffer rings so bursty events
+  cannot starve other slots. `Busy` is also the backpressure signal.
 - **The engine thread does not block on I/O.** Readiness drivers only attempt
   transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
   the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
   if another process drains a blocking descriptor between the event and the
-  read, the read blocks; give such descriptors `O_NONBLOCK`.
+  read, the read blocks; give such descriptors `O_NONBLOCK`. Planned `Inline`
+  execution only accepts operations and targets proven to never block and to
+  finish in bounded O(1) time (for example `/dev/null`, `/dev/zero`,
+  `/dev/full`); unknown character devices still decline.
 - **A transfer the descriptor cannot perform fails at once.** Readiness
   drivers check the access mode before waiting, so writing to a read-only
   descriptor reports `EBADF` as io_uring does, instead of waiting forever.
-- **No worker can block forever.** The pool accepts only storage descriptors
-  (regular files and block devices; disk handles on Windows), so shutdown
-  always completes.
+- **No worker can block forever.** The blocking pool accepts only storage
+  descriptors (regular files and block devices; disk handles on Windows) and
+  bounded unparallelizable work, so shutdown always completes. Planned
+  `CpuBound` (Rayon) tasks are similarly scoped or barriered inside
+  `Engine::scope` so no worker outlives an in-flight buffer.
+- **Explicit permanent registrations.** Associating a Windows handle with an
+  IOCP port is permanent; pipes and sockets on Windows must be registered
+  explicitly (`Engine::register`) rather than implicitly on submit.
 - **Guarantees are not weakened silently.** A backend is used only if this
   build has a driver for it and its probe passed. A parameter a backend cannot
   honour (the current file position on a Windows overlapped handle) is
@@ -184,8 +196,9 @@ submission); *RIO* is sockets only with pre-pinned buffers; *IoRing* is the
 
 ## Backends
 
-`Backend` has 20 variants, one bit each in `BackendMask`; bit position is
-priority. Drivers exist for these:
+`Backend` currently has 20 variants, one bit each in `BackendMask` (`u32`,
+leaving room for planned backends such as `Inline`, `CpuBound` and
+`RdmaVerbs`); bit position is priority. Drivers exist today for these:
 
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
@@ -201,8 +214,26 @@ The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `PosixSelect`, `PosixSigio`) are routing data only: their table rows are
 complete, but no driver exists, so they never become active.
 
+Planned backend tiers fit into this priority order (lowest bit wins):
+
+1. **`Inline` (top of `Backend`):** non-blocking, bounded-runtime operations
+   (proven memory/character devices such as `/dev/null`, `/dev/zero`,
+   `/dev/full`, zero-duration no-ops, small `buf -> buf` copies/SIMD under a
+   size threshold). Executes immediately and posts into the engine's ready
+   queue without kernel ring overhead.
+2. **Native kernel async & RDMA:** `LinuxIoUring`, `WinIoRing`, `WinRio`,
+   `WinIocp`, `RdmaVerbs`, etc.
+3. **Readiness adapters:** `LinuxEpoll`, `DarwinKqueue`, `BsdKqueue`, etc.
+4. **`CpuBound`:** unbounded-runtime parallelizable CPU/memory work (`buf ->
+   buf` copies, SIMD transforms, hashing, userspace AEAD/TLS/QUIC framing)
+   dispatched on Rayon, declining/falling back to `BlockingPool` when work
+   cannot be parallelized (such as kernel-space `fd -> fd` copies or
+   sequential streams) or when the Rayon feature is disabled.
+5. **`BlockingPool`:** lowest-priority fallback for storage I/O and
+   unparallelizable blocking calls.
+
 An engine has at most one primary driver, which owns the thread's wait,
-plus the pool.
+plus the auxiliary pools (`CpuBound`, `BlockingPool`).
 
 ## Design
 
@@ -358,11 +389,224 @@ reserved up front but can grow while cancelled timers wait to surface.
 `Error { kind: ErrorKind, os_code }`, mapped from `errno` on Unix and Win32
 codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
 
-### Future frontend (`src/task.rs`)
+### Future frontend (`src/task.rs`) and executor integrations
 
 See [Layers](#layers-an-explicit-state-machine-with-async-on-top). `Driver`
 borrows an engine through `Rc<RefCell<_>>` and keeps one watch per slot;
 `block_on` is a minimal single-future executor for the owning thread.
+
+To integrate with external async runtimes without runtime lock-in, the
+engine will expose a primary readiness handle (and cross-thread wakeup via
+its `Notifier`), with thin **feature-gated** runtime implementations (for
+example `tokio` `LocalSet`/`AsyncFd` and `async-io`/`smol`). Every adapter
+keeps the `Engine` shard pinned to one thread (`!Send + !Sync`) and owns no
+buffers.
+
+### Planned execution extensions
+
+- **Terminal outcomes (`TerminalOutcome`):** completions will distinguish
+  `Completed`, `Canceled(CancelEffect)` (`NoEffect`, `Partial(u32)`,
+  `Committed`, `Uncertain`) and `Failed(FailureEffect)` (`NoEffect`,
+  `Partial(u32)`, `Uncertain`) instead of encoding cancellation only through
+  `ErrorKind::Canceled`. Zero-copy operations with delayed release
+  notifications (`IORING_CQE_F_NOTIF`) absorb the intermediate event inside
+  the driver and surface one terminal completion only after the last native
+  access ends.
+- **`Inline` and `CpuBound` backends:** `Inline` sits at bit 0 of `Backend`
+  for operations proven never to block and to finish in bounded O(1) time
+  (verified memory/character devices such as `/dev/null`, `/dev/zero` and
+  `/dev/full`, zero-duration no-ops, and small `buf -> buf` copies/SIMD
+  below a size threshold). Unbounded-runtime copies, SIMD transforms,
+  compression, hashing and userspace crypto route to `CpuBound`, which uses a
+  scoped/barriered Rayon pool for parallelizable work and declines/falls back
+  to `BlockingPool` for unparallelizable work (such as kernel-space
+  `fd -> fd` copies or sequential stream stages).
+- **Hardware & offload capabilities (`HardwareCaps`):** probed once at
+  `Engine::scope` startup alongside `BackendMask` (CPU SIMD/crypto ISAs such
+  as AVX2, AVX-512, NEON, AES-NI, SHA-NI; kernel/NIC offloads such as KTLS
+  SW/HW, DMA-heap and RDMA). Crypto and transform nodes select an
+  implementation through a startup-resolved dispatch table indexed by
+  `(AlgoKind, HardwareCaps)`.
+- **Graph / DAG execution (`OpGraph`):** modeled as plain data: a
+  topologically ordered node array (edge `u -> v` requires `u < v`, making
+  acyclicity O(E) to verify with no heap DFS), explicit dependency edges, and
+  graph-owned buffer handoffs inside the engine's slot table. Admission
+  reserves every node's slot atomically ("reserve, then commit") or rejects
+  the entire graph intact. When lowering a graph, the engine fuses linear
+  kernel chains onto `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` (with
+  `Registered(FileId)` / eager descriptor persistence), routes parallel
+  fan-out branches to `CpuBound` or I/O backends, and supports bounded
+  long-running / multishot stages (e.g. multishot accept/recv or streaming
+  transform pipelines) that advance inside `reap`/`wait` without caller
+  round-trips. Cancelling a graph cancels in-flight nodes and marks unstarted
+  downstream nodes `Canceled(CancelEffect::NoEffect)`.
+- **Unified data-driven crypto, zero-copy and network dispatch:** high-level
+  operations (`TlsSend`/`TlsRecv`, `AeadEncrypt`/`AeadDecrypt`, `NetOp` over
+  `Tcp`, `Udp` with GSO/GRO, `Quic` and `InfiniBand`/RDMA, plus `buf -> fd`,
+  `fd -> fd` and `buf -> buf` zero-copy transfers) share one data model.
+  Dispatch consults `(Protocol / Op, BackendMask, HardwareCaps)`: for
+  instance, Linux KTLS sockets lower `TlsSend`/`TlsRecv` directly to kernel
+  `Send`/`Recv`/`SendZeroCopy`/`Splice`, while hosts or ciphers without KTLS
+  lower transparently into a `[Aead <-> Send/Recv]` DAG; QUIC lowers into a
+  userspace crypto/state-machine DAG over UDP (or kernel QUIC where
+  supported); InfiniBand/RDMA routes to `Backend::RdmaVerbs` over registered
+  pinned `MemorySource` slabs.
+
+### Kernel TLS (kTLS), NIC offload and software fallback
+
+Insights from kernel TLS and NIC offloading
+([delthas.fr/blog/2023/kernel-tls/](https://delthas.fr/blog/2023/kernel-tls/)):
+
+- **Four-tier data path:**
+  1. *Userspace fallback* (every OS, unsupported ciphers or disabled `tls`
+     module): read/prepare plaintext in userspace -> userspace AEAD
+     (`Inline` or `CpuBound` SIMD) -> encrypted `Send`.
+  2. *kTLS software* (Linux `tls` kernel module via `TCP_ULP = "tls"` and
+     `setsockopt(SOL_TLS, TLS_TX/TLS_RX)`, or FreeBSD `TCP_TXTLS_ENABLE`/
+     `TCP_RXTLS_ENABLE`): userspace writes plaintext to the socket and the
+     kernel encrypts on-the-fly during the copy into the socket buffer.
+  3. *kTLS hardware / NIC offload* (e.g. `ethtool -K <phys-iface>
+     tls-hw-tx-offload on` / `tls-hw-rx-offload on`, configured on physical
+     NICs rather than bond interfaces): plaintext passes to the NIC, which
+     performs inline AES-GCM in hardware before writing to the wire.
+  4. *kTLS + zero-copy (`sendfile` / `splice`):* the kernel moves file pages
+     straight to the socket and NIC with no userspace buffer copies and no
+     userspace CPU crypto.
+- **Handshake and control records remain in userspace:** kTLS offloads only
+  symmetric record framing and encryption after handshake completion.
+  Userspace still runs the TLS handshake and handles non-application records
+  (alerts, key updates, session tickets) via socket control messages
+  (`TLS_SET_RECORD_TYPE` / `TLS_GET_RECORD_TYPE` `cmsg`).
+- **Independent per-direction capability probing and fallback:** NIC hardware
+  offload supports a narrower cipher/version set (commonly AES-GCM-128, with
+  AES-GCM-256 and ChaCha20-Poly1305 varying by kernel/NIC) than software
+  kTLS, and TX offload may succeed where RX does not. Charon probes host
+  support at startup (`HardwareCaps`) and attempts `TLS_TX` / `TLS_RX` per
+  socket after handshake:
+  - When `TLS_TX` (or `TLS_RX`) succeeds, `TlsSend` (`TlsRecv`) lowers
+    directly to kernel `Send`/`SendZeroCopy`/`Splice` (`Recv`); kernel
+    counters (`/proc/net/tls_stat`: `TlsTxSw`/`TlsRxSw` vs
+    `TlsTxDevice`/`TlsRxDevice`) reflect SW vs NIC offload transparently.
+  - When `setsockopt` declines (`ENOPROTOOPT`, `ENOENT`, unsupported cipher,
+    or non-kTLS OS), that direction transparently falls back to the
+    `[Aead <-> Send/Recv]` DAG on `CpuBound` / `Inline`, keeping connections
+    uniform across platforms without failing the session.
+
+### Multishot ops, provided buffer rings and `SO_REUSEADDR`/`SO_REUSEPORT`
+
+- **Separating single-shot `Ticket` from streaming `StreamTicket`:** a
+  multishot submission (`AcceptMultishot`, `RecvMultishot`, `PollMultishot`)
+  produces *N* non-terminal CQEs (`IORING_CQE_F_MORE` set) followed by one
+  terminal CQE (`F_MORE` cleared, e.g. `ECANCELED`, `ENOBUFS`, EOF or error).
+  The engine keeps the slot live until the terminal CQE arrives, yielding
+  intermediate `StreamEvent` items (or feeding downstream DAG nodes) without
+  violating single-shot `Completion` semantics.
+- **Provided buffer rings (`IORING_REGISTER_PBUF_RING`):** `RecvMultishot`
+  cannot reuse one caller `IoBuf` across concurrent completions; it consumes
+  entries from a pre-registered engine buffer ring (`bgid`). Each CQE hands
+  out a ring-buffer token (`flags >> 16`) that is returned to the ring only
+  when the consumer or downstream DAG node finishes with it. `ENOBUFS` /
+  dropped `F_MORE` triggers an explicit recoverable re-arm once buffers are
+  replenished. Stream sockets preserve CQE sequence ordering into downstream
+  crypto/parse DAG nodes so parallel `CpuBound` tasks never reorder TLS
+  records.
+- **Listener reuse options (`ReuseMode`):** model intent as an enum rather
+  than raw flags:
+  - `RestartSafe`: `SO_REUSEADDR` on Unix (`TIME_WAIT` rebind); on Windows,
+    `SO_EXCLUSIVEADDRUSE` instead of `SO_REUSEADDR` (which permits port
+    hijacking).
+  - `SharedPort`: `SO_REUSEPORT` on Linux and BSDs (plus `RestartSafe`);
+    explicitly `Unsupported` on Windows unless routed through a single
+    listener distribution policy.
+- **Per-shard multishot `Accept` with `SO_REUSEPORT`:** because Charon is
+  strictly shard-per-thread (`!Send + !Sync`), each shard binds its own
+  `SO_REUSEPORT` socket, registers it, and runs its own `AcceptMultishot`
+  (optionally installing accepted sockets straight into
+  `IORING_REGISTER_FILES` via `IORING_FILE_INDEX_ALLOC` when mixed-backend
+  fallback is not needed). Zero cross-thread fd passing is required. To
+  handle `SO_REUSEPORT` operational edge cases:
+  - Bind all shard listeners before advertising readiness, and drain
+    gracefully (`shutdown` / pause accept before closing) so teardowns do
+    not drop queued backlog connections.
+  - Cancel/pause `AcceptMultishot` on a shard when its `Engine::capacity`
+    reaches high water (and pair with `SO_INCOMING_CPU` or eBPF reuseport
+    steering where supported) to limit connection skew across shards.
+- **Software fallback on readiness, IOCP and older Linux kernels:** when
+  kernel multishot or buffer rings are unavailable (`epoll`, `kqueue`,
+  `IOCP`, Linux `< 5.19`/`6.0`), the engine implements a transparent
+  re-arming stream slot over single-shot `Accept`/`Recv` and a userspace
+  preallocated buffer ring (draining non-blocking `accept` bursts up to a
+  bounded budget per wakeup so other slots are not starved). On Windows,
+  where `SO_REUSEPORT` is absent, a shared `AcceptEx` listener distributes
+  accepted sockets across shards via cross-thread `Notifier` wakeups.
+
+### Novel kernel services and software fallbacks
+
+Every kernel acceleration is probed at startup (`BackendMask`, `HardwareCaps`)
+or socket setup and paired with a deterministic software fallback:
+
+| Kernel service | Native path | Software fallback |
+|---|---|---|
+| kTLS + NIC TLS offload | `TCP_ULP`/`TLS_TX`/`TLS_RX`, `ethtool` HW offload | `[Aead <-> Send/Recv]` DAG on `CpuBound` / `Inline` (per direction) |
+| `io_uring` multishot + `PBUF_RING` | `ACCEPT_MULTISHOT`, `RECV_MULTISHOT`, `POLL_MULTISHOT` | Re-arming single-shot stream slot + userspace buffer ring |
+| Fixed files & pinned buffers | `IORING_REGISTER_FILES`/`BUFFERS`, `RIO`, `IoRing` | Engine `Arc<OwnedDescriptor>` (`FileId`) + `Heap` `IoBuf` |
+| Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | Regular `Send`/`Recv`/`SendMsg`/`RecvMsg` or chunked DAG |
+| In-kernel `fd -> fd` copy | `sendfile`, `splice`, `tee`, `copy_file_range`, `TransmitFile` | `CpuBound` -> `BlockingPool` bounded copy / `[Read -> Write]` DAG |
+| Async prefault & timers | `IORING_OP_MADVISE`, `IORING_OP_TIMEOUT`/`LINK_TIMEOUT` | `BlockingPool` `madvise`, `timers.rs` deadline queue |
+| Virtual/device memory & sparse bind | `mmap`/`mprotect`, `dma-buf`, Vulkan sparse bind, `VirtualAlloc` | `BlockingPool` commit/map/flush, `Inline` metadata sub-alloc |
+| Signal & futex completions | `signalfd` / `EVFILT_SIGNAL`, `IORING_OP_FUTEX_*` | Console/signal handler -> `Notifier`, `BlockingPool` / channel |
+| Kernel-bypass & QUIC | `RdmaVerbs` / `AF_XDP` (future) | Kernel TCP/UDP + userspace QUIC/crypto DAG on `CpuBound` |
+
+### Async virtual and device memory management
+
+Complementary to `MemAdvise` (`IORING_OP_MADVISE` prefault and pageout hints),
+Charon models virtual and device memory management on Vulkan's separation of
+allocator metadata from backing memory:
+
+- **Decoupled allocator state (`ExternalAllocator` / `RegionId`):** all
+  sub-allocation bookkeeping (TLSF / offset-allocator free lists, virtual
+  page-table / sparse-binding state, alignment and generation counters) lives
+  purely in host CPU structures and never reads, writes or stores headers
+  inside the managed memory. Sub-allocating or returning a disjoint slice
+  `(RegionId, offset, len)` is O(1) CPU work (`Inline`) and never faults on
+  uncommitted or device-local memory.
+- **CPU access as a compile-time capability (`CpuAccessible`):** `MemorySource`
+  currently assumes a dereferenceable CPU pointer (`as_ptr`). Extending it
+  for device-local, unmapped `dma-buf`, Vulkan `VkDeviceMemory` or
+  `PROT_NONE` virtual reservations separates *addressable/handle-backed*
+  storage (`MemoryRegion` / `BufferSlice`) from `CpuAccessible` storage:
+  buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
+  memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
+  preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
+- **Complementary async memory ops:**
+  - *Virtual & sparse lifecycle:* `VmReserve` / `VmRelease` (virtual range or
+    sparse handle registration yielding a generation-checked `RegionId`),
+    `VmCommit` / `VmDecommit` (`mprotect` + populate, `VirtualAlloc`
+    `MEM_COMMIT`/`MEM_DECOMMIT`), and `VmBindSparse` / `VmUnbindSparse`
+    (binding physical/DMA-heap/Vulkan backing chunks onto sparse sub-ranges).
+  - *Residency & paging (`MemAdvise`):* `IORING_OP_MADVISE`
+    (`MADV_POPULATE_READ`/`WRITE` prefault, `MADV_HUGEPAGE`, `MADV_COLLAPSE`,
+    `MADV_DONTNEED`, `MADV_COLD`, `MADV_PAGEOUT`), falling back to
+    `BlockingPool` where `io_uring` lacks the opcode.
+  - *Folio-aligned backing granules (`GranuleOrder`):* `struct folio` itself
+    is kernel-internal, so Charon exposes power-of-two aligned extent orders
+    (`2^order * base_page`, e.g. 4 KiB, 64 KiB mTHP, 2 MiB PMD) in the
+    external allocator rather than a literal `Folio` OS type. Aligning
+    `VmCommit`, `VmDecommit`, `VmBindSparse` and `MemAdvise` to `GranuleOrder`
+    keeps host metadata compact, avoids accidental partial-folio splits on
+    `MADV_DONTNEED`, lets the kernel materialize large folios (`MADV_HUGEPAGE`/
+    `MADV_COLLAPSE`), and collapses scatter-gather segments for
+    `IORING_REGISTER_BUFFERS`, `O_DIRECT`, `SendZeroCopy`/`RecvZeroCopy`,
+    `IORING_REGISTER_PBUF_RING`, RDMA MRs and `splice`/`sendfile` pipelines.
+  - *Host mapping & non-coherent cache sync:* `MemMap` / `MemUnmap`
+    (typestate transition between `Unmapped` opaque handle and `Mapped`
+    `CpuAccessible` view for `HostVisible` / `dma-buf` memory) and
+    `MemFlush` / `MemInvalidate` for non-coherent device memory.
+- **DAG composition:** memory ops sit directly inside `OpGraph` alongside I/O
+  and compute nodes—for example `[VmCommit / VmBindSparse -> MemAdvise(prefault)
+  -> Read / RecvZeroCopy -> MemFlush -> DeviceTransfer -> VmDecommit /
+  MADV_DONTNEED]`—keeping slice ownership inside the engine until the
+  terminal completion returns the slice to the external allocator.
 
 ## Verification
 
@@ -378,10 +622,31 @@ borrows an engine through `Rc<RefCell<_>>` and keeps one watch per slot;
 
 ## Not built yet
 
+- **Rich terminal outcomes:** `TerminalOutcome` carrying cancellation and
+  failure effect states (`NoEffect`, `Partial`, `Committed`, `Uncertain`).
+- **Batched submission and kernel chaining:** queue/flush separation,
+  `submit_batch`, and `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK`.
+- **`Inline` backend:** bit-0 fast path for bounded, never-blocking ops
+  (known non-blocking char devices, zero-duration no-ops, small `buf -> buf`
+  copies/SIMD).
+- **`CpuBound` backend:** scoped Rayon execution for parallelizable
+  unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
+  userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
+  unparallelizable copies or when Rayon is disabled.
+- **Hardware & offload probing (`HardwareCaps`):** startup probe for CPU
+  SIMD/crypto ISAs, Linux KTLS (SW/HW), DMA-heap and RDMA.
+- **Graph / DAG execution layer:** `OpGraph` data representation, topological
+  validation (`src < dst`), atomic slot reservation, internal buffer handoff,
+  long-running / multishot stages and kernel/userspace lowering.
+- **Unified crypto, zero-copy and protocol ops:** `Tls*` (KTLS offload with
+  userspace AEAD DAG fallback), `buf -> fd` / `fd -> fd` / `buf -> buf`
+  zero-copy transfers, and protocol-dispatched `NetOp` (`Tcp`, `Udp` with
+  GSO/GRO, `Quic`, `InfiniBand`/RDMA).
 - **Registered memory:** hugepage (`MAP_HUGETLB`) or CMA (`/dev/dma_heap`)
   slabs, pinned once with `IORING_REGISTER_BUFFERS`, used via
   `READ_FIXED`/`WRITE_FIXED`; `RIORegisterBuffer` and
-  `BuildIoRingRegisterBuffers` on Windows. macOS has no equivalent.
+  `BuildIoRingRegisterBuffers` on Windows; RDMA memory regions. macOS has no
+  equivalent.
 - **Kernel fixed-file table:** registered files are engine-owned descriptors;
   io_uring's `IORING_REGISTER_FILES` is not used yet.
 - **Signals as completions:** block the handled signals on the main thread
@@ -389,34 +654,95 @@ borrows an engine through `Rc<RefCell<_>>` and keeps one watch per slot;
   (`EVFILT_SIGNAL` on BSD/macOS, console handler posting to the port on
   Windows). Never block `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`; build the mask
   from an empty set so glibc's internal real-time signals stay unblocked.
-- **More operations:** path operations, DNS (pool), sockets, and the rest of
+- **More operations:** path operations, DNS (pool), sockets, `Splice`/`Tee`/
+  `CopyFileRange`, `SendZeroCopy`/`RecvZeroCopy`, and the rest of
   `SyscallOpKind`.
-- **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`.
-  Combining RIO, IoRing and IOCP needs one operation registry with separate
-  registration identities.
-- **Cross-thread wakeup of `block_on`.** While it waits in the kernel only
-  this engine's completions wake it.
-- **Asynchronous prefault:** `IORING_OP_MADVISE` with
-  `MADV_POPULATE_READ`/`WRITE` (completion means prefaulted, not resident).
+- **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
+  and `RdmaVerbs` for InfiniBand/RDMA. Combining RIO, IoRing and IOCP needs
+  one operation registry with separate registration identities.
+- **Cross-thread wakeup & feature-gated executor integrations:** primary
+  readiness handle, cross-thread wakeup for `block_on`, and feature-gated
+  adapters for common runtimes (`tokio`, `async-io`/`smol`).
+- **Asynchronous prefault & virtual/device memory ops:** `MemAdvise`
+  (`IORING_OP_MADVISE` with `MADV_POPULATE_READ`/`WRITE`, `MADV_DONTNEED`,
+  `MADV_PAGEOUT`), plus Vulkan-style decoupled allocator state (`RegionId`),
+  `CpuAccessible` capability split, `VmReserve`/`VmCommit`/`VmDecommit`/
+  `VmBindSparse`, and `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`.
+
+## Build order
+
+Each phase unlocks the next without breaking earlier invariants:
+
+1. **Outcome semantics & wakeup foundations:**
+   1. Add `TerminalOutcome` (`Completed`, `Canceled(CancelEffect)`,
+      `Failed(FailureEffect)`). Needed before zero-copy and DAGs so partial
+      effects and cancel-before-start have an explicit contract.
+   2. Enforce explicit registration for Windows pipes/sockets and add
+      cross-thread wakeup to `Primary`/`Notifier` (unblocks `block_on` and
+      runtime hooks).
+   3. Implement `Backend::Inline` (bit 0) with conservative boundedness
+      checks and immediate ready-queue completion.
+   4. Separate staging from flushing (`queue`/`flush`/`submit_batch`) using
+      `Registered(FileId)` or eager descriptor persistence, plus
+      `io_uring` `IOSQE_IO_LINK`.
+2. **Registered resources & core syscall coverage:**
+   5. Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
+      (sparse fixed-file table).
+   6. Split `CpuAccessible` from opaque/device `MemorySource` regions, add
+      pinned/registered slabs (`MAP_HUGETLB`, DMA-heap,
+      `IORING_REGISTER_BUFFERS`, `RIORegisterBuffer`, `BuildIoRingRegisterBuffers`),
+      `ReadFixed`/`WriteFixed`, and external-metadata sub-allocation (`RegionId`).
+   7. Implement remaining `SyscallOpKind` operations: sockets, `SendZeroCopy`
+      (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
+      `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
+      `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
+      `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
+3. **Compute backend & hardware probing:**
+   8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
+      RDMA).
+   9. Add `Backend::CpuBound` (scoped/barriered Rayon pool + `BlockingPool`
+      fallback for unparallelizable work) and size-threshold routing between
+      `Inline` and `CpuBound`.
+4. **Graph / DAG execution layer:**
+   10. Build `OpGraph` data structures (`src < dst` topological invariant),
+       atomic slot reservation, internal buffer handoff, fan-out/fan-in
+       dispatch, DAG cancellation, `Inline` / `IOSQE_IO_LINK` lowering, and
+       device-memory / sparse-binding sequences (`VmBindSparse`, `MemFlush`,
+       `MemInvalidate`).
+   11. Add bounded long-running / multishot stages (`StreamTicket`,
+       `IORING_OP_ACCEPT` multishot with `SO_REUSEPORT` / `ReuseMode`,
+       `RECV_MULTISHOT`, `IORING_REGISTER_PBUF_RING` and re-arming software
+       fallbacks on readiness/IOCP).
+5. **Crypto, KTLS & protocol dispatch (built on DAGs):**
+   12. Add unified `Tls*` / `Aead*` / `Hash` ops: Linux/FreeBSD KTLS TX/RX
+       offload (with `cmsg` record-type handling) and transparent per-direction
+       `[Aead <-> Send/Recv]` DAG fallback on `CpuBound` / `Inline`.
+   13. Add high-level `NetOp` protocol dispatch (`Tcp`, `Udp` GSO/GRO,
+       userspace `Quic` DAG over UDP, and optional `InfiniBand`/RDMA
+       `RdmaVerbs` over pinned `MemorySource` slabs).
+6. **Executor adapters & additional OS drivers:**
+   14. Expose the primary readiness handle and ship feature-gated runtime
+       integrations (`tokio`, `async-io`/`smol`) over the stabilised
+       engine/DAG API.
+   15. Add Windows `IoRing`/`RIO`, FreeBSD `BsdKernelAio` and `libaio`
+       drivers.
 
 ## Open decisions
 
-1. **Batched submission.** See design decision 6.
-2. **Executor integration.** `task` is self-contained. Whether to add hooks
-   for existing executors (a pollable readiness handle for the primary, or a
-   waker registration), and whether a hybrid topology (I/O on home shards,
-   compute tasks migrating) is wanted, is undecided. The state-machine API is
-   enough to build either outside the crate.
-3. **Effect state on cancellation.** Terminal outcomes could say "no effect /
-   partial / committed / uncertain". Today that has to be read from the
-   result (`Canceled` versus a byte count).
-4. **Character devices without poll support** (`/dev/null`, `/dev/zero`) are
-   `Unsupported` under epoll and kqueue, because the pool refuses everything
-   but storage, while io_uring serves them. A pool path for devices known to
-   end in bounded time is possible but undecided.
-5. **Windows pipes and sockets outside registration.** Unregistered ones are
-   `Unsupported` (the pool refuses them). Whether to register them
-   implicitly is undecided, since association with the port is permanent.
+Previously open questions 1–5 have been resolved (see Design decisions 6 and
+14–17). Remaining open decisions for the upcoming phases:
+
+1. **Graph construction ergonomics.** Whether `OpGraph` is built via a
+   type-checked static arena/builder (`src < dst` enforced by handle tokens)
+   or validated at `submit_graph` from a descriptor slice, and how streaming
+   buffer-ring sizes map into `Config::capacity`.
+2. **Protocol & crypto crate selection.** Whether `Quic` uses an existing
+   sans-I/O state machine (`quinn-proto`) or an internal framing core, and
+   whether `Aead`/`Hash` SIMD kernels come from a minimal dependency or
+   target-feature dispatch in-crate.
+3. **Executor adapter scope.** Which feature-gated runtime adapters ship in
+   tree (`tokio`, `async-io`) versus as companion crates, and whether Windows
+   adapters use an IOCP wait thread or native poll hooks.
 
 ## Design decisions
 
@@ -433,11 +759,12 @@ borrows an engine through `Rc<RefCell<_>>` and keeps one watch per slot;
 5. **No raw pointers in operations.** A path given as `*const u8` would
    reintroduce the use-after-free the buffer typestate removes. Path
    operations will own their path in the slot.
-6. **Submission is eager** (one kernel entry per `submit`). A borrowed
-   descriptor is only sound while the borrow is alive; io_uring takes its file
-   reference when it consumes the entry, and the readiness drivers and the
-   pool take a duplicate. Covered by `target_may_be_closed_once_submitted`.
-   Batching needs borrow-free targets, i.e. registered files.
+6. **Eager single-op submission with explicit batching over borrow-free
+   targets.** Single `submit` remains eager so `TargetDescriptor::Borrowed`
+   needs no lifetime beyond the call (`target_may_be_closed_once_submitted`).
+   Batched submission and linked DAG chains separate staging from flushing
+   and require `Registered(FileId)` or eager descriptor persistence before
+   the batch leaves `submit_batch`.
 7. **The cookie's slot field indexes the in-flight table**, typed `u24` so a
    cookie can only be built for a slot that fits.
 8. **Opcode probing uses its own `u8` layout.** `rustix` types probe opcodes
@@ -459,4 +786,39 @@ borrows an engine through `Rc<RefCell<_>>` and keeps one watch per slot;
     no hashing, storage is allocated once, and a stale entry cannot match a
     reused slot.
 13. **The state machine is the API; async is a layer.** See
-    [Layers](#layers-an-explicit-state-machine-with-async-on-top).
+    [Layers](#layers-an-explicit-state-machine-with-async-on-top). Runtime
+    integrations are optional, feature-gated adapters on top of the engine
+    and its primary readiness/wakeup hooks, never replacing the core shard.
+14. **Terminal outcomes carry explicit effect state.** Rather than inferring
+    side effects from `ErrorKind::Canceled` vs byte counts, `TerminalOutcome`
+    explicitly reports `Completed`, `Canceled(CancelEffect)` (`NoEffect`,
+    `Partial`, `Committed`, `Uncertain`) and `Failed(FailureEffect)`.
+15. **`Inline` sits at the top of `Backend`; `CpuBound` sits above
+    `BlockingPool`.** Proven non-blocking O(1) operations execute immediately
+    on `Inline` without ring overhead; unbounded-runtime parallelizable work
+    runs on `CpuBound` (Rayon) and falls back to `BlockingPool` when work
+    cannot be parallelized (e.g. kernel-space `fd -> fd` copies).
+16. **Windows pipes and sockets require explicit registration.** Associating
+    a handle with an IOCP port is permanent for the handle's lifetime, so
+    unregistered pipes and sockets are rejected rather than implicitly bound.
+17. **DAGs are data, topologically ordered and engine-owned.** Encoding DAGs
+    in the engine (with `src < dst` node indices) enables O(E) cycle checks,
+    atomic slot reservation, kernel link/KTLS lowering and zero-intervention
+    long-running pipelines without exposing mid-flight buffers to user code.
+18. **Multishot operations are explicit streams, not overloaded single-shot
+    tickets.** `StreamTicket` keeps the slot alive while `IORING_CQE_F_MORE`
+    is set, pairs with `IORING_REGISTER_PBUF_RING` (or a re-arming userspace
+    buffer-ring fallback), and composes with per-shard `SO_REUSEPORT` listeners
+    via an intent-based `ReuseMode`.
+19. **Every novel kernel service pairs a capability probe with a software
+    fallback.** KTLS (per TX/RX direction), multishot, buffer rings, zero-copy
+    sends, `splice`/`sendfile` and `madvise` prefault probe at startup or
+    socket setup and fall back deterministically to `CpuBound`, `BlockingPool`
+    or re-arming DAG stages where disabled or unsupported.
+20. **Allocator metadata stays outside managed memory.** Virtual/device memory
+    allocators keep all free-list, `GranuleOrder` extent and binding state in
+    host metadata (`RegionId` plus offset/length) and gate CPU byte access
+    behind `CpuAccessible` / `Mapped` typestates, so uncommitted,
+    sparse-unbound or device-local memory cannot be dereferenced from the CPU
+    and `VmDecommit`/`MADV_DONTNEED` align cleanly with large-folio backing
+    granules.

@@ -223,8 +223,11 @@ cannot be zero, zero-sized capability tokens, and branded indices
   keeping the raw code in `Error::os_code`. New mappings go in `error.rs`
   only.
 - **Immediate rejection and failure are different things.** `Rejected`
-  returns the operation intact; an accepted operation that fails produces a
-  `Completion` with `Err`. Keep them apart in every new API.
+  returns the operation (or full `OpGraph`) intact; an accepted operation
+  produces a `Completion` with a `TerminalOutcome` (`Completed`,
+  `Canceled(CancelEffect)`, `Failed(FailureEffect)`) so partial, committed,
+  uncertain and no-effect outcomes stay explicit. Keep rejection and failure
+  apart in every new API.
 - **`Option` for one reason of absence, `Result` for several** (guide §5.2).
   Name `# Errors` in the docs of every fallible public function.
 - **Transactional failure:** a failed call leaves `self`, its outputs and its
@@ -270,12 +273,23 @@ states why it cannot lose information.
 
 ## 7. Data-driven routing and dispatch
 
-- Behaviour that varies per operation or per backend is a table indexed by a
-  flat enum, not an `if`/`match` chain spread through the driver. Routing is
-  `OP_BACKEND_TABLE[kind] & active`, lowest bit first, falling through
-  declining backends.
+- Behaviour that varies per operation, protocol or backend is a table
+  indexed by a flat enum, not an `if`/`match` chain spread through the
+  driver. Routing is `OP_BACKEND_TABLE[kind] & active`, lowest bit first,
+  falling through declining backends.
 - Bit position in `BackendMask` is priority. Keep `Backend` and `BackendMask`
-  in the same order; the `mask_and_enum_agree` test enforces it.
+  in the same order; the `mask_and_enum_agree` test enforces it. `Inline`
+  sits at bit 0 (bounded never-blocking work only); `CpuBound` (Rayon) sits
+  above `BlockingPool` and declines unparallelizable work to it.
+- Hardware/SIMD/offload features (AVX2, NEON, AES-NI, KTLS SW/HW, RDMA) are
+  probed once at `Engine::scope` startup into a `HardwareCaps` bitmask and
+  dispatched via startup-resolved tables, never ad-hoc feature checks in hot
+  paths. High-level protocol ops (`Tcp`, `Udp`, `Quic`, `InfiniBand`) lower
+  through `(Protocol, BackendMask, HardwareCaps)` tables; per-socket kTLS
+  falls back independently per TX/RX direction when `setsockopt` declines.
+- Listener reuse policy is modeled as an intent enum (`ReuseMode`, e.g.
+  `RestartSafe` vs `SharedPort`), not raw booleans or `SO_REUSEADDR` on
+  Windows (where `SO_EXCLUSIVEADDRUSE` is required to prevent hijacking).
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.
@@ -301,24 +315,45 @@ states why it cannot lose information.
 - **A borrowed descriptor is only used while its borrow is alive.** A backend
   that acts after `submit` returns holds its own reference: io_uring's file
   reference, a duplicate (`Target::persist`, `Target::duplicate`), or the
-  engine's registered descriptor.
+  engine's registered descriptor. Batched submissions and linked DAG chains
+  require `Registered(FileId)` or eager persistence before leaving `submit`.
+- **Windows pipes and sockets require explicit registration.** Associating a
+  handle with IOCP is permanent; never register handles implicitly on submit.
+- **`Inline` ops must never block.** Probing for non-blocking, bounded
+  runtime must be conservative (e.g. proven device numbers such as
+  `/dev/null`, `/dev/zero`, `/dev/full`); unknown character devices decline.
 - **Declining is side-effect free.** A driver returns `Start::Declined` only
   if nothing happened, so the next backend can be offered the same operation.
 - **Capacity is explicit and exhaustion is a return value.** Admission is
   bounded (`Engine::capacity`); a full engine returns `Busy` with the
-  operation intact. No unbounded queues, no silent truncation, no hidden
-  fallback to a slower path.
+  operation or graph intact. No unbounded queues, no silent truncation, no
+  hidden fallback to a slower path.
 - **Reserve room for terminal results.** Any change to how many completion
-  entries an operation can produce must keep the in-flight cap consistent
-  with the completion queue size.
+  entries an operation (including zero-copy `NOTIF` or multishot nodes) can
+  produce must keep the in-flight cap consistent with the completion queue
+  size. Multishot streams (`IORING_CQE_F_MORE`) keep their slot occupied
+  until the terminal CQE without `F_MORE`, replenish provided buffer rings
+  only when downstream consumers release buffer tokens, and preserve stream
+  ordering across parallel `CpuBound` DAG stages.
 - **Allocate at start-up, not per operation.** Everything sized by the
   engine's capacity is allocated in `Engine::scope` (see "Memory" in
   `docs/architecture.md`). Per-operation driver state goes in a
   `slots::BySlot` indexed by the operation's slot, never in a hash map; a new
   per-operation allocation needs a comment saying why.
-- **Reserve, then commit.** A slot is reserved (`Slots::vacant`) before any
-  backend sees an operation, and filled infallibly once one accepts it, so an
-  accepted buffer can never be handed back or dropped.
+- **Reserve, then commit.** Slots are reserved (`Slots::vacant`) atomically
+  for an operation or entire `OpGraph` before any backend sees it, and filled
+  infallibly once accepted, so an accepted buffer can never be handed back or
+  dropped. Buffers handed between DAG nodes remain engine-owned inside the
+  slot/resource table across edges.
+- **Keep allocator metadata separate from managed memory.** Virtual and
+  device memory allocators store all free lists, `GranuleOrder` extent
+  alignment, sparse bindings and generation tags (`RegionId`) in host
+  metadata; never write allocator headers inside managed memory. Align
+  commit/decommit and `MemAdvise` ranges to the region's `GranuleOrder` to
+  avoid splitting large folios, and gate CPU byte access behind
+  `CpuAccessible` / `Mapped` capability traits so unmapped, uncommitted or
+  device-local buffers cannot be dereferenced from CPU code (`compile_fail`
+  doctested).
 - **Document ownership at every boundary:** who owns the memory, until when,
   and what cancellation does to it.
 
@@ -388,11 +423,17 @@ message or wakeup mechanism, not shared mutable state.
 - **Jobs and results travel over `crossbeam-channel`.** The engine keeps the
   only job sender, so dropping the engine (also while unwinding) disconnects
   every worker and the scope can join.
-- **Post, then notify.** A worker sends its result and only then triggers the
-  primary driver's notifier; the engine resets the notifier before reading the
-  result channel. Changing either order reintroduces a lost wakeup.
-- **Nothing in the pool may block indefinitely.** Workers only get storage
-  descriptors; a new pool operation must justify why it always terminates.
+- **Post, then notify.** A worker (in `BlockingPool` or `CpuBound` Rayon
+  tasks) sends its result and only then triggers the primary driver's
+  notifier; the engine resets the notifier before reading the result channel.
+  Changing either order reintroduces a lost wakeup.
+- **`CpuBound` (Rayon) tasks share the scope invariant.** Any Rayon task
+  touching `RawBuf` must be scoped or barriered inside `Engine::scope` so
+  teardown cannot exit while a task still accesses in-flight memory (leak if
+  quiescence fails; never free early).
+- **Nothing in the blocking pool may block indefinitely.** Workers only get
+  storage descriptors or bounded unparallelizable work; a new pool operation
+  must justify why it always terminates.
 - Never hold a `RefCell` borrow across a call into foreign code (wakers are
   called after the borrow ends).
 - New lock-free code beyond channels and single-writer state is model-checked
@@ -401,12 +442,15 @@ message or wakeup mechanism, not shared mutable state.
 **The state machine is the API; async is a layer** (`docs/architecture.md`,
 "Layers"):
 
-- New capabilities land in the engine first, as explicit calls
-  (`submit`/`cancel`/`reap`/`wait`) that do bounded work and return. The
-  `task` layer then maps them onto futures.
-- The async layer owns no buffers, makes no ownership or cancellation
-  decision of its own, never blocks inside `Future::poll` (only the explicit
-  `turn(true)` and `block_on` wait, as `Engine::wait` does), and starts
+- New capabilities — including DAG orchestration, KTLS/protocol lowering,
+  and `CpuBound` dispatch — land in the engine first, as explicit calls
+  (`submit`/`submit_graph`/`cancel`/`reap`/`wait`) that do bounded work and
+  return. `task` and feature-gated executor adapters (`tokio`, `async-io`,
+  etc.) sit on top of the engine and its primary readiness/wakeup hooks.
+- The async layer and executor adapters own no buffers, make no ownership or
+  cancellation decision of their own, keep the engine `!Send + !Sync` on
+  its shard, never block inside `Future::poll` (only the explicit
+  `turn(true)` and `block_on` wait, as `Engine::wait` does), and start
   nothing lazily: an operation is in flight from `submit`, not from the
   first poll.
 - Tests for engine behaviour drive the state machine directly; `task` tests
@@ -430,8 +474,11 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 
 Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
 `once_cell` (use `OnceLock`/`LazyLock`), and crates pulled in for a macro you
-could write in ten lines. Dev-only tools (`proptest`, `trybuild`, `loom`) are
-dev-dependencies.
+could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
+runtime crates for executor integrations, protocol/RDMA crates) must stay
+behind opt-in Cargo features (`default-features = false`, off by default) so
+the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
+`loom`) are dev-dependencies.
 
 ## 13. Naming, derives and documentation
 
@@ -525,15 +572,18 @@ When a lint's setting changes, update this section and the override table
 - [ ] Failures leave state unchanged; rejection and failure stay distinct (§4).
 - [ ] No unexplained panics, `as` casts or bare arithmetic on external values
       (§4, §6).
-- [ ] In-flight memory stays with the engine; descriptors outlive their use;
-      declining is side-effect free (§8).
+- [ ] In-flight memory stays with the engine (including across DAG edges);
+      descriptors outlive their use; Windows pipes/sockets require explicit
+      registration; `Inline` never blocks; declining is side-effect free (§8).
 - [ ] `unsafe` has one operation per block and a `SAFETY` comment; kernel
       claims are pinned by tests (§9).
 - [ ] Kernel data is read through integer layouts, never as Rust enums (§10).
-- [ ] Atomics name their ordering; post-then-notify holds; the pool never
-      blocks forever; new behaviour lands in the engine before the async
-      layer (§11).
-- [ ] New dependencies name the gap they close (§12).
+- [ ] Atomics name their ordering; post-then-notify holds for both
+      `BlockingPool` and `CpuBound` (Rayon); neither pool outlives
+      `Engine::scope` or blocks forever; new behaviour lands in the engine
+      before the async/executor layer (§11).
+- [ ] New dependencies name the gap they close and keep optional backends or
+      runtime integrations feature-gated (§12).
 - [ ] Every engine behaviour is tested on each Linux primary, in both
       profiles; kqueue and IOCP changes are type-checked for their targets
       (§15).
