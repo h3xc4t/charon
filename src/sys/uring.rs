@@ -11,11 +11,12 @@
 //! watched by a single-shot `IORING_OP_POLL_ADD`, re-armed after each
 //! wakeup. The poll references no user memory, so tearing down the ring
 //! with it pending is harmless.
+#![allow(unsafe_code, reason = "io_uring ring mappings and system calls")]
 
+use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
 use rustix::io::Errno;
@@ -30,6 +31,7 @@ use super::{Driver as DriverTrait, Event, Request, Start, Target, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::Error;
+use crate::num::usize_from;
 use crate::op::SyscallOpKind;
 
 /// Offsets of the three ring mappings, from `<linux/io_uring.h>`.
@@ -64,16 +66,16 @@ impl Mapping {
                 offset,
             )
         }?;
-        NonNull::new(base)
-            .map(|base| Self { base, len })
-            .ok_or(Errno::NOMEM)
+        NonNull::new(base).map(|base| Self { base, len }).ok_or(Errno::NOMEM)
     }
 
-    /// Pointer to a `T` located `offset` bytes into the mapping.
+    /// Pointer to a `T` located `offset` bytes into the mapping. Computing
+    /// it is safe; dereferencing it relies on the kernel-provided offset
+    /// lying inside the mapping.
     fn at<T>(&self, offset: u32) -> *mut T {
-        debug_assert!(offset as usize + size_of::<T>() <= self.len);
-        // SAFETY: the kernel-provided offset lies inside the mapping.
-        unsafe { self.base.as_ptr().byte_add(offset as usize).cast() }
+        let offset = usize_from(offset);
+        debug_assert!(offset.checked_add(size_of::<T>()).is_some_and(|end| end <= self.len));
+        self.base.as_ptr().wrapping_byte_add(offset).cast()
     }
 }
 
@@ -81,7 +83,9 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: `base..base + len` is the mapping created in `new`, and no
         // reference into it outlives the `Ring` that owns this value.
-        let _ = unsafe { munmap(self.base.as_ptr(), self.len) };
+        let unmapped = unsafe { munmap(self.base.as_ptr(), self.len) };
+        // Failing to unmap leaks address space, nothing worse.
+        unmapped.ok();
     }
 }
 
@@ -115,23 +119,18 @@ impl Ring {
         // set, so the call has no effect beyond creating the ring.
         let fd = unsafe { io_uring_setup(entries, &mut params) }?;
 
-        let sq_len = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
-        let cq_len =
-            params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<io_uring_cqe>();
-        let entries_len = params.sq_entries as usize * size_of::<io_uring_sqe>();
+        let sq_len = region::<u32>(params.sq_off.array, params.sq_entries)?;
+        let cq_len = region::<io_uring_cqe>(params.cq_off.cqes, params.cq_entries)?;
+        let entries_len = region::<io_uring_sqe>(0, params.sq_entries)?;
 
         let sq_map = Mapping::new(&fd, sq_len, OFF_SQ_RING)?;
         let cq_map = Mapping::new(&fd, cq_len, OFF_CQ_RING)?;
         let entries_map = Mapping::new(&fd, entries_len, OFF_SQES)?;
 
-        // SAFETY: both masks are plain `u32`s the kernel initialised inside
-        // the mappings.
-        let (sq_mask, cq_mask) = unsafe {
-            (
-                sq_map.at::<u32>(params.sq_off.ring_mask).read(),
-                cq_map.at::<u32>(params.cq_off.ring_mask).read(),
-            )
-        };
+        // SAFETY: a plain `u32` the kernel initialised inside the mapping.
+        let sq_mask = unsafe { sq_map.at::<u32>(params.sq_off.ring_mask).read() };
+        // SAFETY: as above.
+        let cq_mask = unsafe { cq_map.at::<u32>(params.cq_off.ring_mask).read() };
 
         Ok(Self {
             sq_head: sq_map.at(params.sq_off.head),
@@ -180,12 +179,7 @@ impl Ring {
             ops_len: 0,
             resv: 0,
             resv2: [0; 3],
-            ops: [ProbeOp {
-                op: 0,
-                resv: 0,
-                flags: 0,
-                resv2: 0,
-            }; 256],
+            ops: [ProbeOp { op: 0, resv: 0, flags: 0, resv2: 0 }; 256],
         };
         // SAFETY: `probe` matches `struct io_uring_probe` followed by 256
         // `io_uring_probe_op`s, is zeroed as the kernel requires, and
@@ -200,16 +194,44 @@ impl Ring {
         }?;
 
         let mut supported = [false; 256];
-        for op in &probe.ops[..usize::from(probe.ops_len)] {
-            supported[usize::from(op.op)] = op.flags & IoringOpFlags::SUPPORTED.bits() != 0;
+        let reported = probe.ops.get(..usize::from(probe.ops_len)).unwrap_or(&[]);
+        for op in reported {
+            if let Some(entry) = supported.get_mut(usize::from(op.op)) {
+                *entry = op.flags & IoringOpFlags::SUPPORTED.bits() != 0;
+            }
         }
         Ok(supported)
     }
 
+    const fn sq_head(&self) -> &AtomicU32 {
+        // SAFETY: a live, aligned `u32` in the SQ mapping, which lives as
+        // long as `self`; the kernel only accesses it atomically.
+        unsafe { &*self.sq_head }
+    }
+
+    const fn sq_tail(&self) -> &AtomicU32 {
+        // SAFETY: as in `sq_head`.
+        unsafe { &*self.sq_tail }
+    }
+
+    const fn sq_flags(&self) -> &AtomicU32 {
+        // SAFETY: as in `sq_head`.
+        unsafe { &*self.sq_flags }
+    }
+
+    const fn cq_head(&self) -> &AtomicU32 {
+        // SAFETY: as in `sq_head`, for the CQ mapping.
+        unsafe { &*self.cq_head }
+    }
+
+    const fn cq_tail(&self) -> &AtomicU32 {
+        // SAFETY: as in `cq_head`.
+        unsafe { &*self.cq_tail }
+    }
+
     fn is_cq_empty(&self) -> bool {
-        // SAFETY: head and tail point at live `u32`s in the CQ mapping.
-        let (head, tail) = unsafe { (&*self.cq_head, &*self.cq_tail) };
-        head.load(Ordering::Relaxed) == tail.load(Ordering::Acquire)
+        // Acquire pairs with the kernel's release of new completions.
+        self.cq_head().load(Ordering::Relaxed) == self.cq_tail().load(Ordering::Acquire)
     }
 
     fn enter(&self, to_submit: u32, min_complete: u32) -> Result<u32, Errno> {
@@ -229,8 +251,7 @@ impl Ring {
     }
 
     fn cq_overflowed(&self) -> bool {
-        // SAFETY: `sq_flags` points at a live `u32` in the SQ mapping.
-        let flags = unsafe { &*self.sq_flags }.load(Ordering::Relaxed);
+        let flags = self.sq_flags().load(Ordering::Relaxed);
         flags & IoringSqFlags::CQ_OVERFLOW.bits() != 0
     }
 
@@ -244,47 +265,45 @@ impl Ring {
     /// Memory the SQE points at must stay valid until the operation's CQE
     /// has been popped (or, on `Err`, until this call returns).
     unsafe fn push(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
-        // SAFETY: head and tail point at live `u32`s in the SQ mapping.
-        let (head, tail) = unsafe { (&*self.sq_head, &*self.sq_tail) };
-        let start = tail.load(Ordering::Relaxed);
-        if start.wrapping_sub(head.load(Ordering::Acquire)) >= self.sq_entries {
+        let start = self.sq_tail().load(Ordering::Relaxed);
+        // Acquire pairs with the kernel's release when it consumes entries.
+        if start.wrapping_sub(self.sq_head().load(Ordering::Acquire)) >= self.sq_entries {
             return Err(Errno::BUSY);
         }
 
         let index = start & self.sq_mask;
-        // SAFETY: `index` is below the entry count of both arrays, and the
+        let slot = usize_from(index);
+        // SAFETY: `index` is below the entry count of the SQE array, and the
         // kernel does not read the slot before the tail moves past it.
-        unsafe {
-            self.sqes.add(index as usize).write(sqe);
-            self.sq_array.add(index as usize).write(index);
-        }
-        tail.store(start.wrapping_add(1), Ordering::Release);
+        unsafe { self.sqes.wrapping_add(slot).write(sqe) };
+        // SAFETY: as above, for the index array.
+        unsafe { self.sq_array.wrapping_add(slot).write(index) };
+        // Release publishes the entry to the kernel.
+        self.sq_tail().store(start.wrapping_add(1), Ordering::Release);
 
         let entered = self.enter(1, 0);
-        if head.load(Ordering::Acquire) == start {
+        if self.sq_head().load(Ordering::Acquire) == start {
             // Not consumed: take the entry back so it is never submitted
             // behind the caller's back.
-            tail.store(start, Ordering::Release);
+            self.sq_tail().store(start, Ordering::Release);
             return Err(entered.err().unwrap_or(Errno::AGAIN));
         }
         Ok(())
     }
 
     fn pop(&mut self) -> Option<(u64, i32)> {
-        // SAFETY: head and tail point at live `u32`s in the CQ mapping.
-        let (head, tail) = unsafe { (&*self.cq_head, &*self.cq_tail) };
-        let at = head.load(Ordering::Relaxed);
-        if at == tail.load(Ordering::Acquire) {
+        let at = self.cq_head().load(Ordering::Relaxed);
+        // Acquire pairs with the kernel's release of the entry.
+        if at == self.cq_tail().load(Ordering::Acquire) {
             return None;
         }
+        let entry = self.cqes.wrapping_add(usize_from(at & self.cq_mask));
         // SAFETY: the kernel published this entry by advancing the tail and
         // will not rewrite it until the head moves past it.
-        let entry = unsafe {
-            let cqe = self.cqes.add((at & self.cq_mask) as usize);
-            ((*cqe).user_data.u64_(), (*cqe).res)
-        };
-        head.store(at.wrapping_add(1), Ordering::Release);
-        Some(entry)
+        let cqe = unsafe { entry.read() };
+        // Release hands the entry back to the kernel.
+        self.cq_head().store(at.wrapping_add(1), Ordering::Release);
+        Some((cqe.user_data.u64_(), cqe.res))
     }
 }
 
@@ -313,9 +332,6 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(entries: u32, eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
         let opcodes = ring.supported_opcodes()?;
-        if !opcodes[IoringOp::PollAdd as usize] || !opcodes[IoringOp::AsyncCancel as usize] {
-            return Err(Errno::NOSYS.into());
-        }
         let mut driver = Self {
             ring,
             opcodes,
@@ -324,6 +340,11 @@ impl<'env> Driver<'env> {
             #[cfg(test)]
             declined: None,
         };
+        if !driver.opcode_supported(IoringOp::PollAdd)
+            || !driver.opcode_supported(IoringOp::AsyncCancel)
+        {
+            return Err(Errno::NOSYS.into());
+        }
         driver.arm_wake();
         Ok(driver)
     }
@@ -333,7 +354,7 @@ impl<'env> Driver<'env> {
     /// for the wakeup poll. Capping in-flight operations this way means the
     /// kernel never has to hold a completion back.
     pub(crate) fn capacity(&self) -> u32 {
-        (self.ring.cq_entries.saturating_sub(2) / 2).max(1)
+        (self.ring.cq_entries.saturating_sub(2) >> 1_u32).max(1)
     }
 
     fn arm_wake(&mut self) {
@@ -357,8 +378,12 @@ impl<'env> Driver<'env> {
         while rustix::io::read(self.eventfd, &mut count).is_ok() {}
     }
 
+    #[expect(
+        clippy::as_conversions,
+        reason = "rustix's `IoringOp` is a fieldless `repr(u8)` enum with no conversion"
+    )]
     fn opcode_supported(&self, op: IoringOp) -> bool {
-        self.opcodes[op as usize]
+        self.opcodes.get(usize::from(op as u8)).copied().unwrap_or(false)
     }
 }
 
@@ -382,25 +407,14 @@ impl DriverTrait for Driver<'_> {
 
         let mut sqe = io_uring_sqe::default();
         // Read by the kernel while the SQE is prepared, i.e. inside `push`.
-        let mut timespec = KernelTimespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
+        let mut timespec = KernelTimespec { tv_sec: 0, tv_nsec: 0 };
         match *request {
-            Request::Read {
-                target,
-                buf,
-                offset,
-            } => {
+            Request::Read { target, buf, offset } => {
                 sqe.opcode = IoringOp::Read;
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
             }
-            Request::Write {
-                target,
-                buf,
-                offset,
-            } => {
+            Request::Write { target, buf, offset } => {
                 sqe.opcode = IoringOp::Write;
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
@@ -408,11 +422,8 @@ impl DriverTrait for Driver<'_> {
             Request::FsSync { target, data_only } => {
                 sqe.opcode = IoringOp::Fsync;
                 set_target(&mut sqe, target);
-                sqe.op_flags.fsync_flags = if data_only {
-                    IoringFsyncFlags::DATASYNC
-                } else {
-                    IoringFsyncFlags::empty()
-                };
+                sqe.op_flags.fsync_flags =
+                    if data_only { IoringFsyncFlags::DATASYNC } else { IoringFsyncFlags::empty() };
             }
             Request::Timeout { duration } => {
                 timespec.tv_sec = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
@@ -435,18 +446,15 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        let mut sqe = io_uring_sqe {
-            opcode: IoringOp::AsyncCancel,
-            fd: -1,
-            ..Default::default()
-        };
+        let mut sqe = io_uring_sqe { opcode: IoringOp::AsyncCancel, fd: -1, ..Default::default() };
         sqe.addr_or_splice_off_in.user_data = io_uring_user_data::from_u64(cookie.raw_value());
         sqe.op_flags.cancel_flags = IoringAsyncCancelFlags::empty();
         sqe.user_data =
             io_uring_user_data::from_u64(CompletionCookie::internal(CANCEL).raw_value());
-        // SAFETY: the SQE contains no pointers. If it cannot be queued the
-        // operation simply runs to its natural end.
-        let _ = unsafe { self.ring.push(sqe) };
+        // SAFETY: the SQE contains no pointers.
+        let queued = unsafe { self.ring.push(sqe) };
+        // If it cannot be queued the operation runs to its natural end.
+        queued.ok();
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
@@ -460,41 +468,79 @@ impl DriverTrait for Driver<'_> {
         }
         while let Some((user_data, res)) = self.ring.pop() {
             let cookie = CompletionCookie::new_with_raw_value(user_data);
-            if cookie.is_internal() {
-                if cookie.kind_index() == WAKE {
-                    self.wake_armed = false;
-                    self.drain_wake();
-                }
-                continue;
+            if !cookie.is_internal() {
+                out.push_back(Event { cookie, result: result_of(cookie, res) });
+            } else if cookie.kind_index() == WAKE {
+                self.wake_armed = false;
+                self.drain_wake();
             }
-            let result = match u32::try_from(res) {
-                Ok(transferred) => Ok(transferred),
-                // A timeout that ran its full course reports ETIME.
-                Err(_)
-                    if cookie.kind() == Some(SyscallOpKind::Timeout)
-                        && res == -Errno::TIME.raw_os_error() =>
-                {
-                    Ok(0)
-                }
-                Err(_) => Err(Errno::from_raw_os_error(-res).into()),
-            };
-            out.push_back(Event { cookie, result });
         }
         self.arm_wake();
         Ok(())
     }
 }
 
+/// A completion entry's `res` as a result: bytes transferred, or the
+/// negated `errno`.
+fn result_of(cookie: CompletionCookie, res: i32) -> Result<u32, Error> {
+    if let Ok(transferred) = u32::try_from(res) {
+        return Ok(transferred);
+    }
+    let errno = Errno::from_raw_os_error(res.checked_neg().unwrap_or(i32::MAX));
+    // A timeout that ran its full course reports ETIME.
+    if cookie.kind() == Some(SyscallOpKind::Timeout) && errno == Errno::TIME {
+        return Ok(0);
+    }
+    Err(errno.into())
+}
+
+/// The bytes needed for `count` entries of `T` starting `offset` bytes into
+/// a ring mapping, from kernel-reported values.
+fn region<T>(offset: u32, count: u32) -> Result<usize, Errno> {
+    usize_from(count)
+        .checked_mul(size_of::<T>())
+        .and_then(|bytes| bytes.checked_add(usize_from(offset)))
+        .ok_or(Errno::OVERFLOW)
+}
+
 /// The `io_uring` opcode that implements `kind`, for the kinds this driver
-/// submits.
+/// submits. Listed exhaustively, so a new operation kind must decide here.
 const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
+    use SyscallOpKind as K;
     match kind {
-        SyscallOpKind::Read => Some(IoringOp::Read),
-        SyscallOpKind::Write => Some(IoringOp::Write),
-        SyscallOpKind::FsSync => Some(IoringOp::Fsync),
-        SyscallOpKind::Timeout => Some(IoringOp::Timeout),
-        SyscallOpKind::AsyncCancel => Some(IoringOp::AsyncCancel),
-        _ => None,
+        K::Read => Some(IoringOp::Read),
+        K::Write => Some(IoringOp::Write),
+        K::FsSync => Some(IoringOp::Fsync),
+        K::Timeout => Some(IoringOp::Timeout),
+        K::AsyncCancel => Some(IoringOp::AsyncCancel),
+        K::ReadFixed
+        | K::WriteFixed
+        | K::ReadDirect
+        | K::WriteDirect
+        | K::Fallocate
+        | K::OpenAt
+        | K::Close
+        | K::Statx
+        | K::UnlinkAt
+        | K::RenameAt
+        | K::MkdirAt
+        | K::WatchVnode
+        | K::Socket
+        | K::Accept
+        | K::Connect
+        | K::Send
+        | K::Recv
+        | K::SendZeroCopy
+        | K::RecvZeroCopy
+        | K::Shutdown
+        | K::Splice
+        | K::Tee
+        | K::MsgRing
+        | K::LinkTimeout
+        | K::SignalWait
+        | K::FutexWait
+        | K::FutexWake
+        | K::ResolveDns => None,
     }
 }
 

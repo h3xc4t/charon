@@ -15,6 +15,32 @@
 //! Rust cannot stop a value from being dropped or forgotten, so the in-flight
 //! states are never handed to user code: submitting moves the buffer into the
 //! engine, and it only comes back out as [`Completed`].
+//!
+//! Bytes are reachable only in the states the user owns:
+//!
+//! ```compile_fail,E0599
+//! use charon::buf::{Heap, IoBuf};
+//! use charon::state::{InFlight, Running};
+//!
+//! fn peek(buf: &IoBuf<Heap, InFlight<Running>>) -> &[u8] {
+//!     buf.as_slice() // no accessor while the kernel owns the memory
+//! }
+//! ```
+//!
+//! and only an unsubmitted buffer can be filled:
+//!
+//! ```compile_fail,E0599
+//! use charon::buf::{Heap, IoBuf};
+//! use charon::state::Completed;
+//!
+//! fn refill(buf: &mut IoBuf<Heap, Completed>) {
+//!     buf.fill_from(b"again"); // `reset` it first
+//! }
+//! ```
+#![allow(
+    unsafe_code,
+    reason = "MemorySource contract and raw access to in-flight memory; every block carries a SAFETY comment"
+)]
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -71,9 +97,7 @@ impl Drop for Heap {
 
 impl fmt::Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Heap")
-            .field("capacity", &self.memory.len())
-            .finish()
+        f.debug_struct("Heap").field("capacity", &self.memory.len()).finish()
     }
 }
 
@@ -105,12 +129,14 @@ pub struct IoBuf<S: MemorySource, St: BufState> {
 }
 
 impl<S: MemorySource, St: BufState> IoBuf<S, St> {
+    /// Address, capacity and `len`, for describing the buffer to a
+    /// backend. Reading them never touches the bytes.
+    pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        (self.source.as_ptr(), self.source.capacity(), self.len)
+    }
+
     fn retag<To: BufState>(self) -> IoBuf<S, To> {
-        IoBuf {
-            source: self.source,
-            len: self.len,
-            state: PhantomData,
-        }
+        IoBuf { source: self.source, len: self.len, state: PhantomData }
     }
 
     /// Total size of the backing memory.
@@ -134,13 +160,13 @@ impl<S: MemorySource, St: BufState> fmt::Debug for IoBuf<S, St> {
 impl<S: MemorySource, St: UserOwned> IoBuf<S, St> {
     /// Number of meaningful bytes.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.len
     }
 
     /// Whether there are no meaningful bytes.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -171,11 +197,7 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
     /// Wraps `source` as an empty buffer.
     #[must_use]
     pub fn new(source: S) -> Self {
-        Self {
-            source,
-            len: 0,
-            state: PhantomData,
-        }
+        Self { source, len: 0, state: PhantomData }
     }
 
     /// The whole backing memory, regardless of `len`.
@@ -194,11 +216,7 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
     ///
     /// If `len` exceeds the capacity.
     pub fn set_len(&mut self, len: usize) {
-        assert!(
-            len <= self.capacity(),
-            "len {len} exceeds capacity {}",
-            self.capacity()
-        );
+        assert!(len <= self.capacity(), "len {len} exceeds capacity {}", self.capacity());
         self.len = len;
     }
 
@@ -206,7 +224,9 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
     /// returns it.
     pub fn fill_from(&mut self, bytes: &[u8]) -> usize {
         let n = bytes.len().min(self.capacity());
-        self.capacity_mut()[..n].copy_from_slice(&bytes[..n]);
+        if let (Some(dst), Some(src)) = (self.capacity_mut().get_mut(..n), bytes.get(..n)) {
+            dst.copy_from_slice(src);
+        }
         self.len = n;
         n
     }
@@ -234,11 +254,6 @@ impl<S: MemorySource> IoBuf<S, InFlight<Running>> {
 }
 
 impl<S: MemorySource, P: Phase> IoBuf<S, InFlight<P>> {
-    /// Address, capacity and `len` for building a kernel request.
-    pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        (self.source.as_ptr(), self.source.capacity(), self.len)
-    }
-
     /// Takes the memory back from the kernel.
     ///
     /// # Safety

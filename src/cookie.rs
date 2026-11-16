@@ -42,15 +42,10 @@ impl CompletionCookie {
     /// A driver-internal cookie with the given tag.
     #[cfg_attr(
         not(any(target_os = "linux", test)),
-        expect(
-            dead_code,
-            reason = "only io_uring and epoll issue internal operations"
-        )
+        expect(dead_code, reason = "only io_uring and epoll issue internal operations")
     )]
     pub(crate) const fn internal(tag: u8) -> Self {
-        Self::DEFAULT
-            .with_kind_index(tag)
-            .with_slab(Self::INTERNAL_SLAB)
+        Self::DEFAULT.with_kind_index(tag).with_slab(Self::INTERNAL_SLAB)
     }
 
     /// Whether this cookie belongs to a driver rather than a user operation.
@@ -59,16 +54,13 @@ impl CompletionCookie {
         self.slab() == Self::INTERNAL_SLAB
     }
 
-    /// Builds a cookie for an operation stored at `slot`.
-    ///
-    /// # Panics
-    ///
-    /// If `slot` exceeds [`MAX_SLOT`](Self::MAX_SLOT).
+    /// Builds a cookie for an operation stored at `slot`. The slot's
+    /// 24-bit range is part of its type.
     #[must_use]
-    pub fn for_slot(kind: SyscallOpKind, slot: u32, generation: u16) -> Self {
+    pub const fn for_slot(kind: SyscallOpKind, slot: u24, generation: u16) -> Self {
         Self::DEFAULT
-            .with_kind_index(kind as u8)
-            .with_slot(u24::new(slot))
+            .with_kind_index(kind.discriminant())
+            .with_slot(slot)
             .with_generation(generation)
     }
 
@@ -76,7 +68,7 @@ impl CompletionCookie {
     /// crate.
     #[must_use]
     pub fn kind(&self) -> Option<SyscallOpKind> {
-        SyscallOpKind::from_index(self.kind_index() as usize)
+        SyscallOpKind::from_index(usize::from(self.kind_index()))
     }
 }
 
@@ -86,27 +78,22 @@ mod tests {
 
     #[test]
     fn round_trip_and_layout() {
-        let cookie = CompletionCookie::for_slot(SyscallOpKind::Write, 0x00AB_CDEF, 0x1234);
+        let cookie =
+            CompletionCookie::for_slot(SyscallOpKind::Write, u24::new(0x00AB_CDEF), 0x1234);
         assert_eq!(cookie.raw_value(), 0x1234_ABCD_EF00_0001);
         assert_eq!(cookie.kind(), Some(SyscallOpKind::Write));
         assert_eq!(cookie.slot().value(), 0x00AB_CDEF);
         assert_eq!(cookie.generation(), 0x1234);
         assert_eq!(cookie.slab(), 0);
-        assert_eq!(
-            CompletionCookie::new_with_raw_value(cookie.raw_value()),
-            cookie
-        );
+        assert_eq!(CompletionCookie::new_with_raw_value(cookie.raw_value()), cookie);
     }
 
     #[test]
     fn internal_cookies_never_look_like_user_ones() {
         let internal = CompletionCookie::internal(3);
         assert!(internal.is_internal());
-        assert!(!CompletionCookie::for_slot(SyscallOpKind::Read, 0, 0).is_internal());
-        assert_ne!(
-            internal,
-            CompletionCookie::for_slot(SyscallOpKind::Read, 0, 0)
-        );
+        assert!(!CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(0), 0).is_internal());
+        assert_ne!(internal, CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(0), 0));
     }
 
     #[test]

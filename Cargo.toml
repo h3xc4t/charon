@@ -2,33 +2,88 @@
 name = "charon"
 version = "0.1.0"
 edition = "2024"
+# `if let` chains need 1.88.
+rust-version = "1.88"
 
 [dependencies]
-arbitrary-int = "2.2.0"
-bitbybit = "2.0.1"
-bitflags = "2.13.2"
-crossbeam-channel = "0.5.17"
+# Bit fields with width-checked integer types (cookie layout); no native
+# bit fields or `uN` types.
+arbitrary-int = { version = "2.2.0", default-features = false }
+bitbybit = { version = "2.0.1", default-features = false }
+# Flag-set types (backend masks); no native flag sets.
+bitflags = { version = "2.13.2", default-features = false }
+# Bounded MPMC channels between the engine and the blocking pool; `std` has
+# no bounded multi-consumer channel. `std` feature: the channels need it.
+crossbeam-channel = { version = "0.5.17", default-features = false, features = ["std"] }
 
+# Baseline from docs/rust-guidelines.md §2.1; departures are listed in
+# AGENTS.md §0.
 [lints.rust]
-# Every unsafe operation needs its own block, even inside an `unsafe fn`.
+unsafe_code = "deny"                    # boundary modules opt in with a reason
 unsafe_op_in_unsafe_fn = "deny"
-# Sealed typestate markers must not leak private items through public
-# signatures; these two are the check for that.
-private_bounds = "deny"
-private_interfaces = "deny"
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"
+unused_must_use = "deny"
+private_bounds = "deny"                 # keeps the sealed typestate pattern leak-free
+private_interfaces = "deny"
 unused_qualifications = "warn"
+trivial_numeric_casts = "warn"
+missing_copy_implementations = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-# Every unsafe block states why it is sound.
+# Panics
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+missing_panics_doc = "deny"
+let_underscore_must_use = "deny"
+# Arithmetic and casts
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+float_cmp = "deny"
+# Unsafe
 undocumented_unsafe_blocks = "deny"
-# Typestate modules read better with the type named after its module.
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+# Allocation (types and methods listed in clippy.toml)
+disallowed_types = "deny"
+disallowed_methods = "deny"
+large_stack_arrays = "warn"
+large_types_passed_by_value = "warn"
+rc_buffer = "warn"
+# Core first
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
+alloc_instead_of_core = "warn"
+# Flat control flow
+manual_let_else = "warn"
+collapsible_if = "warn"
+excessive_nesting = "warn"
+wildcard_enum_match_arm = "warn"
+# Hygiene
+exit = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+missing_errors_doc = "warn"
+missing_const_for_fn = "warn"
+must_use_candidate = "warn"
+needless_pass_by_value = "warn"
 module_name_repetitions = "allow"
 
 [profile.dev]
+overflow-checks = true
 # Line tables and full variable info, but kept out of the linked binary so
 # incremental links stay fast.
 debug = "full"
@@ -40,6 +95,8 @@ split-debuginfo = "unpacked"
 opt-level = 3
 
 [profile.release]
+# A bare `+` that slips past `arithmetic_side_effects` still never wraps.
+overflow-checks = true
 codegen-units = 1
 lto = true
 strip = "symbols"
@@ -51,8 +108,13 @@ inherits = "release"
 debug = "line-tables-only"
 strip = "none"
 
+# Raw Win32/NT bindings without wrappers: IOCP, overlapped file I/O, handle
+# modes. No default features.
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security"] }
 
+# Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
+# eventfd, mmap. `std` feature: descriptors are the standard library's
+# `OwnedFd`/`BorrowedFd`.
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", features = ["fs", "event", "io_uring", "mm", "pipe"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "pipe"] }

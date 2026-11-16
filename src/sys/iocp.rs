@@ -8,24 +8,26 @@
 //! `ReadFile`, so they are registered without association, and unregistered
 //! handles are declined; the blocking pool takes the disk ones.
 //!
-//! Each operation's `OVERLAPPED` lives in its own heap allocation, so its
-//! address is stable until the completion packet arrives. Packets whose
-//! `OVERLAPPED` this driver did not issue (an application still using a
-//! handle after unregistering it) are ignored.
+//! The driver allocates one `OVERLAPPED` per engine slot when it is created.
+//! An operation uses its slot's entry, so a packet's `OVERLAPPED` pointer
+//! leads straight to the slot; packets whose `OVERLAPPED` lies outside the
+//! array (an application still using a handle after unregistering it) are
+//! ignored.
 //!
 //! Timers are a queue of deadlines driving the wait timeout; wakeups are
 //! posted packets. Neither uses a handle.
 //!
 //! Type-checked for Windows; not executed by the test suite, which runs on
 //! Linux.
+#![allow(unsafe_code, reason = "completion-port system calls and the OVERLAPPED array")]
 
-use core::ptr;
-use std::collections::{HashMap, VecDeque};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::ptr::{self, NonNull};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, GetLastError, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{
@@ -34,11 +36,14 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::windows::{check, eof_as_zero, last_error, split_offset};
 use super::{Driver as DriverTrait, Event, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::num::usize_from;
 use crate::op::SyscallOpKind;
+use crate::slots::BySlot;
 use crate::timers::Timers;
 
 /// Completion key of packets for operations on associated handles.
@@ -54,7 +59,7 @@ pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
     // SAFETY: creating a new port; no handle is associated.
     let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
     if port.is_null() {
-        return Err(Error::last_win32());
+        return Err(Error::from_win32(last_error()));
     }
     // SAFETY: a new handle owned by nobody else.
     Ok(unsafe { OwnedHandle::from_raw_handle(port) })
@@ -63,26 +68,69 @@ pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
 /// Posts a wakeup packet. Safe to call from any thread.
 pub(crate) fn notify(port: &OwnedHandle) {
     // SAFETY: the port is valid; the packet carries no OVERLAPPED.
-    let _ = unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), 0, WAKE_KEY, ptr::null()) };
+    let posted =
+        unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), 0, WAKE_KEY, ptr::null()) };
+    // A failed post means the port itself is broken, and the waiting
+    // thread's own call reports that.
+    check(posted).ok();
 }
 
-/// One operation's kernel-visible state. `overlapped` comes first so a
-/// packet's `OVERLAPPED` pointer is also a pointer to the whole value.
-#[repr(C)]
-struct Op {
-    overlapped: OVERLAPPED,
-    cookie: CompletionCookie,
-    /// Keeps the handle open while the kernel uses it.
-    handle: Arc<OwnedHandle>,
+/// One `OVERLAPPED` per engine slot, allocated once.
+///
+/// The kernel writes into an entry while its operation is in flight, so the
+/// array is never reached through a Rust reference, only through raw
+/// pointers into the allocation.
+#[derive(Debug)]
+struct OverlappedArray {
+    base: NonNull<OVERLAPPED>,
+    len: usize,
+}
+
+impl OverlappedArray {
+    fn new(len: usize) -> Self {
+        let boxed: Box<[OVERLAPPED]> = (0..len).map(|_| OVERLAPPED::default()).collect();
+        let raw: *mut [OVERLAPPED] = Box::into_raw(boxed);
+        // `Box::into_raw` never returns null.
+        let base = NonNull::new(raw.cast::<OVERLAPPED>()).unwrap_or(NonNull::dangling());
+        Self { base, len }
+    }
+
+    /// The entry for slot `index`.
+    fn get(&self, index: usize) -> Option<*mut OVERLAPPED> {
+        (index < self.len).then(|| self.base.as_ptr().wrapping_add(index))
+    }
+
+    /// The slot whose entry `entry` points at, if it points into the array.
+    fn index_of(&self, entry: *mut OVERLAPPED) -> Option<usize> {
+        crate::num::element_index(
+            self.base.as_ptr().addr(),
+            entry.addr(),
+            size_of::<OVERLAPPED>(),
+            self.len,
+        )
+    }
+
+    /// Frees the array.
+    ///
+    /// # Safety
+    ///
+    /// No operation may be in flight: the kernel must hold no pointer into
+    /// the array.
+    unsafe fn free(&mut self) {
+        let raw = ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.len);
+        // SAFETY: `raw` is the allocation from `new`, freed only here, and
+        // the caller guarantees the kernel no longer uses it.
+        drop(unsafe { Box::from_raw(raw) });
+        self.len = 0;
+    }
 }
 
 /// The completion-port driver.
 pub(crate) struct Driver<'env> {
     port: BorrowedHandle<'env>,
-    /// Address of each live `Op`, with its cookie.
-    ops: HashMap<usize, CompletionCookie>,
-    /// Raw cookie to `Op`, for cancellation.
-    by_cookie: HashMap<u64, *mut Op>,
+    overlapped: OverlappedArray,
+    /// Handles kept open for operations in flight, by engine slot.
+    pending: BySlot<Arc<OwnedHandle>>,
     timers: Timers,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
@@ -93,26 +141,26 @@ impl core::fmt::Debug for Driver<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("iocp::Driver")
             .field("port", &self.port)
-            .field("ops", &self.ops.len())
+            .field("pending", &self.pending)
             .finish_non_exhaustive()
     }
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(port: BorrowedHandle<'env>) -> Self {
+    pub(crate) fn new(port: BorrowedHandle<'env>, capacity: usize) -> Self {
         Self {
             port,
-            ops: HashMap::new(),
-            by_cookie: HashMap::new(),
-            timers: Timers::default(),
-            ready: VecDeque::new(),
-            entries: Vec::with_capacity(ENTRIES as usize),
+            overlapped: OverlappedArray::new(capacity),
+            pending: BySlot::new(capacity),
+            timers: Timers::new(capacity),
+            ready: VecDeque::with_capacity(capacity),
+            entries: (0..ENTRIES).map(|_| OVERLAPPED_ENTRY::default()).collect(),
         }
     }
 
     /// Associates a registered handle with the port if it was opened for
     /// overlapped I/O. Returns whether it was associated.
-    pub(crate) fn associate(&mut self, handle: &Arc<OwnedHandle>) -> Result<bool, Error> {
+    pub(crate) fn associate(&mut self, handle: &OwnedHandle) -> Result<bool, Error> {
         let raw = handle.as_raw_handle();
         // Only a handle known to be overlapped; one whose mode cannot be
         // read is not associated either.
@@ -123,9 +171,65 @@ impl<'env> Driver<'env> {
         // ownership.
         let port = unsafe { CreateIoCompletionPort(raw, self.port.as_raw_handle(), IO_KEY, 0) };
         if port.is_null() {
-            return Err(Error::last_win32());
+            return Err(Error::from_win32(last_error()));
         }
         Ok(true)
+    }
+
+    fn start_timer(&mut self, cookie: CompletionCookie, duration: core::time::Duration) -> Start {
+        if self.timers.add(cookie, duration) {
+            Start::Accepted
+        } else {
+            Start::Rejected(Error::new(ErrorKind::Busy))
+        }
+    }
+
+    /// The `poll` timeout in milliseconds.
+    fn timeout(&mut self, wait: Wait, idle: bool) -> u32 {
+        if wait == Wait::No || !idle {
+            return 0;
+        }
+        self.timers.next_timeout().map_or(INFINITE, |timeout| {
+            // Round up so a timer is never reported early.
+            let millis = timeout.as_nanos().div_ceil(1_000_000);
+            u32::try_from(millis).unwrap_or(INFINITE).min(INFINITE.saturating_sub(1))
+        })
+    }
+
+    /// Turns one dequeued packet into an event, if it is one of ours.
+    fn on_packet(&mut self, entry: OVERLAPPED_ENTRY, out: &mut VecDeque<Event>) {
+        if entry.lpCompletionKey != IO_KEY {
+            return;
+        }
+        let Some(index) = self.overlapped.index_of(entry.lpOverlapped) else {
+            return;
+        };
+        let Some((cookie, _handle)) = self.pending.remove_slot(index) else {
+            return;
+        };
+        // SAFETY: the packet ends the operation, so the kernel has finished
+        // writing the entry, which lies inside the array.
+        let internal = unsafe { (*entry.lpOverlapped).Internal };
+        // The NTSTATUS sits in the low 32 bits of `Internal`.
+        let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
+        let result = if status >= 0 {
+            Ok(entry.dwNumberOfBytesTransferred)
+        } else {
+            // SAFETY: a pure status conversion.
+            eof_as_zero(unsafe { RtlNtStatusToDosError(status) })
+        };
+        out.push_back(Event { cookie, result });
+    }
+}
+
+impl Drop for Driver<'_> {
+    fn drop(&mut self) {
+        // With an operation still in flight the kernel may yet write into
+        // the array: leak it rather than free it.
+        if (0..self.overlapped.len).all(|index| self.pending.get_slot(index).is_none()) {
+            // SAFETY: no operation is in flight.
+            unsafe { self.overlapped.free() };
+        }
     }
 }
 
@@ -146,20 +250,9 @@ impl DriverTrait for Driver<'_> {
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf, offset, read) = match *request {
-            Request::Read {
-                target,
-                buf,
-                offset,
-            } => (target, buf, offset, true),
-            Request::Write {
-                target,
-                buf,
-                offset,
-            } => (target, buf, offset, false),
-            Request::Timeout { duration } => {
-                self.timers.add(cookie, duration);
-                return Start::Accepted;
-            }
+            Request::Read { target, buf, offset } => (target, buf, offset, true),
+            Request::Write { target, buf, offset } => (target, buf, offset, false),
+            Request::Timeout { duration } => return self.start_timer(cookie, duration),
             Request::FsSync { .. } => return Start::Declined,
         };
         let Some(registered) = target.registered.filter(|registered| registered.associated) else {
@@ -170,69 +263,54 @@ impl DriverTrait for Driver<'_> {
         if offset.is_none() && super::windows::is_disk(target.descriptor).unwrap_or(true) {
             return Start::Rejected(Error::new(ErrorKind::InvalidInput));
         }
+        let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
 
         let mut overlapped = OVERLAPPED::default();
-        if let Some(offset) = offset {
-            // Splitting the offset into its two halves.
-            overlapped.Anonymous.Anonymous.Offset = (offset & 0xFFFF_FFFF) as u32;
-            overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        }
-        let op = Box::into_raw(Box::new(Op {
-            overlapped,
-            cookie,
-            handle: Arc::clone(&registered.descriptor),
-        }));
+        let (low, high) = split_offset(offset.unwrap_or(0));
+        overlapped.Anonymous.Anonymous.Offset = low;
+        overlapped.Anonymous.Anonymous.OffsetHigh = high;
+        // SAFETY: the slot's entry is not in use (its slot had no pending
+        // operation) and lies inside the array.
+        unsafe { entry.write(overlapped) };
+
         let handle = target.descriptor.as_raw_handle();
-        // SAFETY: the handle is valid, the buffer is in flight until the
-        // packet arrives, and `op` stays allocated until then.
-        let ok = unsafe {
-            let overlapped = &raw mut (*op).overlapped;
-            if read {
-                ReadFile(
-                    handle,
-                    buf.ptr.as_ptr(),
-                    buf.len,
-                    ptr::null_mut(),
-                    overlapped,
-                )
-            } else {
-                WriteFile(
-                    handle,
-                    buf.ptr.as_ptr(),
-                    buf.len,
-                    ptr::null_mut(),
-                    overlapped,
-                )
-            }
+        let ok = if read {
+            // SAFETY: the handle is valid, the buffer is in flight until the
+            // packet arrives, and the entry stays allocated until then.
+            unsafe { ReadFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
+        } else {
+            // SAFETY: as for `ReadFile`.
+            unsafe { WriteFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
         };
         if ok == 0 {
-            // SAFETY: reads thread-local state only.
-            let code = unsafe { GetLastError() };
+            let code = last_error();
             if code != ERROR_IO_PENDING {
                 // Failed at once: no packet will be queued.
-                // SAFETY: `op` came from `Box::into_raw` above and the
-                // kernel does not hold it.
-                drop(unsafe { Box::from_raw(op) });
-                self.ready.push_back(Event {
-                    cookie,
-                    result: super::windows::eof_as_zero(code),
-                });
-                return Start::Accepted;
+                self.pending.remove(cookie);
+                self.ready.push_back(Event { cookie, result: eof_as_zero(code) });
             }
         }
         // Success or pending: a packet will be queued either way, since
         // completion-on-success skipping is not enabled.
-        self.ops.insert(op as usize, cookie);
-        self.by_cookie.insert(cookie.raw_value(), op);
         Start::Accepted
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
-        if let Some(&op) = self.by_cookie.get(&cookie.raw_value()) {
-            // SAFETY: `op` is live until its packet is processed; the
-            // result is ignored because the packet arrives either way.
-            let _ =
-                unsafe { CancelIoEx((*op).handle.as_raw_handle(), &raw const (*op).overlapped) };
+        if let Some(handle) = self.pending.get(cookie) {
+            let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
+                return;
+            };
+            // SAFETY: the handle is open and the entry is in use by this
+            // operation until its packet is processed.
+            let canceled = unsafe { CancelIoEx(handle.as_raw_handle(), entry) };
+            // Not found means the operation is already completing; its
+            // packet arrives either way.
+            check(canceled).ok();
         } else if self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
         }
@@ -241,21 +319,8 @@ impl DriverTrait for Driver<'_> {
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
         self.timers.expire(out);
-        let timeout = if wait == Wait::Yes && out.is_empty() {
-            self.timers.next_timeout().map_or(INFINITE, |timeout| {
-                // Round up so a timer is never reported early.
-                let millis = timeout.as_nanos().div_ceil(1_000_000);
-                u32::try_from(millis)
-                    .unwrap_or(INFINITE - 1)
-                    .min(INFINITE - 1)
-            })
-        } else {
-            0
-        };
+        let timeout = self.timeout(wait, out.is_empty());
 
-        self.entries.clear();
-        self.entries
-            .resize_with(ENTRIES as usize, OVERLAPPED_ENTRY::default);
         let mut removed = 0_u32;
         // SAFETY: `entries` has room for `ENTRIES` entries.
         let ok = unsafe {
@@ -269,38 +334,17 @@ impl DriverTrait for Driver<'_> {
             )
         };
         if ok == 0 {
-            // SAFETY: reads thread-local state only.
-            let code = unsafe { GetLastError() };
+            let code = last_error();
             if code != WAIT_TIMEOUT {
                 return Err(Error::from_win32(code));
             }
             removed = 0;
         }
-
-        for index in 0..removed as usize {
-            let entry = self.entries[index];
-            if entry.lpCompletionKey != IO_KEY {
-                continue;
-            }
-            let Some(cookie) = self.ops.remove(&(entry.lpOverlapped as usize)) else {
-                continue;
-            };
-            self.by_cookie.remove(&cookie.raw_value());
-            // SAFETY: the packet is the operation's last use of `op`, which
-            // came from `Box::into_raw` in `start`.
-            let op = unsafe { Box::from_raw(entry.lpOverlapped.cast::<Op>()) };
-            // The NTSTATUS sits in the low 32 bits of `Internal`.
-            let status = u32::try_from(op.overlapped.Internal & 0xFFFF_FFFF)
-                .unwrap_or(u32::MAX)
-                .cast_signed();
-            let result = if status >= 0 {
-                Ok(entry.dwNumberOfBytesTransferred)
-            } else {
-                // SAFETY: a pure status conversion.
-                super::windows::eof_as_zero(unsafe { RtlNtStatusToDosError(status) })
-            };
-            out.push_back(Event { cookie, result });
+        let entries = core::mem::take(&mut self.entries);
+        for &entry in entries.iter().take(usize_from(removed)) {
+            self.on_packet(entry, out);
         }
+        self.entries = entries;
         self.timers.expire(out);
         Ok(())
     }

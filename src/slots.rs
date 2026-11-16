@@ -1,10 +1,21 @@
-//! Generation-checked slot table.
+//! Slot-indexed storage.
 //!
-//! The engine parks every in-flight operation here. A slot's generation is
-//! bumped each time it is vacated, so the cookie of a finished operation
-//! cannot reach whatever reuses its slot. Generations are 16 bits wide and
-//! wrap; a stale cookie could match again only after 65 536 reuses of the
-//! same slot.
+//! [`Slots`] is the engine's table of in-flight operations. A slot's
+//! generation is bumped each time it is vacated, so the cookie of a finished
+//! operation cannot reach whatever reuses its slot. Generations are 16 bits
+//! wide and wrap; a stale cookie could match again only after 65 536 reuses
+//! of the same slot.
+//!
+//! [`BySlot`] is a driver's per-operation state, indexed by the same slot an
+//! operation occupies in the engine, so drivers need no hashing and no
+//! allocation per operation.
+//!
+//! Both are allocated once, at full capacity.
+
+use core::mem::ManuallyDrop;
+
+use crate::cookie::CompletionCookie;
+use crate::num::usize_from;
 
 #[derive(Debug)]
 struct Entry<T> {
@@ -12,75 +23,69 @@ struct Entry<T> {
     value: Option<T>,
 }
 
+/// A fixed-capacity table addressed by index and generation.
 #[derive(Debug)]
 pub(crate) struct Slots<T> {
-    entries: Vec<Entry<T>>,
+    entries: Box<[Entry<T>]>,
+    /// Vacant indices; popped from the end.
     free: Vec<u32>,
-    limit: u32,
 }
 
 impl<T> Slots<T> {
-    /// A table that holds at most `limit + 1` values (indices `0..=limit`).
-    pub(crate) const fn with_max_index(limit: u32) -> Self {
+    /// A table that holds `capacity` values, at least one.
+    pub(crate) fn new(capacity: u32) -> Self {
+        let capacity = capacity.max(1);
         Self {
-            entries: Vec::new(),
-            free: Vec::new(),
-            limit,
+            entries: (0..capacity).map(|_| Entry { generation: 0, value: None }).collect(),
+            free: (0..capacity).rev().collect(),
         }
     }
 
     /// Maximum number of values the table can hold.
     pub(crate) const fn capacity(&self) -> usize {
-        self.limit as usize + 1
-    }
-
-    pub(crate) fn get(&self, index: u32, generation: u16) -> Option<&T> {
-        self.entries
-            .get(index as usize)
-            .filter(|entry| entry.generation == generation)
-            .and_then(|entry| entry.value.as_ref())
-    }
-
-    pub(crate) fn get_mut(&mut self, index: u32, generation: u16) -> Option<&mut T> {
-        self.entry(index, generation)
-            .and_then(|entry| entry.value.as_mut())
+        self.entries.len()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries.len() - self.free.len()
+        self.entries.len().saturating_sub(self.free.len())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Stores `value`, or gives it back if the table is full.
-    pub(crate) fn insert(&mut self, value: T) -> Result<(u32, u16), T> {
-        if let Some(index) = self.free.pop() {
-            let entry = &mut self.entries[index as usize];
-            entry.value = Some(value);
-            return Ok((index, entry.generation));
-        }
-        match u32::try_from(self.entries.len()) {
-            Ok(index) if index <= self.limit => {
-                self.entries.push(Entry {
-                    generation: 0,
-                    value: Some(value),
-                });
-                Ok((index, 0))
-            }
-            _ => Err(value),
-        }
-    }
-
-    fn entry(&mut self, index: u32, generation: u16) -> Option<&mut Entry<T>> {
+    fn entry(&self, index: u32, generation: u16) -> Option<&Entry<T>> {
         self.entries
-            .get_mut(index as usize)
+            .get(usize_from(index))
             .filter(|entry| entry.generation == generation && entry.value.is_some())
     }
 
+    fn entry_mut(&mut self, index: u32, generation: u16) -> Option<&mut Entry<T>> {
+        self.entries
+            .get_mut(usize_from(index))
+            .filter(|entry| entry.generation == generation && entry.value.is_some())
+    }
+
+    pub(crate) fn get(&self, index: u32, generation: u16) -> Option<&T> {
+        self.entry(index, generation)?.value.as_ref()
+    }
+
+    pub(crate) fn get_mut(&mut self, index: u32, generation: u16) -> Option<&mut T> {
+        self.entry_mut(index, generation)?.value.as_mut()
+    }
+
+    /// The slot the next value will occupy, or `None` if the table is full.
+    /// Filling it cannot fail, so a value that must not be dropped (memory a
+    /// backend has just accepted) is never handed back.
+    pub(crate) fn vacant(&mut self) -> Option<Vacant<'_, T>> {
+        let Self { entries, free } = self;
+        let index = *free.last()?;
+        let entry = entries.get_mut(usize_from(index))?;
+        Some(Vacant { entry, free, index })
+    }
+
     pub(crate) fn remove(&mut self, index: u32, generation: u16) -> Option<T> {
-        let entry = self.entry(index, generation)?;
+        let entry = self.entry_mut(index, generation)?;
         entry.generation = entry.generation.wrapping_add(1);
         let value = entry.value.take();
         self.free.push(index);
@@ -93,7 +98,7 @@ impl<T> Slots<T> {
     /// If `f` panics the value is dropped, so `f` must not panic while the
     /// value guards memory the kernel is using.
     pub(crate) fn update(&mut self, index: u32, generation: u16, f: impl FnOnce(T) -> T) -> bool {
-        let Some(entry) = self.entry(index, generation) else {
+        let Some(entry) = self.entry_mut(index, generation) else {
             return false;
         };
         entry.value = entry.value.take().map(f);
@@ -102,28 +107,129 @@ impl<T> Slots<T> {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, u16, &T)> {
         (0_u32..).zip(&self.entries).filter_map(|(index, entry)| {
-            entry
-                .value
-                .as_ref()
-                .map(|value| (index, entry.generation, value))
+            entry.value.as_ref().map(|value| (index, entry.generation, value))
         })
     }
 
     /// Leaks every stored value without running its destructor.
     pub(crate) fn leak(&mut self) {
         for entry in &mut self.entries {
-            core::mem::forget(entry.value.take());
+            // Deliberately never dropped: a backend may still use the
+            // memory this value owns.
+            let _leaked = ManuallyDrop::new(entry.value.take());
         }
+    }
+}
+
+/// A reserved slot of a [`Slots`] table; see [`Slots::vacant`].
+#[derive(Debug)]
+pub(crate) struct Vacant<'a, T> {
+    entry: &'a mut Entry<T>,
+    free: &'a mut Vec<u32>,
+    index: u32,
+}
+
+impl<T> Vacant<'_, T> {
+    /// The index and generation the value will have.
+    pub(crate) const fn key(&self) -> (u32, u16) {
+        (self.index, self.entry.generation)
+    }
+
+    /// Fills the slot.
+    pub(crate) fn insert(self, value: T) -> (u32, u16) {
+        self.free.pop();
+        self.entry.value = Some(value);
+        (self.index, self.entry.generation)
+    }
+}
+
+/// A driver's per-operation state, indexed by the operation's engine slot
+/// and checked against its full cookie.
+#[derive(Debug)]
+pub(crate) struct BySlot<T> {
+    entries: Box<[Option<(CompletionCookie, T)>]>,
+}
+
+impl<T> BySlot<T> {
+    /// Room for `capacity` operations, matching the engine's slot table.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { entries: (0..capacity).map(|_| None).collect() }
+    }
+
+    const fn slot(cookie: CompletionCookie) -> usize {
+        usize_from(cookie.slot().value())
+    }
+
+    /// Stores `value` for `cookie`, or gives it back if its slot is out of
+    /// range or still taken.
+    pub(crate) fn insert(&mut self, cookie: CompletionCookie, value: T) -> Result<(), T> {
+        match self.entries.get_mut(Self::slot(cookie)) {
+            Some(entry @ None) => {
+                *entry = Some((cookie, value));
+                Ok(())
+            }
+            Some(Some(_)) | None => Err(value),
+        }
+    }
+
+    /// The state stored for exactly this cookie.
+    pub(crate) fn get(&self, cookie: CompletionCookie) -> Option<&T> {
+        match self.entries.get(Self::slot(cookie)) {
+            Some(Some((stored, value))) if *stored == cookie => Some(value),
+            Some(Some(_) | None) | None => None,
+        }
+    }
+
+    /// Takes the state stored for exactly this cookie.
+    pub(crate) fn remove(&mut self, cookie: CompletionCookie) -> Option<T> {
+        let entry = self.entries.get_mut(Self::slot(cookie))?;
+        if entry.as_ref().is_some_and(|(stored, _)| *stored == cookie) {
+            return entry.take().map(|(_, value)| value);
+        }
+        None
+    }
+
+    /// The state in slot `index`, whatever its cookie. For kernel events
+    /// that carry only the slot.
+    #[cfg_attr(
+        not(any(kqueue, windows, test)),
+        expect(dead_code, reason = "only kqueue and IOCP events carry a bare slot")
+    )]
+    pub(crate) fn get_slot(&self, index: usize) -> Option<(CompletionCookie, &T)> {
+        let (cookie, value) = self.entries.get(index)?.as_ref()?;
+        Some((*cookie, value))
+    }
+
+    /// Takes the state in slot `index`, whatever its cookie.
+    #[cfg_attr(
+        not(any(kqueue, windows, test)),
+        expect(dead_code, reason = "only kqueue and IOCP events carry a bare slot")
+    )]
+    pub(crate) fn remove_slot(&mut self, index: usize) -> Option<(CompletionCookie, T)> {
+        self.entries.get_mut(index)?.take()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use arbitrary_int::u24;
+
     use super::*;
+
+    impl<T> Slots<T> {
+        /// Stores `value`, or gives it back if the table is full.
+        fn insert(&mut self, value: T) -> Result<(u32, u16), T> {
+            match self.vacant() {
+                Some(vacant) => Ok(vacant.insert(value)),
+                None => Err(value),
+            }
+        }
+    }
+    use crate::op::SyscallOpKind;
 
     #[test]
     fn stale_keys_miss() {
-        let mut slots = Slots::with_max_index(8);
+        let mut slots = Slots::new(8);
         let (index, generation) = slots.insert("a").unwrap();
         assert_eq!(slots.remove(index, generation), Some("a"));
         assert_eq!(slots.remove(index, generation), None);
@@ -139,22 +245,48 @@ mod tests {
 
     #[test]
     fn full_table_returns_the_value() {
-        let mut slots = Slots::with_max_index(0);
+        let mut slots = Slots::new(1);
         slots.insert(1).unwrap();
         assert_eq!(slots.insert(2), Err(2));
+        assert_eq!(slots.capacity(), 1);
+    }
+
+    #[test]
+    fn zero_capacity_still_holds_one() {
+        assert_eq!(Slots::<u8>::new(0).capacity(), 1);
     }
 
     #[test]
     fn leak_skips_destructors() {
-        let marker = std::rc::Rc::new(());
-        let mut slots = Slots::with_max_index(8);
+        let marker = alloc::rc::Rc::new(());
+        let mut slots = Slots::new(8);
         slots.insert(marker.clone()).unwrap();
         slots.leak();
-        assert!(slots.is_empty() || slots.iter().next().is_none());
+        assert!(slots.iter().next().is_none());
         drop(slots);
-        assert_eq!(std::rc::Rc::strong_count(&marker), 2);
+        assert_eq!(alloc::rc::Rc::strong_count(&marker), 2);
         // Balance the deliberate leak so Miri's leak checker stays quiet.
+        #[expect(unsafe_code, reason = "test-only: undoes the leak above")]
         // SAFETY: the leaked clone is never used again.
-        unsafe { std::rc::Rc::decrement_strong_count(std::rc::Rc::as_ptr(&marker)) };
+        unsafe {
+            alloc::rc::Rc::decrement_strong_count(alloc::rc::Rc::as_ptr(&marker));
+        }
+    }
+
+    #[test]
+    fn by_slot_checks_the_whole_cookie() {
+        let first = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(2), 0);
+        let reused = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(2), 1);
+        let mut state = BySlot::new(4);
+        assert_eq!(state.insert(first, 'a'), Ok(()));
+        assert_eq!(state.insert(reused, 'b'), Err('b'), "slot still taken");
+        assert_eq!(state.get(reused), None);
+        assert_eq!(state.remove(reused), None);
+        assert_eq!(state.get_slot(2), Some((first, &'a')));
+        assert_eq!(state.remove(first), Some('a'));
+        assert_eq!(state.remove_slot(2), None);
+
+        let out_of_range = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(4), 0);
+        assert_eq!(state.insert(out_of_range, 'c'), Err('c'));
     }
 }

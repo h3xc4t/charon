@@ -9,11 +9,12 @@
 //! (io_uring or epoll on Linux, kqueue on macOS and FreeBSD, an I/O
 //! completion port on Windows), plus optionally the blocking pool. Pool
 //! workers wake the primary through its [`Notifier`].
+#![allow(unsafe_code, reason = "raw views of in-flight memory for drivers")]
 
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use core::ptr::NonNull;
 use core::time::Duration;
-use std::collections::VecDeque;
-use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -49,10 +50,7 @@ pub(crate) struct RawBuf {
 
 impl RawBuf {
     pub(crate) fn new(ptr: NonNull<u8>, len: usize) -> Self {
-        Self {
-            ptr,
-            len: u32::try_from(len).unwrap_or(u32::MAX),
-        }
+        Self { ptr, len: u32::try_from(len).unwrap_or(u32::MAX) }
     }
 
     /// The memory as a slice.
@@ -62,11 +60,13 @@ impl RawBuf {
     /// The operation must be in flight (the engine keeps the memory alive
     /// and untouched), and no other slice of it may exist.
     #[cfg(unix)]
-    pub(crate) unsafe fn as_mut_slice<'a>(self) -> &'a mut [u8] {
+    pub(crate) const unsafe fn as_mut_slice<'a>(self) -> &'a mut [u8] {
         // SAFETY: `ptr` is valid for `len` initialised bytes while the
         // operation is in flight, and exclusivity is forwarded from the
         // caller.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+        unsafe {
+            core::slice::from_raw_parts_mut(self.ptr.as_ptr(), crate::num::usize_from(self.len))
+        }
     }
 
     /// The memory as a shared slice.
@@ -76,10 +76,21 @@ impl RawBuf {
     /// As for [`as_mut_slice`](Self::as_mut_slice), except that other
     /// shared slices may exist.
     #[cfg(unix)]
-    pub(crate) unsafe fn as_slice<'a>(self) -> &'a [u8] {
+    pub(crate) const unsafe fn as_slice<'a>(self) -> &'a [u8] {
         // SAFETY: as in `as_mut_slice`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), crate::num::usize_from(self.len)) }
     }
+}
+
+/// Which way a transfer moves data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "only the readiness drivers name a direction")
+)]
+pub(crate) enum Direction {
+    Read,
+    Write,
 }
 
 /// A descriptor registered with the engine.
@@ -116,9 +127,7 @@ impl Target<'_> {
     pub(crate) fn duplicate(&self) -> Result<HeldDescriptor, Error> {
         Ok(HeldDescriptor::Owned {
             descriptor: self.descriptor.try_clone_to_owned()?,
-            _registration: self
-                .registered
-                .map(|registered| Arc::clone(&registered.descriptor)),
+            _registration: self.registered.map(|registered| Arc::clone(&registered.descriptor)),
         })
     }
 }
@@ -159,23 +168,10 @@ impl HeldDescriptor {
 /// An operation as a driver sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Request<'a> {
-    Read {
-        target: Target<'a>,
-        buf: RawBuf,
-        offset: Option<u64>,
-    },
-    Write {
-        target: Target<'a>,
-        buf: RawBuf,
-        offset: Option<u64>,
-    },
-    FsSync {
-        target: Target<'a>,
-        data_only: bool,
-    },
-    Timeout {
-        duration: Duration,
-    },
+    Read { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
+    Write { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
+    FsSync { target: Target<'a>, data_only: bool },
+    Timeout { duration: Duration },
 }
 
 impl Request<'_> {
@@ -214,10 +210,7 @@ pub(crate) struct Event {
 
 impl Event {
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
-        Self {
-            cookie,
-            result: Err(Error::new(ErrorKind::Canceled)),
-        }
+        Self { cookie, result: Err(Error::new(ErrorKind::Canceled)) }
     }
 }
 
@@ -275,7 +268,7 @@ impl Notifier {
             Self::None => {}
             #[cfg(target_os = "linux")]
             Self::EventFd(fd) => {
-                let _ = rustix::io::write(fd, &1_u64.to_ne_bytes());
+                rustix::io::write(fd, &1_u64.to_ne_bytes()).ok();
             }
             #[cfg(kqueue)]
             Self::Kqueue(kq) => kqueue::notify(kq),
@@ -287,9 +280,12 @@ impl Notifier {
 
 /// The driver that owns the engine's wait.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per engine, never stored in bulk; boxing would add an indirection to every poll"
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one per engine, never stored in bulk; boxing would add an indirection to every poll"
+    )
 )]
 pub(crate) enum Primary<'env> {
     /// Only the blocking pool is active.
@@ -303,10 +299,7 @@ pub(crate) enum Primary<'env> {
     #[cfg(windows)]
     Iocp(iocp::Driver<'env>),
     #[doc(hidden)]
-    _Phantom(
-        core::marker::PhantomData<&'env ()>,
-        core::convert::Infallible,
-    ),
+    _Phantom(core::marker::PhantomData<&'env ()>, core::convert::Infallible),
 }
 
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.
@@ -357,46 +350,63 @@ impl<'env> Primary<'env> {
     ///
     /// A driver that fails its probe (io_uring disabled by sysctl or
     /// seccomp, say) is skipped; [`Primary::None`] results if none works.
+    /// Drivers keep per-operation state for `capacity` slots, the most the
+    /// engine can use.
     pub(crate) fn open(
-        allowed: crate::backend::BackendMask,
-        ring_entries: u32,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_variables, reason = "only Linux chooses between primaries")
+        )]
+        config: &crate::engine::Config,
+        capacity: usize,
         notifier: &'env Notifier,
     ) -> Self {
-        #[cfg(not(target_os = "linux"))]
-        let _ = ring_entries;
-        let _ = allowed;
         match notifier {
             Notifier::None => Self::None,
             #[cfg(target_os = "linux")]
             Notifier::EventFd(eventfd) => {
-                use crate::backend::BackendMask;
                 use std::os::fd::AsFd as _;
-                if allowed.contains(BackendMask::LINUX_IO_URING)
-                    && let Ok(driver) = uring::Driver::new(ring_entries, eventfd.as_fd())
-                {
-                    return Self::Uring(driver);
-                }
-                if allowed.contains(BackendMask::LINUX_EPOLL)
-                    && let Ok(driver) = epoll::Driver::new(eventfd.as_fd())
-                {
-                    return Self::Epoll(driver);
-                }
-                Self::None
+                Self::open_linux(config, capacity, eventfd.as_fd())
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd()))
+                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity))
             }
             #[cfg(windows)]
             Notifier::Port(port) => {
                 use std::os::windows::io::AsHandle as _;
-                Self::Iocp(iocp::Driver::new(port.as_handle()))
+                Self::Iocp(iocp::Driver::new(port.as_handle(), capacity))
             }
         }
     }
 
+    /// io_uring if allowed and working, else epoll if allowed and working.
+    #[cfg(target_os = "linux")]
+    fn open_linux(
+        config: &crate::engine::Config,
+        capacity: usize,
+        eventfd: std::os::fd::BorrowedFd<'env>,
+    ) -> Self {
+        use crate::backend::BackendMask;
+        if config.backends.contains(BackendMask::LINUX_IO_URING)
+            && let Ok(driver) = uring::Driver::new(config.ring_entries, eventfd)
+        {
+            return Self::Uring(driver);
+        }
+        if config.backends.contains(BackendMask::LINUX_EPOLL)
+            && let Ok(driver) = epoll::Driver::new(eventfd, capacity)
+        {
+            return Self::Epoll(driver);
+        }
+        Self::None
+    }
+
     /// Most operations this driver can have in flight at once, if bounded.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "not const on Linux")
+    )]
     pub(crate) fn capacity(&self) -> Option<u32> {
         match self {
             #[cfg(target_os = "linux")]
@@ -425,23 +435,24 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
-    /// Prepares `registered` for this driver (completion-port association
-    /// on Windows).
+    /// Prepares a descriptor for registration. Returns whether this
+    /// driver associated it with itself (a completion port on Windows).
     #[cfg_attr(
         not(windows),
         expect(
             clippy::unused_self,
             clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
             reason = "only completion ports need registration"
         )
     )]
-    pub(crate) fn register(&mut self, registered: &mut Registered) -> Result<(), Error> {
+    pub(crate) fn register(&mut self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
         #[cfg(windows)]
         if let Self::Iocp(driver) = self {
-            registered.associated = driver.associate(&registered.descriptor)?;
+            return driver.associate(descriptor);
         }
         #[cfg(not(windows))]
-        let _ = registered;
-        Ok(())
+        let _: &OwnedDescriptor = descriptor;
+        Ok(false)
     }
 }

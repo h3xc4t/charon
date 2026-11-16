@@ -1,10 +1,14 @@
-//! Operations performed directly with Win32 calls by blocking-pool workers.
+//! Direct Win32 calls: shared helpers, and the operations blocking-pool
+//! workers perform.
 //!
 //! Type-checked for Windows; not executed by the test suite, which runs on
 //! Linux.
+#![allow(unsafe_code, reason = "Win32 system calls")]
 
 use core::ptr;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle, RawHandle,
+};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE,
@@ -14,16 +18,40 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::core::BOOL;
 
 use super::{RawBuf, Request};
 use crate::error::{Error, ErrorKind};
 
+/// The calling thread's last Win32 error code.
+pub(crate) fn last_error() -> u32 {
+    // SAFETY: reads thread-local state only.
+    unsafe { GetLastError() }
+}
+
+/// Turns a Win32 `BOOL` result into the last error code on failure.
+pub(crate) fn check(result: BOOL) -> Result<(), u32> {
+    if result == 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// Splits a file offset into the low and high halves `OVERLAPPED` wants.
+pub(crate) fn split_offset(offset: u64) -> (u32, u32) {
+    crate::num::split_u64(offset)
+}
+
+/// A socket viewed as the file handle it is, for as long as the socket is
+/// borrowed.
+pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_> {
+    let raw: RawHandle =
+        ptr::without_provenance_mut(usize::try_from(socket.as_raw_socket()).unwrap_or(usize::MAX));
+    // SAFETY: a socket is a valid file handle for as long as the socket
+    // borrow lives, and the returned borrow carries that lifetime.
+    unsafe { BorrowedHandle::borrow_raw(raw) }
+}
+
 /// Whether `handle` refers to storage, where an operation ends in bounded
 /// time. Pipes, sockets and consoles can block indefinitely.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same signature as the Unix version"
-)]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]
 pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     // SAFETY: the handle is valid for the duration of the borrow.
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
@@ -78,12 +106,17 @@ pub(crate) fn eof_as_zero(code: u32) -> Result<u32, Error> {
 
 thread_local! {
     /// A manual-reset event per worker, for positioned transfers.
-    static EVENT: Option<OwnedHandle> = {
-        // SAFETY: no security attributes, no name.
-        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        // SAFETY: a non-null result is a new handle owned by nobody else.
-        (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) })
-    };
+    static EVENT: Option<OwnedHandle> = new_event();
+}
+
+fn new_event() -> Option<OwnedHandle> {
+    // SAFETY: no security attributes, no name.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result is a new handle owned by nobody else.
+    Some(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
 /// Performs `request` on `handle`, blocking until it is done. Used by pool
@@ -98,11 +131,8 @@ pub(crate) fn perform_blocking(
         Request::Write { buf, offset, .. } => transfer(raw, buf, offset, Direction::Write),
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
-            if unsafe { FlushFileBuffers(raw) } == 0 {
-                Err(Error::last_win32())
-            } else {
-                Ok(0)
-            }
+            check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
+            Ok(0)
         }
         Request::Timeout { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
@@ -118,16 +148,15 @@ enum Direction {
 ///
 /// # Safety
 ///
-/// `handle` must be valid, `buf` must be in flight (see
-/// [`RawBuf::as_mut_slice`]), and `overlapped` must be null or valid until
-/// the transfer completes.
+/// `handle` must be valid, `buf` must be in flight, and `overlapped` must be
+/// null or valid until the transfer completes.
 unsafe fn issue(
     handle: HANDLE,
     buf: RawBuf,
     direction: Direction,
     transferred: *mut u32,
     overlapped: *mut OVERLAPPED,
-) -> i32 {
+) -> BOOL {
     match direction {
         // SAFETY: forwarded from the caller.
         Direction::Read => unsafe {
@@ -146,68 +175,58 @@ fn transfer(
     offset: Option<u64>,
     direction: Direction,
 ) -> Result<u32, Error> {
-    let mut transferred = 0_u32;
     let Some(offset) = offset else {
-        // The current file position exists only for synchronous handles;
-        // the pool refuses `None` for any other (`pool_position_ok`).
-        // SAFETY: the handle is valid, the buffer is in flight, and no
-        // OVERLAPPED is used.
-        let ok = unsafe {
-            issue(
-                handle,
-                buf,
-                direction,
-                &raw mut transferred,
-                ptr::null_mut(),
-            )
-        };
-        return if ok == 0 {
-            // SAFETY: reads thread-local state only.
-            eof_as_zero(unsafe { GetLastError() })
-        } else {
-            Ok(transferred)
-        };
+        return transfer_at_position(handle, buf, direction);
     };
-
-    EVENT.with(|event| {
-        let Some(event) = event else {
-            return Err(Error::new(ErrorKind::Other));
-        };
-        let mut overlapped = OVERLAPPED::default();
-        // Splitting the offset into its two halves.
-        overlapped.Anonymous.Anonymous.Offset = (offset & 0xFFFF_FFFF) as u32;
-        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        // The low bit keeps the completion off any port the handle is
-        // associated with; the object manager ignores it when waiting.
-        overlapped.hEvent = event.as_raw_handle().map_addr(|address| address | 1);
-
-        // SAFETY: the handle is valid, the buffer is in flight, and
-        // `overlapped` lives until the transfer is complete (below).
-        let ok = unsafe {
-            issue(
-                handle,
-                buf,
-                direction,
-                &raw mut transferred,
-                &raw mut overlapped,
-            )
-        };
-        if ok != 0 {
-            return Ok(transferred);
-        }
-        // SAFETY: reads thread-local state only.
-        let code = unsafe { GetLastError() };
-        if code != ERROR_IO_PENDING {
-            return eof_as_zero(code);
-        }
-        // SAFETY: as above; waits until the transfer is complete.
-        if unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1) }
-            == 0
-        {
-            // SAFETY: reads thread-local state only.
-            eof_as_zero(unsafe { GetLastError() })
-        } else {
-            Ok(transferred)
-        }
+    EVENT.with(|event| match event {
+        Some(event) => transfer_at(handle, buf, offset, direction, event),
+        None => Err(Error::new(ErrorKind::Other)),
     })
+}
+
+/// A transfer at the current file position. That position exists only for
+/// synchronous handles; the pool refuses `None` for any other
+/// (`pool_position_ok`).
+fn transfer_at_position(handle: HANDLE, buf: RawBuf, direction: Direction) -> Result<u32, Error> {
+    let mut transferred = 0_u32;
+    // SAFETY: the handle is valid, the buffer is in flight, and no
+    // OVERLAPPED is used.
+    let ok = unsafe { issue(handle, buf, direction, &raw mut transferred, ptr::null_mut()) };
+    match check(ok) {
+        Ok(()) => Ok(transferred),
+        Err(code) => eof_as_zero(code),
+    }
+}
+
+/// A transfer at `offset`, waited for on `event`.
+fn transfer_at(
+    handle: HANDLE,
+    buf: RawBuf,
+    offset: u64,
+    direction: Direction,
+    event: &OwnedHandle,
+) -> Result<u32, Error> {
+    let mut transferred = 0_u32;
+    let mut overlapped = OVERLAPPED::default();
+    let (low, high) = split_offset(offset);
+    overlapped.Anonymous.Anonymous.Offset = low;
+    overlapped.Anonymous.Anonymous.OffsetHigh = high;
+    // The low bit keeps the completion off any port the handle is
+    // associated with; the object manager ignores it when waiting.
+    overlapped.hEvent = event.as_raw_handle().map_addr(|address| address | 1);
+
+    // SAFETY: the handle is valid, the buffer is in flight, and `overlapped`
+    // lives until the transfer is complete (below).
+    let ok = unsafe { issue(handle, buf, direction, &raw mut transferred, &raw mut overlapped) };
+    match check(ok) {
+        Ok(()) => return Ok(transferred),
+        Err(ERROR_IO_PENDING) => {}
+        Err(code) => return eof_as_zero(code),
+    }
+    // SAFETY: as above; waits until the transfer is complete.
+    let ok = unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1) };
+    match check(ok) {
+        Ok(()) => Ok(transferred),
+        Err(code) => eof_as_zero(code),
+    }
 }

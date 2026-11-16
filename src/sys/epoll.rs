@@ -11,7 +11,7 @@
 //! deregisters it before closing it: epoll keys registrations by open file
 //! description, so closing a duplicate alone would leave a stale entry.
 
-use std::collections::{HashMap, VecDeque};
+use alloc::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::buffer::spare_capacity;
@@ -19,11 +19,14 @@ use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
 
-use super::{Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait};
+use super::{
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait,
+};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::op::SyscallOpKind;
+use crate::slots::BySlot;
 use crate::timers::Timers;
 
 /// Tag of the eventfd registration.
@@ -31,12 +34,6 @@ const WAKE: u8 = 1;
 
 /// Most events taken from the kernel per wait.
 const EVENTS: usize = 64;
-
-#[derive(Debug, Clone, Copy)]
-enum Direction {
-    Read,
-    Write,
-}
 
 /// A transfer waiting for its descriptor to become ready.
 #[derive(Debug)]
@@ -57,21 +54,10 @@ impl Pending {
     }
 
     fn attempt(&self) -> Result<u32, Errno> {
-        let target = Target {
-            descriptor: self.descriptor.borrow(),
-            registered: None,
-        };
+        let target = Target { descriptor: self.descriptor.borrow(), registered: None };
         let request = match self.direction {
-            Direction::Read => Request::Read {
-                target,
-                buf: self.buf,
-                offset: self.offset,
-            },
-            Direction::Write => Request::Write {
-                target,
-                buf: self.buf,
-                offset: self.offset,
-            },
+            Direction::Read => Request::Read { target, buf: self.buf, offset: self.offset },
+            Direction::Write => Request::Write { target, buf: self.buf, offset: self.offset },
         };
         super::unix::perform_ready(&request, self.descriptor.borrow(), None)
     }
@@ -81,8 +67,8 @@ impl Pending {
 pub(crate) struct Driver<'env> {
     epoll: OwnedFd,
     eventfd: BorrowedFd<'env>,
-    /// Keyed by raw cookie.
-    pending: HashMap<u64, Pending>,
+    /// Readiness transfers, by engine slot.
+    pending: BySlot<Pending>,
     timers: Timers,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
@@ -93,13 +79,13 @@ impl core::fmt::Debug for Driver<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("epoll::Driver")
             .field("epoll", &self.epoll)
-            .field("pending", &self.pending.len())
+            .field("pending", &self.pending)
             .finish_non_exhaustive()
     }
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
+    pub(crate) fn new(eventfd: BorrowedFd<'env>, capacity: usize) -> Result<Self, Error> {
         let epoll = epoll::create(CreateFlags::CLOEXEC)?;
         epoll::add(
             &epoll,
@@ -110,9 +96,9 @@ impl<'env> Driver<'env> {
         Ok(Self {
             epoll,
             eventfd,
-            pending: HashMap::new(),
-            timers: Timers::default(),
-            ready: VecDeque::new(),
+            pending: BySlot::new(capacity),
+            timers: Timers::new(capacity),
+            ready: VecDeque::with_capacity(capacity),
             events: Vec::with_capacity(EVENTS),
         })
     }
@@ -123,14 +109,16 @@ impl<'env> Driver<'env> {
     }
 
     /// Ends a pending transfer: deregister, then close the duplicate.
-    fn finish(&mut self, cookie: u64) -> Option<Pending> {
-        let pending = self.pending.remove(&cookie)?;
-        let _ = epoll::delete(&self.epoll, pending.descriptor.borrow());
+    fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending> {
+        let pending = self.pending.remove(cookie)?;
+        // Failure means the registration is already gone; either way the
+        // duplicate is closed next, with no entry left behind.
+        epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
         Some(pending)
     }
 
-    fn on_ready(&mut self, raw: u64, out: &mut VecDeque<Event>) {
-        let Some(pending) = self.pending.get(&raw) else {
+    fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
+        let Some(pending) = self.pending.get(cookie) else {
             return;
         };
         let result = match pending.attempt() {
@@ -140,7 +128,7 @@ impl<'env> Driver<'env> {
                 match epoll::modify(
                     &self.epoll,
                     pending.descriptor.borrow(),
-                    EventData::new_u64(raw),
+                    EventData::new_u64(cookie.raw_value()),
                     flags,
                 ) {
                     Ok(()) => return,
@@ -150,11 +138,8 @@ impl<'env> Driver<'env> {
             Ok(transferred) => Ok(transferred),
             Err(errno) => Err(errno.into()),
         };
-        self.finish(raw);
-        out.push_back(Event {
-            cookie: CompletionCookie::new_with_raw_value(raw),
-            result,
-        });
+        self.finish(cookie);
+        out.push_back(Event { cookie, result });
     }
 }
 
@@ -175,31 +160,23 @@ impl DriverTrait for Driver<'_> {
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, direction, buf, offset) = match *request {
-            Request::Read {
-                target,
-                buf,
-                offset,
-            } => (target, Direction::Read, buf, offset),
-            Request::Write {
-                target,
-                buf,
-                offset,
-            } => (target, Direction::Write, buf, offset),
+            Request::Read { target, buf, offset } => (target, Direction::Read, buf, offset),
+            Request::Write { target, buf, offset } => (target, Direction::Write, buf, offset),
             Request::Timeout { duration } => {
-                self.timers.add(cookie, duration);
-                return Start::Accepted;
+                return if self.timers.add(cookie, duration) {
+                    Start::Accepted
+                } else {
+                    Start::Rejected(Error::new(ErrorKind::Busy))
+                };
             }
             Request::FsSync { .. } => return Start::Declined,
         };
         // A transfer the descriptor's access mode forbids would never become
         // ready; fail it the way the kernel would.
-        match super::unix::allows(target.descriptor, matches!(direction, Direction::Write)) {
+        match super::unix::allows(target.descriptor, direction) {
             Ok(true) => {}
             Ok(false) => {
-                self.ready.push_back(Event {
-                    cookie,
-                    result: Err(Errno::BADF.into()),
-                });
+                self.ready.push_back(Event { cookie, result: Err(Errno::BADF.into()) });
                 return Start::Accepted;
             }
             Err(error) => return Start::Rejected(error),
@@ -208,23 +185,22 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending {
-            descriptor,
-            direction,
-            buf,
-            offset,
-        };
-        let raw = cookie.raw_value();
-        match epoll::add(
+        let pending = Pending { descriptor, direction, buf, offset };
+        let registered = epoll::add(
             &self.epoll,
             pending.descriptor.borrow(),
-            EventData::new_u64(raw),
+            EventData::new_u64(cookie.raw_value()),
             pending.flags(),
-        ) {
-            Ok(()) => {
-                self.pending.insert(raw, pending);
-                Start::Accepted
-            }
+        );
+        match registered {
+            Ok(()) => match self.pending.insert(cookie, pending) {
+                Ok(()) => Start::Accepted,
+                Err(pending) => {
+                    // The engine never reuses a live slot; undo and refuse.
+                    epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();
+                    Start::Rejected(Error::new(ErrorKind::Busy))
+                }
+            },
             // Not pollable (a regular file): someone else's job.
             Err(Errno::PERM) => Start::Declined,
             Err(errno) => Start::Rejected(errno.into()),
@@ -234,7 +210,7 @@ impl DriverTrait for Driver<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         // A readiness transfer that has not happened yet, or a timer that
         // has not fired, can be stopped without side effects.
-        if self.finish(cookie.raw_value()).is_some() || self.timers.cancel(cookie) {
+        if self.finish(cookie).is_some() || self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
         }
     }
@@ -253,23 +229,22 @@ impl DriverTrait for Driver<'_> {
         });
 
         self.events.clear();
-        match epoll::wait(
-            self.epoll.as_fd(),
-            spare_capacity(&mut self.events),
-            timeout.as_ref(),
-        ) {
+        match epoll::wait(self.epoll.as_fd(), spare_capacity(&mut self.events), timeout.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(errno) => return Err(errno.into()),
         }
-        let ready: Vec<u64> = self.events.iter().map(|event| event.data.u64()).collect();
-        for raw in ready {
-            let cookie = CompletionCookie::new_with_raw_value(raw);
+        // Taken out so the handlers can borrow the driver mutably; the
+        // allocation is reused across waits.
+        let events = core::mem::take(&mut self.events);
+        for event in &events {
+            let cookie = CompletionCookie::new_with_raw_value(event.data.u64());
             if cookie.is_internal() {
                 self.drain_wake();
             } else {
-                self.on_ready(raw, out);
+                self.on_ready(cookie, out);
             }
         }
+        self.events = events;
         self.timers.expire(out);
         Ok(())
     }

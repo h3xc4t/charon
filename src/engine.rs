@@ -28,22 +28,29 @@
 //! completion. Dropping the engine cancels everything and waits for every
 //! backend to let go; if waiting fails, the buffers are leaked rather than
 //! freed.
+#![allow(
+    unsafe_code,
+    reason = "hands buffers back from the in-flight typestate once a backend reports the terminal result"
+)]
 
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use core::marker::PhantomData;
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::thread;
+use std::thread::{self, Scope};
+
+use arbitrary_int::u24;
 
 use crate::backend::{Backend, BackendMask, candidates};
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::num::usize_from;
 use crate::op::{
     Completion, Done, FileId, OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, Ticket,
 };
 use crate::pool::{self, Pool};
 use crate::slots::Slots;
-use crate::state::{Canceling, InFlight, Phase, Running};
+use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{Driver as _, Event, Primary, RawBuf, Registered, Request, Start, Target, Wait};
 
 /// How to set up an engine. Start from [`Config::default`].
@@ -52,6 +59,11 @@ use crate::sys::{Driver as _, Event, Primary, RawBuf, Registered, Request, Start
 pub struct Config {
     /// Most operations in flight at once. A backend with a smaller limit
     /// (io_uring's completion queue) lowers it further.
+    ///
+    /// This is also a memory budget: the slot table, the drivers'
+    /// per-operation state and the pool's channels are allocated for this
+    /// many operations up front, even if a backend lowers the effective
+    /// limit.
     pub capacity: u32,
     /// Submission-queue entries for io_uring.
     pub ring_entries: u32,
@@ -123,6 +135,16 @@ enum Held<S: MemorySource, P: Phase> {
 }
 
 impl<S: MemorySource> Held<S, Running> {
+    /// Moves an accepted operation's buffer into its in-flight state.
+    fn submit(op: SyscallOp<'_, S>) -> Self {
+        match op {
+            SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
+            SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
+            SyscallOp::FsSync { .. } => Self::FsSync,
+            SyscallOp::Timeout { .. } => Self::Timeout,
+        }
+    }
+
     fn cancel(self) -> Held<S, Canceling> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
@@ -147,12 +169,12 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
     ///
     /// # Safety
     ///
-    /// The backend must hold no pointer into the operation's memory: it
-    /// either reported the terminal result or never accepted the operation.
+    /// The backend must have reported the operation's terminal result, so
+    /// it holds no pointer into the operation's memory any more.
     unsafe fn complete(self, transferred: Option<u32>) -> Done<S> {
         match self {
             Self::Read(buf) => {
-                let len = transferred.unwrap_or(0) as usize;
+                let len = usize_from(transferred.unwrap_or(0));
                 // SAFETY: forwarded from the caller.
                 Done::Read(unsafe { buf.complete_with_len(len) })
             }
@@ -234,43 +256,55 @@ impl<S: MemorySource> Engine<'_, S> {
     /// [`active_backends`](Self::active_backends)).
     pub fn scope<R>(config: &Config, f: impl FnOnce(&mut Engine<'_, S>) -> R) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
-        let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT + 1);
-        let shared = pool::Shared::new(limit as usize, Primary::notifier(allowed)?);
-        let primary = Primary::open(allowed, config.ring_entries, shared.notifier());
-        let capacity = primary.capacity().map_or(limit, |cap| cap.min(limit));
-        let workers = if allowed.contains(BackendMask::BLOCKING_POOL) {
-            config.workers
-        } else {
-            0
+        let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
+        let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
+        let primary = Primary::open(config, usize_from(limit), shared.notifier());
+        let parts = Parts {
+            capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
+            files: config.registered_files,
+            workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            shared: &shared,
         };
-        let files = config.registered_files.max(1);
-        let shared = &shared;
+        thread::scope(move |scope| parts.run(scope, primary, f))
+    }
+}
 
-        thread::scope(move |scope| {
-            let pool = if workers > 0 {
-                Some(Pool::start(scope, workers, shared)?)
-            } else {
-                None
-            };
-            let mut active = primary
-                .backend()
-                .map_or(BackendMask::empty(), Backend::mask);
-            if pool.is_some() {
-                active |= BackendMask::BLOCKING_POOL;
-            }
-            let mut engine = Engine {
-                slots: Slots::with_max_index(capacity - 1),
-                files: Slots::with_max_index(files - 1),
-                active,
-                primary,
-                pool,
-                ready: VecDeque::new(),
-                _thread: PhantomData,
-            };
-            // Dropping the engine drains it and disconnects the workers,
-            // also while unwinding, so the scope's join cannot hang on them.
-            Ok(f(&mut engine))
-        })
+/// What [`Engine::scope`] hands into the thread scope.
+struct Parts<'env> {
+    capacity: u32,
+    files: u32,
+    workers: usize,
+    shared: &'env pool::Shared,
+}
+
+impl<'env> Parts<'env> {
+    fn run<'scope, S: MemorySource, R>(
+        self,
+        scope: &'scope Scope<'scope, 'env>,
+        primary: Primary<'env>,
+        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+    ) -> Result<R, Error> {
+        let pool = if self.workers > 0 {
+            Some(Pool::start(scope, self.workers, self.shared)?)
+        } else {
+            None
+        };
+        let mut active = primary.backend().map_or(BackendMask::empty(), Backend::mask);
+        if pool.is_some() {
+            active |= BackendMask::BLOCKING_POOL;
+        }
+        let mut engine = Engine {
+            slots: Slots::new(self.capacity),
+            files: Slots::new(self.files),
+            active,
+            primary,
+            pool,
+            ready: VecDeque::with_capacity(usize_from(self.capacity)),
+            _thread: PhantomData,
+        };
+        // Dropping the engine drains it and disconnects the workers, also
+        // while unwinding, so the scope's join cannot hang on them.
+        Ok(f(&mut engine))
     }
 }
 
@@ -309,9 +343,12 @@ impl<S: MemorySource> Engine<'_, S> {
     /// targets.
     #[must_use]
     pub fn supports(&self, kind: SyscallOpKind) -> bool {
-        candidates(kind, self.active).any(|backend| match backend {
-            Backend::BlockingPool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
-            _ => self.primary.supports(kind),
+        candidates(kind, self.active).any(|backend| {
+            if backend == Backend::BlockingPool {
+                self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
+            } else {
+                self.primary.supports(kind)
+            }
         })
     }
 
@@ -330,22 +367,21 @@ impl<S: MemorySource> Engine<'_, S> {
         &mut self,
         descriptor: OwnedDescriptor,
     ) -> Result<FileId, (Error, OwnedDescriptor)> {
-        let mut registered = Registered {
+        let Some(vacant) = self.files.vacant() else {
+            return Err((Error::new(ErrorKind::Busy), descriptor));
+        };
+        let associated = match self.primary.register(&descriptor) {
+            Ok(associated) => associated,
+            Err(error) => return Err((error, descriptor)),
+        };
+        let (index, generation) = vacant.insert(Registered {
             descriptor: Arc::new(descriptor),
             #[cfg(windows)]
-            associated: false,
-        };
-        let unwrap = |registered: Registered| match Arc::try_unwrap(registered.descriptor) {
-            Ok(descriptor) => descriptor,
-            Err(_) => unreachable!("a fresh registration is not shared"),
-        };
-        if let Err(error) = self.primary.register(&mut registered) {
-            return Err((error, unwrap(registered)));
-        }
-        match self.files.insert(registered) {
-            Ok((index, generation)) => Ok(FileId { index, generation }),
-            Err(registered) => Err((Error::new(ErrorKind::Busy), unwrap(registered))),
-        }
+            associated,
+        });
+        #[cfg(not(windows))]
+        let _: bool = associated;
+        Ok(FileId { index, generation })
     }
 
     /// Takes a registered descriptor back.
@@ -356,19 +392,26 @@ impl<S: MemorySource> Engine<'_, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight.
     pub fn unregister(&mut self, id: FileId) -> Result<OwnedDescriptor, Error> {
-        let Some(registered) = self.files.get(id.index, id.generation) else {
+        let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
-        if Arc::strong_count(&registered.descriptor) > 1 {
+        // Exclusive now means exclusive below: only the engine clones the
+        // `Arc`, and it is not doing so concurrently.
+        if Arc::get_mut(&mut registered.descriptor).is_none() {
             return Err(Error::new(ErrorKind::Busy));
         }
-        let Some(registered) = self.files.remove(id.index, id.generation) else {
-            unreachable!("looked up above");
-        };
-        Arc::try_unwrap(registered.descriptor).map_err(|_| Error::new(ErrorKind::Busy))
+        self.files
+            .remove(id.index, id.generation)
+            .and_then(|registered| Arc::into_inner(registered.descriptor))
+            .ok_or(Error::new(ErrorKind::Busy))
     }
 
     /// Hands `op` to the first active backend that accepts it.
+    ///
+    /// Backends are offered the operation while it is still unsubmitted;
+    /// only the one that accepts it moves its buffer into the in-flight
+    /// state. A declined or rejected operation therefore comes back exactly
+    /// as it was given.
     ///
     /// # Errors
     ///
@@ -382,50 +425,30 @@ impl<S: MemorySource> Engine<'_, S> {
         op: SyscallOp<'fd, S>,
     ) -> Result<Ticket<Running>, Rejected<'fd, S>> {
         let kind = op.kind();
+        // Checked before capacity, so a full engine still says "never"
+        // rather than "retry" for an operation no backend takes.
         if candidates(kind, self.active).next().is_none() {
-            return Err(Rejected {
-                error: Error::new(ErrorKind::Unsupported),
-                op,
-            });
+            return Err(Rejected { error: Error::new(ErrorKind::Unsupported), op });
         }
-        let target = match op.target().map(|target| resolve(&self.files, target)) {
-            Some(Err(error)) => return Err(Rejected { error, op }),
-            Some(Ok(target)) => Some(target),
-            None => None,
+        let request = match describe(&op, &self.files) {
+            Ok(request) => request,
+            Err(error) => return Err(Rejected { error, op }),
         };
-
-        // Move the buffer into its in-flight state and describe it to the
-        // backends. `restore` rebuilds the caller's operation on rejection.
-        let (held, restore) = into_held(op);
-        let request = describe(&held, &restore, target);
-        let flight = Flight {
-            backend: Backend::BlockingPool,
-            phase: FlightPhase::Running(held),
+        let Some(vacant) = self.slots.vacant() else {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
-        let (index, generation) = match self.slots.insert(flight) {
-            Ok(key) => key,
-            Err(flight) => {
-                // SAFETY: no backend has seen the operation.
-                let done = unsafe { flight.phase.complete(None) };
-                return Err(restore.reject(Error::new(ErrorKind::Busy), done));
-            }
+        let (index, generation) = vacant.key();
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
-        let cookie = CompletionCookie::for_slot(kind, index, generation);
+        let cookie = CompletionCookie::for_slot(kind, slot, generation);
 
         let mut error = Error::new(ErrorKind::Unsupported);
         for backend in candidates(kind, self.active) {
-            let start = match backend {
-                Backend::BlockingPool => match &mut self.pool {
-                    Some(pool) => pool.start(cookie, &request),
-                    None => Start::Declined,
-                },
-                _ => self.primary.start(cookie, &request),
-            };
-            match start {
+            match offer(&mut self.primary, self.pool.as_mut(), backend, cookie, &request) {
                 Start::Accepted => {
-                    if let Some(flight) = self.slots.get_mut(index, generation) {
-                        flight.backend = backend;
-                    }
+                    let phase = FlightPhase::Running(Held::submit(op));
+                    vacant.insert(Flight { backend, phase });
                     return Ok(Ticket::new(cookie));
                 }
                 Start::Declined => {}
@@ -435,13 +458,7 @@ impl<S: MemorySource> Engine<'_, S> {
                 }
             }
         }
-
-        let Some(flight) = self.slots.remove(index, generation) else {
-            unreachable!("slot was just filled");
-        };
-        // SAFETY: no backend accepted the operation.
-        let done = unsafe { flight.phase.complete(None) };
-        Err(restore.reject(error, done))
+        Err(Rejected { error, op })
     }
 
     /// Asks the backend running the operation behind `ticket` to cancel it.
@@ -460,20 +477,17 @@ impl<S: MemorySource> Engine<'_, S> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         // Only a running operation gets a cancel request; this keeps
         // io_uring's completion-queue budget of two entries per operation.
-        let backend = match self.slots.get(index, generation) {
-            Some(Flight {
-                backend,
-                phase: FlightPhase::Running(_),
-            }) => *backend,
-            _ => return,
+        let Some(Flight { backend, phase: FlightPhase::Running(_) }) =
+            self.slots.get(index, generation)
+        else {
+            return;
         };
-        match backend {
-            Backend::BlockingPool => {
-                if let Some(pool) = &mut self.pool {
-                    pool.cancel(cookie);
-                }
+        if *backend == Backend::BlockingPool {
+            if let Some(pool) = &mut self.pool {
+                pool.cancel(cookie);
             }
-            _ => self.primary.cancel(cookie),
+        } else {
+            self.primary.cancel(cookie);
         }
         self.slots.update(index, generation, |flight| Flight {
             backend: flight.backend,
@@ -493,17 +507,22 @@ impl<S: MemorySource> Engine<'_, S> {
                     None => continue,
                 }
             }
-            // Primary first: consuming its wakeup resets the notifier, and
-            // only then is the pool's channel read. A worker that posts
-            // after that read notifies again, so its result is never left
-            // behind while the engine sleeps.
-            let _ = self.primary.poll(&mut self.ready, Wait::No);
-            if let Some(pool) = &mut self.pool {
-                let _ = pool.poll(&mut self.ready, Wait::No);
-            }
+            self.collect();
             if self.ready.is_empty() {
                 return None;
             }
+        }
+    }
+
+    /// Moves every terminal event the backends have into `ready`.
+    fn collect(&mut self) {
+        // Primary first: consuming its wakeup resets the notifier, and only
+        // then is the pool's channel read. A worker that posts after that
+        // read notifies again, so its result is never left behind while the
+        // engine sleeps. A failing primary is reported by `wait`.
+        self.primary.poll(&mut self.ready, Wait::No).ok();
+        if let Some(pool) = &mut self.pool {
+            pool.poll(&mut self.ready, Wait::No).ok();
         }
     }
 
@@ -525,67 +544,51 @@ impl<S: MemorySource> Engine<'_, S> {
             match (self.primary.backend(), &mut self.pool) {
                 (Some(_), _) => self.primary.poll(&mut self.ready, Wait::Yes)?,
                 (None, Some(pool)) => pool.wait(&mut self.ready)?,
-                (None, None) => unreachable!("an operation was accepted by no backend"),
+                // No backend is active, so nothing can have been accepted.
+                (None, None) => return Ok(None),
             }
         }
     }
 
     fn finish(&mut self, event: Event) -> Option<Completion<S>> {
         let cookie = event.cookie;
-        let Some(flight) = self
-            .slots
-            .remove(cookie.slot().value(), cookie.generation())
-        else {
+        let Some(flight) = self.slots.remove(cookie.slot().value(), cookie.generation()) else {
             debug_assert!(false, "completion for an unknown operation: {cookie:?}");
             return None;
         };
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more.
         let done = unsafe { flight.phase.complete(event.result.as_ref().ok().copied()) };
-        Some(Completion {
-            cookie,
-            result: event.result,
-            done,
-        })
+        Some(Completion { cookie, result: event.result, done })
     }
 
     /// Cancels everything and waits until every backend has released every
     /// buffer.
     fn drain(&mut self) -> Result<(), Error> {
-        let running: Vec<(u32, u16)> = self
+        let running: Vec<CompletionCookie> = self
             .slots
             .iter()
-            .filter(|(_, _, flight)| matches!(flight.phase, FlightPhase::Running(_)))
-            .map(|(index, generation, _)| (index, generation))
+            .filter_map(|(index, generation, flight)| {
+                let FlightPhase::Running(held) = &flight.phase else {
+                    return None;
+                };
+                // Drivers key operations by the full cookie, kind included.
+                let slot = u24::try_new(index).ok()?;
+                Some(CompletionCookie::for_slot(held.kind(), slot, generation))
+            })
             .collect();
-        for (index, generation) in running {
-            // Drivers key operations by the full cookie, kind included.
-            let Some(kind) = self
-                .slots
-                .get(index, generation)
-                .map(|flight| flight.phase.kind())
-            else {
-                continue;
-            };
-            self.request_cancel(CompletionCookie::for_slot(kind, index, generation));
+        for cookie in running {
+            self.request_cancel(cookie);
         }
         while self.wait()?.is_some() {}
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
     pub(crate) fn decline_on_uring(&mut self, kind: SyscallOpKind) {
         if let Primary::Uring(driver) = &mut self.primary {
             driver.declined = Some(kind);
-        }
-    }
-}
-
-impl<S: MemorySource> FlightPhase<S> {
-    const fn kind(&self) -> SyscallOpKind {
-        match self {
-            Self::Running(held) => held.kind(),
-            Self::Canceling(held) => held.kind(),
         }
     }
 }
@@ -600,25 +603,38 @@ impl<S: MemorySource> Drop for Engine<'_, S> {
     }
 }
 
+/// Offers an operation to one backend.
+fn offer(
+    primary: &mut Primary<'_>,
+    pool: Option<&mut Pool<'_>>,
+    backend: Backend,
+    cookie: CompletionCookie,
+    request: &Request<'_>,
+) -> Start {
+    if backend != Backend::BlockingPool {
+        return primary.start(cookie, request);
+    }
+    match pool {
+        Some(pool) => pool.start(cookie, request),
+        None => Start::Declined,
+    }
+}
+
 /// Resolves what an operation acts on.
 fn resolve<'a>(
     files: &'a Slots<Registered>,
     target: TargetDescriptor<'a>,
 ) -> Result<Target<'a>, Error> {
     match target {
-        TargetDescriptor::Borrowed(descriptor) => Ok(Target {
-            descriptor,
-            registered: None,
-        }),
+        TargetDescriptor::Borrowed(descriptor) => Ok(Target { descriptor, registered: None }),
         TargetDescriptor::Registered(id) => {
             #[cfg(unix)]
             use std::os::fd::AsFd as _;
             #[cfg(windows)]
             use std::os::windows::io::AsHandle as _;
 
-            let registered = files
-                .get(id.index, id.generation)
-                .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            let registered =
+                files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
             Ok(Target {
                 #[cfg(unix)]
                 descriptor: registered.descriptor.as_fd(),
@@ -630,113 +646,48 @@ fn resolve<'a>(
     }
 }
 
-/// The non-buffer parts of an operation, kept to rebuild it on rejection.
-#[derive(Debug, Clone, Copy)]
-enum Restore<'fd> {
-    Read {
-        target: TargetDescriptor<'fd>,
-        offset: Option<u64>,
-    },
-    Write {
-        target: TargetDescriptor<'fd>,
-        offset: Option<u64>,
-    },
-    FsSync {
-        target: TargetDescriptor<'fd>,
-        data_only: bool,
-    },
-    Timeout {
-        duration: core::time::Duration,
-    },
+/// The raw parts of an unsubmitted buffer, for a request.
+fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
+    let (address, capacity, len) = buf.raw_parts();
+    RawBuf::new(address, if whole { capacity } else { len })
 }
 
-impl<'fd> Restore<'fd> {
-    fn reject<S: MemorySource>(self, error: Error, done: Done<S>) -> Rejected<'fd, S> {
-        let op = match (self, done) {
-            (Self::Read { target, offset }, Done::Read(buf)) => SyscallOp::Read {
-                target,
-                buf: buf.reset(),
-                offset,
-            },
-            (Self::Write { target, offset }, Done::Write(buf)) => SyscallOp::Write {
-                target,
-                buf: buf.reset(),
-                offset,
-            },
-            (Self::FsSync { target, data_only }, Done::FsSync) => {
-                SyscallOp::FsSync { target, data_only }
-            }
-            (Self::Timeout { duration }, Done::Timeout) => SyscallOp::Timeout { duration },
-            _ => unreachable!("an operation completes as its own kind"),
-        };
-        Rejected { error, op }
-    }
-}
-
-/// Moves an operation's buffer into its in-flight state.
-fn into_held<S: MemorySource>(op: SyscallOp<'_, S>) -> (Held<S, Running>, Restore<'_>) {
-    match op {
-        SyscallOp::Read {
-            target,
-            buf,
-            offset,
-        } => (Held::Read(buf.submit()), Restore::Read { target, offset }),
-        SyscallOp::Write {
-            target,
-            buf,
-            offset,
-        } => (Held::Write(buf.submit()), Restore::Write { target, offset }),
-        SyscallOp::FsSync { target, data_only } => {
-            (Held::FsSync, Restore::FsSync { target, data_only })
-        }
-        SyscallOp::Timeout { duration } => (Held::Timeout, Restore::Timeout { duration }),
-    }
-}
-
-/// What the backends are told about a parked operation.
+/// What the backends are told about an operation that is still
+/// unsubmitted. The buffer's address is stable across moves (the
+/// `MemorySource` contract), so it stays valid once the operation is
+/// parked.
 fn describe<'a, S: MemorySource>(
-    held: &Held<S, Running>,
-    restore: &Restore<'_>,
-    target: Option<Target<'a>>,
-) -> Request<'a> {
-    let target = || target.unwrap_or_else(|| unreachable!("operation without a target"));
-    match (held, *restore) {
-        (Held::Read(buf), Restore::Read { offset, .. }) => {
-            let (address, capacity, _) = buf.raw_parts();
-            Request::Read {
-                target: target(),
-                buf: RawBuf::new(address, capacity),
-                offset,
-            }
+    op: &SyscallOp<'a, S>,
+    files: &'a Slots<Registered>,
+) -> Result<Request<'a>, Error> {
+    Ok(match *op {
+        SyscallOp::Read { target, ref buf, offset } => {
+            Request::Read { target: resolve(files, target)?, buf: raw(buf, true), offset }
         }
-        (Held::Write(buf), Restore::Write { offset, .. }) => {
-            let (address, _, len) = buf.raw_parts();
-            Request::Write {
-                target: target(),
-                buf: RawBuf::new(address, len),
-                offset,
-            }
+        SyscallOp::Write { target, ref buf, offset } => {
+            Request::Write { target: resolve(files, target)?, buf: raw(buf, false), offset }
         }
-        (Held::FsSync, Restore::FsSync { data_only, .. }) => Request::FsSync {
-            target: target(),
-            data_only,
-        },
-        (Held::Timeout, Restore::Timeout { duration }) => Request::Timeout { duration },
-        _ => unreachable!("an operation is held as its own kind"),
-    }
+        SyscallOp::FsSync { target, data_only } => {
+            Request::FsSync { target: resolve(files, target)?, data_only }
+        }
+        SyscallOp::Timeout { duration } => Request::Timeout { duration },
+    })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(miri)))]
 impl<S: MemorySource> Engine<'_, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
-        self.slots
-            .get(cookie.slot().value(), cookie.generation())
-            .map(|flight| flight.backend)
+        self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
     }
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
+#[expect(
+    clippy::expect_used,
+    clippy::excessive_nesting,
+    reason = "test helpers fail by panicking, and each test body runs inside per-backend closures"
+)]
 mod tests {
     use core::time::Duration;
     use std::os::fd::{AsFd, OwnedFd};
@@ -775,10 +726,7 @@ mod tests {
     }
 
     fn only<S: MemorySource>(engine: &mut Engine<'_, S>) -> Completion<S> {
-        engine
-            .wait()
-            .expect("wait")
-            .expect("an operation is in flight")
+        engine.wait().expect("wait").expect("an operation is in flight")
     }
 
     fn memfd() -> OwnedFd {
@@ -786,11 +734,7 @@ mod tests {
     }
 
     fn read_op(target: TargetDescriptor<'_>, len: usize) -> SyscallOp<'_, Heap> {
-        SyscallOp::Read {
-            target,
-            buf: IoBuf::new(Heap::new(len)),
-            offset: None,
-        }
+        SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
     }
 
     #[test]
@@ -805,10 +749,7 @@ mod tests {
             ] {
                 assert!(engine.supports(kind), "{kind:?}");
             }
-            assert!(
-                !engine.supports(SyscallOpKind::OpenAt),
-                "no driver code for it yet"
-            );
+            assert!(!engine.supports(SyscallOpKind::OpenAt), "no driver code for it yet");
             assert!(!engine.supports(SyscallOpKind::ResolveDns));
         });
         each(&[EPOLL], |engine| {
@@ -829,39 +770,25 @@ mod tests {
             let target = TargetDescriptor::Borrowed(file.as_fd());
 
             let ticket = engine
-                .submit(SyscallOp::Write {
-                    target,
-                    buf: filled(b"hello, styx"),
-                    offset: Some(0),
-                })
+                .submit(SyscallOp::Write { target, buf: filled(b"hello, styx"), offset: Some(0) })
                 .expect("submit write");
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
             assert_eq!(done.result, Ok(11));
             assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"hello, styx"));
 
-            let _ = engine
-                .submit(SyscallOp::FsSync {
-                    target,
-                    data_only: true,
-                })
-                .expect("submit");
+            let _ticket =
+                engine.submit(SyscallOp::FsSync { target, data_only: true }).expect("submit");
             let done = only(engine);
             assert_eq!(done.result, Ok(0));
             assert!(matches!(done.done, Done::FsSync));
 
-            let _ = engine
-                .submit(SyscallOp::Read {
-                    target,
-                    buf: IoBuf::new(Heap::new(64)),
-                    offset: Some(7),
-                })
+            let _ticket = engine
+                .submit(SyscallOp::Read { target, buf: IoBuf::new(Heap::new(64)), offset: Some(7) })
                 .expect("submit");
             let done = only(engine);
             assert_eq!(done.result, Ok(4));
-            let Done::Read(buf) = done.done else {
-                panic!("not a read")
-            };
+            let Done::Read(buf) = done.done else { panic!("not a read") };
             assert_eq!(buf.as_slice(), b"styx");
 
             assert_eq!(engine.in_flight(), 0);
@@ -876,27 +803,15 @@ mod tests {
             let (reader, _writer) = std::io::pipe().expect("pipe");
 
             // epoll refuses regular files; the pool takes them.
-            let disk = engine
-                .submit(read_op(file.as_fd().into(), 8))
-                .expect("submit");
-            assert_eq!(
-                engine.backend_of(disk.cookie()),
-                Some(Backend::BlockingPool)
-            );
-            let pipe = engine
-                .submit(read_op(reader.as_fd().into(), 8))
-                .expect("submit");
+            let disk = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+            assert_eq!(engine.backend_of(disk.cookie()), Some(Backend::BlockingPool));
+            let pipe = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
             assert_eq!(engine.backend_of(pipe.cookie()), Some(Backend::LinuxEpoll));
         });
         each(&[URING], |engine| {
             let file = memfd();
-            let ticket = engine
-                .submit(read_op(file.as_fd().into(), 8))
-                .expect("submit");
-            assert_eq!(
-                engine.backend_of(ticket.cookie()),
-                Some(Backend::LinuxIoUring)
-            );
+            let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
         });
     }
 
@@ -914,9 +829,7 @@ mod tests {
             assert_eq!(buf.capacity(), 8);
 
             let rejected = engine
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::ZERO,
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
                 .expect_err("the pool has no timers");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         });
@@ -926,7 +839,7 @@ mod tests {
     fn pipe_round_trip() {
         each(&POLLERS, |engine| {
             let (reader, writer) = std::io::pipe().expect("pipe");
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: writer.as_fd().into(),
                     buf: filled(b"obol"),
@@ -934,9 +847,7 @@ mod tests {
                 })
                 .expect("submit");
             assert_eq!(only(engine).result, Ok(4));
-            let _ = engine
-                .submit(read_op(reader.as_fd().into(), 16))
-                .expect("submit");
+            let _ticket = engine.submit(read_op(reader.as_fd().into(), 16)).expect("submit");
             let done = only(engine);
             assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol"));
         });
@@ -950,7 +861,7 @@ mod tests {
         each(&POLLERS, |engine| {
             let (_reader, writer) = std::io::pipe().expect("pipe");
             let started = Instant::now();
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: writer.as_fd().into(),
                     buf: filled(&vec![7; 1 << 20]),
@@ -968,9 +879,7 @@ mod tests {
         each(&POLLERS, |engine| {
             let started = Instant::now();
             let ticket = engine
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_millis(30),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_millis(30) })
                 .expect("submit");
             assert!(engine.reap().is_none());
             let done = only(engine);
@@ -984,9 +893,7 @@ mod tests {
     fn cancelled_read_returns_its_buffer() {
         each(&POLLERS, |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let ticket = engine
-                .submit(read_op(reader.as_fd().into(), 32))
-                .expect("submit");
+            let ticket = engine.submit(read_op(reader.as_fd().into(), 32)).expect("submit");
             assert!(engine.reap().is_none(), "nothing was written to the pipe");
             assert_eq!((engine.in_flight(), engine.in_limbo()), (1, 0));
 
@@ -994,13 +901,8 @@ mod tests {
             assert_eq!(engine.in_limbo(), 1);
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(
-                done.result.expect_err("cancelled").kind(),
-                ErrorKind::Canceled
-            );
-            let Done::Read(buf) = done.done else {
-                panic!("not a read")
-            };
+            assert_eq!(done.result.expect_err("cancelled").kind(), ErrorKind::Canceled);
+            let Done::Read(buf) = done.done else { panic!("not a read") };
             assert!(buf.is_empty());
             assert_eq!(buf.capacity(), 32);
             assert_eq!((engine.in_flight(), engine.in_limbo()), (0, 0));
@@ -1011,16 +913,11 @@ mod tests {
     fn cancelled_timeout_completes_cancelled() {
         each(&POLLERS, |engine| {
             let ticket = engine
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_secs(3600),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
                 .expect("submit");
-            let _ = engine.cancel(ticket);
+            let _canceling = engine.cancel(ticket);
             let done = only(engine);
-            assert_eq!(
-                done.result.expect_err("cancelled").kind(),
-                ErrorKind::Canceled
-            );
+            assert_eq!(done.result.expect_err("cancelled").kind(), ErrorKind::Canceled);
         });
     }
 
@@ -1028,7 +925,7 @@ mod tests {
     fn cancel_after_completion_is_harmless() {
         each(&POLLERS, |engine| {
             let (reader, writer) = std::io::pipe().expect("pipe");
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: writer.as_fd().into(),
                     buf: filled(b"obol"),
@@ -1037,13 +934,11 @@ mod tests {
                 .expect("submit");
             assert_eq!(only(engine).result, Ok(4));
 
-            let read = engine
-                .submit(read_op(reader.as_fd().into(), 8))
-                .expect("submit");
+            let read = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
             let done = only(engine);
             assert_eq!(done.result, Ok(4));
             // Reaped already: cancelling is a no-op.
-            let _ = engine.cancel(read);
+            let _canceling = engine.cancel(read);
             assert_eq!(engine.in_flight(), 0);
             assert!(engine.wait().expect("wait").is_none());
         });
@@ -1055,9 +950,7 @@ mod tests {
     fn target_may_be_closed_once_submitted() {
         each(&POLLERS, |engine| {
             let (reader, writer) = std::io::pipe().expect("pipe");
-            let ticket = engine
-                .submit(read_op(reader.as_fd().into(), 8))
-                .expect("submit");
+            let ticket = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
             drop(reader);
 
             std::io::Write::write_all(&mut &writer, b"lethe").expect("write");
@@ -1074,7 +967,7 @@ mod tests {
             // A regular file opened read-only: every backend reaches the
             // kernel (io_uring itself, epoll through the pool).
             let file = std::fs::File::open("/proc/self/exe").expect("open");
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: file.as_fd().into(),
                     buf: filled(b"x"),
@@ -1098,9 +991,7 @@ mod tests {
                 if engine.active_backends() == POOL {
                     read_op(file.as_fd().into(), 8)
                 } else {
-                    SyscallOp::Timeout {
-                        duration: Duration::from_millis(1),
-                    }
+                    SyscallOp::Timeout { duration: Duration::from_millis(1) }
                 }
             };
             let (mut accepted, mut seen, mut rejections) = (Vec::new(), Vec::new(), 0);
@@ -1125,15 +1016,29 @@ mod tests {
         });
     }
 
+    /// A full engine still reports an operation no backend can take as
+    /// unsupported, not as "retry later".
+    #[test]
+    fn unsupported_wins_over_busy() {
+        let config = config(POOL).with_capacity(1);
+        Engine::<Heap>::scope(&config, |engine| {
+            let file = memfd();
+            let _held = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+            let rejected = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect_err("the pool has no timers");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        })
+        .expect("engine");
+    }
+
     #[test]
     fn rejected_operation_comes_back_intact() {
         let config = config(URING).with_capacity(1);
         Engine::<Heap>::scope(&config, |engine| {
             let file = memfd();
             let _first = engine
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_secs(3600),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
                 .expect("submit");
             let rejected = engine
                 .submit(SyscallOp::Write {
@@ -1156,7 +1061,7 @@ mod tests {
     fn registered_files() {
         each(&ALL, |engine| {
             let id = engine.register(memfd()).expect("register");
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: id.into(),
                     buf: filled(b"charon"),
@@ -1164,7 +1069,7 @@ mod tests {
                 })
                 .expect("submit");
             assert_eq!(only(engine).result, Ok(6));
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Read {
                     target: id.into(),
                     buf: IoBuf::new(Heap::new(8)),
@@ -1176,13 +1081,8 @@ mod tests {
             );
 
             let _file = engine.unregister(id).expect("unregister");
-            assert_eq!(
-                engine.unregister(id).expect_err("gone").kind(),
-                ErrorKind::BadDescriptor
-            );
-            let stale = engine
-                .submit(read_op(id.into(), 8))
-                .expect_err("stale registration");
+            assert_eq!(engine.unregister(id).expect_err("gone").kind(), ErrorKind::BadDescriptor);
+            let stale = engine.submit(read_op(id.into(), 8)).expect_err("stale registration");
             assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
         });
     }
@@ -1212,7 +1112,7 @@ mod tests {
     fn wrong_direction_fails() {
         each(&POLLERS, |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let _ = engine
+            let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: reader.as_fd().into(),
                     buf: filled(b"x"),
@@ -1230,11 +1130,8 @@ mod tests {
             let (reader, _writer) = std::io::pipe().expect("pipe");
             let id = engine.register(reader.into()).expect("register");
             let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
-            assert_eq!(
-                engine.unregister(id).expect_err("in use").kind(),
-                ErrorKind::Busy
-            );
-            let _ = engine.cancel(ticket);
+            assert_eq!(engine.unregister(id).expect_err("in use").kind(), ErrorKind::Busy);
+            let _canceling = engine.cancel(ticket);
             let _ = only(engine);
             engine.unregister(id).expect("unregister");
         });
@@ -1247,12 +1144,11 @@ mod tests {
             let file = memfd();
             Engine::<Heap>::scope(&config(backends), |engine| {
                 for _ in 0..2 {
-                    let _ = engine.submit(read_op(reader.as_fd().into(), 4096));
-                    let _ = engine.submit(read_op(file.as_fd().into(), 4096));
+                    // Some backends refuse some of these; only the accepted ones matter.
+                    engine.submit(read_op(reader.as_fd().into(), 4096)).ok();
+                    engine.submit(read_op(file.as_fd().into(), 4096)).ok();
                 }
-                let _ = engine.submit(SyscallOp::Timeout {
-                    duration: Duration::from_secs(3600),
-                });
+                engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) }).ok();
                 assert!(engine.in_flight() >= 2);
             })
             .expect("engine");
@@ -1266,8 +1162,8 @@ mod tests {
                 let (reader, _writer) = std::io::pipe().expect("pipe");
                 let file = memfd();
                 Engine::<Heap>::scope(&config(backends), |engine| {
-                    let _ = engine.submit(read_op(reader.as_fd().into(), 64));
-                    let _ = engine.submit(read_op(file.as_fd().into(), 64));
+                    engine.submit(read_op(reader.as_fd().into(), 64)).ok();
+                    engine.submit(read_op(file.as_fd().into(), 64)).ok();
                     panic!("inside the scope");
                 })
             });
@@ -1285,13 +1181,8 @@ mod tests {
             engine.decline_on_uring(SyscallOpKind::Read);
             let file = memfd();
             for _ in 0..rounds {
-                let ticket = engine
-                    .submit(read_op(file.as_fd().into(), 8))
-                    .expect("submit");
-                assert_eq!(
-                    engine.backend_of(ticket.cookie()),
-                    Some(Backend::BlockingPool)
-                );
+                let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
                 assert_eq!(only(engine).cookie, ticket.cookie());
             }
         });
@@ -1307,14 +1198,10 @@ mod tests {
                 let file = memfd();
                 for _ in 0..20 {
                     let tickets: Vec<_> = (0..engine.capacity())
-                        .map(|_| {
-                            engine
-                                .submit(read_op(file.as_fd().into(), 8))
-                                .expect("submit")
-                        })
+                        .map(|_| engine.submit(read_op(file.as_fd().into(), 8)).expect("submit"))
                         .collect();
                     for ticket in tickets {
-                        let _ = engine.cancel(ticket);
+                        let _canceling = engine.cancel(ticket);
                     }
                     let mut completed = 0;
                     while let Some(done) = engine.wait().expect("wait") {

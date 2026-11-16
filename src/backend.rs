@@ -12,6 +12,7 @@
 
 use bitflags::bitflags;
 
+use crate::num::usize_from;
 use crate::op::SyscallOpKind;
 
 flat_enum! {
@@ -62,13 +63,21 @@ flat_enum! {
 }
 
 // Every backend needs its own bit in `BackendMask`.
-const _: () = assert!(Backend::COUNT <= u32::BITS as usize);
+const _: () = assert!(Backend::COUNT <= 32, "a backend needs a bit in a u32");
 
 impl Backend {
     /// This backend as a one-bit mask.
     #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        reason = "widening u8 -> u32 in a const fn, where `From` is unavailable"
+    )]
     pub const fn mask(self) -> BackendMask {
-        BackendMask::from_bits_retain(1 << self.index())
+        // `COUNT <= 32` (asserted above), so the shift is in range.
+        match 1_u32.checked_shl(self.discriminant() as u32) {
+            Some(bit) => BackendMask::from_bits_retain(bit),
+            None => BackendMask::empty(),
+        }
     }
 }
 
@@ -271,6 +280,10 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
 
 /// [`capable`] for every operation kind, indexed by
 /// [`SyscallOpKind::index`].
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation: an out-of-bounds index is a build error"
+)]
 pub const OP_BACKEND_TABLE: [BackendMask; SyscallOpKind::COUNT] = {
     let mut table = [BackendMask::empty(); SyscallOpKind::COUNT];
     let mut i = 0;
@@ -281,9 +294,22 @@ pub const OP_BACKEND_TABLE: [BackendMask; SyscallOpKind::COUNT] = {
     table
 };
 
+// Every operation kind has at least one backend that can run it.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation: an out-of-bounds index is a build error"
+)]
+const _: () = {
+    let mut i = 0;
+    while i < SyscallOpKind::COUNT {
+        assert!(!OP_BACKEND_TABLE[i].is_empty(), "an operation kind has no backend");
+        i += 1;
+    }
+};
+
 /// The backends in `active` that can execute `kind`, best first.
 pub const fn candidates(kind: SyscallOpKind, active: BackendMask) -> Candidates {
-    Candidates(OP_BACKEND_TABLE[kind.index()].intersection(active).bits())
+    Candidates(kind.pick(&OP_BACKEND_TABLE).intersection(active).bits())
 }
 
 /// Iterator returned by [`candidates`].
@@ -299,8 +325,9 @@ impl Iterator for Candidates {
             return None;
         }
         let index = self.0.trailing_zeros();
-        self.0 &= self.0 - 1;
-        Backend::from_index(index as usize)
+        // Clears the lowest set bit; `self.0` is non-zero here.
+        self.0 &= self.0.wrapping_sub(1);
+        Backend::from_index(usize_from(index))
     }
 }
 
@@ -313,12 +340,8 @@ impl Iterator for Candidates {
 /// actually work.
 #[must_use]
 pub const fn select(kind: SyscallOpKind, active: BackendMask) -> Option<Backend> {
-    let viable = OP_BACKEND_TABLE[kind.index()].intersection(active).bits();
-    if viable == 0 {
-        None
-    } else {
-        Backend::from_index(viable.trailing_zeros() as usize)
-    }
+    let viable = kind.pick(&OP_BACKEND_TABLE).intersection(active).bits();
+    if viable == 0 { None } else { Backend::from_index(usize_from(viable.trailing_zeros())) }
 }
 
 #[cfg(test)]
@@ -330,17 +353,11 @@ mod tests {
         let mut union = BackendMask::empty();
         for backend in Backend::ALL {
             assert_eq!(backend.mask().bits().count_ones(), 1);
-            assert!(
-                BackendMask::all().contains(backend.mask()),
-                "{backend:?} has no flag"
-            );
+            assert!(BackendMask::all().contains(backend.mask()), "{backend:?} has no flag");
             union |= backend.mask();
         }
         assert_eq!(union, BackendMask::all());
-        assert_eq!(
-            BackendMask::all().bits().count_ones() as usize,
-            Backend::COUNT
-        );
+        assert_eq!(usize_from(BackendMask::all().bits().count_ones()), Backend::COUNT);
     }
 
     #[test]
@@ -357,16 +374,10 @@ mod tests {
         use BackendMask as B;
 
         let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
-        assert_eq!(
-            select(SyscallOpKind::ReadDirect, seccomp_linux),
-            Some(Backend::LinuxLibaio)
-        );
+        assert_eq!(select(SyscallOpKind::ReadDirect, seccomp_linux), Some(Backend::LinuxLibaio));
 
         let windows_11 = B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL;
-        assert_eq!(
-            select(SyscallOpKind::OpenAt, windows_11),
-            Some(Backend::BlockingPool)
-        );
+        assert_eq!(select(SyscallOpKind::OpenAt, windows_11), Some(Backend::BlockingPool));
     }
 
     #[test]
@@ -374,14 +385,7 @@ mod tests {
         use BackendMask as B;
         let active = B::LINUX_EPOLL | B::LINUX_IO_URING | B::BLOCKING_POOL;
         let order: Vec<_> = candidates(SyscallOpKind::Read, active).collect();
-        assert_eq!(
-            order,
-            [
-                Backend::LinuxIoUring,
-                Backend::LinuxEpoll,
-                Backend::BlockingPool
-            ]
-        );
+        assert_eq!(order, [Backend::LinuxIoUring, Backend::LinuxEpoll, Backend::BlockingPool]);
         assert_eq!(candidates(SyscallOpKind::Read, B::empty()).count(), 0);
     }
 
@@ -391,10 +395,7 @@ mod tests {
         assert!(BackendMask::IMPLEMENTED.contains(BackendMask::BLOCKING_POOL));
         assert!(!BackendMask::PRIMARY.contains(BackendMask::BLOCKING_POOL));
         if cfg!(target_os = "linux") {
-            assert_eq!(
-                primaries,
-                BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL
-            );
+            assert_eq!(primaries, BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL);
         } else {
             assert!(primaries.bits().count_ones() <= 1);
         }
@@ -412,11 +413,7 @@ mod tests {
     fn io_uring_only() {
         for kind in SyscallOpKind::ALL {
             let expected = (kind != SyscallOpKind::ResolveDns).then_some(Backend::LinuxIoUring);
-            assert_eq!(
-                select(kind, BackendMask::LINUX_IO_URING),
-                expected,
-                "{kind:?}"
-            );
+            assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
         }
     }
 
@@ -428,26 +425,17 @@ mod tests {
         use SyscallOpKind as K;
 
         let unroutable = |active: BackendMask| -> Vec<K> {
-            K::ALL
-                .into_iter()
-                .filter(|&kind| select(kind, active).is_none())
-                .collect()
+            K::ALL.into_iter().filter(|&kind| select(kind, active).is_none()).collect()
         };
 
         assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL), []);
-        assert_eq!(
-            unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-            [K::LinkTimeout]
-        );
+        assert_eq!(unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL), [K::LinkTimeout]);
         assert_eq!(unroutable(B::WIN_IOCP | B::BLOCKING_POOL), [K::LinkTimeout]);
         assert_eq!(
             unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL),
             [K::LinkTimeout]
         );
-        assert_eq!(
-            unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL),
-            [K::LinkTimeout]
-        );
+        assert_eq!(unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL), [K::LinkTimeout]);
         // The pool alone: data transfer, metadata and DNS, but nothing that
         // needs a poller or a kernel timer.
         assert_eq!(
@@ -474,10 +462,7 @@ mod tests {
     #[test]
     fn lower_bit_wins() {
         use BackendMask as B;
-        assert_eq!(
-            select(SyscallOpKind::Send, B::WIN_RIO | B::WIN_IOCP),
-            Some(Backend::WinRio)
-        );
+        assert_eq!(select(SyscallOpKind::Send, B::WIN_RIO | B::WIN_IOCP), Some(Backend::WinRio));
         assert_eq!(
             select(SyscallOpKind::Read, B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
             Some(Backend::BsdKernelAio)

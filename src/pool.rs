@@ -15,10 +15,12 @@
 //!
 //! Cancellation withdraws a job no worker has started. A job already
 //! running finishes normally.
+#![allow(unsafe_code, reason = "jobs carry raw buffer pointers to worker threads")]
 
+use alloc::collections::VecDeque;
+use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicU8, Ordering};
-use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 use std::thread::{self, Scope};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -26,6 +28,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::num::usize_from;
 use crate::op::SyscallOpKind;
 use crate::sys::{self, Driver, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait};
 
@@ -45,10 +48,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn new(slots: usize, notifier: sys::Notifier) -> Self {
-        Self {
-            states: (0..slots).map(|_| AtomicU8::new(QUEUED)).collect(),
-            notifier,
-        }
+        Self { states: (0..slots).map(|_| AtomicU8::new(QUEUED)).collect(), notifier }
     }
 
     pub(crate) const fn notifier(&self) -> &sys::Notifier {
@@ -56,7 +56,7 @@ impl Shared {
     }
 
     fn state(&self, cookie: CompletionCookie) -> Option<&AtomicU8> {
-        self.states.get(cookie.slot().value() as usize)
+        self.states.get(usize_from(cookie.slot().value()))
     }
 }
 
@@ -64,20 +64,9 @@ impl Shared {
 /// result has been reported.
 #[derive(Debug)]
 enum Work {
-    Read {
-        descriptor: HeldDescriptor,
-        buf: RawBuf,
-        offset: Option<u64>,
-    },
-    Write {
-        descriptor: HeldDescriptor,
-        buf: RawBuf,
-        offset: Option<u64>,
-    },
-    FsSync {
-        descriptor: HeldDescriptor,
-        data_only: bool,
-    },
+    Read { descriptor: HeldDescriptor, buf: RawBuf, offset: Option<u64> },
+    Write { descriptor: HeldDescriptor, buf: RawBuf, offset: Option<u64> },
+    FsSync { descriptor: HeldDescriptor, data_only: bool },
 }
 
 impl Work {
@@ -85,21 +74,10 @@ impl Work {
         let (Self::Read { descriptor, .. }
         | Self::Write { descriptor, .. }
         | Self::FsSync { descriptor, .. }) = self;
-        let target = Target {
-            descriptor: descriptor.borrow(),
-            registered: None,
-        };
+        let target = Target { descriptor: descriptor.borrow(), registered: None };
         let request = match *self {
-            Self::Read { buf, offset, .. } => Request::Read {
-                target,
-                buf,
-                offset,
-            },
-            Self::Write { buf, offset, .. } => Request::Write {
-                target,
-                buf,
-                offset,
-            },
+            Self::Read { buf, offset, .. } => Request::Read { target, buf, offset },
+            Self::Write { buf, offset, .. } => Request::Write { target, buf, offset },
             Self::FsSync { data_only, .. } => Request::FsSync { target, data_only },
         };
         sys::os::perform_blocking(&request, descriptor.borrow())
@@ -139,31 +117,24 @@ impl<'env> Pool<'env> {
         let capacity = shared.states.len();
         let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
-        let mut spawned = 0;
+        let mut spawned = 0_usize;
         for index in 0..workers {
             let (queue, done) = (queue.clone(), done.clone());
             let worker = thread::Builder::new()
                 .name(format!("charon-pool-{index}"))
                 .spawn_scoped(scope, move || worker(&queue, &done, shared));
             match worker {
-                Ok(_) => spawned += 1,
+                Ok(_) => spawned = spawned.saturating_add(1_usize),
                 Err(error) if spawned == 0 => return Err(error.into()),
                 Err(_) => break,
             }
         }
-        Ok(Self {
-            jobs,
-            results,
-            shared,
-        })
+        Ok(Self { jobs, results, shared })
     }
 
     /// Blocks until one result arrives, then takes whatever else is ready.
     pub(crate) fn wait(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
-        let event = self
-            .results
-            .recv()
-            .map_err(|_| Error::new(ErrorKind::Other))?;
+        let event = self.results.recv().map_err(|_| Error::new(ErrorKind::Other))?;
         out.push_back(event);
         self.poll(out, Wait::No)
     }
@@ -172,9 +143,7 @@ impl<'env> Pool<'env> {
 fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
     for Job { cookie, work } in queue {
         let started = shared.state(cookie).is_some_and(|state| {
-            state
-                .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
         });
         let result = if started {
             catch_unwind(AssertUnwindSafe(|| work.run()))
@@ -208,10 +177,12 @@ impl Driver for Pool<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let target = match *request {
-            Request::Read { target, .. }
-            | Request::Write { target, .. }
-            | Request::FsSync { target, .. } => target,
+        let (target, offset) = match *request {
+            Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
+                (target, offset)
+            }
+            // No position involved.
+            Request::FsSync { target, .. } => (target, Some(0)),
             Request::Timeout { .. } => return Start::Declined,
         };
         match sys::os::is_disk(target.descriptor) {
@@ -219,10 +190,6 @@ impl Driver for Pool<'_> {
             Ok(false) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         }
-        let offset = match *request {
-            Request::Read { offset, .. } | Request::Write { offset, .. } => offset,
-            _ => Some(0),
-        };
         if let Err(error) = sys::os::pool_position_ok(target.descriptor, offset) {
             return Start::Rejected(error);
         }
@@ -231,21 +198,10 @@ impl Driver for Pool<'_> {
             Err(error) => return Start::Rejected(error),
         };
         let work = match *request {
-            Request::Read { buf, offset, .. } => Work::Read {
-                descriptor,
-                buf,
-                offset,
-            },
-            Request::Write { buf, offset, .. } => Work::Write {
-                descriptor,
-                buf,
-                offset,
-            },
-            Request::FsSync { data_only, .. } => Work::FsSync {
-                descriptor,
-                data_only,
-            },
-            Request::Timeout { .. } => unreachable!("declined above"),
+            Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
+            Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
+            Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
+            Request::Timeout { .. } => return Start::Declined,
         };
         let Some(state) = self.shared.state(cookie) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
@@ -262,7 +218,9 @@ impl Driver for Pool<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         // The worker that dequeues a withdrawn job reports it cancelled.
         if let Some(state) = self.shared.state(cookie) {
-            let _ = state.compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire);
+            // Failure means a worker already started it; it then finishes.
+            // AcqRel pairs with the worker's start exchange.
+            state.compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).ok();
         }
     }
 

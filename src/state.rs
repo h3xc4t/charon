@@ -14,15 +14,29 @@
 //! `private_interfaces`), yet unnameable from outside, so the set of states
 //! a generic `impl` accepts is closed.
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! enum Mine {}
 //! impl charon::state::BufState for Mine {} // `Sealed` is not implemented
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0603
 //! enum Mine {}
 //! impl charon::state::sealed::Sealed for Mine {} // module is private
 //! ```
+//!
+//! The bounds themselves stay nameable downstream:
+//!
+//! ```
+//! use charon::buf::{IoBuf, MemorySource};
+//! use charon::state::UserOwned;
+//!
+//! fn bytes<S: MemorySource, St: UserOwned>(buf: &IoBuf<S, St>) -> &[u8] {
+//!     buf.as_slice()
+//! }
+//! ```
+//!
+//! Every marker derives the full trait set, so containers generic over a
+//! state never pick up a bound a state cannot meet.
 
 use core::marker::PhantomData;
 
@@ -43,25 +57,25 @@ pub trait UserOwned: BufState {}
 pub trait Phase: sealed::Sealed {}
 
 /// Not handed to the kernel; the user fills or inspects the buffer.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unsubmitted {}
 
 /// The kernel has reported a terminal result and released the memory.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Completed {}
 
 /// The operation is in flight and nobody has asked for it to stop.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Running {}
 
 /// Cancellation was requested; the kernel has not yet confirmed that it let
 /// go of the memory. This is the "limbo" state.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Canceling {}
 
 /// The kernel owns the memory. There is no accessor in this state, and only
 /// the engine can hold a value in it.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InFlight<P: Phase>(PhantomData<fn() -> P>);
 
 impl sealed::Sealed for Unsubmitted {}
@@ -79,3 +93,15 @@ impl UserOwned for Completed {}
 
 impl Phase for Running {}
 impl Phase for Canceling {}
+
+// The trait set every marker must keep.
+const _: () = {
+    const fn assert_marker<T: core::fmt::Debug + Copy + Ord + core::hash::Hash + Send + Sync>() {}
+
+    assert_marker::<Unsubmitted>();
+    assert_marker::<Completed>();
+    assert_marker::<Running>();
+    assert_marker::<Canceling>();
+    assert_marker::<InFlight<Running>>();
+    assert_marker::<InFlight<Canceling>>();
+};

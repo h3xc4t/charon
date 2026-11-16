@@ -1,12 +1,16 @@
 //! Operations performed directly with syscalls on Unix: by blocking-pool
 //! workers, and by readiness drivers once a descriptor is ready.
+#![allow(
+    unsafe_code,
+    reason = "reads and writes in-flight memory for the pool and readiness drivers"
+)]
 
 use std::os::fd::BorrowedFd;
 
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{RawBuf, Request};
+use super::{Direction, RawBuf, Request};
 use crate::error::Error;
 
 /// Whether `fd` refers to storage, where a read or write ends in bounded
@@ -14,36 +18,28 @@ use crate::error::Error;
 /// terminals) can block indefinitely.
 pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
-    Ok(matches!(
-        file_type,
-        FileType::RegularFile | FileType::BlockDevice
-    ))
+    Ok(matches!(file_type, FileType::RegularFile | FileType::BlockDevice))
 }
 
-/// Whether `fd` was opened for writing (`write`) or reading.
+/// Whether `fd` was opened for transfers in `direction`.
 #[cfg_attr(
     not(any(target_os = "linux", kqueue)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-pub(crate) fn allows(fd: BorrowedFd<'_>, write: bool) -> Result<bool, Error> {
+pub(crate) fn allows(fd: BorrowedFd<'_>, direction: Direction) -> Result<bool, Error> {
     use rustix::fs::OFlags;
     let access = rustix::fs::fcntl_getfl(fd)? & OFlags::RWMODE;
-    Ok(access == OFlags::RDWR
-        || access
-            == if write {
-                OFlags::WRONLY
-            } else {
-                OFlags::RDONLY
-            })
+    let needed = match direction {
+        Direction::Read => OFlags::RDONLY,
+        Direction::Write => OFlags::WRONLY,
+    };
+    Ok(access == OFlags::RDWR || access == needed)
 }
 
 /// Whether the pool may run a transfer with this position. Always true on
 /// Unix, where every descriptor has a current position or ignores it.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same signature as the Windows version"
-)]
-pub(crate) fn pool_position_ok(
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Windows version")]
+pub(crate) const fn pool_position_ok(
     _descriptor: BorrowedFd<'_>,
     _offset: Option<u64>,
 ) -> Result<(), Error> {
@@ -126,18 +122,33 @@ pub(crate) fn perform_ready(
         Request::Read { buf, offset, .. } => {
             // SAFETY: as in `read`.
             let slice = unsafe { buf.as_mut_slice() };
-            let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
-            read_nowait(fd, &mut slice[..len], offset)?
+            read_nowait(fd, prefix_mut(slice, limit), offset)?
         }
         Request::Write { buf, offset, .. } => {
             // SAFETY: as in `write`.
             let slice = unsafe { buf.as_slice() };
-            let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
-            write_nowait(fd, &slice[..len], offset)?
+            write_nowait(fd, prefix(slice, limit), offset)?
         }
         Request::FsSync { .. } | Request::Timeout { .. } => return Err(Errno::INVAL),
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// At most `limit` bytes from the front of `slice`.
+fn prefix(slice: &[u8], limit: Option<usize>) -> &[u8] {
+    match limit {
+        Some(limit) => slice.get(..limit).unwrap_or(slice),
+        None => slice,
+    }
+}
+
+/// At most `limit` bytes from the front of `slice`.
+fn prefix_mut(slice: &mut [u8], limit: Option<usize>) -> &mut [u8] {
+    let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
+    match slice.split_at_mut_checked(len) {
+        Some((head, _)) => head,
+        None => &mut [],
+    }
 }
 
 /// Linux: the kernel refuses to wait (`RWF_NOWAIT`). Where a file does not
@@ -179,7 +190,7 @@ fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result
         match result {
             Err(Errno::INTR) => {}
             Err(Errno::OPNOTSUPP) => {
-                let slice = &slice[..slice.len().min(PIPE_BUF)];
+                let slice = prefix(slice, Some(PIPE_BUF));
                 return match offset {
                     Some(offset) => rustix::io::pwrite(fd, slice, offset),
                     None => rustix::io::write(fd, slice),

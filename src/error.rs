@@ -90,10 +90,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
             _ => ErrorKind::Other,
         };
-        Self {
-            kind,
-            os_code: errno.raw_os_error(),
-        }
+        Self { kind, os_code: errno.raw_os_error() }
     }
 }
 
@@ -121,15 +118,13 @@ impl Error {
             os_code: i32::try_from(code).unwrap_or(i32::MAX),
         }
     }
-
-    /// The calling thread's last Win32 error.
-    pub(crate) fn last_win32() -> Self {
-        // SAFETY: reads thread-local state only.
-        Self::from_win32(unsafe { windows_sys::Win32::Foundation::GetLastError() })
-    }
 }
 
 impl From<std::io::Error> for Error {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "io::ErrorKind is foreign and non-exhaustive"
+    )]
     fn from(error: std::io::Error) -> Self {
         #[cfg(unix)]
         if let Some(code) = error.raw_os_error() {

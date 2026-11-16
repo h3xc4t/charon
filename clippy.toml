@@ -1,2 +1,24 @@
 # Interface names that are written as identifiers in prose.
 doc-valid-idents = ["io_uring", "kqueue", "epoll", "eventfd", "IoRing", "DragonFly", "FreeBSD", "macOS", ".."]
+
+# The guide uses 3 for free functions; an `impl` block counts as a level,
+# so methods get one more (AGENTS.md §0).
+excessive-nesting-threshold = 4
+
+# Tests may panic: a failing assertion is the test result.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+
+# The engine is a host-side `std` crate: `Vec`, `Box` and `VecDeque` sized at
+# start-up are allowed (AGENTS.md §0). Per-operation hashing is not.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
+    { path = "std::collections::HashSet", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
+]
+disallowed-methods = [
+    { path = "std::process::exit", reason = "skips destructors; return an error from main" },
+    { path = "alloc::boxed::Box::leak", reason = "leaks; reserve statics instead" },
+]

@@ -139,11 +139,7 @@ impl From<FileId> for TargetDescriptor<'_> {
 #[cfg(windows)]
 impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'fd> {
     fn from(socket: std::os::windows::io::BorrowedSocket<'fd>) -> Self {
-        use std::os::windows::io::{AsRawSocket, BorrowedHandle, RawHandle};
-        // SAFETY: a socket is a valid file handle for as long as the socket
-        // borrow lives, and `'fd` carries that borrow.
-        let handle = unsafe { BorrowedHandle::borrow_raw(socket.as_raw_socket() as RawHandle) };
-        Self::Borrowed(handle)
+        Self::Borrowed(crate::sys::os::socket_as_handle(socket))
     }
 }
 
@@ -244,7 +240,7 @@ pub struct Completion<S: MemorySource> {
 /// nor loses its completion. Cancelling consumes a `Ticket<Running>` and
 /// yields a `Ticket<Canceling>`, so an operation cannot be cancelled twice:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// # use charon::{buf::Heap, engine::Engine, op::Ticket, state::Running};
 /// fn twice(engine: &mut Engine<'_, Heap>, ticket: Ticket<Running>) {
 ///     let _ = engine.cancel(ticket);
@@ -268,16 +264,10 @@ impl<P: Phase> Ticket<P> {
 
 impl Ticket<Running> {
     pub(crate) const fn new(cookie: CompletionCookie) -> Self {
-        Self {
-            cookie,
-            phase: PhantomData,
-        }
+        Self { cookie, phase: PhantomData }
     }
 
     pub(crate) const fn into_canceling(self) -> Ticket<Canceling> {
-        Ticket {
-            cookie: self.cookie,
-            phase: PhantomData,
-        }
+        Ticket { cookie: self.cookie, phase: PhantomData }
     }
 }

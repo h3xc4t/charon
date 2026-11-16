@@ -20,21 +20,22 @@
 //! completions; a wakeup from another thread is noticed at the next
 //! completion (a descriptor-free cross-thread wakeup is not built yet).
 
+use alloc::rc::Rc;
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use core::cell::RefCell;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::task::Wake;
 use std::thread::{self, Thread};
 
 use crate::buf::MemorySource;
+use crate::cookie::CompletionCookie;
 use crate::engine::{Engine, Rejected};
 use crate::error::Error;
 use crate::op::{Completion, SyscallOp, Ticket};
+use crate::slots::BySlot;
 use crate::state::Running;
 
 /// What the driver knows about one submitted operation.
@@ -51,24 +52,53 @@ enum Watch<S: MemorySource> {
 #[derive(Debug)]
 struct Shared<'e, 'env, S: MemorySource> {
     engine: &'e mut Engine<'env, S>,
-    /// Keyed by the raw completion cookie.
-    watches: HashMap<u64, Watch<S>>,
+    /// One watch per engine slot.
+    watches: BySlot<Watch<S>>,
 }
 
 impl<S: MemorySource> Shared<'_, '_, S> {
+    /// Sets the watch for `cookie`, replacing any earlier one.
+    fn watch(&mut self, cookie: CompletionCookie, watch: Watch<S>) {
+        drop(self.watches.remove(cookie));
+        // The slot was just emptied, so the insert cannot fail; if it did,
+        // the operation would simply complete unobserved.
+        self.watches.insert(cookie, watch).ok();
+    }
+
     /// Routes one completion to its watcher. Returns a waker to call once
     /// the `RefCell` borrow has ended.
     fn dispatch(&mut self, completion: Completion<S>) -> Option<Waker> {
-        let key = completion.cookie.raw_value();
-        match self.watches.remove(&key)? {
+        let cookie = completion.cookie;
+        match self.watches.remove(cookie)? {
             Watch::Pending(waker) => {
-                self.watches.insert(key, Watch::Ready(completion));
+                self.watch(cookie, Watch::Ready(completion));
                 waker
             }
             // Terminal completion of a dropped future: this is the point at
             // which its buffer may finally be freed.
             Watch::Detached => None,
-            Watch::Ready(_) => unreachable!("an operation completes once"),
+            Watch::Ready(earlier) => {
+                debug_assert!(false, "an operation completes once");
+                self.watch(cookie, Watch::Ready(earlier));
+                None
+            }
+        }
+    }
+
+    /// Takes finished operations from the engine and routes them. With
+    /// `wait`, blocks until at least one has finished, unless none is in
+    /// flight. Returns how many were delivered and whom to wake.
+    fn collect(&mut self, wait: bool) -> Result<(usize, Vec<Waker>), Error> {
+        let mut wakers = Vec::new();
+        let mut delivered = 0_usize;
+        loop {
+            let completion =
+                if wait && delivered == 0 { self.engine.wait()? } else { self.engine.reap() };
+            let Some(completion) = completion else {
+                return Ok((delivered, wakers));
+            };
+            delivered = delivered.saturating_add(1);
+            wakers.extend(self.dispatch(completion));
         }
     }
 }
@@ -82,9 +112,7 @@ pub struct Driver<'e, 'env, S: MemorySource> {
 
 impl<S: MemorySource> Clone for Driver<'_, '_, S> {
     fn clone(&self) -> Self {
-        Self {
-            shared: Rc::clone(&self.shared),
-        }
+        Self { shared: Rc::clone(&self.shared) }
     }
 }
 
@@ -92,12 +120,8 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     /// Wraps `engine`.
     #[must_use]
     pub fn new(engine: &'e mut Engine<'env, S>) -> Self {
-        Self {
-            shared: Rc::new(RefCell::new(Shared {
-                engine,
-                watches: HashMap::new(),
-            })),
-        }
+        let watches = BySlot::new(engine.capacity());
+        Self { shared: Rc::new(RefCell::new(Shared { engine, watches })) }
     }
 
     /// Hands `op` to the kernel. The operation is in flight when this
@@ -112,13 +136,8 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     ) -> Result<Operation<'e, 'env, S>, Rejected<'fd, S>> {
         let mut shared = self.shared.borrow_mut();
         let ticket = shared.engine.submit(op)?;
-        shared
-            .watches
-            .insert(ticket.cookie().raw_value(), Watch::Pending(None));
-        Ok(Operation {
-            shared: Rc::clone(&self.shared),
-            ticket: Some(ticket),
-        })
+        shared.watch(ticket.cookie(), Watch::Pending(None));
+        Ok(Operation { shared: Rc::clone(&self.shared), ticket: Some(ticket) })
     }
 
     /// Delivers finished operations to their futures. With `wait`, blocks
@@ -130,25 +149,9 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     ///
     /// If waiting in the kernel fails.
     pub fn turn(&self, wait: bool) -> Result<usize, Error> {
-        let mut wakers = Vec::new();
-        let mut delivered = 0;
-        {
-            let mut shared = self.shared.borrow_mut();
-            loop {
-                let completion = if wait && delivered == 0 {
-                    shared.engine.wait()?
-                } else {
-                    shared.engine.reap()
-                };
-                let Some(completion) = completion else { break };
-                delivered += 1;
-                wakers.extend(shared.dispatch(completion));
-            }
-        }
+        let (delivered, wakers) = self.shared.borrow_mut().collect(wait)?;
         // Wake outside the borrow: a waker may re-enter the driver.
-        for waker in wakers {
-            waker.wake();
-        }
+        wakers.into_iter().for_each(Waker::wake);
         Ok(delivered)
     }
 
@@ -159,10 +162,7 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     ///
     /// If waiting in the kernel fails.
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Error> {
-        let signal = Arc::new(Signal {
-            woken: AtomicBool::new(false),
-            thread: thread::current(),
-        });
+        let signal = Arc::new(Signal { woken: AtomicBool::new(false), thread: thread::current() });
         let waker = Waker::from(Arc::clone(&signal));
         let mut context = Context::from_waker(&waker);
         let mut future = pin!(future);
@@ -171,14 +171,21 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
             if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
                 return Ok(output);
             }
-            while !signal.woken.swap(false, Ordering::Acquire) {
-                // Nothing of ours in flight: the future waits for something
-                // else, which will unpark this thread.
-                if self.turn(true)? == 0 && !signal.woken.load(Ordering::Acquire) {
-                    thread::park();
-                }
+            self.wait_for(&signal)?;
+        }
+    }
+
+    /// Turns the driver until `signal` has been woken.
+    fn wait_for(&self, signal: &Signal) -> Result<(), Error> {
+        // Acquire pairs with the Release in `Signal::wake`.
+        while !signal.woken.swap(false, Ordering::Acquire) {
+            // Nothing of ours in flight: the future waits for something
+            // else, which will unpark this thread.
+            if self.turn(true)? == 0 && !signal.woken.load(Ordering::Acquire) {
+                thread::park();
             }
         }
+        Ok(())
     }
 }
 
@@ -190,6 +197,7 @@ struct Signal {
 
 impl Wake for Signal {
     fn wake(self: Arc<Self>) {
+        // Release pairs with the Acquire in `Driver::wait_for`.
         self.woken.store(true, Ordering::Release);
         self.thread.unpark();
     }
@@ -206,26 +214,33 @@ pub struct Operation<'e, 'env, S: MemorySource> {
     ticket: Option<Ticket<Running>>,
 }
 
+/// `Future` lets an implementation panic when polled after completion; this
+/// one does, since a caller doing so has a bug no result could report.
+#[expect(clippy::panic, reason = "Future contract: polling after Ready is a caller bug")]
+#[cold]
+fn polled_after_completion() -> ! {
+    panic!("operation polled after completion")
+}
+
 impl<S: MemorySource> Future for Operation<'_, '_, S> {
     type Output = Completion<S>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(key) = self
-            .ticket
-            .as_ref()
-            .map(|ticket| ticket.cookie().raw_value())
-        else {
-            panic!("operation polled after completion");
+        let Some(cookie) = self.ticket.as_ref().map(Ticket::cookie) else {
+            polled_after_completion();
         };
         let mut shared = self.shared.borrow_mut();
-        if let Some(Watch::Ready(completion)) = shared.watches.remove(&key) {
-            drop(shared);
-            self.ticket = None;
-            return Poll::Ready(completion);
+        match shared.watches.remove(cookie) {
+            Some(Watch::Ready(completion)) => {
+                drop(shared);
+                self.ticket = None;
+                Poll::Ready(completion)
+            }
+            Some(Watch::Pending(_) | Watch::Detached) | None => {
+                shared.watch(cookie, Watch::Pending(Some(context.waker().clone())));
+                Poll::Pending
+            }
         }
-        let waker = Some(context.waker().clone());
-        shared.watches.insert(key, Watch::Pending(waker));
-        Poll::Pending
     }
 }
 
@@ -234,28 +249,32 @@ impl<S: MemorySource> Drop for Operation<'_, '_, S> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
-        let key = ticket.cookie().raw_value();
+        let cookie = ticket.cookie();
         // A panic elsewhere may have left the driver borrowed; then the
         // watch simply stays and the completion is kept until the driver
         // goes away.
         let Ok(mut shared) = self.shared.try_borrow_mut() else {
             return;
         };
-        match shared.watches.remove(&key) {
+        match shared.watches.remove(cookie) {
             // Already terminal: dropping the completion frees the buffer.
             Some(Watch::Ready(_)) | None => {}
             Some(Watch::Pending(_) | Watch::Detached) => {
-                shared.watches.insert(key, Watch::Detached);
-                // Best effort. If the request cannot be queued the operation
-                // runs to its natural end; either way the engine keeps the
-                // buffer until the terminal completion.
-                let _ = shared.engine.cancel(ticket);
+                shared.watch(cookie, Watch::Detached);
+                // Best effort: the engine keeps the buffer until the
+                // terminal completion either way.
+                drop(shared.engine.cancel(ticket));
             }
         }
     }
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
+#[expect(
+    clippy::expect_used,
+    clippy::excessive_nesting,
+    reason = "test helpers fail by panicking, and each test body runs inside per-backend closures"
+)]
 mod tests {
     use core::time::Duration;
     use std::os::fd::AsFd;
@@ -296,9 +315,7 @@ mod tests {
                             offset: None,
                         })
                         .expect("submit");
-                    let Done::Write(buf) = write.await.done else {
-                        panic!("not a write")
-                    };
+                    let Done::Write(buf) = write.await.done else { panic!("not a write") };
 
                     let read = driver
                         .submit(SyscallOp::Read {
@@ -309,9 +326,7 @@ mod tests {
                         .expect("submit");
                     let completion = read.await;
                     assert_eq!(completion.result, Ok(4));
-                    let Done::Read(buf) = completion.done else {
-                        panic!("not a read")
-                    };
+                    let Done::Read(buf) = completion.done else { panic!("not a read") };
                     buf.as_slice().to_vec()
                 })
                 .expect("block_on");
@@ -338,17 +353,14 @@ mod tests {
                 let shared = driver.shared.borrow();
                 assert_eq!(shared.engine.in_flight(), 1);
                 assert_eq!(shared.engine.in_limbo(), 1);
-                assert!(matches!(
-                    shared.watches.values().next(),
-                    Some(Watch::Detached)
-                ));
+                assert!(matches!(shared.watches.get_slot(0), Some((_, Watch::Detached))));
             }
 
             // The terminal completion releases everything.
             assert_eq!(driver.turn(true).expect("turn"), 1);
             let shared = driver.shared.borrow();
             assert_eq!(shared.engine.in_flight(), 0);
-            assert!(shared.watches.is_empty());
+            assert!(shared.watches.get_slot(0).is_none());
         });
     }
 
@@ -356,14 +368,10 @@ mod tests {
     fn operations_complete_out_of_submission_order() {
         each_primary(|driver| {
             let slow = driver
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_millis(40),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_millis(40) })
                 .expect("submit");
             let fast = driver
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_millis(1),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
                 .expect("submit");
 
             let (first, second) = driver
@@ -382,9 +390,7 @@ mod tests {
     fn completion_before_first_poll_is_kept() {
         each_primary(|driver| {
             let timeout = driver
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::from_millis(1),
-                })
+                .submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
                 .expect("submit");
             assert_eq!(driver.turn(true).expect("turn"), 1);
             let completion = driver.block_on(timeout).expect("block_on");
@@ -399,17 +405,12 @@ mod tests {
             let held: Vec<_> = (0..capacity)
                 .map(|_| {
                     driver
-                        .submit(SyscallOp::Timeout {
-                            duration: Duration::from_secs(3600),
-                        })
+                        .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
                         .expect("submit")
                 })
                 .collect();
-            let rejected = driver
-                .submit(SyscallOp::Timeout {
-                    duration: Duration::ZERO,
-                })
-                .expect_err("full");
+            let rejected =
+                driver.submit(SyscallOp::Timeout { duration: Duration::ZERO }).expect_err("full");
             assert_eq!(rejected.error.kind(), ErrorKind::Busy);
             drop(held);
         });
