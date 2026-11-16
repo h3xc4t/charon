@@ -219,6 +219,13 @@ impl Driver for Pool<'_> {
             Ok(false) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         }
+        let offset = match *request {
+            Request::Read { offset, .. } | Request::Write { offset, .. } => offset,
+            _ => Some(0),
+        };
+        if let Err(error) = sys::os::pool_position_ok(target.descriptor, offset) {
+            return Start::Rejected(error);
+        }
         let descriptor = match target.persist() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),

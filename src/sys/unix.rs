@@ -20,6 +20,36 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     ))
 }
 
+/// Whether `fd` was opened for writing (`write`) or reading.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn allows(fd: BorrowedFd<'_>, write: bool) -> Result<bool, Error> {
+    use rustix::fs::OFlags;
+    let access = rustix::fs::fcntl_getfl(fd)? & OFlags::RWMODE;
+    Ok(access == OFlags::RDWR
+        || access
+            == if write {
+                OFlags::WRONLY
+            } else {
+                OFlags::RDONLY
+            })
+}
+
+/// Whether the pool may run a transfer with this position. Always true on
+/// Unix, where every descriptor has a current position or ignores it.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the Windows version"
+)]
+pub(crate) fn pool_position_ok(
+    _descriptor: BorrowedFd<'_>,
+    _offset: Option<u64>,
+) -> Result<(), Error> {
+    Ok(())
+}
+
 /// Performs `request` on `fd`, blocking if it has to. Used by pool workers,
 /// which only receive storage descriptors.
 pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Result<u32, Error> {

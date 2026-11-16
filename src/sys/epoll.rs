@@ -191,7 +191,20 @@ impl DriverTrait for Driver<'_> {
             }
             Request::FsSync { .. } => return Start::Declined,
         };
-        let descriptor = match target.persist() {
+        // A transfer the descriptor's access mode forbids would never become
+        // ready; fail it the way the kernel would.
+        match super::unix::allows(target.descriptor, matches!(direction, Direction::Write)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.ready.push_back(Event {
+                    cookie,
+                    result: Err(Errno::BADF.into()),
+                });
+                return Start::Accepted;
+            }
+            Err(error) => return Start::Rejected(error),
+        }
+        let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };

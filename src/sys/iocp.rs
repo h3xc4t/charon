@@ -24,17 +24,13 @@ use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 
-use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_MODE_INFORMATION, FILE_SYNCHRONOUS_IO_ALERT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileModeInformation, NtQueryInformationFile,
-};
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, GetLastError, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, IO_STATUS_BLOCK, OVERLAPPED,
-    OVERLAPPED_ENTRY, PostQueuedCompletionStatus,
+    CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
+    PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
@@ -118,7 +114,9 @@ impl<'env> Driver<'env> {
     /// overlapped I/O. Returns whether it was associated.
     pub(crate) fn associate(&mut self, handle: &Arc<OwnedHandle>) -> Result<bool, Error> {
         let raw = handle.as_raw_handle();
-        if is_synchronous(raw) {
+        // Only a handle known to be overlapped; one whose mode cannot be
+        // read is not associated either.
+        if super::windows::is_synchronous(raw) != Some(false) {
             return Ok(false);
         }
         // SAFETY: both handles are valid; associating does not transfer
@@ -129,24 +127,6 @@ impl<'env> Driver<'env> {
         }
         Ok(true)
     }
-}
-
-/// Whether a handle was opened for synchronous I/O. A handle whose mode
-/// cannot be read is treated as synchronous, so it is never associated.
-fn is_synchronous(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
-    let mut status = IO_STATUS_BLOCK::default();
-    let mut info = FILE_MODE_INFORMATION::default();
-    // SAFETY: both out-parameters are valid for writes of their size.
-    let result = unsafe {
-        NtQueryInformationFile(
-            handle,
-            &raw mut status,
-            (&raw mut info).cast(),
-            u32::try_from(size_of::<FILE_MODE_INFORMATION>()).unwrap_or(u32::MAX),
-            FileModeInformation,
-        )
-    };
-    result < 0 || info.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0
 }
 
 impl DriverTrait for Driver<'_> {

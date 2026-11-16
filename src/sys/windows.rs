@@ -29,6 +29,45 @@ pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
 }
 
+/// Whether a handle was opened for synchronous I/O, or `None` if its mode
+/// cannot be read.
+pub(crate) fn is_synchronous(handle: HANDLE) -> Option<bool> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_MODE_INFORMATION, FILE_SYNCHRONOUS_IO_ALERT, FILE_SYNCHRONOUS_IO_NONALERT,
+        FileModeInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut info = FILE_MODE_INFORMATION::default();
+    // SAFETY: both out-parameters are valid for writes of their size.
+    let result = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &raw mut status,
+            (&raw mut info).cast(),
+            u32::try_from(size_of::<FILE_MODE_INFORMATION>()).unwrap_or(u32::MAX),
+            FileModeInformation,
+        )
+    };
+    (result >= 0)
+        .then_some(info.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0)
+}
+
+/// Whether the pool may run a transfer with this position: "the current
+/// position" exists only on handles opened for synchronous I/O. Without an
+/// `OVERLAPPED`, Windows does not wait for a transfer on an overlapped
+/// handle, which would hand the buffer back while the kernel still uses it.
+pub(crate) fn pool_position_ok(
+    descriptor: BorrowedHandle<'_>,
+    offset: Option<u64>,
+) -> Result<(), Error> {
+    if offset.is_none() && is_synchronous(descriptor.as_raw_handle()) != Some(true) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
 /// End of file reads as zero bytes, as on Unix.
 pub(crate) fn eof_as_zero(code: u32) -> Result<u32, Error> {
     match code {
@@ -109,8 +148,8 @@ fn transfer(
 ) -> Result<u32, Error> {
     let mut transferred = 0_u32;
     let Some(offset) = offset else {
-        // The current file position exists only for synchronous handles; an
-        // overlapped handle makes Windows reject this call.
+        // The current file position exists only for synchronous handles;
+        // the pool refuses `None` for any other (`pool_position_ok`).
         // SAFETY: the handle is valid, the buffer is in flight, and no
         // OVERLAPPED is used.
         let ok = unsafe {

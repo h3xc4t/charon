@@ -49,9 +49,14 @@ Invariants and how they are met:
 - **Immediate rejection is distinct from accepted work.** A rejected
   operation is returned intact (`Rejected`); an accepted one always produces
   exactly one `Completion`.
-- **The engine thread never blocks on I/O.** Readiness drivers only attempt
-  transfers that cannot wait: `RWF_NOWAIT` on Linux, transfers bounded by the
-  reported amount on kqueue. Storage goes to the pool.
+- **The engine thread does not block on I/O.** Readiness drivers only attempt
+  transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
+  the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
+  if another process drains a blocking descriptor between the event and the
+  read, the read blocks; give such descriptors `O_NONBLOCK`.
+- **A transfer the descriptor cannot perform fails at once.** Readiness
+  drivers check the access mode before waiting, so writing to a read-only
+  descriptor reports `EBADF` as io_uring does, instead of waiting forever.
 - **No worker can block forever.** The pool accepts only storage descriptors
   (regular files and block devices; disk handles on Windows), so shutdown
   always completes.
@@ -90,7 +95,7 @@ priority. Drivers exist for these:
 | `WinIocp` | `sys/iocp.rs` | read/write on registered overlapped handles, timeout, cancel | Declines unregistered handles |
 | `BlockingPool` | `pool.rs` | read, write, fsync on storage | Every platform |
 
-The other 15 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
+The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
 `SolarisEventPorts`, `SolarisDevPoll`, `PosixAio`, `PosixPoll`,
 `PosixSelect`, `PosixSigio`) are routing data only: their table rows are
@@ -171,13 +176,15 @@ engine sleeps (`pool_results_always_wake_the_engine`).
   Pool wakeups come through an eventfd watched by a single-shot
   `IORING_OP_POLL_ADD`, re-armed after each wakeup; it references no user
   memory, so tearing down the ring with it pending is harmless.
-- **epoll:** one-shot registration per transfer on a duplicate descriptor,
+- **epoll:** one-shot registration per transfer on a duplicate descriptor
+  (also for registered targets, so several transfers on one descriptor do not
+  collide),
   then `preadv2`/`pwritev2` with `RWF_NOWAIT` (offset −1 for the current
   position). Files without `RWF_NOWAIT` support fall back to a plain read, or
   a write of at most `PIPE_BUF`. The duplicate is deregistered before it is
   closed. Timers are a deadline queue driving the `epoll_wait` timeout.
-- **kqueue:** one-shot `EVFILT_READ`/`EVFILT_WRITE` on a duplicate
-  descriptor, transfer bounded by the event's reported amount;
+- **kqueue:** one-shot `EVFILT_READ`/`EVFILT_WRITE` on a per-transfer
+  duplicate descriptor, transfer bounded by the event's reported amount;
   `EVFILT_TIMER` timers (rounded up to whole milliseconds, because rustix
   encodes a duration with a zero millisecond part as whole seconds);
   `EVFILT_USER` wakeups.
@@ -190,7 +197,9 @@ engine sleeps (`pool_results_always_wake_the_engine`).
 - **Blocking pool:** `crossbeam-channel` job and result channels, workers
   spawned with `std::thread::scope` that borrow a per-slot state array and
   the notifier. Cancelling withdraws a job no worker has started; a running
-  job finishes.
+  job finishes. On Windows the pool runs "current position" transfers only
+  on handles opened for synchronous I/O: without an `OVERLAPPED`, Windows
+  does not wait for a transfer on an overlapped handle.
 
 ### Cookie (`src/cookie.rs`)
 
@@ -247,7 +256,11 @@ a minimal single-future executor for the owning thread.
 3. **Effect state on cancellation.** Terminal outcomes could say "no effect /
    partial / committed / uncertain". Today that has to be read from the
    result (`Canceled` versus a byte count).
-4. **Windows pipes and sockets outside registration.** Unregistered ones are
+4. **Character devices without poll support** (`/dev/null`, `/dev/zero`) are
+   `Unsupported` under epoll and kqueue, because the pool refuses everything
+   but storage, while io_uring serves them. A pool path for devices known to
+   end in bounded time is possible but undecided.
+5. **Windows pipes and sockets outside registration.** Unregistered ones are
    `Unsupported` (the pool refuses them). Whether to register them
    implicitly is undecided, since association with the port is permanent.
 

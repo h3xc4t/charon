@@ -105,16 +105,35 @@ impl Target<'_> {
     pub(crate) fn persist(&self) -> Result<HeldDescriptor, Error> {
         match self.registered {
             Some(registered) => Ok(HeldDescriptor::Shared(Arc::clone(&registered.descriptor))),
-            None => Ok(HeldDescriptor::Owned(self.descriptor.try_clone_to_owned()?)),
+            None => self.duplicate(),
         }
+    }
+
+    /// A duplicate of the descriptor for this operation alone. Readiness
+    /// pollers need one per operation even for registered targets, since
+    /// they key registrations by descriptor number. A registered target's
+    /// registration is held too, so it cannot be unregistered meanwhile.
+    pub(crate) fn duplicate(&self) -> Result<HeldDescriptor, Error> {
+        Ok(HeldDescriptor::Owned {
+            descriptor: self.descriptor.try_clone_to_owned()?,
+            _registration: self
+                .registered
+                .map(|registered| Arc::clone(&registered.descriptor)),
+        })
     }
 }
 
 /// A descriptor a driver keeps while an operation is in flight.
 #[derive(Debug)]
 pub(crate) enum HeldDescriptor {
+    /// The engine's registered descriptor.
     Shared(Arc<OwnedDescriptor>),
-    Owned(OwnedDescriptor),
+    /// A duplicate, plus the registration it came from, if any.
+    Owned {
+        descriptor: OwnedDescriptor,
+        /// Held only to keep the registration from being taken back.
+        _registration: Option<Arc<OwnedDescriptor>>,
+    },
 }
 
 impl HeldDescriptor {
@@ -128,11 +147,11 @@ impl HeldDescriptor {
             #[cfg(unix)]
             Self::Shared(shared) => shared.as_fd(),
             #[cfg(unix)]
-            Self::Owned(owned) => owned.as_fd(),
+            Self::Owned { descriptor, .. } => descriptor.as_fd(),
             #[cfg(windows)]
             Self::Shared(shared) => shared.as_handle(),
             #[cfg(windows)]
-            Self::Owned(owned) => owned.as_handle(),
+            Self::Owned { descriptor, .. } => descriptor.as_handle(),
         }
     }
 }

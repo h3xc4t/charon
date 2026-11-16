@@ -1187,6 +1187,43 @@ mod tests {
         });
     }
 
+    /// Several operations may be in flight on one registered descriptor.
+    #[test]
+    fn concurrent_operations_on_one_registered_descriptor() {
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let first = engine.submit(read_op(id.into(), 4)).expect("first");
+            let second = engine.submit(read_op(id.into(), 4)).expect("second");
+            assert!(engine.reap().is_none());
+
+            std::io::Write::write_all(&mut &writer, b"abcdefgh").expect("write");
+            let mut cookies = vec![only(engine).cookie, only(engine).cookie];
+            cookies.sort_by_key(CompletionCookie::raw_value);
+            let mut expected = vec![first.cookie(), second.cookie()];
+            expected.sort_by_key(CompletionCookie::raw_value);
+            assert_eq!(cookies, expected);
+        });
+    }
+
+    /// A descriptor opened in the wrong direction fails instead of waiting
+    /// for a readiness that never comes.
+    #[test]
+    fn wrong_direction_fails() {
+        each(&POLLERS, |engine| {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let _ = engine
+                .submit(SyscallOp::Write {
+                    target: reader.as_fd().into(),
+                    buf: filled(b"x"),
+                    offset: None,
+                })
+                .expect("submit");
+            let error = only(engine).result.expect_err("read end is not writable");
+            assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+        });
+    }
+
     #[test]
     fn unregister_waits_for_operations_holding_the_descriptor() {
         each(&[EPOLL], |engine| {
