@@ -4,9 +4,13 @@
 are described by a flat enum, submitted to an engine, and reported back as
 completions, with buffer ownership tracked in the type system.
 
-Design, invariants, open decisions and design decisions are in
-`docs/architecture.md`. Read it before changing behaviour, and update it in the
-same change.
+- **`docs/rust-guidelines.md`** is the general Rust guide this repository
+  follows. Its rules apply here unless this file overrides them (§0); the
+  sections below restate the ones that matter most for charon and add what is
+  specific to it. Section references like "guide §3.2" point into that file.
+- **`docs/architecture.md`** holds the design, invariants, open decisions and
+  design decisions. Read it before changing behaviour, and update it in the
+  same change.
 
 ## Layout
 
@@ -18,7 +22,8 @@ same change.
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
-| `src/slots.rs` | Generation-checked slot table (crate-private) |
+| `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
+| `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files |
 | `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier` |
 | `src/sys/uring.rs` | Linux io_uring driver |
@@ -28,10 +33,10 @@ same change.
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
 | `src/timers.rs` | Deadline queue for drivers without kernel timers |
-| `src/task.rs` | `Future` frontend |
-| `src/macros.rs` | `flat_enum!` |
+| `src/task.rs` | Optional `Future` layer over the engine |
+| `src/macros.rs` | `flat_enum!`: `COUNT`, `ALL`, `index`, `pick` and the only discriminant casts |
 | `build.rs` | Emits `cfg(kqueue)` |
-| `clippy.toml` | Interface names allowed bare in docs |
+| `clippy.toml` | Nesting threshold, test allowances, banned types and methods, doc identifiers |
 | `.cargo/config.toml` | Global rustflags (PIC, full RELRO, CFG), `check-targets` alias |
 
 ## Commands
@@ -40,14 +45,17 @@ Run all of these before calling a change done; every one must be clean.
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets          # zero warnings
+cargo clippy --all-targets          # zero warnings; also evaluates generic const asserts
 cargo check-targets                 # clippy for Linux, Windows, macOS, FreeBSD; zero warnings
 cargo test                          # unit, doc and compile_fail tests
+cargo test --release                # optimiser- and overflow-check-dependent differences
 cargo build --release
 cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 ```
 
+- `cargo check` alone is not enough: monomorphised const assertions are only
+  evaluated by `build`, `clippy` and `test` (guide §4.2).
 - Engine and task tests issue real syscalls and are compiled out under Miri
   (`#[cfg(all(test, target_os = "linux", not(miri)))]`). Everything else must
   pass Miri.
@@ -61,10 +69,46 @@ cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at
   the target baseline; set `-Ctarget-cpu` in your own cargo config.
 
-## 1. Typestates: mandatory
+## 0. Where charon departs from the guide
+
+The guide targets `no_std` libraries and firmware. Charon sits on the
+operating-system boundary, so these rules are overridden, each for the stated
+reason. Anything not listed here follows the guide.
+
+| Guide rule | Charon | Why |
+|---|---|---|
+| Libraries are `#![no_std]` (§8.1) | `std` crate | Threads, `OwnedFd`/`OwnedHandle`, `std::thread::scope` and OS errors are the job. Still write `core::` paths where an item lives there (`std_instead_of_core`) |
+| `Vec`, `VecDeque`, `Box` banned (§2.2) | Allowed, sized in `Engine::scope` | Host-side engine allocated once at start-up; per-operation allocation needs a reason (§8). `HashMap` and `HashSet` stay banned: per-operation state is slot-indexed |
+| `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files only | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy` |
+| `Rc<RefCell<_>>` banned (§8.5) | Used by `task::Driver` | Futures on one thread share one engine; the borrow never crosses a waker call |
+| `panic = "abort"` in release (§2.1) | Unwinding kept | `Engine::scope` promises teardown (drain, join) when the closure panics, and tests check it |
+| Error enums via `thiserror` (§5.1) | `Error { kind: ErrorKind, os_code }` | One normalised kind plus the raw OS code across three platforms; no dependency needed. `ErrorKind` is `#[non_exhaustive]` |
+| `excessive-nesting-threshold = 3` (§2.2) | 4 | The lint counts an `impl` block as a level, so a method with a `match` arm block is already at 4; the guide's 3 is for free functions |
+| `allow-*-in-tests` keys cover test code (§2.2) | Plus one `#[expect(clippy::expect_used, clippy::excessive_nesting)]` per test module | The keys do not reach test helper functions, and engine test bodies run inside per-backend closures |
+| `rustfmt.toml` from §2.3 | Stable settings only | `imports_granularity` and `group_imports` are nightly-only and stable rustfmt warns about them |
+
+## 1. The enforcement ladder
+
+Every invariant goes on the highest rung that can hold it:
+
+```text
+type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  runtime error
+```
+
+- Moving a check **down** the ladder needs a stated reason: a comment, or
+  `reason = ".."` on an `#[expect]`.
+- `panic!` is not a rung. It marks a broken internal invariant only (§4).
+- What cannot be checked statically is checked **once, at the boundary**
+  (kernel probe results, completion entries, cookie decoding) and converted
+  into a type that makes the check unnecessary afterwards.
+
+## 2. Typestates: mandatory
 
 Any value whose set of valid operations changes over its life is a typestate,
-not a struct with a status field and runtime checks.
+not a struct with a status field and runtime checks (guide §3.2). Use
+typestate for protocols checked at compile time; use an enum plus a table for
+state that changes at run time in response to events (the slot table's
+`Flight`).
 
 ### Shapes
 
@@ -86,7 +130,9 @@ not a struct with a status field and runtime checks.
 
 - **Marker traits are sealed** by a `pub` trait in a private module. `pub`,
   not `pub(crate)`: a crate-private supertrait trips `private_bounds`, which
-  is denied. The pattern needs no lint suppression; do not add one.
+  is denied. The pattern needs no lint suppression; do not add one. Generic
+  `impl`s are bounded on the **public** markers, which downstream code can
+  name but not implement.
 
   ```rust
   mod sealed {
@@ -95,15 +141,17 @@ not a struct with a status field and runtime checks.
   pub trait BufState: sealed::Sealed {}
   ```
 
-- **The carrier holds the state as `PhantomData<fn() -> St>`**, so the marker
-  never affects `Send`, `Sync`, variance of owned data or drop checking.
+- **The carrier holds the state as `PhantomData<fn() -> St>`**: covariant,
+  and the marker never affects `Send`, `Sync` or drop checking. Pick the
+  variance on purpose (guide §3.5): `fn(T) -> T` for invariant brands,
+  `*const ()` to opt out of `Send`/`Sync` (the engine does).
 
 ### Rules
 
 1. **Transitions consume `self` and return the new type.** No `&mut self`
    method changes what a value is allowed to do. A transition that can fail
-   returns the original value in the `Err` (see `Engine::cancel`,
-   `engine::Rejected`); it never drops it.
+   returns the original value in the `Err` (`engine::Rejected`); it never
+   drops it.
 2. **Methods exist only where they are valid.** Write
    `impl<S> IoBuf<S, Unsubmitted>` or bound a shared block by a capability
    trait (`impl<S, St: UserOwned> IoBuf<S, St>`). Never write a method on
@@ -116,24 +164,29 @@ not a struct with a status field and runtime checks.
    value inside an owner that outlives the hazard. This is why in-flight
    buffers live in the engine and callers hold a `Ticket`.
 5. **Tokens are not `Clone` or `Copy`** when holding one is what authorises an
-   action (`Ticket<Running>` authorises exactly one cancel).
+   action (`Ticket<Running>` authorises exactly one cancel). Where
+   `missing_copy_implementations` asks for `Copy` on such a type, answer
+   with `#[expect(missing_copy_implementations, reason = "..")]`.
 6. **Type-level state meets runtime storage in one place.** A table of mixed
-   states is an enum of typed values (`Flight::Running(Held<S, Running>)`,
-   `Flight::Canceling(Held<S, Canceling>)`), converted with the same consuming
-   transitions. Do not replace it with an untyped flag.
+   states is an enum of typed values (`FlightPhase::Running(Held<S, Running>)`,
+   `FlightPhase::Canceling(Held<S, Canceling>)`), converted with the same
+   consuming transitions. Do not replace it with an untyped flag.
 7. **Every sealed trait and every forbidden transition has a `compile_fail`
-   doctest**, and the reason it fails is checked once by hand (the expected
-   error code, not just "does not compile").
-8. **Keep states honest.** Add a state when a real invariant differs; do not
+   doctest**, annotated with the error it expects (` ```compile_fail,E0277 `).
+   Stable rustdoc does not check that code, so verify the actual error once
+   by hand; where the reason must stay checked, use `trybuild`.
+8. **Tag types derive the full set** (`Debug, Clone, Copy, PartialEq, Eq,
+   PartialOrd, Ord, Hash`), so derives on containers generic over them never
+   gain unsatisfiable bounds (guide §18.3).
+9. **Keep states honest.** Add a state when a real invariant differs; do not
    add one for documentation value.
 
-## 2. Compile time first
+Related type-level tools to reach for before a runtime check: newtypes for
+every id and unit (`FileId`, `CompletionCookie`), `NonZero*` for values that
+cannot be zero, zero-sized capability tokens, and branded indices
+(guide §3.4–§3.6).
 
-Prefer the earliest stage that can check an invariant:
-
-```text
-type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  runtime error
-```
+## 3. Compile time first
 
 - **Exhaustive `match` with no wildcard** on crate enums, so adding a variant
   is a compile error at every place that must decide (`backend::capable`,
@@ -142,9 +195,13 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
 - **Derive, never hand-count.** Counts, index ranges and lookup tables come
   from the definition (`flat_enum!` gives `COUNT`, `ALL`, `from_index`;
   `OP_BACKEND_TABLE` is built by a `const` loop over `ALL`).
-- **Tables are `const`.** Table construction and lookups are `const fn`;
-  layout or range assumptions are `const _: () = assert!(..);` items next to
-  the code that relies on them (`backend.rs`, `cookie.rs`).
+- **Tables are `const`**, built by `const fn` and checked by
+  `const _: () = assert!(..);` items next to the code that relies on them
+  (`backend.rs`, `cookie.rs`). Table invariants ("every row is non-empty")
+  belong in a `const` block with a `while` loop where they can be.
+- **Const-generic assertions are referenced** from every constructor
+  (`let () = Self::VALID;`), or they never run (guide §4.2).
+- **Make functions `const fn` whenever they can be** (`missing_const_for_fn`).
 - **Newtypes and enums over primitives.** A slot index, a generation, a
   cookie, a backend and an operation kind are different types. No `bool`
   parameter where a two-variant enum would name the choice; no `u32` that is
@@ -154,21 +211,69 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
   of documenting a caveat (this is why submission is eager).
 - **`#[must_use]`** on every value whose loss is a bug (tickets, operations,
   pure constructors and getters).
-- **Lints are part of the contract.** `private_bounds`, `private_interfaces`,
-  `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are
-  denied; clippy pedantic warns and the tree is kept at zero warnings. Fix the
-  code. Where a lint is wrong for a specific item, use
-  `#[expect(lint, reason = "...")]`, not `#[allow]`, so the suppression
-  disappears when it stops being needed.
-- **What cannot be checked statically is checked once, at the boundary**
-  (kernel probe results, completion entries, cookie decoding), and converted
-  into a type that makes the check unnecessary afterwards.
+- **Lints are part of the contract** (§14). Fix the code. Where a lint is
+  wrong for a specific item, use `#[expect(lint, reason = "...")]`, not
+  `#[allow]`, so the suppression disappears when it stops being needed. Lints
+  that fire inside proc-macro output (`bitbybit`) go on a small submodule with
+  `#![allow(lint, reason = "<crate>-generated ...")]` and are re-exported.
 
-## 3. Data-driven routing and dispatch
+## 4. Errors, options and panics
+
+- **Normalise OS errors at the completion boundary** into `ErrorKind`,
+  keeping the raw code in `Error::os_code`. New mappings go in `error.rs`
+  only.
+- **Immediate rejection and failure are different things.** `Rejected`
+  returns the operation intact; an accepted operation that fails produces a
+  `Completion` with `Err`. Keep them apart in every new API.
+- **`Option` for one reason of absence, `Result` for several** (guide §5.2).
+  Name `# Errors` in the docs of every fallible public function.
+- **Transactional failure:** a failed call leaves `self`, its outputs and its
+  cursors unchanged. Validate first, then commit; return ownership on failure
+  so a retry needs no clone.
+- **Panics** are acceptable only for a broken internal invariant or a
+  violated contract that no result could report, in a `#[cold]` helper
+  carrying `#[expect(clippy::panic, reason = "..")]` (see
+  `polled_after_completion` in `task.rs`). First try to restructure so the
+  check produces the value (`let ... else`, reserve-then-commit,
+  `NonZero::new`, `split_first_chunk`) instead of `unwrap`, `expect`,
+  `unreachable!` or indexing, which the lints deny. `debug_assert!`
+  is a tripwire for bugs elsewhere, never input validation.
+
+## 5. Flat control flow
+
+Early returns keep the happy path one indent deep. Use `let ... else` to
+unpack or leave, `if let` chains instead of nested `if let`, `?` with
+`ok_or`/`map_err` to convert, and slice patterns instead of indexing. Nesting
+stays within the `excessive_nesting` threshold (four, counting the `impl`
+block); deeper code becomes a named function (as the pool's `worker` and the
+engine's `offer` are). Keep `mut` to the smallest scope; take `&mut` only for the
+duration of a mutation.
+
+## 6. Arithmetic and casts
+
+Every operation that can leave its type's range names its behaviour
+(guide §7):
+
+| Intent | Rust |
+|---|---|
+| Sizes, offsets, anything derived from external input | `checked_*`, then `?` / `ok_or` |
+| Ring indices, generations, counters | `wrapping_*` (or `Wrapping<T>`), compared by wrapping distance |
+| Clamping by design | `saturating_*` |
+| Narrowing or sign change | `T::try_from(x)`, never `as` |
+| Widening | `u32::from(x)`, `usize::from(x)` |
+| Bit-pattern sign reinterpretation | `cast_signed()` / `cast_unsigned()` |
+| Enum discriminant to index | one helper per enum (`flat_enum!`'s `index`) |
+
+`arithmetic_side_effects` and `as_conversions` are denied (§14): there is no
+bare `+ - * / <<` and no `as` outside the helpers named above, each of which
+states why it cannot lose information.
+
+## 7. Data-driven routing and dispatch
 
 - Behaviour that varies per operation or per backend is a table indexed by a
   flat enum, not an `if`/`match` chain spread through the driver. Routing is
-  `OP_BACKEND_TABLE[kind] & active`, lowest bit wins.
+  `OP_BACKEND_TABLE[kind] & active`, lowest bit first, falling through
+  declining backends.
 - Bit position in `BackendMask` is priority. Keep `Backend` and `BackendMask`
   in the same order; the `mask_and_enum_agree` test enforces it.
 - The active set contains only backends that have a driver in this build
@@ -176,10 +281,12 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
   operating system has it.
 - A new operation kind is added in one place (`SyscallOpKind`) and the
   compiler then demands its table row. A new submittable operation needs a
-  `SyscallOp` variant, a `Done` variant, a `Held` variant and an opcode
-  mapping, all enforced by exhaustive matches.
+  `SyscallOp` variant, a `Done` variant, a `Held` variant, a `Request`
+  variant and an opcode mapping, all enforced by exhaustive matches.
+- When kinds differ only in data, use a table; when they differ in
+  behaviour, an exhaustive `match` (which compiles to a jump table).
 
-## 4. Ownership, memory and handles
+## 8. Ownership, memory and handles
 
 - **Kernel-visible memory is owned by the engine from submission until the
   terminal completion.** No code path frees or hands out an in-flight buffer,
@@ -188,12 +295,13 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
 - **Whatever the kernel dereferences after `submit` returns lives in the
   operation's slot.** No raw pointers in public operation types (paths,
   addresses and out-structs are owned values).
-- **Handles are index + generation**, never pointers. A stale handle must miss
-  rather than alias a reused slot (`Slots`, `CompletionCookie`, `FileId`).
+- **Handles are index + generation**, never pointers or references between
+  entities. A stale handle must miss rather than alias a reused slot
+  (`Slots`, `CompletionCookie`, `FileId`).
 - **A borrowed descriptor is only used while its borrow is alive.** A backend
   that acts after `submit` returns holds its own reference: io_uring's file
-  reference, a duplicate (`Target::persist`), or the engine's registered
-  descriptor.
+  reference, a duplicate (`Target::persist`, `Target::duplicate`), or the
+  engine's registered descriptor.
 - **Declining is side-effect free.** A driver returns `Start::Declined` only
   if nothing happened, so the next backend can be offered the same operation.
 - **Capacity is explicit and exhaustion is a return value.** Admission is
@@ -203,27 +311,45 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
 - **Reserve room for terminal results.** Any change to how many completion
   entries an operation can produce must keep the in-flight cap consistent
   with the completion queue size.
+- **Allocate at start-up, not per operation.** Everything sized by the
+  engine's capacity is allocated in `Engine::scope` (see "Memory" in
+  `docs/architecture.md`). Per-operation driver state goes in a
+  `slots::BySlot` indexed by the operation's slot, never in a hash map; a new
+  per-operation allocation needs a comment saying why.
+- **Reserve, then commit.** A slot is reserved (`Slots::vacant`) before any
+  backend sees an operation, and filled infallibly once one accepts it, so an
+  accepted buffer can never be handed back or dropped.
 - **Document ownership at every boundary:** who owns the memory, until when,
   and what cancellation does to it.
-- Allocation on the submit/reap path is a cost to justify. The slot table and
-  free list reuse their storage; keep new per-operation state allocation-free
-  where possible.
 
-## 5. `unsafe`
+## 9. `unsafe`
 
-- Keep `unsafe` in `buf.rs` and the drivers. Every block has a `// SAFETY:`
-  comment that states the specific fact relied on; every `unsafe fn` and
-  `unsafe trait` has a `# Safety` section stating the caller's obligation.
-- An `unsafe trait` contract (`MemorySource`) lists every property the safe
-  code assumes, including behaviour across moves.
+- Keep `unsafe` in boundary modules: `buf.rs`, `sys/` and `pool.rs`, plus
+  the engine's calls into the in-flight typestate transitions (`engine.rs`).
+  Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
+  to that list needs the same justification.
+  Every block has a `// SAFETY:` comment that states the specific fact relied
+  on, and holds one unsafe operation; every `unsafe fn` and `unsafe trait`
+  has a `# Safety` section stating the caller's obligation.
+- **Contain it:** one unsafe constructor or contract, safe methods on top.
+  An `unsafe trait` contract (`MemorySource`) lists every property the safe
+  code assumes, including behaviour across moves and threads.
+- Try type tricks before `unsafe`: `#[repr(transparent)]` newtypes, niches
+  (`NonNull`, `NonZero`), `MaybeUninit` through `core::array::from_fn`, tokens
+  and brands.
 - Do not hold a `Box`, `Vec` or reference to memory the kernel also points at;
   moving them invalidates derived pointers. Hold a raw pointer and free it in
   `Drop` (see `Heap`).
+- `unsafe impl Send`/`Sync` always carries a `// SAFETY:` explaining the
+  exclusion (see `pool::Job`).
 - Every claim about kernel behaviour that soundness depends on is pinned by a
   test that would fail if the claim were false
   (`target_may_be_closed_once_submitted`).
+- Extern declarations come from `rustix` and `windows-sys`; wrap each call in
+  a safe function that converts return codes to `Error` and ties lifetimes to
+  the borrowed arguments. `#[repr(C)]` types only on that boundary.
 
-## 6. Kernel ABI and wire layouts
+## 10. Kernel ABI and wire layouts
 
 - Treat data coming back from the kernel as untrusted bytes with a version
   you do not control. **Never read a kernel-written field as a Rust `enum`**:
@@ -232,45 +358,30 @@ type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  run
   (see the probe layout in `sys/uring.rs`).
 - Use `rustix` types and calls first; add `linux-raw-sys` or a hand-written
   `#[repr(C)]` layout only for what `rustix` lacks, with the kernel header it
-  mirrors named in a comment.
+  mirrors named in a comment. Assert layout assumptions with
+  `const _: () = assert!(size_of::<..>() == ..)`.
 - Bit-packed values are `bitbybit` bit fields with a layout test
-  (`cookie.rs`); flag sets are `bitflags`. No hand-written shifts and masks
-  outside those definitions.
+  (`cookie.rs`); flag sets are `bitflags`, decoded from received data with
+  `from_bits` (unknown bits rejected) unless a protocol says to ignore or keep
+  them. No hand-written shifts and masks outside those definitions.
 - Feature availability is probed at runtime (`IORING_REGISTER_PROBE`), never
   inferred from a kernel version.
-
-## 7. Arithmetic
-
-Every operation that can leave its type's range names its behaviour:
-`checked_*` for sizes, offsets and anything derived from external input;
-`wrapping_*` for ring indices, generations and counters, compared by wrapping
-distance; `saturating_*` where clamping is the documented result. A bare
-`+ - * <<` is for cases where staying in range is evident from the surrounding
-code. Conversions use `try_from` or `From`; `as` is for provably lossless
-casts and enum discriminants.
-
-## 8. Errors and platform differences
-
-- Normalise OS errors at the completion boundary into `ErrorKind`, keeping the
-  raw code in `Error::os_code`. New mappings go in `error.rs` only.
-- Immediate rejection (`Rejected`, operation returned intact) and a failed
-  accepted operation (`Completion` with `Err`) are different things; keep them
-  different in every new API.
-- Do not weaken a guarantee silently to make a backend fit. If a backend
-  cannot meet the contract, the operation is `Unsupported` there or gets an
-  explicit, documented adapter.
 - Platform-specific code is behind `cfg` at module level, not sprinkled
-  through shared modules.
+  through shared modules. Do not weaken a guarantee to make a backend fit: if
+  a backend cannot meet the contract, the operation is `Unsupported` there or
+  gets an explicit, documented adapter.
 
-## 9. Concurrency
+## 11. Concurrency
 
 Share nothing by default. An engine and its drivers belong to one thread and
 are neither `Send` nor `Sync`; cross-thread work goes through an explicit
-message or wakeup mechanism, not shared mutable state. Ring head and tail use
-atomics with explicit orderings because the kernel is the other party, not
-because user threads share them. Never hold a `RefCell` borrow across a call
-into foreign code (wakers are called after the borrow ends).
+message or wakeup mechanism, not shared mutable state.
 
+- **Name the ordering on every atomic access.** `Release`/`Acquire` pairs for
+  publication, with a comment naming the partner access; `Relaxed` only for
+  statistics. Ring head and tail use atomics because the kernel is the other
+  party, not because user threads share them.
+- **No `static mut`.** Use `static` plus atomics or `OnceLock`.
 - **Worker threads are scoped** (`std::thread::scope`), spawned inside
   `Engine::scope`, and borrow engine-wide state instead of sharing it through
   `Arc`. Anything a worker touches lives outside the scope closure.
@@ -282,8 +393,99 @@ into foreign code (wakers are called after the borrow ends).
   result channel. Changing either order reintroduces a lost wakeup.
 - **Nothing in the pool may block indefinitely.** Workers only get storage
   descriptors; a new pool operation must justify why it always terminates.
+- Never hold a `RefCell` borrow across a call into foreign code (wakers are
+  called after the borrow ends).
+- New lock-free code beyond channels and single-writer state is model-checked
+  with `loom` and run under Miri.
 
-## 10. Verification
+**The state machine is the API; async is a layer** (`docs/architecture.md`,
+"Layers"):
+
+- New capabilities land in the engine first, as explicit calls
+  (`submit`/`cancel`/`reap`/`wait`) that do bounded work and return. The
+  `task` layer then maps them onto futures.
+- The async layer owns no buffers, makes no ownership or cancellation
+  decision of its own, never blocks inside `Future::poll` (only the explicit
+  `turn(true)` and `block_on` wait, as `Engine::wait` does), and starts
+  nothing lazily: an operation is in flight from `submit`, not from the
+  first poll.
+- Tests for engine behaviour drive the state machine directly; `task` tests
+  cover only the mapping (waking, dropping, completion before first poll).
+
+## 12. Dependencies
+
+Use `core`, then `std`, then a crate. A crate is added only if it closes a gap
+in the language or improves ergonomics significantly; say which in a comment
+next to it in `Cargo.toml`. Enable features one at a time, with
+`default-features = false` where the crate allows it, and check
+`cargo tree -d --target all` for duplicates after adding one.
+
+| Crate | Gap it closes |
+|---|---|
+| `rustix` | Typed, `errno`-free syscalls on Unix (direct on Linux), io_uring and kqueue bindings |
+| `windows-sys` | Raw Win32/NT bindings without wrappers |
+| `crossbeam-channel` | Bounded MPMC channels for the pool |
+| `bitflags` | Flag-set types |
+| `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
+
+Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
+`once_cell` (use `OnceLock`/`LazyLock`), and crates pulled in for a macro you
+could write in ten lines. Dev-only tools (`proptest`, `trybuild`, `loom`) are
+dev-dependencies.
+
+## 13. Naming, derives and documentation
+
+- Follow the Rust API Guidelines: `as_` (cheap borrow), `to_` (expensive or
+  owned), `into_` (consuming), `try_` (fallible), `checked_`/`wrapping_`/
+  `saturating_` (arithmetic policy). A suffix means the same contract
+  everywhere.
+- Prefer `From`/`TryFrom` over ad-hoc conversion functions, and generics over
+  `dyn` unless code size has been measured.
+- Keep items `pub(crate)` unless they are part of the public API
+  (`unreachable_pub`).
+- **Derive every trait that is semantically true** (guide §18): plain values
+  `Debug, Clone, Copy, PartialEq, Eq, Hash` (plus `Ord` for keys); error and
+  event types the same; capability tokens and owners of buffers `Debug`
+  only. Lock a type's trait contract in with a `const` assertion next to it
+  when downstream code relies on it.
+- Public items are documented (`missing_docs`); docs state contracts
+  (ownership, errors, panics, safety), not restatements of the signature.
+  Doctests are tests.
+
+## 14. Lints
+
+The guide's baseline (guide §2.1) is enforced in `Cargo.toml` and
+`clippy.toml`, with the departures in §0. In short:
+
+- **Denied:** `unsafe_code` (boundary modules opt in with a reason),
+  `unsafe_op_in_unsafe_fn`, `private_bounds`, `private_interfaces`,
+  `unused_must_use`; clippy `unwrap_used`, `expect_used`, `panic`,
+  `unreachable`, `indexing_slicing`, `arithmetic_side_effects`,
+  `as_conversions`, the `cast_*` family, `undocumented_unsafe_blocks`,
+  `multiple_unsafe_ops_per_block`, `mem_forget`, `disallowed_types`,
+  `disallowed_methods`, `let_underscore_must_use`, `missing_panics_doc`.
+- **Warned, kept at zero:** clippy `pedantic`, `missing_docs`,
+  `missing_const_for_fn`, `missing_copy_implementations`,
+  `std_instead_of_core`/`std_instead_of_alloc`, `wildcard_enum_match_arm`,
+  `excessive_nesting`, and the rest of the baseline.
+- **Profiles:** `overflow-checks = true` in dev and release.
+
+Patterns the lints push towards, already in use:
+
+- A deliberately ignored `Result` is `result.ok();` with a comment saying why
+  it can be ignored, never `let _ =`.
+- A cast goes through `num::usize_from` or the enum macro's
+  `discriminant`/`index`; a table lookup through `Kind::pick`.
+- An "impossible" case is restructured away (reserve-then-commit, a
+  `let ... else`) before reaching for `unreachable!`; a remaining panic sits
+  in a `#[cold]` helper with an `#[expect(clippy::panic, reason)]`.
+- `wildcard_enum_match_arm` exceptions are only for foreign non-exhaustive
+  enums (`io::ErrorKind`, rustix's `EventFilter`), stated with `#[expect]`.
+
+When a lint's setting changes, update this section and the override table
+(§0) in the same change.
+
+## 15. Verification
 
 - **Every invariant gets a positive test and a negative control.** For type
   rules the control is a `compile_fail` doctest; for runtime rules it is a
@@ -292,7 +494,14 @@ into foreign code (wakers are called after the borrow ends).
 - **Table changes are pinned.** Tests list the operations with no route for
   each realistic active set, so stranding one fails loudly.
 - **Test boundaries:** empty, full, zero capacity, wrap-around, stale
-  generation, completion before first poll, drop while in flight.
+  generation, completion before first poll, drop while in flight, panic
+  inside the scope. Assert that state is unchanged after every failure.
+- **Concurrency:** stress loops for every wakeup and cancel race (see
+  `pool_results_always_wake_the_engine`); `loom` for new lock-free code.
+- **Both profiles:** `cargo test` and `cargo test --release`.
+- **Optional, when the code calls for it:** `proptest` against a reference
+  model, `cargo mutants` (every new test kills at least one mutant),
+  `cargo fuzz` on anything that decodes kernel or wire data.
 - **Be truthful in reports.** State what was run, on which target, and what
   was not (Miri, other operating systems). Estimates in
   `docs/architecture.md` (coverage percentages, performance claims) are
@@ -301,11 +510,31 @@ into foreign code (wakers are called after the borrow ends).
   are hypotheses about this workload until benchmarked; keep the simple,
   sound path as the baseline.
 
-## 11. Style
+## 16. Style
 
 - `rustfmt` defaults plus `rustfmt.toml`; no manual formatting.
-- Public items are documented (`missing_docs` warns); docs state contracts
-  (ownership, errors, panics), not restatements of the signature.
-- Dependencies are added only when used, with the narrowest feature set;
-  check `cargo tree -d` for duplicates after adding one.
 - Do not commit unless asked.
+
+## 17. Review checklist
+
+- [ ] Every invariant sits on the highest possible rung (§1).
+- [ ] States are typestates with sealed markers; misuse is proven to fail to
+      compile (§2).
+- [ ] Tables are `const` and derived; matches on crate enums are exhaustive
+      (§3, §7).
+- [ ] Failures leave state unchanged; rejection and failure stay distinct (§4).
+- [ ] No unexplained panics, `as` casts or bare arithmetic on external values
+      (§4, §6).
+- [ ] In-flight memory stays with the engine; descriptors outlive their use;
+      declining is side-effect free (§8).
+- [ ] `unsafe` has one operation per block and a `SAFETY` comment; kernel
+      claims are pinned by tests (§9).
+- [ ] Kernel data is read through integer layouts, never as Rust enums (§10).
+- [ ] Atomics name their ordering; post-then-notify holds; the pool never
+      blocks forever; new behaviour lands in the engine before the async
+      layer (§11).
+- [ ] New dependencies name the gap they close (§12).
+- [ ] Every engine behaviour is tested on each Linux primary, in both
+      profiles; kqueue and IOCP changes are type-checked for their targets
+      (§15).
+- [ ] `docs/architecture.md` and the lint section (§14) are up to date.
