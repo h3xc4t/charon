@@ -1,0 +1,154 @@
+//! Errors, normalised across operating systems.
+
+use core::fmt;
+
+/// Platform-independent classification of a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The operation was cancelled before it finished.
+    Canceled,
+    /// A deadline passed.
+    TimedOut,
+    /// The operation could not proceed without blocking.
+    WouldBlock,
+    /// A signal interrupted the call.
+    Interrupted,
+    /// The path or object does not exist.
+    NotFound,
+    /// The caller lacks permission.
+    PermissionDenied,
+    /// The descriptor is closed or of the wrong type.
+    BadDescriptor,
+    /// An argument was rejected.
+    InvalidInput,
+    /// A queue is full; reap completions and retry.
+    Busy,
+    /// No active backend can run the operation.
+    Unsupported,
+    /// Anything else; see [`Error::os_code`].
+    Other,
+}
+
+/// A failed operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Error {
+    kind: ErrorKind,
+    os_code: i32,
+}
+
+impl Error {
+    /// An error that did not come from the operating system.
+    #[must_use]
+    pub const fn new(kind: ErrorKind) -> Self {
+        Self { kind, os_code: 0 }
+    }
+
+    /// The platform-independent classification.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The raw code the operating system reported (`errno` on Unix), or
+    /// zero if the error originated in this crate.
+    #[must_use]
+    pub const fn os_code(&self) -> i32 {
+        self.os_code
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.os_code == 0 {
+            write!(f, "{:?}", self.kind)
+        } else {
+            write!(f, "{:?} (os error {})", self.kind, self.os_code)
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+#[cfg(unix)]
+impl From<rustix::io::Errno> for Error {
+    fn from(errno: rustix::io::Errno) -> Self {
+        use rustix::io::Errno;
+
+        let kind = match errno {
+            Errno::CANCELED => ErrorKind::Canceled,
+            Errno::TIMEDOUT => ErrorKind::TimedOut,
+            #[cfg(target_os = "linux")]
+            Errno::TIME => ErrorKind::TimedOut,
+            Errno::AGAIN => ErrorKind::WouldBlock,
+            Errno::INTR => ErrorKind::Interrupted,
+            Errno::NOENT => ErrorKind::NotFound,
+            Errno::ACCESS | Errno::PERM => ErrorKind::PermissionDenied,
+            Errno::BADF => ErrorKind::BadDescriptor,
+            Errno::INVAL => ErrorKind::InvalidInput,
+            Errno::BUSY => ErrorKind::Busy,
+            Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
+            _ => ErrorKind::Other,
+        };
+        Self {
+            kind,
+            os_code: errno.raw_os_error(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Error {
+    /// Classifies a Win32 error code.
+    pub(crate) fn from_win32(code: u32) -> Self {
+        use windows_sys::Win32::Foundation as F;
+
+        let kind = match code {
+            F::ERROR_OPERATION_ABORTED => ErrorKind::Canceled,
+            F::ERROR_TIMEOUT | F::WAIT_TIMEOUT => ErrorKind::TimedOut,
+            F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND => ErrorKind::NotFound,
+            F::ERROR_ACCESS_DENIED => ErrorKind::PermissionDenied,
+            F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
+            F::ERROR_INVALID_PARAMETER => ErrorKind::InvalidInput,
+            F::ERROR_BUSY => ErrorKind::Busy,
+            F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
+            _ => ErrorKind::Other,
+        };
+        Self {
+            kind,
+            // Win32 codes fit `i32`; anything else is reported as `Other`
+            // with a saturated code rather than misread.
+            os_code: i32::try_from(code).unwrap_or(i32::MAX),
+        }
+    }
+
+    /// The calling thread's last Win32 error.
+    pub(crate) fn last_win32() -> Self {
+        // SAFETY: reads thread-local state only.
+        Self::from_win32(unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        #[cfg(unix)]
+        if let Some(code) = error.raw_os_error() {
+            return rustix::io::Errno::from_raw_os_error(code).into();
+        }
+        #[cfg(windows)]
+        if let Some(code) = error.raw_os_error() {
+            return Self::from_win32(code.cast_unsigned());
+        }
+        let kind = match error.kind() {
+            std::io::ErrorKind::TimedOut => ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock => ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted => ErrorKind::Interrupted,
+            std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+            std::io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+            _ => ErrorKind::Other,
+        };
+        Self::new(kind)
+    }
+}

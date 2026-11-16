@@ -1,0 +1,486 @@
+//! Which kernel interface can serve which operation.
+//!
+//! [`OP_BACKEND_TABLE`] is indexed by [`SyscallOpKind`] and answers "which
+//! backends are *structurally* able to run this operation". Intersecting a
+//! row with the set of backends that are *active* in this process and taking
+//! the lowest set bit picks the backend: one array load, one `AND`, one
+//! `trailing_zeros`.
+//!
+//! Bit positions double as priorities (lower is better). That is only sound
+//! if the active set contains nothing but backends that have a driver in this
+//! build **and** passed their runtime probe; see [`select`].
+
+use bitflags::bitflags;
+
+use crate::op::SyscallOpKind;
+
+flat_enum! {
+    /// One execution backend. The discriminant is its bit position in
+    /// [`BackendMask`] and its priority (lower wins).
+    pub enum Backend {
+        /// Linux `io_uring`: shared submission/completion rings.
+        LinuxIoUring,
+        /// Linux `epoll`: readiness for sockets, pipes and the special fds.
+        LinuxEpoll,
+        /// Linux native AIO (`io_submit`): `O_DIRECT` block I/O only.
+        LinuxLibaio,
+        /// Windows `IoRing` (Windows 11 / Server 2022): batched storage I/O.
+        WinIoRing,
+        /// Windows Registered I/O: pre-pinned, sockets only.
+        WinRio,
+        /// Windows I/O completion ports with `OVERLAPPED`.
+        WinIocp,
+        /// Windows alertable I/O (`ReadFileEx` and APCs).
+        WinApc,
+        /// Windows event waits (`WaitForMultipleObjects`, at most 64 handles).
+        WinEventWait,
+        /// Darwin `kqueue`.
+        DarwinKqueue,
+        /// Darwin Grand Central Dispatch I/O channels.
+        DarwinDispatchIo,
+        /// Darwin kernel POSIX AIO.
+        DarwinPosixAio,
+        /// BSD `kqueue`, including `EVFILT_AIO` on FreeBSD.
+        BsdKqueue,
+        /// FreeBSD kernel AIO (`vfs.aio`).
+        BsdKernelAio,
+        /// Solaris / illumos event ports.
+        SolarisEventPorts,
+        /// Solaris `/dev/poll`.
+        SolarisDevPoll,
+        /// POSIX AIO as provided by libc (a thread pool on glibc).
+        PosixAio,
+        /// `poll` / `ppoll`.
+        PosixPoll,
+        /// `select` / `pselect`.
+        PosixSelect,
+        /// Signal-driven I/O (`SIGIO`).
+        PosixSigio,
+        /// User-space pool of blocking worker threads.
+        BlockingPool,
+    }
+}
+
+// Every backend needs its own bit in `BackendMask`.
+const _: () = assert!(Backend::COUNT <= u32::BITS as usize);
+
+impl Backend {
+    /// This backend as a one-bit mask.
+    #[must_use]
+    pub const fn mask(self) -> BackendMask {
+        BackendMask::from_bits_retain(1 << self.index())
+    }
+}
+
+bitflags! {
+    /// A set of [`Backend`]s.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct BackendMask: u32 {
+        /// See [`Backend::LinuxIoUring`].
+        const LINUX_IO_URING = Backend::LinuxIoUring.mask().bits();
+        /// See [`Backend::LinuxEpoll`].
+        const LINUX_EPOLL = Backend::LinuxEpoll.mask().bits();
+        /// See [`Backend::LinuxLibaio`].
+        const LINUX_LIBAIO = Backend::LinuxLibaio.mask().bits();
+        /// See [`Backend::WinIoRing`].
+        const WIN_IORING = Backend::WinIoRing.mask().bits();
+        /// See [`Backend::WinRio`].
+        const WIN_RIO = Backend::WinRio.mask().bits();
+        /// See [`Backend::WinIocp`].
+        const WIN_IOCP = Backend::WinIocp.mask().bits();
+        /// See [`Backend::WinApc`].
+        const WIN_APC = Backend::WinApc.mask().bits();
+        /// See [`Backend::WinEventWait`].
+        const WIN_EVENT_WAIT = Backend::WinEventWait.mask().bits();
+        /// See [`Backend::DarwinKqueue`].
+        const DARWIN_KQUEUE = Backend::DarwinKqueue.mask().bits();
+        /// See [`Backend::DarwinDispatchIo`].
+        const DARWIN_DISPATCH_IO = Backend::DarwinDispatchIo.mask().bits();
+        /// See [`Backend::DarwinPosixAio`].
+        const DARWIN_POSIX_AIO = Backend::DarwinPosixAio.mask().bits();
+        /// See [`Backend::BsdKqueue`].
+        const BSD_KQUEUE = Backend::BsdKqueue.mask().bits();
+        /// See [`Backend::BsdKernelAio`].
+        const BSD_KERNEL_AIO = Backend::BsdKernelAio.mask().bits();
+        /// See [`Backend::SolarisEventPorts`].
+        const SOLARIS_EVENT_PORTS = Backend::SolarisEventPorts.mask().bits();
+        /// See [`Backend::SolarisDevPoll`].
+        const SOLARIS_DEVPOLL = Backend::SolarisDevPoll.mask().bits();
+        /// See [`Backend::PosixAio`].
+        const POSIX_AIO = Backend::PosixAio.mask().bits();
+        /// See [`Backend::PosixPoll`].
+        const POSIX_POLL = Backend::PosixPoll.mask().bits();
+        /// See [`Backend::PosixSelect`].
+        const POSIX_SELECT = Backend::PosixSelect.mask().bits();
+        /// See [`Backend::PosixSigio`].
+        const POSIX_SIGIO = Backend::PosixSigio.mask().bits();
+        /// See [`Backend::BlockingPool`].
+        const BLOCKING_POOL = Backend::BlockingPool.mask().bits();
+
+        /// Readiness pollers that can drive a reactor-to-proactor adapter.
+        const ALL_READINESS = Self::LINUX_EPOLL.bits()
+            | Self::DARWIN_KQUEUE.bits()
+            | Self::BSD_KQUEUE.bits()
+            | Self::SOLARIS_EVENT_PORTS.bits()
+            | Self::SOLARIS_DEVPOLL.bits()
+            | Self::POSIX_POLL.bits()
+            | Self::POSIX_SELECT.bits()
+            | Self::POSIX_SIGIO.bits();
+
+        /// Backends that can transfer file data without blocking the caller.
+        const FILE_DATA = Self::LINUX_IO_URING.bits()
+            | Self::WIN_IORING.bits()
+            | Self::WIN_IOCP.bits()
+            | Self::WIN_APC.bits()
+            | Self::DARWIN_DISPATCH_IO.bits()
+            | Self::DARWIN_POSIX_AIO.bits()
+            | Self::BSD_KERNEL_AIO.bits()
+            | Self::POSIX_AIO.bits()
+            | Self::BLOCKING_POOL.bits();
+
+        /// Backends that accept pre-registered, pinned buffers.
+        const REGISTERED_BUF = Self::LINUX_IO_URING.bits()
+            | Self::WIN_IORING.bits()
+            | Self::WIN_RIO.bits();
+    }
+}
+
+impl BackendMask {
+    /// Backends this build of the crate has a driver for. Whether one of
+    /// them actually works in this process is decided by its runtime probe.
+    pub const IMPLEMENTED: Self = {
+        let primary = if cfg!(target_os = "linux") {
+            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL)
+        } else if cfg!(target_vendor = "apple") {
+            Self::DARWIN_KQUEUE
+        } else if cfg!(kqueue) {
+            Self::BSD_KQUEUE
+        } else if cfg!(windows) {
+            Self::WIN_IOCP
+        } else {
+            Self::empty()
+        };
+        primary.union(Self::BLOCKING_POOL)
+    };
+
+    /// Backends that own the engine's wait: at most one of them is active.
+    /// The blocking pool is the only backend that runs beside one.
+    pub const PRIMARY: Self = Self::all().difference(Self::BLOCKING_POOL);
+}
+
+/// The backends structurally able to execute `kind`.
+///
+/// "Able" means for at least some targets. A backend may still decline a
+/// particular target at submission (a readiness poller declines regular
+/// files, the blocking pool declines descriptors that can block
+/// indefinitely), in which case the next backend in priority order is tried.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    reason = "one row per operation kind, grouped by domain"
+)]
+pub const fn capable(kind: SyscallOpKind) -> BackendMask {
+    use BackendMask as B;
+    use SyscallOpKind as K;
+
+    const NET: BackendMask = B::LINUX_IO_URING
+        .union(B::WIN_IOCP)
+        .union(B::WIN_APC)
+        .union(B::WIN_EVENT_WAIT)
+        .union(B::ALL_READINESS);
+    const URING_OR_POOL: BackendMask = B::LINUX_IO_URING.union(B::BLOCKING_POOL);
+
+    match kind {
+        // File and storage data.
+        // Readiness pollers serve pollable descriptors (pipes, sockets,
+        // terminals) by attempting the transfer without waiting once ready.
+        K::Read | K::Write => B::FILE_DATA.union(B::ALL_READINESS),
+        K::ReadFixed | K::WriteFixed => URING_OR_POOL.union(B::WIN_IORING),
+        // libaio only works for O_DIRECT, so it appears only here.
+        K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
+        K::FsSync => B::LINUX_IO_URING
+            .union(B::WIN_IORING)
+            .union(B::WIN_IOCP)
+            .union(B::DARWIN_POSIX_AIO)
+            .union(B::BSD_KERNEL_AIO)
+            .union(B::POSIX_AIO)
+            .union(B::BLOCKING_POOL),
+        K::Fallocate => URING_OR_POOL,
+
+        // Namespace and metadata: only io_uring is async, everything else
+        // blocks in path resolution.
+        K::OpenAt | K::Close | K::Statx | K::UnlinkAt | K::RenameAt | K::MkdirAt => URING_OR_POOL,
+        K::WatchVnode => B::LINUX_IO_URING
+            .union(B::LINUX_EPOLL) // inotify / fanotify fd
+            .union(B::WIN_IOCP) // ReadDirectoryChangesW
+            .union(B::DARWIN_KQUEUE) // EVFILT_VNODE
+            .union(B::BSD_KQUEUE) // EVFILT_VNODE
+            .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_FILE
+
+        // Networking.
+        K::Socket => URING_OR_POOL,
+        K::Accept | K::Connect => NET,
+        K::Send | K::Recv => NET.union(B::WIN_RIO),
+        K::SendZeroCopy => URING_OR_POOL // SEND_ZC
+            .union(B::WIN_RIO) // RIOSend
+            .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
+        K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
+        K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
+
+        // Pipes and IPC.
+        K::Splice | K::Tee => URING_OR_POOL.union(B::LINUX_EPOLL),
+        K::MsgRing => B::LINUX_IO_URING // IORING_OP_MSG_RING
+            .union(B::LINUX_EPOLL) // eventfd
+            .union(B::WIN_IOCP) // PostQueuedCompletionStatus
+            .union(B::DARWIN_KQUEUE) // EVFILT_USER
+            .union(B::BSD_KQUEUE) // EVFILT_USER
+            .union(B::SOLARIS_EVENT_PORTS), // port_send
+
+        // Timers, signals and synchronisation.
+        K::Timeout => B::LINUX_IO_URING // IORING_OP_TIMEOUT, no fd
+            .union(B::LINUX_EPOLL) // timer queue driving the wait timeout, no fd
+            .union(B::WIN_IOCP) // timer queue driving the wait timeout
+            .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
+            .union(B::BSD_KQUEUE) // EVFILT_TIMER
+            .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_TIMER
+        K::LinkTimeout => B::LINUX_IO_URING,
+        K::SignalWait => B::LINUX_IO_URING // read on a signalfd
+            .union(B::LINUX_EPOLL) // signalfd
+            .union(B::WIN_IOCP) // console handler posting to the port
+            .union(B::DARWIN_KQUEUE) // EVFILT_SIGNAL
+            .union(B::BSD_KQUEUE), // EVFILT_SIGNAL
+        K::FutexWait | K::FutexWake => URING_OR_POOL,
+        // Every backend that has a way to stop an accepted operation:
+        // kernel cancellation, deregistering an unexecuted readiness
+        // attempt, or withdrawing a job that no worker has started.
+        K::AsyncCancel => B::LINUX_IO_URING
+            .union(B::LINUX_LIBAIO)
+            .union(B::WIN_IORING)
+            .union(B::WIN_IOCP)
+            .union(B::DARWIN_POSIX_AIO)
+            .union(B::BSD_KERNEL_AIO)
+            .union(B::POSIX_AIO)
+            .union(B::ALL_READINESS)
+            .union(B::BLOCKING_POOL),
+
+        // No kernel has an async resolver interface worth routing to.
+        K::ResolveDns => B::BLOCKING_POOL,
+    }
+}
+
+/// [`capable`] for every operation kind, indexed by
+/// [`SyscallOpKind::index`].
+pub const OP_BACKEND_TABLE: [BackendMask; SyscallOpKind::COUNT] = {
+    let mut table = [BackendMask::empty(); SyscallOpKind::COUNT];
+    let mut i = 0;
+    while i < SyscallOpKind::COUNT {
+        table[i] = capable(SyscallOpKind::ALL[i]);
+        i += 1;
+    }
+    table
+};
+
+/// The backends in `active` that can execute `kind`, best first.
+pub const fn candidates(kind: SyscallOpKind, active: BackendMask) -> Candidates {
+    Candidates(OP_BACKEND_TABLE[kind.index()].intersection(active).bits())
+}
+
+/// Iterator returned by [`candidates`].
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct Candidates(u32);
+
+impl Iterator for Candidates {
+    type Item = Backend;
+
+    fn next(&mut self) -> Option<Backend> {
+        if self.0 == 0 {
+            return None;
+        }
+        let index = self.0.trailing_zeros();
+        self.0 &= self.0 - 1;
+        Backend::from_index(index as usize)
+    }
+}
+
+/// Picks the highest-priority backend in `active` that can execute `kind`,
+/// or `None` if there is none.
+///
+/// `active` must contain only backends that are implemented in this build
+/// and passed their runtime probe. Listing a backend that is merely present
+/// on the operating system would let it shadow lower-priority backends that
+/// actually work.
+#[must_use]
+pub const fn select(kind: SyscallOpKind, active: BackendMask) -> Option<Backend> {
+    let viable = OP_BACKEND_TABLE[kind.index()].intersection(active).bits();
+    if viable == 0 {
+        None
+    } else {
+        Backend::from_index(viable.trailing_zeros() as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_and_enum_agree() {
+        let mut union = BackendMask::empty();
+        for backend in Backend::ALL {
+            assert_eq!(backend.mask().bits().count_ones(), 1);
+            assert!(
+                BackendMask::all().contains(backend.mask()),
+                "{backend:?} has no flag"
+            );
+            union |= backend.mask();
+        }
+        assert_eq!(union, BackendMask::all());
+        assert_eq!(
+            BackendMask::all().bits().count_ones() as usize,
+            Backend::COUNT
+        );
+    }
+
+    #[test]
+    fn no_row_is_empty() {
+        for kind in SyscallOpKind::ALL {
+            assert!(!OP_BACKEND_TABLE[kind.index()].is_empty(), "{kind:?}");
+        }
+    }
+
+    /// Two resolution traces: `libaio` behind a seccomp filter that blocks
+    /// `io_uring`, and a path operation on Windows 11.
+    #[test]
+    fn documented_traces() {
+        use BackendMask as B;
+
+        let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
+        assert_eq!(
+            select(SyscallOpKind::ReadDirect, seccomp_linux),
+            Some(Backend::LinuxLibaio)
+        );
+
+        let windows_11 = B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL;
+        assert_eq!(
+            select(SyscallOpKind::OpenAt, windows_11),
+            Some(Backend::BlockingPool)
+        );
+    }
+
+    #[test]
+    fn candidates_come_best_first() {
+        use BackendMask as B;
+        let active = B::LINUX_EPOLL | B::LINUX_IO_URING | B::BLOCKING_POOL;
+        let order: Vec<_> = candidates(SyscallOpKind::Read, active).collect();
+        assert_eq!(
+            order,
+            [
+                Backend::LinuxIoUring,
+                Backend::LinuxEpoll,
+                Backend::BlockingPool
+            ]
+        );
+        assert_eq!(candidates(SyscallOpKind::Read, B::empty()).count(), 0);
+    }
+
+    #[test]
+    fn implemented_backends_are_one_kind_of_primary_plus_the_pool() {
+        let primaries = BackendMask::IMPLEMENTED & BackendMask::PRIMARY;
+        assert!(BackendMask::IMPLEMENTED.contains(BackendMask::BLOCKING_POOL));
+        assert!(!BackendMask::PRIMARY.contains(BackendMask::BLOCKING_POOL));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                primaries,
+                BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL
+            );
+        } else {
+            assert!(primaries.bits().count_ones() <= 1);
+        }
+    }
+
+    #[test]
+    fn nothing_active_selects_nothing() {
+        for kind in SyscallOpKind::ALL {
+            assert_eq!(select(kind, BackendMask::empty()), None);
+        }
+    }
+
+    /// With `io_uring` active, it serves everything except DNS.
+    #[test]
+    fn io_uring_only() {
+        for kind in SyscallOpKind::ALL {
+            let expected = (kind != SyscallOpKind::ResolveDns).then_some(Backend::LinuxIoUring);
+            assert_eq!(
+                select(kind, BackendMask::LINUX_IO_URING),
+                expected,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// Realistic fully-built active sets: every operation that has no route
+    /// is listed here explicitly, so a table edit that strands one fails.
+    #[test]
+    fn unroutable_operations_are_known() {
+        use BackendMask as B;
+        use SyscallOpKind as K;
+
+        let unroutable = |active: BackendMask| -> Vec<K> {
+            K::ALL
+                .into_iter()
+                .filter(|&kind| select(kind, active).is_none())
+                .collect()
+        };
+
+        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL), []);
+        assert_eq!(
+            unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
+            [K::LinkTimeout]
+        );
+        assert_eq!(unroutable(B::WIN_IOCP | B::BLOCKING_POOL), [K::LinkTimeout]);
+        assert_eq!(
+            unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL),
+            [K::LinkTimeout]
+        );
+        assert_eq!(
+            unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL),
+            [K::LinkTimeout]
+        );
+        // The pool alone: data transfer, metadata and DNS, but nothing that
+        // needs a poller or a kernel timer.
+        assert_eq!(
+            unroutable(B::BLOCKING_POOL),
+            [
+                K::WatchVnode,
+                K::Accept,
+                K::Connect,
+                K::Send,
+                K::Recv,
+                K::MsgRing,
+                K::Timeout,
+                K::LinkTimeout,
+                K::SignalWait,
+            ]
+        );
+        assert_eq!(
+            unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
+            [K::LinkTimeout]
+        );
+    }
+
+    /// Priority follows bit order: lower bit wins.
+    #[test]
+    fn lower_bit_wins() {
+        use BackendMask as B;
+        assert_eq!(
+            select(SyscallOpKind::Send, B::WIN_RIO | B::WIN_IOCP),
+            Some(Backend::WinRio)
+        );
+        assert_eq!(
+            select(SyscallOpKind::Read, B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
+            Some(Backend::BsdKernelAio)
+        );
+    }
+}

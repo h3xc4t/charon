@@ -1,0 +1,283 @@
+//! Operations: what can be asked of the engine, and what comes back.
+
+use core::marker::PhantomData;
+use core::time::Duration;
+
+use crate::buf::{IoBuf, MemorySource};
+use crate::cookie::CompletionCookie;
+use crate::error::Error;
+use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
+
+/// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
+/// `BorrowedHandle` on Windows.
+#[cfg(unix)]
+pub type BorrowedDescriptor<'fd> = std::os::fd::BorrowedFd<'fd>;
+/// An owned operating-system descriptor: `OwnedFd` on Unix, `OwnedHandle`
+/// on Windows.
+#[cfg(unix)]
+pub type OwnedDescriptor = std::os::fd::OwnedFd;
+/// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
+/// `BorrowedHandle` on Windows.
+#[cfg(windows)]
+pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
+/// An owned operating-system descriptor: `OwnedFd` on Unix, `OwnedHandle`
+/// on Windows.
+#[cfg(windows)]
+pub type OwnedDescriptor = std::os::windows::io::OwnedHandle;
+
+flat_enum! {
+    /// Every operation the router knows about, without payload. The
+    /// discriminant indexes [`OP_BACKEND_TABLE`](crate::backend::OP_BACKEND_TABLE).
+    ///
+    /// This list is the routing vocabulary; [`SyscallOp`] holds the subset
+    /// that can actually be submitted today.
+    pub enum SyscallOpKind {
+        /// Read file data.
+        Read,
+        /// Write file data.
+        Write,
+        /// Read into a pre-registered, pinned buffer.
+        ReadFixed,
+        /// Write from a pre-registered, pinned buffer.
+        WriteFixed,
+        /// Block-aligned read bypassing the page cache.
+        ReadDirect,
+        /// Block-aligned write bypassing the page cache.
+        WriteDirect,
+        /// Flush file data (and optionally metadata) to storage.
+        FsSync,
+        /// Preallocate file space.
+        Fallocate,
+        /// Open a path.
+        OpenAt,
+        /// Close a descriptor.
+        Close,
+        /// Query file metadata.
+        Statx,
+        /// Remove a path.
+        UnlinkAt,
+        /// Rename a path.
+        RenameAt,
+        /// Create a directory.
+        MkdirAt,
+        /// Watch a file or directory for changes.
+        WatchVnode,
+        /// Create a socket.
+        Socket,
+        /// Accept a connection.
+        Accept,
+        /// Connect a socket.
+        Connect,
+        /// Send on a socket.
+        Send,
+        /// Receive on a socket.
+        Recv,
+        /// Send without copying into kernel buffers.
+        SendZeroCopy,
+        /// Receive without copying out of kernel buffers.
+        RecvZeroCopy,
+        /// Shut down part of a connection.
+        Shutdown,
+        /// Move data between descriptors inside the kernel.
+        Splice,
+        /// Duplicate pipe contents inside the kernel.
+        Tee,
+        /// Post a completion to another ring or thread.
+        MsgRing,
+        /// Complete after a duration.
+        Timeout,
+        /// Cancel the linked operation after a duration.
+        LinkTimeout,
+        /// Wait for a signal as an ordinary completion.
+        SignalWait,
+        /// Wait on a futex.
+        FutexWait,
+        /// Wake futex waiters.
+        FutexWake,
+        /// Cancel an in-flight operation.
+        AsyncCancel,
+        /// Resolve a host name.
+        ResolveDns,
+    }
+}
+
+/// A descriptor registered with an engine
+/// ([`Engine::register`](crate::engine::Engine::register)).
+///
+/// An index plus a generation: a handle that outlives its registration is
+/// rejected instead of naming whatever was registered in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId {
+    pub(crate) index: u32,
+    pub(crate) generation: u16,
+}
+
+/// What an operation acts on.
+#[derive(Debug, Clone, Copy)]
+pub enum TargetDescriptor<'fd> {
+    /// A descriptor the caller keeps open. Backends that run the operation
+    /// after `submit` returns take their own duplicate of it, so it may be
+    /// closed once `submit` has returned.
+    Borrowed(BorrowedDescriptor<'fd>),
+    /// A descriptor the engine owns. Required for completion ports on
+    /// Windows, where associating a handle with a port is permanent.
+    Registered(FileId),
+}
+
+impl<'fd> From<BorrowedDescriptor<'fd>> for TargetDescriptor<'fd> {
+    fn from(descriptor: BorrowedDescriptor<'fd>) -> Self {
+        Self::Borrowed(descriptor)
+    }
+}
+
+impl From<FileId> for TargetDescriptor<'_> {
+    fn from(id: FileId) -> Self {
+        Self::Registered(id)
+    }
+}
+
+#[cfg(windows)]
+impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'fd> {
+    fn from(socket: std::os::windows::io::BorrowedSocket<'fd>) -> Self {
+        use std::os::windows::io::{AsRawSocket, BorrowedHandle, RawHandle};
+        // SAFETY: a socket is a valid file handle for as long as the socket
+        // borrow lives, and `'fd` carries that borrow.
+        let handle = unsafe { BorrowedHandle::borrow_raw(socket.as_raw_socket() as RawHandle) };
+        Self::Borrowed(handle)
+    }
+}
+
+/// An operation, with everything the kernel needs to run it.
+///
+/// Buffers are passed by value in the [`Unsubmitted`] state and come back in
+/// the matching [`Done`] variant.
+#[derive(Debug)]
+pub enum SyscallOp<'fd, S: MemorySource> {
+    /// Read up to `buf.capacity()` bytes.
+    Read {
+        /// Where to read from.
+        target: TargetDescriptor<'fd>,
+        /// Where the bytes go.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset, or `None` for the current position (required for
+        /// pipes and sockets). A backend that cannot honour `None` for a
+        /// seekable file (Windows completion ports keep no file position)
+        /// rejects the operation rather than pick an offset.
+        offset: Option<u64>,
+    },
+    /// Write the first `buf.len()` bytes.
+    Write {
+        /// Where to write to.
+        target: TargetDescriptor<'fd>,
+        /// The bytes to write.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset, or `None` for the current position.
+        offset: Option<u64>,
+    },
+    /// Flush to stable storage.
+    FsSync {
+        /// The file to flush.
+        target: TargetDescriptor<'fd>,
+        /// Skip metadata that is not needed to read the data back.
+        data_only: bool,
+    },
+    /// Complete after `duration`. Uses no descriptor.
+    Timeout {
+        /// How long to wait.
+        duration: Duration,
+    },
+}
+
+impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
+    /// What the operation acts on, if anything.
+    #[must_use]
+    pub const fn target(&self) -> Option<TargetDescriptor<'fd>> {
+        match self {
+            Self::Read { target, .. }
+            | Self::Write { target, .. }
+            | Self::FsSync { target, .. } => Some(*target),
+            Self::Timeout { .. } => None,
+        }
+    }
+
+    /// The payload-free kind of this operation.
+    #[must_use]
+    pub const fn kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Read { .. } => SyscallOpKind::Read,
+            Self::Write { .. } => SyscallOpKind::Write,
+            Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::Timeout { .. } => SyscallOpKind::Timeout,
+        }
+    }
+}
+
+/// What an operation hands back once the kernel is done with it.
+#[derive(Debug)]
+pub enum Done<S: MemorySource> {
+    /// The read buffer; its `len` is the number of bytes received (zero on
+    /// failure).
+    Read(IoBuf<S, Completed>),
+    /// The write buffer, unchanged.
+    Write(IoBuf<S, Completed>),
+    /// Nothing to return.
+    FsSync,
+    /// Nothing to return.
+    Timeout,
+}
+
+/// The terminal result of one submitted operation.
+#[derive(Debug)]
+pub struct Completion<S: MemorySource> {
+    /// Identifies the operation; equal to its ticket's cookie.
+    pub cookie: CompletionCookie,
+    /// Bytes transferred, or the normalised error. A cancelled operation
+    /// reports [`ErrorKind::Canceled`](crate::error::ErrorKind::Canceled).
+    pub result: Result<u32, Error>,
+    /// Resources returned to the caller.
+    pub done: Done<S>,
+}
+
+/// Proof that an operation was submitted, in phase `P`.
+///
+/// The ticket is a plain token: dropping it neither cancels the operation
+/// nor loses its completion. Cancelling consumes a `Ticket<Running>` and
+/// yields a `Ticket<Canceling>`, so an operation cannot be cancelled twice:
+///
+/// ```compile_fail
+/// # use charon::{buf::Heap, engine::Engine, op::Ticket, state::Running};
+/// fn twice(engine: &mut Engine<'_, Heap>, ticket: Ticket<Running>) {
+///     let _ = engine.cancel(ticket);
+///     let _ = engine.cancel(ticket); // use of moved value
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "the cookie is needed to match the completion"]
+pub struct Ticket<P: Phase> {
+    cookie: CompletionCookie,
+    phase: PhantomData<fn() -> P>,
+}
+
+impl<P: Phase> Ticket<P> {
+    /// The value that the matching [`Completion`] will carry.
+    #[must_use]
+    pub const fn cookie(&self) -> CompletionCookie {
+        self.cookie
+    }
+}
+
+impl Ticket<Running> {
+    pub(crate) const fn new(cookie: CompletionCookie) -> Self {
+        Self {
+            cookie,
+            phase: PhantomData,
+        }
+    }
+
+    pub(crate) const fn into_canceling(self) -> Ticket<Canceling> {
+        Ticket {
+            cookie: self.cookie,
+            phase: PhantomData,
+        }
+    }
+}

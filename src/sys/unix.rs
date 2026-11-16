@@ -1,0 +1,190 @@
+//! Operations performed directly with syscalls on Unix: by blocking-pool
+//! workers, and by readiness drivers once a descriptor is ready.
+
+use std::os::fd::BorrowedFd;
+
+use rustix::fs::FileType;
+use rustix::io::Errno;
+
+use super::{RawBuf, Request};
+use crate::error::Error;
+
+/// Whether `fd` refers to storage, where a read or write ends in bounded
+/// time: a regular file or a block device. Everything else (pipes, sockets,
+/// terminals) can block indefinitely.
+pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
+    Ok(matches!(
+        file_type,
+        FileType::RegularFile | FileType::BlockDevice
+    ))
+}
+
+/// Performs `request` on `fd`, blocking if it has to. Used by pool workers,
+/// which only receive storage descriptors.
+pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Result<u32, Error> {
+    let transferred = match *request {
+        Request::Read { buf, offset, .. } => read(fd, buf, offset)?,
+        Request::Write { buf, offset, .. } => write(fd, buf, offset)?,
+        Request::FsSync { data_only, .. } => {
+            fsync(fd, data_only)?;
+            0
+        }
+        Request::Timeout { .. } => return Err(Errno::INVAL.into()),
+    };
+    Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+fn read(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    // SAFETY: the operation is in flight, so the engine keeps the memory
+    // alive and untouched, and only this call accesses it.
+    let slice = unsafe { buf.as_mut_slice() };
+    loop {
+        let result = match offset {
+            Some(offset) => rustix::io::pread(fd, &mut *slice, offset),
+            None => rustix::io::read(fd, &mut *slice),
+        };
+        match result {
+            Err(Errno::INTR) => {}
+            other => return other,
+        }
+    }
+}
+
+fn write(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    // SAFETY: as in `read`; the memory is only read.
+    let slice = unsafe { buf.as_slice() };
+    loop {
+        let result = match offset {
+            Some(offset) => rustix::io::pwrite(fd, slice, offset),
+            None => rustix::io::write(fd, slice),
+        };
+        match result {
+            Err(Errno::INTR) => {}
+            other => return other,
+        }
+    }
+}
+
+fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
+    #[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
+    if data_only {
+        return rustix::fs::fdatasync(fd);
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "dragonfly"))]
+    let _ = data_only;
+    rustix::fs::fsync(fd)
+}
+
+/// Performs a read or write on a descriptor a readiness poller reported
+/// ready, transferring at most `limit` bytes so that the call cannot block.
+///
+/// `limit` is the amount the poller reported available (kqueue), or `None`
+/// when the kernel enforces non-blocking behaviour itself (epoll, using
+/// `RWF_NOWAIT`). Returns [`Errno::AGAIN`] if the descriptor is not ready
+/// after all.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn perform_ready(
+    request: &Request<'_>,
+    fd: BorrowedFd<'_>,
+    limit: Option<usize>,
+) -> Result<u32, Errno> {
+    let transferred = match *request {
+        Request::Read { buf, offset, .. } => {
+            // SAFETY: as in `read`.
+            let slice = unsafe { buf.as_mut_slice() };
+            let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
+            read_nowait(fd, &mut slice[..len], offset)?
+        }
+        Request::Write { buf, offset, .. } => {
+            // SAFETY: as in `write`.
+            let slice = unsafe { buf.as_slice() };
+            let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
+            write_nowait(fd, &slice[..len], offset)?
+        }
+        Request::FsSync { .. } | Request::Timeout { .. } => return Err(Errno::INVAL),
+    };
+    Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// Linux: the kernel refuses to wait (`RWF_NOWAIT`). Where a file does not
+/// support that flag, a read is still safe after readiness, and a write is
+/// limited to `PIPE_BUF`, the amount a writable pipe always accepts.
+#[cfg(target_os = "linux")]
+fn read_nowait(fd: BorrowedFd<'_>, slice: &mut [u8], offset: Option<u64>) -> Result<usize, Errno> {
+    use rustix::io::{IoSliceMut, ReadWriteFlags};
+    // -1 selects the current file position, as with `read`.
+    let position = offset.unwrap_or(u64::MAX);
+    loop {
+        let result = rustix::io::preadv2(
+            fd,
+            &mut [IoSliceMut::new(&mut *slice)],
+            position,
+            ReadWriteFlags::NOWAIT,
+        );
+        match result {
+            Err(Errno::INTR) => {}
+            Err(Errno::OPNOTSUPP) => {
+                return match offset {
+                    Some(offset) => rustix::io::pread(fd, slice, offset),
+                    None => rustix::io::read(fd, slice),
+                };
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result<usize, Errno> {
+    use rustix::io::{IoSlice, ReadWriteFlags};
+    const PIPE_BUF: usize = 4096;
+    let position = offset.unwrap_or(u64::MAX);
+    loop {
+        let result =
+            rustix::io::pwritev2(fd, &[IoSlice::new(slice)], position, ReadWriteFlags::NOWAIT);
+        match result {
+            Err(Errno::INTR) => {}
+            Err(Errno::OPNOTSUPP) => {
+                let slice = &slice[..slice.len().min(PIPE_BUF)];
+                return match offset {
+                    Some(offset) => rustix::io::pwrite(fd, slice, offset),
+                    None => rustix::io::write(fd, slice),
+                };
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Elsewhere the caller bounds the transfer by what the poller reported.
+#[cfg(not(target_os = "linux"))]
+fn read_nowait(fd: BorrowedFd<'_>, slice: &mut [u8], offset: Option<u64>) -> Result<usize, Errno> {
+    loop {
+        let result = match offset {
+            Some(offset) => rustix::io::pread(fd, &mut *slice, offset),
+            None => rustix::io::read(fd, &mut *slice),
+        };
+        match result {
+            Err(Errno::INTR) => {}
+            other => return other,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result<usize, Errno> {
+    loop {
+        let result = match offset {
+            Some(offset) => rustix::io::pwrite(fd, slice, offset),
+            None => rustix::io::write(fd, slice),
+        };
+        match result {
+            Err(Errno::INTR) => {}
+            other => return other,
+        }
+    }
+}

@@ -4,3 +4,55 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arbitrary-int = "2.2.0"
+bitbybit = "2.0.1"
+bitflags = "2.13.2"
+crossbeam-channel = "0.5.17"
+
+[lints.rust]
+# Every unsafe operation needs its own block, even inside an `unsafe fn`.
+unsafe_op_in_unsafe_fn = "deny"
+# Sealed typestate markers must not leak private items through public
+# signatures; these two are the check for that.
+private_bounds = "deny"
+private_interfaces = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Every unsafe block states why it is sound.
+undocumented_unsafe_blocks = "deny"
+# Typestate modules read better with the type named after its module.
+module_name_repetitions = "allow"
+
+[profile.dev]
+# Line tables and full variable info, but kept out of the linked binary so
+# incremental links stay fast.
+debug = "full"
+split-debuginfo = "unpacked"
+
+# Dependencies change rarely: build them optimised once so debug builds of
+# this crate are not dominated by slow third-party code.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = "symbols"
+
+# Release codegen with symbols, for perf / flamegraphs:
+#   cargo build --profile profiling
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security"] }
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", features = ["fs", "event", "io_uring", "mm", "pipe"] }
