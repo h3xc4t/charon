@@ -263,7 +263,13 @@ impl DriverTrait for Driver<'_> {
             Request::Recv { target, buf } => (target, buf, None, true),
             Request::Send { target, buf } => (target, buf, None, false),
             Request::Timeout { duration } => return self.start_timer(cookie, duration),
-            Request::FsSync { .. } => return Start::Declined,
+            // AcceptEx and ConnectEx are not wired up yet; socket
+            // creation and shutdown would need the pool.
+            Request::FsSync { .. }
+            | Request::Socket { .. }
+            | Request::Accept { .. }
+            | Request::Connect { .. }
+            | Request::Shutdown { .. } => return Start::Declined,
         };
         let Some(registered) =
             target.registered.filter(|registered| registered.attachment == Attachment::Associated)

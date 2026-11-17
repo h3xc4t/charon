@@ -149,6 +149,10 @@ enum Held<S: MemorySource, P: Phase> {
     Write(IoBuf<S, InFlight<P>>),
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
+    Socket,
+    Accept,
+    Connect,
+    Shutdown,
     FsSync,
     Timeout,
 }
@@ -161,6 +165,10 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
+            SyscallOp::Socket { .. } => Self::Socket,
+            SyscallOp::Accept { .. } => Self::Accept,
+            SyscallOp::Connect { .. } => Self::Connect,
+            SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
@@ -172,6 +180,10 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Write(buf) => Held::Write(buf.cancel()),
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
+            Self::Socket => Held::Socket,
+            Self::Accept => Held::Accept,
+            Self::Connect => Held::Connect,
+            Self::Shutdown => Held::Shutdown,
             Self::FsSync => Held::FsSync,
             Self::Timeout => Held::Timeout,
         }
@@ -185,8 +197,28 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Write(_) => SyscallOpKind::Write,
             Self::Recv(_) => SyscallOpKind::Recv,
             Self::Send(_) => SyscallOpKind::Send,
+            Self::Socket => SyscallOpKind::Socket,
+            Self::Accept => SyscallOpKind::Accept,
+            Self::Connect => SyscallOpKind::Connect,
+            Self::Shutdown => SyscallOpKind::Shutdown,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::Timeout => SyscallOpKind::Timeout,
+        }
+    }
+
+    /// Whether a successful result is a descriptor the operation created,
+    /// rather than a byte count.
+    const fn creates_descriptor(&self) -> bool {
+        match self {
+            Self::Socket | Self::Accept => true,
+            Self::Read(_)
+            | Self::Write(_)
+            | Self::Recv(_)
+            | Self::Send(_)
+            | Self::Connect
+            | Self::Shutdown
+            | Self::FsSync
+            | Self::Timeout => false,
         }
     }
 
@@ -195,20 +227,48 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
     /// of an error); a failed `fsync` may have flushed part of the data.
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
-            Self::Read(_) | Self::Write(_) | Self::Recv(_) | Self::Send(_) | Self::Timeout => {
-                FailureEffect::NoEffect
-            }
+            Self::Read(_)
+            | Self::Write(_)
+            | Self::Recv(_)
+            | Self::Send(_)
+            | Self::Socket
+            | Self::Accept
+            | Self::Connect
+            | Self::Shutdown
+            | Self::Timeout => FailureEffect::NoEffect,
             Self::FsSync => FailureEffect::Uncertain,
         }
     }
 
-    /// Takes everything back from the backend.
+    /// What a cancellation that reported no byte count did. A cancelled
+    /// connect may have connected, or go on connecting: the handshake runs
+    /// in the network stack, which the cancel does not stop.
+    const fn quiet_cancel(&self) -> CancelEffect {
+        match self {
+            Self::Connect => CancelEffect::Uncertain,
+            Self::Read(_)
+            | Self::Write(_)
+            | Self::Recv(_)
+            | Self::Send(_)
+            | Self::Socket
+            | Self::Accept
+            | Self::Shutdown
+            | Self::FsSync
+            | Self::Timeout => CancelEffect::NoEffect,
+        }
+    }
+
+    /// Takes everything back from the backend. `created` is the descriptor
+    /// a successful `Socket` or `Accept` reported, and nothing otherwise.
     ///
     /// # Safety
     ///
     /// The backend must have reported the operation's terminal result, so
-    /// it holds no pointer into the operation's memory any more.
-    unsafe fn complete(self, transferred: u32) -> Done<S> {
+    /// it holds no pointer into the operation's memory any more. `created`
+    /// is a descriptor that operation created, owned by nothing else.
+    unsafe fn complete(self, transferred: u32, created: Option<u32>) -> Done<S> {
+        // SAFETY: forwarded from the caller.
+        let adopt = || created.and_then(|raw| unsafe { crate::sys::os::adopt(raw) });
         match self {
             Self::Read(buf) => {
                 let len = usize_from(transferred);
@@ -224,22 +284,31 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
+            Self::Socket => Done::Socket(adopt()),
+            Self::Accept => Done::Accept(adopt()),
+            Self::Connect => Done::Connect,
+            Self::Shutdown => Done::Shutdown,
             Self::FsSync => Done::FsSync,
             Self::Timeout => Done::Timeout,
         }
     }
 }
 
-/// Classifies a driver's terminal event. `quiet_failure` is what the
-/// operation's kind says about a failure that reported no byte count.
-const fn outcome(event: Event, quiet_failure: FailureEffect) -> TerminalOutcome {
+/// Classifies a driver's terminal event. `quiet_failure` and
+/// `quiet_cancel` are what the operation's kind says about a failure or a
+/// cancellation that reported no byte count.
+const fn outcome(
+    event: Event,
+    quiet_failure: FailureEffect,
+    quiet_cancel: CancelEffect,
+) -> TerminalOutcome {
     let error = match event.result {
         Ok(bytes) => return TerminalOutcome::Completed(bytes),
         Err(error) => error,
     };
     if matches!(error.kind(), ErrorKind::Canceled) {
         return TerminalOutcome::Canceled(match event.moved {
-            Moved::Nothing => CancelEffect::NoEffect,
+            Moved::Nothing => quiet_cancel,
             Moved::Bytes(bytes) => CancelEffect::Partial(bytes),
             Moved::Unknown => CancelEffect::Uncertain,
         });
@@ -279,15 +348,29 @@ impl<S: MemorySource> FlightPhase<S> {
         }
     }
 
+    const fn quiet_cancel(&self) -> CancelEffect {
+        match self {
+            Self::Running(held) => held.quiet_cancel(),
+            Self::Canceling(held) => held.quiet_cancel(),
+        }
+    }
+
+    const fn creates_descriptor(&self) -> bool {
+        match self {
+            Self::Running(held) => held.creates_descriptor(),
+            Self::Canceling(held) => held.creates_descriptor(),
+        }
+    }
+
     /// # Safety
     ///
     /// As for [`Held::complete`].
-    unsafe fn complete(self, transferred: u32) -> Done<S> {
+    unsafe fn complete(self, transferred: u32, created: Option<u32>) -> Done<S> {
         match self {
             // SAFETY: forwarded from the caller.
-            Self::Running(held) => unsafe { held.complete(transferred) },
+            Self::Running(held) => unsafe { held.complete(transferred, created) },
             // SAFETY: forwarded from the caller.
-            Self::Canceling(held) => unsafe { held.complete(transferred) },
+            Self::Canceling(held) => unsafe { held.complete(transferred, created) },
         }
     }
 }
@@ -906,10 +989,21 @@ impl<S: MemorySource> Engine<'_, S> {
             debug_assert!(false, "completion for an unknown operation: {cookie:?}");
             return None;
         };
-        let outcome = outcome(event, flight.phase.quiet_failure());
+        let mut event = event;
+        // A created descriptor is a resource, not a byte count.
+        let created = match event.result {
+            Ok(raw) if flight.phase.creates_descriptor() => {
+                event.result = Ok(0);
+                Some(raw)
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
         // SAFETY: this is the operation's terminal event, so its backend
-        // holds no pointer into the operation's memory any more.
-        let done = unsafe { flight.phase.complete(outcome.transferred()) };
+        // holds no pointer into the operation's memory any more, and a
+        // successful `Socket` or `Accept` reports a descriptor it created
+        // for this operation alone (the driver contract), adopted only here.
+        let done = unsafe { flight.phase.complete(outcome.transferred(), created) };
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1100,10 +1194,13 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Write { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
+        | Request::Accept { target }
+        | Request::Connect { target, .. }
+        | Request::Shutdown { target, .. }
         | Request::FsSync { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
-        Request::Timeout { .. } => None,
+        Request::Socket { .. } | Request::Timeout { .. } => None,
     }
 }
 
@@ -1135,6 +1232,14 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Send { target, ref buf } => {
             Request::Send { target: resolve(files, target)?, buf: raw(buf, false) }
+        }
+        SyscallOp::Socket { domain, kind } => Request::Socket { domain, kind },
+        SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
+        SyscallOp::Connect { target, address } => {
+            Request::Connect { target: resolve(files, target)?, address }
+        }
+        SyscallOp::Shutdown { target, how } => {
+            Request::Shutdown { target: resolve(files, target)?, how }
         }
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
@@ -1185,7 +1290,8 @@ mod outcome_tests {
 
     #[test]
     fn success_ignores_moved() {
-        let got = outcome(event(Ok(5), Moved::Unknown), FailureEffect::Uncertain);
+        let got =
+            outcome(event(Ok(5), Moved::Unknown), FailureEffect::Uncertain, CancelEffect::NoEffect);
         assert_eq!(got, TerminalOutcome::Completed(5));
         assert_eq!(got.transferred(), 5);
     }
@@ -1199,7 +1305,11 @@ mod outcome_tests {
         ];
         for (moved, effect) in cases {
             // The kind's quiet-failure rule never applies to a cancel.
-            let got = outcome(event(Err(CANCELED), moved), FailureEffect::Uncertain);
+            let got = outcome(
+                event(Err(CANCELED), moved),
+                FailureEffect::Uncertain,
+                CancelEffect::NoEffect,
+            );
             assert_eq!(got, TerminalOutcome::Canceled(effect));
             assert_eq!(got.to_result(), Err(CANCELED));
         }
@@ -1207,7 +1317,8 @@ mod outcome_tests {
 
     #[test]
     fn failure_effects() {
-        let failed = |moved, quiet| outcome(event(Err(OTHER), moved), quiet);
+        let failed =
+            |moved, quiet| outcome(event(Err(OTHER), moved), quiet, CancelEffect::NoEffect);
         for quiet in [FailureEffect::NoEffect, FailureEffect::Uncertain] {
             let got = failed(Moved::Nothing, quiet);
             assert_eq!(got, TerminalOutcome::Failed { error: OTHER, effect: quiet });
@@ -1223,6 +1334,19 @@ mod outcome_tests {
             unknown,
             TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::Uncertain }
         );
+    }
+
+    #[test]
+    fn only_connect_cancels_uncertainly() {
+        use crate::buf::Heap;
+        assert_eq!(Held::<Heap, Running>::Connect.quiet_cancel(), CancelEffect::Uncertain);
+        assert_eq!(Held::<Heap, Running>::Accept.quiet_cancel(), CancelEffect::NoEffect);
+        let got = outcome(
+            event(Err(CANCELED), Moved::Nothing),
+            FailureEffect::NoEffect,
+            Held::<Heap, Running>::Connect.quiet_cancel(),
+        );
+        assert_eq!(got, TerminalOutcome::Canceled(CancelEffect::Uncertain));
     }
 
     #[test]
@@ -1246,6 +1370,7 @@ mod tests {
 
     use super::*;
     use crate::buf::Heap;
+    use crate::op::{SocketDomain, SocketType};
     use crate::state::Unsubmitted;
 
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
@@ -2139,9 +2264,14 @@ mod tests {
                 match done.done {
                     Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                     Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
-                    other @ (Done::Read(_) | Done::Write(_) | Done::FsSync | Done::Timeout) => {
-                        panic!("unexpected {other:?}")
-                    }
+                    other @ (Done::Read(_)
+                    | Done::Write(_)
+                    | Done::Socket(_)
+                    | Done::Accept(_)
+                    | Done::Connect
+                    | Done::Shutdown
+                    | Done::FsSync
+                    | Done::Timeout) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -2188,6 +2318,192 @@ mod tests {
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
             assert!(matches!(rejected.op, SyscallOp::Send { .. }), "comes back intact");
+        });
+    }
+
+    /// A non-blocking, close-on-exec descriptor, as every created socket
+    /// must be.
+    fn assert_socket_flags(fd: &OwnedFd) {
+        let status = rustix::fs::fcntl_getfl(fd).expect("getfl");
+        assert!(status.contains(rustix::fs::OFlags::NONBLOCK), "non-blocking");
+        let flags = rustix::io::fcntl_getfd(fd).expect("getfd");
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "close-on-exec");
+    }
+
+    /// The descriptor a `Socket` or `Accept` created, checked for a clean
+    /// success that reports no byte count.
+    fn created(completion: Completion<Heap>) -> OwnedFd {
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no fd number as a count");
+        let fd = match completion.done {
+            Done::Socket(fd) | Done::Accept(fd) => fd,
+            Done::Read(_)
+            | Done::Write(_)
+            | Done::Recv(_)
+            | Done::Send(_)
+            | Done::Connect
+            | Done::Shutdown
+            | Done::FsSync
+            | Done::Timeout => None,
+        };
+        let fd = fd.expect("a created descriptor");
+        assert_socket_flags(&fd);
+        fd
+    }
+
+    fn new_socket(engine: &mut Engine<'_, Heap>) -> OwnedFd {
+        let _ticket = engine
+            .submit(SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream })
+            .expect("submit");
+        created(only(engine))
+    }
+
+    fn listener() -> (std::net::TcpListener, core::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let address = listener.local_addr().expect("address");
+        (listener, address)
+    }
+
+    #[test]
+    fn sockets_connect_accept_send_and_shut_down() {
+        each(&POLLERS, |engine| {
+            let (listener, address) = listener();
+            let client = new_socket(engine);
+            let accept = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .expect("accept");
+            let _connect = engine
+                .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+                .expect("connect");
+            let mut server = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                if done.cookie == accept.cookie() {
+                    server = Some(created(done));
+                } else {
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+                    assert!(matches!(done.done, Done::Connect));
+                }
+            }
+            let server = server.expect("accepted");
+
+            let _send = engine
+                .submit(SyscallOp::Send { target: client.as_fd().into(), buf: filled(b"obol") })
+                .expect("send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let _shutdown = engine
+                .submit(SyscallOp::Shutdown {
+                    target: client.as_fd().into(),
+                    how: std::net::Shutdown::Write,
+                })
+                .expect("shutdown");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            assert!(matches!(done.done, Done::Shutdown));
+            // The data, then end of stream: the shutdown sent a FIN.
+            for expected in [&b"obol"[..], b""] {
+                let _recv = engine
+                    .submit(SyscallOp::Recv {
+                        target: server.as_fd().into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                    })
+                    .expect("recv");
+                let Done::Recv(buf) = only(engine).done else { panic!("not a receive") };
+                assert_eq!(buf.as_slice(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn a_refused_connect_fails_without_effect() {
+        each(&POLLERS, |engine| {
+            // A port that was just free: nothing listens on it any more.
+            let address = listener().1;
+            let client = new_socket(engine);
+            let _connect = engine
+                .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+                .expect("connect");
+            let outcome = only(engine).outcome;
+            assert!(
+                matches!(
+                    outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                        if error.kind() == ErrorKind::ConnectionRefused
+                ),
+                "{outcome:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_cancelled_accept_leaves_the_listener_working() {
+        each(&POLLERS, |engine| {
+            let (listener, address) = listener();
+            let ticket = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .expect("accept");
+            let _canceling = engine.cancel(ticket);
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+            assert!(matches!(done.done, Done::Accept(None)), "{:?}", done.done);
+
+            let _client = std::net::TcpStream::connect(address).expect("connect");
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .expect("accept");
+            drop(created(only(engine)));
+        });
+    }
+
+    /// Readiness backends cannot accept on a blocking listener without
+    /// risking a blocked thread; io_uring can.
+    #[test]
+    fn blocking_listeners_are_refused_by_readiness_only() {
+        let (listener, address) = listener();
+        listener.set_nonblocking(false).expect("blocking");
+        each(&[EPOLL], |engine| {
+            let rejected = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .expect_err("blocking listener");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            assert!(matches!(rejected.op, SyscallOp::Accept { .. }), "comes back intact");
+        });
+        each(&[URING], |engine| {
+            let _client = std::net::TcpStream::connect(address).expect("connect");
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .expect("accept");
+            drop(created(only(engine)));
+        });
+    }
+
+    #[test]
+    fn the_pool_creates_and_shuts_down_sockets() {
+        each(&[POOL], |engine| {
+            drop(new_socket(engine));
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let _shutdown = engine
+                .submit(SyscallOp::Shutdown {
+                    target: left.as_fd().into(),
+                    how: std::net::Shutdown::Write,
+                })
+                .expect("shutdown");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut &right, &mut rest).expect("end of stream");
+            assert_eq!(rest, b"");
+            // Waiting for a connection could block a worker forever.
+            let rejected = engine
+                .submit(SyscallOp::Accept { target: left.as_fd().into() })
+                .expect_err("no backend");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        });
+    }
+
+    #[test]
+    fn socket_creation_falls_back_to_the_pool() {
+        each(&[URING], |engine| {
+            engine.decline_on_uring(SyscallOpKind::Socket);
+            drop(new_socket(engine));
         });
     }
 

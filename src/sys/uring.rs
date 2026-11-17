@@ -21,6 +21,7 @@
 use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -34,6 +35,7 @@ use rustix::io_uring::{
     io_uring_user_data, iovec,
 };
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
 use super::{Attachment, Driver as DriverTrait, Event, RawBuf, Request, Start, Target, Wait};
 use crate::backend::Backend;
@@ -505,6 +507,9 @@ pub(crate) struct Driver<'env> {
     /// so it cannot live on the stack. Only shared references are taken;
     /// the kernel writes nothing back.
     timespecs: Box<[UnsafeCell<KernelTimespec>]>,
+    /// One connect address per engine slot, for the same reason: the
+    /// kernel copies it when it prepares the entry.
+    addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
@@ -543,6 +548,7 @@ impl<'env> Driver<'env> {
             eventfd,
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
+            addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
             fixed_files,
             fixed_buffers: None,
             #[cfg(test)]
@@ -645,6 +651,46 @@ impl<'env> Driver<'env> {
                 set_transfer(&mut sqe, buf.ptr, buf.len, Some(0));
                 // A vanished peer is an `EPIPE` result, never a signal.
                 sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
+            }
+            Request::Socket { domain, kind } => {
+                sqe.opcode = IoringOp::Socket;
+                let (family, kind) = super::unix::socket_parts(domain, kind);
+                sqe.fd = i32::from(family.as_raw());
+                // The type carries the creation flags, as for `socket(2)`.
+                sqe.off_or_addr2.off =
+                    u64::from(kind.as_raw() | super::unix::socket_flags().bits());
+                // `len` (the protocol) stays 0: the domain's default.
+            }
+            Request::Accept { target } => {
+                sqe.opcode = IoringOp::Accept;
+                set_target(&mut sqe, target);
+                // No peer address is asked for (`addr` and `addr2` stay 0).
+                sqe.op_flags.accept_flags = super::unix::socket_flags();
+            }
+            Request::Connect { target, address } => {
+                let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
+                    return Err(Start::Rejected(Errno::BUSY.into()));
+                };
+                // SAFETY: as for the timespec below: the slot is this
+                // operation's, and the previous occupant's entry was
+                // prepared (the kernel copied its address) before it
+                // completed. `write_sockaddr` writes at most the storage's
+                // size.
+                let len = unsafe { address.write_sockaddr(cell.get().cast()) };
+                sqe.opcode = IoringOp::Connect;
+                set_target(&mut sqe, target);
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
+                sqe.off_or_addr2.off = u64::from(len);
+            }
+            Request::Shutdown { target, how } => {
+                sqe.opcode = IoringOp::Shutdown;
+                set_target(&mut sqe, target);
+                // `SHUT_RD`, `SHUT_WR`, `SHUT_RDWR` (include/linux/net.h).
+                sqe.len.len = match how {
+                    std::net::Shutdown::Read => 0,
+                    std::net::Shutdown::Write => 1,
+                    std::net::Shutdown::Both => 2,
+                };
             }
             Request::FsSync { target, data_only } => {
                 sqe.opcode = IoringOp::Fsync;
@@ -912,6 +958,10 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::FsSync => Some(IoringOp::Fsync),
         K::Recv => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
+        K::Socket => Some(IoringOp::Socket),
+        K::Accept => Some(IoringOp::Accept),
+        K::Connect => Some(IoringOp::Connect),
+        K::Shutdown => Some(IoringOp::Shutdown),
         K::Timeout => Some(IoringOp::Timeout),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
@@ -926,12 +976,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::RenameAt
         | K::MkdirAt
         | K::WatchVnode
-        | K::Socket
-        | K::Accept
-        | K::Connect
         | K::SendZeroCopy
         | K::RecvZeroCopy
-        | K::Shutdown
         | K::Splice
         | K::Tee
         | K::MsgRing

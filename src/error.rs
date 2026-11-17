@@ -28,6 +28,15 @@ pub enum ErrorKind {
     Unsupported,
     /// The other end went away: a send to a closed socket or pipe.
     BrokenPipe,
+    /// Nothing listens at the address a connection was attempted to.
+    ConnectionRefused,
+    /// The peer reset the connection.
+    ConnectionReset,
+    /// The connection was aborted on this side (by the network stack)
+    /// before it was accepted or while it was in use.
+    ConnectionAborted,
+    /// The socket is not connected.
+    NotConnected,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -97,6 +106,10 @@ impl From<rustix::io::Errno> for Error {
             Errno::BUSY => ErrorKind::Busy,
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
             Errno::PIPE => ErrorKind::BrokenPipe,
+            Errno::CONNREFUSED => ErrorKind::ConnectionRefused,
+            Errno::CONNRESET => ErrorKind::ConnectionReset,
+            Errno::CONNABORTED => ErrorKind::ConnectionAborted,
+            Errno::NOTCONN => ErrorKind::NotConnected,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -119,6 +132,10 @@ impl Error {
             F::ERROR_BUSY => ErrorKind::Busy,
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
+            F::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,
+            F::ERROR_NETNAME_DELETED => ErrorKind::ConnectionReset,
+            F::ERROR_CONNECTION_ABORTED => ErrorKind::ConnectionAborted,
+            F::ERROR_NOT_CONNECTED => ErrorKind::NotConnected,
             _ => ErrorKind::Other,
         };
         Self {
@@ -153,6 +170,10 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
             std::io::ErrorKind::Unsupported => ErrorKind::Unsupported,
             std::io::ErrorKind::BrokenPipe => ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionRefused => ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::ConnectionReset => ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted => ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::NotConnected => ErrorKind::NotConnected,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

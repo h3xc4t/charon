@@ -11,8 +11,9 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{Direction, RawBuf, Request};
+use super::{Attempt, Direction, RawBuf, Request, Target};
 use crate::error::{Error, ErrorKind};
+use crate::op::{SocketDomain, SocketType};
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -115,12 +116,207 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
             fsync(fd, data_only)?;
             0
         }
-        // The pool takes no sockets, and timeouts never reach it.
-        Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+        Request::Shutdown { how, .. } => {
+            shutdown(fd, how)?;
+            0
+        }
+        // The pool transfers on no socket, waits for no connection, and
+        // creates sockets without a target (`create_socket`); timeouts
+        // never reach it.
+        Request::Timeout { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. } => {
             return Err(Errno::INVAL.into());
         }
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// Takes ownership of a descriptor an operation created, which a driver
+/// reported as its result.
+///
+/// # Safety
+///
+/// `raw` is the result of a successful `Socket` or `Accept`: a descriptor
+/// this process opened, that nothing else owns or will close.
+pub(crate) unsafe fn adopt(raw: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    let raw = i32::try_from(raw).ok()?;
+    // SAFETY: the caller's contract; `raw` is non-negative.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+}
+
+/// Hands a created descriptor's ownership over to the engine, as a result
+/// the engine [`adopt`]s.
+fn release(fd: std::os::fd::OwnedFd) -> u32 {
+    use std::os::fd::IntoRawFd as _;
+    // Descriptors are never negative, so this never saturates.
+    u32::try_from(fd.into_raw_fd()).unwrap_or(u32::MAX)
+}
+
+/// The type flags every created socket gets, where the call takes them.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) const fn socket_flags() -> rustix::net::SocketFlags {
+    rustix::net::SocketFlags::NONBLOCK.union(rustix::net::SocketFlags::CLOEXEC)
+}
+
+/// Sets what [`socket_flags`] sets elsewhere: Apple's `socket` and
+/// `accept` take no flags. Another thread may `exec` before this runs and
+/// leak the descriptor into the child.
+#[cfg(target_vendor = "apple")]
+fn set_socket_flags(fd: &std::os::fd::OwnedFd) -> Result<(), Errno> {
+    rustix::io::ioctl_fionbio(fd, true)?;
+    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)
+}
+
+/// The `socket(2)` arguments for a domain and type.
+pub(crate) const fn socket_parts(
+    domain: SocketDomain,
+    kind: SocketType,
+) -> (rustix::net::AddressFamily, rustix::net::SocketType) {
+    use rustix::net::{AddressFamily, SocketType as Type};
+    let family = match domain {
+        SocketDomain::Ipv4 => AddressFamily::INET,
+        SocketDomain::Ipv6 => AddressFamily::INET6,
+    };
+    let kind = match kind {
+        SocketType::Stream => Type::STREAM,
+        SocketType::Datagram => Type::DGRAM,
+    };
+    (family, kind)
+}
+
+/// Creates a non-blocking, close-on-exec socket, and hands it over as a
+/// result ([`adopt`]). Never blocks.
+pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u32, Error> {
+    let (family, kind) = socket_parts(domain, kind);
+    #[cfg(not(target_vendor = "apple"))]
+    let fd = rustix::net::socket_with(family, kind, socket_flags(), None)?;
+    #[cfg(target_vendor = "apple")]
+    let fd = {
+        let fd = rustix::net::socket(family, kind, None)?;
+        set_socket_flags(&fd)?;
+        fd
+    };
+    Ok(release(fd))
+}
+
+/// `shutdown(2)`. Never blocks: it queues a FIN or marks the socket, and
+/// lingering applies to `close`, not here.
+pub(crate) fn shutdown(fd: BorrowedFd<'_>, how: std::net::Shutdown) -> Result<(), Errno> {
+    use rustix::net::Shutdown as How;
+    let how = match how {
+        std::net::Shutdown::Read => How::Read,
+        std::net::Shutdown::Write => How::Write,
+        std::net::Shutdown::Both => How::Both,
+    };
+    rustix::net::shutdown(fd, how)
+}
+
+/// Checks that a readiness driver can run `attempt` on `fd` without
+/// blocking. `Ok(false)`: the descriptor's access mode forbids the
+/// transfer, which would never become ready and fails as the kernel would
+/// fail it (`EBADF`). An accept or connect on a blocking socket is refused
+/// ([`ErrorKind::InvalidInput`]).
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn ready_check(fd: BorrowedFd<'_>, attempt: Attempt) -> Result<bool, Error> {
+    match attempt {
+        Attempt::Transfer(transfer, _) => allows(fd, transfer.direction()),
+        Attempt::Accept | Attempt::Connect if is_nonblocking(fd)? => Ok(true),
+        Attempt::Accept | Attempt::Connect => Err(Error::new(ErrorKind::InvalidInput)),
+    }
+}
+
+/// Whether `fd` is in non-blocking mode, which readiness drivers need for
+/// `accept` and `connect`: those take no per-call "do not wait" flag.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(rustix::fs::fcntl_getfl(fd)?.contains(rustix::fs::OFlags::NONBLOCK))
+}
+
+/// Starts connecting a non-blocking socket. `Ok` means connected already;
+/// [`Errno::INPROGRESS`] that the result comes with writability. An
+/// interrupted connect also continues in the kernel (a retry would report
+/// `EALREADY`), so `EINTR` is reported as `EINPROGRESS`.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn start_connect(
+    fd: BorrowedFd<'_>,
+    address: &core::net::SocketAddr,
+) -> Result<(), Errno> {
+    match rustix::net::connect(fd, address) {
+        Err(Errno::INTR) => Err(Errno::INPROGRESS),
+        other => other,
+    }
+}
+
+/// Performs `attempt` on a descriptor a readiness poller reported ready.
+/// Returns [`Errno::AGAIN`] if it is not ready after all. `limit` is as
+/// for [`perform_ready`].
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn attempt_ready(
+    attempt: Attempt,
+    fd: BorrowedFd<'_>,
+    limit: Option<usize>,
+) -> Result<u32, Errno> {
+    match attempt {
+        Attempt::Transfer(transfer, buf) => {
+            let target = Target { descriptor: fd, registered: None };
+            perform_ready(&transfer.request(target, buf), fd, limit)
+        }
+        Attempt::Accept => accept_nowait(fd),
+        Attempt::Connect => finish_connect(fd),
+    }
+}
+
+/// Accepts one connection on a non-blocking listener, as a result the
+/// engine [`adopt`]s.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+    loop {
+        #[cfg(not(target_vendor = "apple"))]
+        let accepted = rustix::net::accept_with(fd, socket_flags());
+        #[cfg(target_vendor = "apple")]
+        let accepted = rustix::net::accept(fd)
+            .and_then(|accepted| set_socket_flags(&accepted).map(|()| accepted));
+        match accepted {
+            Err(Errno::INTR) => {}
+            other => return other.map(release),
+        }
+    }
+}
+
+/// The result of a connect that reported writability. A socket can look
+/// writable before the handshake ends, so "no error" counts only once the
+/// socket has a peer; until then the attempt is not ready (`EAGAIN`).
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+    rustix::net::sockopt::socket_error(fd)??;
+    match rustix::net::getpeername(fd) {
+        Ok(_) => Ok(0),
+        Err(Errno::NOTCONN) => Err(Errno::AGAIN),
+        Err(errno) => Err(errno),
+    }
 }
 
 fn read(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
@@ -201,7 +397,12 @@ pub(crate) fn perform_ready(
             let slice = unsafe { buf.as_slice() };
             send_nowait(fd, prefix(slice, limit))?
         }
-        Request::FsSync { .. } | Request::Timeout { .. } => return Err(Errno::INVAL),
+        Request::FsSync { .. }
+        | Request::Timeout { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::Shutdown { .. } => return Err(Errno::INVAL),
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
 }

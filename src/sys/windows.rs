@@ -173,11 +173,25 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
-        // The pool takes no sockets, and timeouts never reach it.
-        Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
-            Err(Error::new(ErrorKind::InvalidInput))
-        }
+        // The pool takes no sockets here, and timeouts never reach it.
+        Request::Timeout { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::Shutdown { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
+}
+
+/// Takes ownership of a descriptor an operation created. No backend
+/// creates one on Windows yet, so there is never anything to adopt.
+///
+/// # Safety
+///
+/// As on Unix: `raw` is the result of a successful `Socket` or `Accept`.
+pub(crate) const unsafe fn adopt(_raw: u32) -> Option<OwnedHandle> {
+    None
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -104,6 +104,27 @@ flat_enum! {
     }
 }
 
+/// The address family of a socket [`SyscallOp::Socket`] creates.
+///
+/// Only the families [`SyscallOp::Connect`] can reach; Unix-domain
+/// addresses are not supported yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SocketDomain {
+    /// IPv4 (`AF_INET`).
+    Ipv4,
+    /// IPv6 (`AF_INET6`).
+    Ipv6,
+}
+
+/// The communication style of a socket [`SyscallOp::Socket`] creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SocketType {
+    /// A reliable byte stream (`SOCK_STREAM`; TCP for the IP families).
+    Stream,
+    /// Datagrams (`SOCK_DGRAM`; UDP for the IP families).
+    Datagram,
+}
+
 /// A descriptor registered with an engine
 /// ([`Engine::register`](crate::engine::Engine::register)).
 ///
@@ -191,6 +212,46 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
     },
+    /// Create a socket with the domain's default protocol. The socket is
+    /// non-blocking and closed on `exec`, so every backend can connect and
+    /// accept on it without blocking the engine's thread. It comes back in
+    /// [`Done::Socket`]. Unix only so far.
+    Socket {
+        /// The address family.
+        domain: SocketDomain,
+        /// Stream or datagram.
+        kind: SocketType,
+    },
+    /// Accept one connection on a listening socket. The new socket is
+    /// non-blocking and closed on `exec`, and comes back in
+    /// [`Done::Accept`]; the peer's address is not returned (ask the socket
+    /// for it). Readiness backends (epoll, kqueue) accept only on a
+    /// non-blocking listener, since the connection a readiness event
+    /// announced may be gone by the time `accept` runs: a blocking one is
+    /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind).
+    /// io_uring takes either. Unix only so far.
+    Accept {
+        /// The listening socket.
+        target: TargetDescriptor<'fd>,
+    },
+    /// Connect a socket to `address`. Readiness backends require a
+    /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
+    /// connect may still have connected, or still be connecting: its
+    /// effect is [`CancelEffect::Uncertain`]. Unix only so far.
+    Connect {
+        /// The socket.
+        target: TargetDescriptor<'fd>,
+        /// Where to connect to. Copied into the engine at submission.
+        address: core::net::SocketAddr,
+    },
+    /// Shut down the receiving side, the sending side or both of a
+    /// connection. Unix only so far.
+    Shutdown {
+        /// The socket.
+        target: TargetDescriptor<'fd>,
+        /// Which side.
+        how: std::net::Shutdown,
+    },
     /// Flush to stable storage.
     FsSync {
         /// The file to flush.
@@ -214,8 +275,11 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Write { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
+            | Self::Accept { target }
+            | Self::Connect { target, .. }
+            | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. } => Some(*target),
-            Self::Timeout { .. } => None,
+            Self::Socket { .. } | Self::Timeout { .. } => None,
         }
     }
 
@@ -227,6 +291,10 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::Socket { .. } => SyscallOpKind::Socket,
+            Self::Accept { .. } => SyscallOpKind::Accept,
+            Self::Connect { .. } => SyscallOpKind::Connect,
+            Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
@@ -245,6 +313,16 @@ pub enum Done<S: MemorySource> {
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
     Send(IoBuf<S, Completed>),
+    /// The new socket, or `None` if the operation failed or was cancelled
+    /// before creating one.
+    Socket(Option<OwnedDescriptor>),
+    /// The accepted connection's socket, or `None` if the operation failed
+    /// or was cancelled before accepting one.
+    Accept(Option<OwnedDescriptor>),
+    /// Nothing to return.
+    Connect,
+    /// Nothing to return.
+    Shutdown,
     /// Nothing to return.
     FsSync,
     /// Nothing to return.
@@ -286,7 +364,8 @@ pub enum FailureEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerminalOutcome {
     /// It ran to the end; this many bytes moved (zero for operations that
-    /// move none, and at end of file).
+    /// move none, including those that create a descriptor, and at end of
+    /// file).
     Completed(u32),
     /// Cancellation stopped it first.
     Canceled(CancelEffect),

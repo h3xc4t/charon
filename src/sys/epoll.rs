@@ -4,7 +4,8 @@
 //! pollable descriptors (pipes, sockets, terminals) wait for readiness with
 //! a one-shot registration and then transfer with `RWF_NOWAIT`, so the
 //! engine thread never blocks; a transfer that would block re-arms the
-//! registration. Regular files cannot be polled (`epoll_ctl` refuses them
+//! registration. Accepts wait for a readable listener, and connects start
+//! at once and wait for a writable socket. Regular files cannot be polled (`epoll_ctl` refuses them
 //! with `EPERM`), so they are declined and go to the blocking pool.
 //!
 //! Each accepted operation holds its own duplicate of the descriptor, and
@@ -20,8 +21,7 @@ use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
 
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target,
-    Transfer, Wait,
+    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -36,17 +36,16 @@ const WAKE: u8 = 1;
 /// Most events taken from the kernel per wait.
 const EVENTS: usize = 64;
 
-/// A transfer waiting for its descriptor to become ready.
+/// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
 struct Pending {
     descriptor: HeldDescriptor,
-    transfer: Transfer,
-    buf: RawBuf,
+    attempt: Attempt,
 }
 
 impl Pending {
     fn flags(&self) -> EventFlags {
-        let interest = match self.transfer.direction() {
+        let interest = match self.attempt.direction() {
             Direction::Read => EventFlags::IN,
             Direction::Write => EventFlags::OUT,
         };
@@ -54,9 +53,7 @@ impl Pending {
     }
 
     fn attempt(&self) -> Result<u32, Errno> {
-        let target = Target { descriptor: self.descriptor.borrow(), registered: None };
-        let request = self.transfer.request(target, self.buf);
-        super::unix::perform_ready(&request, self.descriptor.borrow(), None)
+        super::unix::attempt_ready(self.attempt, self.descriptor.borrow(), None)
     }
 }
 
@@ -114,6 +111,21 @@ impl<'env> Driver<'env> {
         Some(pending)
     }
 
+    /// Starts the connect of an accepted, registered `Connect`. Its result
+    /// is known at once unless the connect is in progress.
+    fn connect(&mut self, cookie: CompletionCookie, address: &core::net::SocketAddr) {
+        let Some(pending) = self.pending.get(cookie) else {
+            return;
+        };
+        let result = match super::unix::start_connect(pending.descriptor.borrow(), address) {
+            Err(Errno::INPROGRESS) => return,
+            Ok(()) => Ok(0),
+            Err(errno) => Err(errno.into()),
+        };
+        self.finish(cookie);
+        self.ready.push_back(Event::new(cookie, result));
+    }
+
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
         let Some(pending) = self.pending.get(cookie) else {
             return;
@@ -152,6 +164,8 @@ impl DriverTrait for Driver<'_> {
                 | SyscallOpKind::Write
                 | SyscallOpKind::Recv
                 | SyscallOpKind::Send
+                | SyscallOpKind::Accept
+                | SyscallOpKind::Connect
                 | SyscallOpKind::Timeout
                 | SyscallOpKind::AsyncCancel
         )
@@ -165,13 +179,10 @@ impl DriverTrait for Driver<'_> {
                 Start::Rejected(Error::new(ErrorKind::Busy))
             };
         }
-        let Some((target, transfer, buf)) = request.transfer() else {
+        let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        let direction = transfer.direction();
-        // A transfer the descriptor's access mode forbids would never become
-        // ready; fail it the way the kernel would.
-        match super::unix::allows(target.descriptor, direction) {
+        match super::unix::ready_check(target.descriptor, attempt) {
             Ok(true) => {}
             Ok(false) => {
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
@@ -183,7 +194,7 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, transfer, buf };
+        let pending = Pending { descriptor, attempt };
         let registered = epoll::add(
             &self.epoll,
             pending.descriptor.borrow(),
@@ -192,7 +203,12 @@ impl DriverTrait for Driver<'_> {
         );
         match registered {
             Ok(()) => match self.pending.insert(cookie, pending) {
-                Ok(()) => Start::Accepted,
+                Ok(()) => {
+                    if let Request::Connect { address, .. } = *request {
+                        self.connect(cookie, &address);
+                    }
+                    Start::Accepted
+                }
                 Err(pending) => {
                     // The engine never reuses a live slot; undo and refuse.
                     epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();

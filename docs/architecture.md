@@ -215,11 +215,28 @@ position is priority. Drivers exist today for these:
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
 | `Inline` | `inline.rs` | read/write on registered Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB (an unmeasured limit); zero-length timeouts | Runs during `submit`; `register` identifies devices by number (1:3, 1:5, 1:7), not path, so submission makes no probe syscall; declines borrowed descriptors and everything else, including other character devices |
-| `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL` |
-| `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, timeout, cancel | Used when io_uring is unavailable; declines regular files |
-| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
-| `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle |
-| `BlockingPool` | `pool.rs` | read, write, fsync on storage | Every platform; never sockets |
+| `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, socket, accept, connect, shutdown, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL`; a connect address lives in a per-slot array, like a timeout's timespec |
+| `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, accept/connect on non-blocking sockets, timeout, cancel | Used when io_uring is unavailable; declines regular files |
+| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
+| `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle; no socket creation, accept, connect or shutdown yet (`AcceptEx`/`ConnectEx` are open) |
+| `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation and shutdown on Unix | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once) |
+
+**Sockets.** `Socket` and `Accept` create descriptors that are always
+non-blocking and close-on-exec (on macOS the flags are set right after the
+call, so a concurrent `exec` can leak one). The driver reports the new
+descriptor's number as its result, and the engine adopts it as an
+`OwnedFd` in `finish`, the one place a completion is built; the outcome is
+`Completed(0)`, never the number. A descriptor whose event is never
+finished leaks only when the engine leaks its slots after a failed drain.
+Readiness drivers accept and connect only on non-blocking sockets (a
+blocking one is rejected with `InvalidInput`), because `accept` and
+`connect` take no per-call "do not wait" flag; io_uring takes either
+(`blocking_listeners_are_refused_by_readiness_only`). A readiness connect is
+registered for writability before `connect` is called, so declining stays
+side-effect free, and it succeeds only once `SO_ERROR` is clear and the
+socket has a peer. A cancelled connect is `CancelEffect::Uncertain`: the
+handshake runs on in the network stack (not pinned: a connect cannot be
+kept pending on loopback). Only IP addresses can be connected to so far.
 
 The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
@@ -786,8 +803,10 @@ Each phase unlocks the next without breaking earlier invariants:
       - *Moved to item 15:* `RIORegisterBuffer` and
         `BuildIoRingRegisterBuffers`, which need the RIO and IoRing drivers.
    7. Implement remaining `SyscallOpKind` operations (*done:* `Send`/`Recv`
-      on connected sockets, with `ErrorKind::BrokenPipe`): sockets
-      (`Socket`/`Accept`/`Connect`/`Shutdown`), `SendZeroCopy`
+      on connected sockets, with `ErrorKind::BrokenPipe`; `Socket`/`Accept`/
+      `Connect`/`Shutdown` on Unix, with the `Connection*` and
+      `NotConnected` error kinds; *open there:* IOCP `AcceptEx`/`ConnectEx`,
+      Unix-domain addresses, returning the peer address): `SendZeroCopy`
       (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
       `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/

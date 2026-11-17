@@ -11,7 +11,9 @@
 //! The pool only accepts descriptors whose operations end in bounded time
 //! (regular files and block devices, or disk handles on Windows). Pipes,
 //! sockets and terminals are declined: a worker blocked on one forever
-//! would keep the engine's scope from ever ending.
+//! would keep the engine's scope from ever ending. The exceptions are
+//! socket calls that never wait (Unix only): creating a socket and
+//! shutting one down.
 //!
 //! Cancellation withdraws a job no worker has started. A job already
 //! running finishes normally.
@@ -30,6 +32,8 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
+#[cfg(unix)]
+use crate::op::{SocketDomain, SocketType};
 use crate::sys::{
     self, Driver, Event, HeldDescriptor, Moved, RawBuf, Request, Start, Target, Wait,
 };
@@ -66,21 +70,56 @@ impl Shared {
 /// result has been reported.
 #[derive(Debug)]
 enum Work {
-    Read { descriptor: HeldDescriptor, buf: RawBuf, offset: Option<u64> },
-    Write { descriptor: HeldDescriptor, buf: RawBuf, offset: Option<u64> },
-    FsSync { descriptor: HeldDescriptor, data_only: bool },
+    Read {
+        descriptor: HeldDescriptor,
+        buf: RawBuf,
+        offset: Option<u64>,
+    },
+    Write {
+        descriptor: HeldDescriptor,
+        buf: RawBuf,
+        offset: Option<u64>,
+    },
+    FsSync {
+        descriptor: HeldDescriptor,
+        data_only: bool,
+    },
+    /// `socket(2)` returns at once.
+    #[cfg(unix)]
+    Socket {
+        domain: SocketDomain,
+        kind: SocketType,
+    },
+    /// `shutdown(2)` returns at once; lingering applies to `close`.
+    #[cfg(unix)]
+    Shutdown {
+        descriptor: HeldDescriptor,
+        how: std::net::Shutdown,
+    },
 }
 
 impl Work {
     fn run(&self) -> Result<u32, Error> {
-        let (Self::Read { descriptor, .. }
-        | Self::Write { descriptor, .. }
-        | Self::FsSync { descriptor, .. }) = self;
-        let target = Target { descriptor: descriptor.borrow(), registered: None };
-        let request = match *self {
-            Self::Read { buf, offset, .. } => Request::Read { target, buf, offset },
-            Self::Write { buf, offset, .. } => Request::Write { target, buf, offset },
-            Self::FsSync { data_only, .. } => Request::FsSync { target, data_only },
+        let (descriptor, request) = match *self {
+            #[cfg(unix)]
+            Self::Socket { domain, kind } => return sys::os::create_socket(domain, kind),
+            Self::Read { ref descriptor, buf, offset } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::Read { target, buf, offset })
+            }
+            Self::Write { ref descriptor, buf, offset } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::Write { target, buf, offset })
+            }
+            Self::FsSync { ref descriptor, data_only } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::FsSync { target, data_only })
+            }
+            #[cfg(unix)]
+            Self::Shutdown { ref descriptor, how } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::Shutdown { target, how })
+            }
         };
         sys::os::perform_blocking(&request, descriptor.borrow())
     }
@@ -132,6 +171,20 @@ impl<'env> Pool<'env> {
             }
         }
         Ok(Self { jobs, results, shared })
+    }
+
+    /// Hands `work` to the workers.
+    fn enqueue(&self, cookie: CompletionCookie, work: Work) -> Start {
+        let Some(state) = self.shared.state(cookie) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        state.store(QUEUED, Ordering::Release);
+        // The queue holds as many jobs as the engine has slots, so it is
+        // never full; it only fails if every worker is gone.
+        match self.jobs.try_send(Job { cookie, work }) {
+            Ok(()) => Start::Accepted,
+            Err(_) => Start::Rejected(Error::new(ErrorKind::Busy)),
+        }
     }
 
     /// Blocks until one result arrives or `wake` is signalled, then takes
@@ -188,7 +241,7 @@ impl Driver for Pool<'_> {
                 | SyscallOpKind::Write
                 | SyscallOpKind::FsSync
                 | SyscallOpKind::AsyncCancel
-        )
+        ) || (cfg!(unix) && matches!(kind, SyscallOpKind::Socket | SyscallOpKind::Shutdown))
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -198,8 +251,27 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
-            // Sockets can block forever; the pool takes none.
-            Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+            // Calls that never wait, so any socket will do.
+            #[cfg(unix)]
+            Request::Socket { domain, kind } => {
+                return self.enqueue(cookie, Work::Socket { domain, kind });
+            }
+            #[cfg(unix)]
+            Request::Shutdown { target, how } => {
+                return match target.persist() {
+                    Ok(descriptor) => self.enqueue(cookie, Work::Shutdown { descriptor, how }),
+                    Err(error) => Start::Rejected(error),
+                };
+            }
+            #[cfg(windows)]
+            Request::Socket { .. } | Request::Shutdown { .. } => return Start::Declined,
+            // Transfers on sockets, and waiting for a connection, can block
+            // forever; the pool takes none.
+            Request::Timeout { .. }
+            | Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::Accept { .. }
+            | Request::Connect { .. } => {
                 return Start::Declined;
             }
         };
@@ -219,20 +291,17 @@ impl Driver for Pool<'_> {
             Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
             Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+            Request::Timeout { .. }
+            | Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::Socket { .. }
+            | Request::Accept { .. }
+            | Request::Connect { .. }
+            | Request::Shutdown { .. } => {
                 return Start::Declined;
             }
         };
-        let Some(state) = self.shared.state(cookie) else {
-            return Start::Rejected(Error::new(ErrorKind::Busy));
-        };
-        state.store(QUEUED, Ordering::Release);
-        // The queue holds as many jobs as the engine has slots, so it is
-        // never full; it only fails if every worker is gone.
-        match self.jobs.try_send(Job { cookie, work }) {
-            Ok(()) => Start::Accepted,
-            Err(_) => Start::Rejected(Error::new(ErrorKind::Busy)),
-        }
+        self.enqueue(cookie, work)
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {

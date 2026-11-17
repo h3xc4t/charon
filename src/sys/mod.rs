@@ -20,7 +20,7 @@ use core::time::Duration;
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::op::{BorrowedDescriptor, OwnedDescriptor, SyscallOpKind};
+use crate::op::{BorrowedDescriptor, OwnedDescriptor, SocketDomain, SocketType, SyscallOpKind};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -132,6 +132,37 @@ impl Transfer {
     }
 }
 
+/// What a readiness driver does once a descriptor is ready.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) enum Attempt {
+    /// Move bytes.
+    Transfer(Transfer, RawBuf),
+    /// Accept one connection.
+    Accept,
+    /// Collect the result of a connect the driver started (`SO_ERROR`).
+    Connect,
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+impl Attempt {
+    /// The readiness the attempt waits for: a connection to accept is
+    /// readable, a finished connect writable.
+    pub(crate) const fn direction(self) -> Direction {
+        match self {
+            Self::Transfer(transfer, _) => transfer.direction(),
+            Self::Accept => Direction::Read,
+            Self::Connect => Direction::Write,
+        }
+    }
+}
+
 /// A descriptor registered with the engine.
 #[derive(Debug)]
 pub(crate) struct Registered {
@@ -237,28 +268,80 @@ impl HeldDescriptor {
 /// An operation as a driver sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Request<'a> {
-    Read { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
-    Write { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
-    Recv { target: Target<'a>, buf: RawBuf },
-    Send { target: Target<'a>, buf: RawBuf },
-    FsSync { target: Target<'a>, data_only: bool },
-    Timeout { duration: Duration },
+    Read {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: Option<u64>,
+    },
+    Write {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: Option<u64>,
+    },
+    Recv {
+        target: Target<'a>,
+        buf: RawBuf,
+    },
+    Send {
+        target: Target<'a>,
+        buf: RawBuf,
+    },
+    Socket {
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
+        domain: SocketDomain,
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
+        kind: SocketType,
+    },
+    Accept {
+        target: Target<'a>,
+    },
+    Connect {
+        target: Target<'a>,
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend connects yet"))]
+        address: core::net::SocketAddr,
+    },
+    Shutdown {
+        target: Target<'a>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend shuts sockets down yet")
+        )]
+        how: std::net::Shutdown,
+    },
+    FsSync {
+        target: Target<'a>,
+        data_only: bool,
+    },
+    Timeout {
+        duration: Duration,
+    },
 }
 
 impl<'a> Request<'a> {
-    /// Its parts, if it transfers bytes.
+    /// What a readiness driver waits to do for it, if anything. A
+    /// `Connect` is started by the driver; the attempt collects its result.
     #[cfg_attr(
         not(any(target_os = "linux", kqueue)),
         expect(dead_code, reason = "no readiness driver on this target")
     )]
-    pub(crate) const fn transfer(&self) -> Option<(Target<'a>, Transfer, RawBuf)> {
-        match *self {
-            Self::Read { target, buf, offset } => Some((target, Transfer::Read { offset }, buf)),
-            Self::Write { target, buf, offset } => Some((target, Transfer::Write { offset }, buf)),
-            Self::Recv { target, buf } => Some((target, Transfer::Recv, buf)),
-            Self::Send { target, buf } => Some((target, Transfer::Send, buf)),
-            Self::FsSync { .. } | Self::Timeout { .. } => None,
-        }
+    pub(crate) const fn readiness(&self) -> Option<(Target<'a>, Attempt)> {
+        let (target, attempt) = match *self {
+            Self::Read { target, buf, offset } => {
+                (target, Attempt::Transfer(Transfer::Read { offset }, buf))
+            }
+            Self::Write { target, buf, offset } => {
+                (target, Attempt::Transfer(Transfer::Write { offset }, buf))
+            }
+            Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
+            Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
+            Self::Accept { target } => (target, Attempt::Accept),
+            Self::Connect { target, .. } => (target, Attempt::Connect),
+            Self::Socket { .. }
+            | Self::Shutdown { .. }
+            | Self::FsSync { .. }
+            | Self::Timeout { .. } => return None,
+        };
+        Some((target, attempt))
     }
 
     #[cfg_attr(
@@ -271,6 +354,10 @@ impl<'a> Request<'a> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::Socket { .. } => SyscallOpKind::Socket,
+            Self::Accept { .. } => SyscallOpKind::Accept,
+            Self::Connect { .. } => SyscallOpKind::Connect,
+            Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }

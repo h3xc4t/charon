@@ -30,8 +30,7 @@ use rustix::event::kqueue::{
 use rustix::io::Errno;
 
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target,
-    Transfer, Wait,
+    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -91,29 +90,26 @@ const fn timer_ident(cookie: CompletionCookie) -> isize {
     usize_from(cookie.slot().value()).cast_signed()
 }
 
-/// A transfer waiting for its descriptor to become ready.
+/// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
 struct Pending {
     descriptor: HeldDescriptor,
-    transfer: Transfer,
-    buf: RawBuf,
+    attempt: Attempt,
 }
 
 impl Pending {
     fn filter(&self) -> EventFilter {
         let fd = self.descriptor.borrow().as_raw_fd();
-        match self.transfer.direction() {
+        match self.attempt.direction() {
             Direction::Read => EventFilter::Read(fd),
             Direction::Write => EventFilter::Write(fd),
         }
     }
 
     fn attempt(&self, available: usize) -> Result<u32, Errno> {
-        let target = Target { descriptor: self.descriptor.borrow(), registered: None };
-        let request = self.transfer.request(target, self.buf);
         // A read with nothing available but end-of-file still has to run
         // once to report it, so never limit below one byte.
-        super::unix::perform_ready(&request, self.descriptor.borrow(), Some(available.max(1)))
+        super::unix::attempt_ready(self.attempt, self.descriptor.borrow(), Some(available.max(1)))
     }
 }
 
@@ -200,6 +196,23 @@ impl<'env> Driver<'env> {
         out.push_back(Event::new(cookie, result));
     }
 
+    /// Starts the connect of an accepted, registered `Connect`. Its result
+    /// is known at once unless the connect is in progress.
+    fn connect(&mut self, cookie: CompletionCookie, address: &core::net::SocketAddr) {
+        let Some(pending) = self.pending.get(cookie) else {
+            return;
+        };
+        let result = match super::unix::start_connect(pending.descriptor.borrow(), address) {
+            Err(Errno::INPROGRESS) => return,
+            Ok(()) => Ok(0),
+            Err(errno) => Err(errno.into()),
+        };
+        if let Some(pending) = self.pending.remove(cookie) {
+            self.deregister(pending.filter());
+        }
+        self.ready.push_back(Event::new(cookie, result));
+    }
+
     fn on_timer(&mut self, index: usize, out: &mut VecDeque<Event>) {
         if let Some((cookie, ())) = self.timers.remove_slot(index) {
             out.push_back(Event::new(cookie, Ok(0)));
@@ -218,6 +231,8 @@ impl DriverTrait for Driver<'_> {
             SyscallOpKind::Read
                 | SyscallOpKind::Write
                 | SyscallOpKind::Recv
+                | SyscallOpKind::Accept
+                | SyscallOpKind::Connect
                 | SyscallOpKind::Timeout
                 | SyscallOpKind::AsyncCancel
         ) || (kind == SyscallOpKind::Send && !cfg!(target_vendor = "apple"))
@@ -231,19 +246,16 @@ impl DriverTrait for Driver<'_> {
         if !self.supports(request.kind()) {
             return Start::Declined;
         }
-        let Some((target, transfer, buf)) = request.transfer() else {
+        let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        let direction = transfer.direction();
         // Storage always reports ready; it belongs to the blocking pool.
         match super::unix::is_disk(target.descriptor) {
             Ok(false) => {}
             Ok(true) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         }
-        // A transfer the descriptor's access mode forbids would never become
-        // ready; fail it the way the kernel would.
-        match super::unix::allows(target.descriptor, direction) {
+        match super::unix::ready_check(target.descriptor, attempt) {
             Ok(true) => {}
             Ok(false) => {
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
@@ -255,13 +267,18 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, transfer, buf };
+        let pending = Pending { descriptor, attempt };
         let filter = pending.filter();
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         match self.register(filter, cookie) {
-            Ok(()) => Start::Accepted,
+            Ok(()) => {
+                if let Request::Connect { address, .. } = *request {
+                    self.connect(cookie, &address);
+                }
+                Start::Accepted
+            }
             Err(errno) => {
                 self.pending.remove(cookie);
                 match errno {
