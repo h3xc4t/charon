@@ -21,8 +21,16 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
-    BorrowedDescriptor, OwnedDescriptor, SocketDomain, SocketType, SyscallOpKind, UnlinkKind,
+    BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
+    SyscallOpKind, UnlinkKind,
 };
+
+/// A descriptor's number, owned elsewhere.
+#[cfg(unix)]
+pub(crate) type RawDescriptor = std::os::fd::RawFd;
+/// A handle's value, owned elsewhere.
+#[cfg(windows)]
+pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::RawPath;
 
 #[cfg(target_os = "linux")]
@@ -311,6 +319,34 @@ pub(crate) enum Request<'a> {
         )]
         how: std::net::Shutdown,
     },
+    OpenAt {
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        dir: Option<Target<'a>>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        path: RawPath,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        access: FileAccess,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        disposition: Disposition,
+    },
+    /// The descriptor's number: the engine owns the descriptor until the
+    /// operation's terminal event.
+    Close {
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend closes yet"))]
+        descriptor: RawDescriptor,
+    },
     MkdirAt {
         #[cfg_attr(
             windows,
@@ -392,6 +428,8 @@ impl<'a> Request<'a> {
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
             | Self::Shutdown { .. }
+            | Self::OpenAt { .. }
+            | Self::Close { .. }
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
@@ -415,6 +453,8 @@ impl<'a> Request<'a> {
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::OpenAt { .. } => SyscallOpKind::OpenAt,
+            Self::Close { .. } => SyscallOpKind::Close,
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,

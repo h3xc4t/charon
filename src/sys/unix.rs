@@ -14,7 +14,7 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, RawBuf, Request, Target};
 use crate::error::{Error, ErrorKind};
-use crate::op::{SocketDomain, SocketType, UnlinkKind};
+use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -131,6 +131,8 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::OpenAt { .. }
+        | Request::Close { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => {
@@ -144,6 +146,64 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
 /// directory.
 fn base(dir: Option<BorrowedFd<'_>>) -> BorrowedFd<'_> {
     dir.unwrap_or(rustix::fs::CWD)
+}
+
+/// The flags every `OpenAt` opens with: close-on-exec, never a
+/// controlling terminal, and non-blocking, so opening never waits.
+pub(crate) fn open_flags(access: FileAccess, disposition: Disposition) -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    let access = match access {
+        FileAccess::Read => OFlags::RDONLY,
+        FileAccess::Write => OFlags::WRONLY,
+        FileAccess::ReadWrite => OFlags::RDWR,
+    };
+    let disposition = match disposition {
+        Disposition::OpenExisting => OFlags::empty(),
+        Disposition::OpenOrCreate => OFlags::CREATE,
+        Disposition::CreateNew => OFlags::CREATE | OFlags::EXCL,
+        Disposition::TruncateExisting => OFlags::TRUNC,
+        Disposition::CreateOrTruncate => OFlags::CREATE | OFlags::TRUNC,
+    };
+    access | disposition | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK
+}
+
+/// The mode a created file gets, before the umask.
+pub(crate) const fn open_mode() -> rustix::fs::Mode {
+    use rustix::fs::Mode;
+    Mode::RUSR
+        .union(Mode::WUSR)
+        .union(Mode::RGRP)
+        .union(Mode::WGRP)
+        .union(Mode::ROTH)
+        .union(Mode::WOTH)
+}
+
+/// `openat(2)`; the new descriptor's number, for the engine to adopt.
+pub(crate) fn open_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    access: FileAccess,
+    disposition: Disposition,
+) -> Result<u32, Error> {
+    let fd = rustix::fs::openat(base(dir), path, open_flags(access, disposition), open_mode())?;
+    Ok(release(fd))
+}
+
+/// A descriptor's number, for an operation that takes over its ownership.
+pub(crate) fn raw(fd: &std::os::fd::OwnedFd) -> super::RawDescriptor {
+    use std::os::fd::AsRawFd as _;
+    fd.as_raw_fd()
+}
+
+/// `close(2)`, reporting its error.
+///
+/// # Safety
+///
+/// `fd` is open, and nothing uses or closes it afterwards, whatever the
+/// result (the descriptor is released even when `close` fails).
+pub(crate) unsafe fn close(fd: super::RawDescriptor) -> Result<(), Error> {
+    // SAFETY: forwarded from the caller.
+    Ok(unsafe { rustix::io::try_close(fd) }?)
 }
 
 /// `mkdirat(2)` with mode `0o777` (less the umask).
@@ -180,7 +240,7 @@ pub(crate) fn rename_at(
 ///
 /// # Safety
 ///
-/// `raw` is the result of a successful `Socket` or `Accept`: a descriptor
+/// `raw` is the result of a successful `Socket`, `Accept` or `OpenAt`: a descriptor
 /// this process opened, that nothing else owns or will close.
 pub(crate) unsafe fn adopt(raw: u32) -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd as _;
@@ -443,6 +503,8 @@ pub(crate) fn perform_ready(
         | Request::Accept { .. }
         | Request::Connect { .. }
         | Request::Shutdown { .. }
+        | Request::OpenAt { .. }
+        | Request::Close { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => return Err(Errno::INVAL),

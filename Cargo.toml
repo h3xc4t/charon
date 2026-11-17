@@ -119,6 +119,7 @@ windows-sys = { version = "0.61", default-features = false, features = ["Win32_F
 
 # Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
 # eventfd, mmap, send/recv. `std` feature: descriptors are the standard library's
-# `OwnedFd`/`BorrowedFd`.
+# `OwnedFd`/`BorrowedFd`. `try_close`: `close(2)` with its error, for the
+# `Close` operation (dropping an `OwnedFd` discards it).
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "pipe", "net"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "pipe", "net", "try_close"] }

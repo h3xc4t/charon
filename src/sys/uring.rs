@@ -716,8 +716,17 @@ impl<'env> Driver<'env> {
                     std::net::Shutdown::Both => 2,
                 };
             }
-            Request::MkdirAt { .. } | Request::UnlinkAt { .. } | Request::RenameAt { .. } => {
+            Request::OpenAt { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. } => {
                 dirs = set_path_op(&mut sqe, request)?;
+            }
+            Request::Close { descriptor } => {
+                // By number: the engine owns the descriptor, never as a
+                // fixed file.
+                sqe.opcode = IoringOp::Close;
+                sqe.fd = descriptor;
             }
             Request::FsSync { target, data_only } => {
                 sqe.opcode = IoringOp::Fsync;
@@ -1027,6 +1036,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Accept => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
         K::Shutdown => Some(IoringOp::Shutdown),
+        K::OpenAt => Some(IoringOp::Openat),
+        K::Close => Some(IoringOp::Close),
         K::MkdirAt => Some(IoringOp::Mkdirat),
         K::UnlinkAt => Some(IoringOp::Unlinkat),
         K::RenameAt => Some(IoringOp::Renameat),
@@ -1037,8 +1048,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::ReadDirect
         | K::WriteDirect
         | K::Fallocate
-        | K::OpenAt
-        | K::Close
         | K::Statx
         | K::WatchVnode
         | K::SendZeroCopy
@@ -1066,6 +1075,13 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
     let mut dirs: Dirs = [None, None];
     let [first, second] = &mut dirs;
     match *request {
+        Request::OpenAt { dir, path, access, disposition } => {
+            sqe.opcode = IoringOp::Openat;
+            sqe.fd = dirfd(hold(first, dir)?);
+            set_path(sqe, path);
+            sqe.len.len = super::unix::open_mode().bits();
+            sqe.op_flags.open_flags = super::unix::open_flags(access, disposition);
+        }
         Request::MkdirAt { dir, path } => {
             sqe.opcode = IoringOp::Mkdirat;
             sqe.fd = dirfd(hold(first, dir)?);
@@ -1099,6 +1115,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Accept { .. }
         | Request::Connect { .. }
         | Request::Shutdown { .. }
+        | Request::Close { .. }
         | Request::FsSync { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }

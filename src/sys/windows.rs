@@ -182,10 +182,18 @@ pub(crate) fn perform_blocking(
         | Request::Accept { .. }
         | Request::Connect { .. }
         | Request::Shutdown { .. }
+        | Request::OpenAt { .. }
+        | Request::Close { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
+}
+
+/// A handle's value, for an operation that takes over its ownership.
+pub(crate) fn raw(handle: &OwnedHandle) -> super::RawDescriptor {
+    use std::os::windows::io::AsRawHandle as _;
+    handle.as_raw_handle()
 }
 
 /// Takes ownership of a descriptor an operation created. No backend
@@ -193,7 +201,7 @@ pub(crate) fn perform_blocking(
 ///
 /// # Safety
 ///
-/// As on Unix: `raw` is the result of a successful `Socket` or `Accept`.
+/// As on Unix: `raw` is the result of a successful `Socket`, `Accept` or `OpenAt`.
 pub(crate) const unsafe fn adopt(_raw: u32) -> Option<OwnedHandle> {
     None
 }

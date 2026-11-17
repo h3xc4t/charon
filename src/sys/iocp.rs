@@ -270,6 +270,8 @@ impl DriverTrait for Driver<'_> {
             | Request::Accept { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => return Start::Declined,

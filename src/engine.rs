@@ -36,6 +36,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
 
@@ -49,8 +50,8 @@ use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    CancelEffect, Completion, Done, FailureEffect, FileId, OwnedDescriptor, SyscallOp,
-    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
+    CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
+    OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::path::{KernelPath, RawPath};
 use crate::pool::{self, Pool};
@@ -154,9 +155,20 @@ enum Held<S: MemorySource, P: Phase> {
     Accept,
     Connect,
     Shutdown,
+    OpenAt {
+        path: KernelPath,
+        disposition: Disposition,
+    },
+    /// Not dropped with the operation: once the backend may have closed
+    /// it, the number can name another file. `complete` hands it back only
+    /// after a cancellation that stopped the close.
+    Close(ManuallyDrop<OwnedDescriptor>),
     MkdirAt(KernelPath),
     UnlinkAt(KernelPath),
-    RenameAt { from: KernelPath, to: KernelPath },
+    RenameAt {
+        from: KernelPath,
+        to: KernelPath,
+    },
     FsSync,
     Timeout,
 }
@@ -173,6 +185,8 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Accept { .. } => Self::Accept,
             SyscallOp::Connect { .. } => Self::Connect,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
+            SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
+            SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
@@ -191,6 +205,8 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Accept => Held::Accept,
             Self::Connect => Held::Connect,
             Self::Shutdown => Held::Shutdown,
+            Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
+            Self::Close(descriptor) => Held::Close(descriptor),
             Self::MkdirAt(path) => Held::MkdirAt(path),
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
@@ -211,6 +227,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Accept => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
             Self::Shutdown => SyscallOpKind::Shutdown,
+            Self::OpenAt { .. } => SyscallOpKind::OpenAt,
+            Self::Close(_) => SyscallOpKind::Close,
             Self::MkdirAt(_) => SyscallOpKind::MkdirAt,
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
@@ -223,13 +241,14 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
-            Self::Socket | Self::Accept => true,
+            Self::Socket | Self::Accept | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
             | Self::Recv(_)
             | Self::Send(_)
             | Self::Connect
             | Self::Shutdown
+            | Self::Close(_)
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
@@ -256,7 +275,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::Timeout => FailureEffect::NoEffect,
-            Self::FsSync | Self::Connect => FailureEffect::Uncertain,
+            Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
+            Self::FsSync | Self::Connect | Self::OpenAt { .. } | Self::Close(_) => {
+                FailureEffect::Uncertain
+            }
         }
     }
 
@@ -273,6 +295,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
+            | Self::OpenAt { .. }
+            | Self::Close(_)
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
@@ -282,14 +306,17 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
     }
 
     /// Takes everything back from the backend. `created` is the descriptor
-    /// a successful `Socket` or `Accept` reported, and nothing otherwise.
+    /// a successful `Socket`, `Accept` or `OpenAt` reported, and nothing otherwise.
     ///
     /// # Safety
     ///
     /// The backend must have reported the operation's terminal result, so
     /// it holds no pointer into the operation's memory any more. `created`
-    /// is a descriptor that operation created, owned by nothing else.
-    unsafe fn complete(self, transferred: u32, created: Option<u32>) -> Done<S> {
+    /// is a descriptor that operation created, owned by nothing else. A
+    /// `Close` reports a cancellation only if it did not close the
+    /// descriptor.
+    unsafe fn complete(self, outcome: TerminalOutcome, created: Option<u32>) -> Done<S> {
+        let transferred = outcome.transferred();
         // SAFETY: forwarded from the caller.
         let adopt = || created.and_then(|raw| unsafe { crate::sys::os::adopt(raw) });
         match self {
@@ -311,6 +338,13 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Accept => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
             Self::Shutdown => Done::Shutdown,
+            Self::OpenAt { path, .. } => Done::OpenAt { file: adopt(), path },
+            // Only a cancellation reported before the close leaves the
+            // descriptor open; otherwise the wrapper goes without closing.
+            Self::Close(descriptor) => Done::Close(
+                matches!(outcome, TerminalOutcome::Canceled(_))
+                    .then(|| ManuallyDrop::into_inner(descriptor)),
+            ),
             Self::MkdirAt(path) => Done::MkdirAt(path),
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
@@ -391,12 +425,12 @@ impl<S: MemorySource> FlightPhase<S> {
     /// # Safety
     ///
     /// As for [`Held::complete`].
-    unsafe fn complete(self, transferred: u32, created: Option<u32>) -> Done<S> {
+    unsafe fn complete(self, outcome: TerminalOutcome, created: Option<u32>) -> Done<S> {
         match self {
             // SAFETY: forwarded from the caller.
-            Self::Running(held) => unsafe { held.complete(transferred, created) },
+            Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
-            Self::Canceling(held) => unsafe { held.complete(transferred, created) },
+            Self::Canceling(held) => unsafe { held.complete(outcome, created) },
         }
     }
 }
@@ -821,7 +855,7 @@ impl<S: MemorySource> Engine<'_, S> {
                 // `next_keys` found room and nothing was inserted since.
                 // Should it ever fail, the kernel owns the memory: leak it.
                 debug_assert!(false, "a reserved chain slot vanished");
-                let _leaked = core::mem::ManuallyDrop::new(phase);
+                let _leaked = ManuallyDrop::new(phase);
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
@@ -1027,9 +1061,9 @@ impl<S: MemorySource> Engine<'_, S> {
         let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
-        // successful `Socket` or `Accept` reports a descriptor it created
+        // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
-        let done = unsafe { flight.phase.complete(outcome.transferred(), created) };
+        let done = unsafe { flight.phase.complete(outcome, created) };
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1237,6 +1271,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         }
         // io_uring and the pool hold their own references to directories.
         Request::Socket { .. }
+        | Request::OpenAt { .. }
+        | Request::Close { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
@@ -1280,6 +1316,21 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
+        }
+        SyscallOp::OpenAt { dir, ref path, access, disposition } => {
+            // `O_TRUNC` without write access is unspecified (POSIX).
+            if disposition.truncates() && matches!(access, FileAccess::Read) {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::OpenAt {
+                dir: resolve_dir(files, dir)?,
+                path: RawPath::new(path),
+                access,
+                disposition,
+            }
+        }
+        SyscallOp::Close { ref descriptor } => {
+            Request::Close { descriptor: crate::sys::os::raw(descriptor) }
         }
         SyscallOp::MkdirAt { dir, ref path } => {
             Request::MkdirAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path) }
@@ -1423,7 +1474,7 @@ mod tests {
 
     use super::*;
     use crate::buf::Heap;
-    use crate::op::{SocketDomain, SocketType, UnlinkKind};
+    use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
     use crate::state::Unsubmitted;
 
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
@@ -1658,6 +1709,8 @@ mod tests {
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::OpenAt,
+                    K::Close,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -1679,6 +1732,8 @@ mod tests {
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::OpenAt,
+                    K::Close,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -1698,6 +1753,8 @@ mod tests {
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::OpenAt,
+                    K::Close,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -2365,6 +2422,8 @@ mod tests {
                     | Done::Accept(_)
                     | Done::Connect
                     | Done::Shutdown
+                    | Done::OpenAt { .. }
+                    | Done::Close(_)
                     | Done::MkdirAt(_)
                     | Done::UnlinkAt(_)
                     | Done::RenameAt { .. }
@@ -2428,18 +2487,19 @@ mod tests {
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "close-on-exec");
     }
 
-    /// The descriptor a `Socket` or `Accept` created, checked for a clean
+    /// The descriptor a `Socket`, `Accept` or `OpenAt` created, checked for a clean
     /// success that reports no byte count.
     fn created(completion: Completion<Heap>) -> OwnedFd {
         assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no fd number as a count");
         let fd = match completion.done {
-            Done::Socket(fd) | Done::Accept(fd) => fd,
+            Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)
             | Done::Connect
             | Done::Shutdown
+            | Done::Close(_)
             | Done::MkdirAt(_)
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
@@ -3064,5 +3124,151 @@ mod tests {
             assert!(scratch.has("mnemosyne") && !scratch.has("lethe"));
             drop(engine.unregister(id).expect("unregister"));
         });
+    }
+
+    fn open(name: &str, access: FileAccess, disposition: Disposition) -> SyscallOp<'_, Heap> {
+        SyscallOp::OpenAt { dir: None, path: path(name), access, disposition }
+    }
+
+    #[test]
+    fn files_are_opened_written_and_closed() {
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("open");
+            let borrowed = Some(scratch.dir.as_fd().into());
+            let create = |access| SyscallOp::OpenAt {
+                dir: borrowed,
+                path: path("obol"),
+                access,
+                disposition: Disposition::CreateNew,
+            };
+            let _ticket = engine.submit(create(FileAccess::ReadWrite)).expect("submit");
+            let file = created(only(engine));
+            assert!(scratch.has("obol"));
+            let _ticket = engine
+                .submit(SyscallOp::Write {
+                    target: file.as_fd().into(),
+                    buf: filled(b"fare"),
+                    offset: Some(0),
+                })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(file_contents(&file, 8), b"fare");
+
+            let _ticket = engine.submit(SyscallOp::Close { descriptor: file }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            assert!(matches!(done.done, Done::Close(None)), "closed, not handed back");
+
+            // Creating it again fails; a creating open may have had an
+            // effect, so the failure is uncertain.
+            let _ticket = engine.submit(create(FileAccess::Write)).expect("submit");
+            let done = only(engine);
+            assert!(
+                matches!(
+                    done.outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                        if error.kind() == ErrorKind::AlreadyExists
+                ),
+                "{:?}",
+                done.outcome
+            );
+            let Done::OpenAt { file: None, path: back } = done.done else { panic!("a file") };
+            assert_eq!(back.as_c_str(), c"obol");
+
+            // Opening a missing file has no effect.
+            let missing = scratch.path.join("charybdis");
+            let missing = missing.to_str().expect("UTF-8 temporary directory");
+            let _ticket = engine
+                .submit(open(missing, FileAccess::Read, Disposition::OpenExisting))
+                .expect("submit");
+            assert_failed(only(engine).outcome, ErrorKind::NotFound);
+
+            // Truncating needs write access: refused, and handed back.
+            let rejected = engine
+                .submit(open(missing, FileAccess::Read, Disposition::CreateOrTruncate))
+                .expect_err("read-only truncation");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::OpenAt { path: back, .. } = rejected.op else { panic!("changed") };
+            assert_eq!(back.as_c_str().to_bytes(), missing.as_bytes());
+            assert_eq!(engine.in_flight(), 0);
+            assert!(!scratch.has("charybdis"));
+        });
+    }
+
+    /// Opening is non-blocking, so a FIFO without a writer never holds a
+    /// pool worker (the open would wait forever otherwise).
+    #[test]
+    fn opening_a_fifo_never_waits() {
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("fifo");
+            rustix::fs::mknodat(
+                &scratch.dir,
+                "styx",
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("mkfifo");
+            let fifo = scratch.path.join("styx");
+            let fifo = fifo.to_str().expect("UTF-8 temporary directory");
+            let _ticket = engine
+                .submit(open(fifo, FileAccess::Read, Disposition::OpenExisting))
+                .expect("submit");
+            drop(created(only(engine)));
+        });
+    }
+
+    #[test]
+    fn closing_a_pipe_end_reaches_the_other_end() {
+        each(&ALL, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let _ticket =
+                engine.submit(SyscallOp::Close { descriptor: writer.into() }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            assert!(matches!(done.done, Done::Close(None)));
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut &reader, &mut rest).expect("end of stream");
+            assert_eq!(rest, b"");
+        });
+    }
+
+    /// A close the pool withdrew before running hands the descriptor back,
+    /// still open; one that ran closed it.
+    #[test]
+    fn a_cancelled_close_hands_the_descriptor_back() {
+        for backends in [EPOLL, POOL] {
+            let config = config(backends).with_capacity(64).with_workers(1);
+            Engine::<Heap>::scope(&config, |engine| {
+                let file = memfd();
+                let mut returned = 0;
+                for _ in 0..10 {
+                    // Duplicated first, so each cancel follows its submit
+                    // more closely than the worker can wake up.
+                    let descriptors: Vec<_> =
+                        (0..engine.capacity()).map(|_| file.try_clone().expect("dup")).collect();
+                    for descriptor in descriptors {
+                        let ticket =
+                            engine.submit(SyscallOp::Close { descriptor }).expect("submit");
+                        let _canceling = engine.cancel(ticket);
+                    }
+                    while let Some(done) = engine.wait().expect("wait") {
+                        match (done.outcome, done.done) {
+                            (TerminalOutcome::Completed(0), Done::Close(None)) => {}
+                            (
+                                TerminalOutcome::Canceled(CancelEffect::NoEffect),
+                                Done::Close(Some(back)),
+                            ) => {
+                                rustix::io::fcntl_getfd(&back).expect("still open");
+                                returned += 1;
+                            }
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                }
+                assert!(returned > 0, "the worker started every close before its cancel");
+            })
+            .expect("engine");
+        }
     }
 }

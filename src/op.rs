@@ -126,6 +126,48 @@ pub enum SocketType {
     Datagram,
 }
 
+/// What [`SyscallOp::OpenAt`] opens a file for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileAccess {
+    /// Reading only.
+    Read,
+    /// Writing only.
+    Write,
+    /// Reading and writing.
+    ReadWrite,
+}
+
+/// What [`SyscallOp::OpenAt`] does depending on whether the file exists
+/// (the names follow Win32's creation dispositions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Disposition {
+    /// Open it; fail with [`ErrorKind::NotFound`] if it does not exist.
+    OpenExisting,
+    /// Open it, creating it if it does not exist.
+    OpenOrCreate,
+    /// Create it; fail with [`ErrorKind::AlreadyExists`] if it exists.
+    CreateNew,
+    /// Open it and empty it; fail if it does not exist. Needs write
+    /// access.
+    TruncateExisting,
+    /// Create it, or empty it if it exists. Needs write access.
+    CreateOrTruncate,
+}
+
+impl Disposition {
+    /// Whether opening may create or empty a file.
+    #[must_use]
+    pub const fn modifies(self) -> bool {
+        !matches!(self, Self::OpenExisting)
+    }
+
+    /// Whether opening empties an existing file.
+    #[must_use]
+    pub const fn truncates(self) -> bool {
+        matches!(self, Self::TruncateExisting | Self::CreateOrTruncate)
+    }
+}
+
 /// What [`SyscallOp::UnlinkAt`] removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnlinkKind {
@@ -263,8 +305,38 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// Which side.
         how: std::net::Shutdown,
     },
+    /// Open the file at `path`. The new descriptor comes back in
+    /// [`Done::OpenAt`]. It is closed on `exec`, never becomes a
+    /// controlling terminal, and is non-blocking: opening never waits (for
+    /// a FIFO's other end, a lease break or a modem line), so the blocking
+    /// pool may run it, and the flag stays set. A created file gets mode
+    /// `0o666`, less the process's umask. A failure is
+    /// [`FailureEffect::Uncertain`] when the disposition may create or
+    /// empty a file. Unix only so far.
+    ///
+    /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
+    /// truncates but `access` is [`FileAccess::Read`].
+    OpenAt {
+        /// As for [`MkdirAt`](Self::MkdirAt).
+        dir: Option<TargetDescriptor<'fd>>,
+        /// The file to open. Comes back in [`Done::OpenAt`].
+        path: KernelPath,
+        /// Reading, writing or both.
+        access: FileAccess,
+        /// What to do if the file exists, or does not.
+        disposition: Disposition,
+    },
+    /// Close `descriptor`. The engine owns it from submission: a
+    /// cancellation that stopped the close first hands it back in
+    /// [`Done::Close`]; any other outcome, including a failure, leaves it
+    /// closed (on Linux `close` releases the descriptor even when it
+    /// reports an error). Unix only so far.
+    Close {
+        /// The descriptor to close.
+        descriptor: OwnedDescriptor,
+    },
     /// Create the directory `path` (mode `0o777`, less the process's
-    /// umask). Linux only so far.
+    /// umask). Unix only so far.
     MkdirAt {
         /// The directory a relative `path` is resolved in, or `None` for
         /// the process's current directory when the operation runs.
@@ -272,7 +344,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The directory to create. Comes back in [`Done::MkdirAt`].
         path: KernelPath,
     },
-    /// Remove the directory entry `path`. Linux only so far.
+    /// Remove the directory entry `path`. Unix only so far.
     UnlinkAt {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<TargetDescriptor<'fd>>,
@@ -282,7 +354,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         kind: UnlinkKind,
     },
     /// Rename `from` to `to`, replacing what `to` names, as `rename(2)`
-    /// does. Linux only so far.
+    /// does. Unix only so far.
     RenameAt {
         /// The directory a relative `from` is resolved in, as for
         /// [`MkdirAt`](Self::MkdirAt).
@@ -322,9 +394,12 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. } => Some(*target),
-            Self::MkdirAt { dir, .. } | Self::UnlinkAt { dir, .. } => *dir,
+            Self::OpenAt { dir, .. } | Self::MkdirAt { dir, .. } | Self::UnlinkAt { dir, .. } => {
+                *dir
+            }
             Self::RenameAt { from_dir, .. } => *from_dir,
-            Self::Socket { .. } | Self::Timeout { .. } => None,
+            // A descriptor being closed is owned, not targeted.
+            Self::Socket { .. } | Self::Close { .. } | Self::Timeout { .. } => None,
         }
     }
 
@@ -340,6 +415,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::OpenAt { .. } => SyscallOpKind::OpenAt,
+            Self::Close { .. } => SyscallOpKind::Close,
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
@@ -371,6 +448,17 @@ pub enum Done<S: MemorySource> {
     Connect,
     /// Nothing to return.
     Shutdown,
+    /// The opened file, or `None` if the operation failed or was cancelled
+    /// before opening it, and the path, for reuse.
+    OpenAt {
+        /// The new descriptor.
+        file: Option<OwnedDescriptor>,
+        /// The path.
+        path: KernelPath,
+    },
+    /// The descriptor, if a cancellation stopped the close before it
+    /// happened; `None` once it is closed.
+    Close(Option<OwnedDescriptor>),
     /// The path, for reuse.
     MkdirAt(KernelPath),
     /// The path, for reuse.

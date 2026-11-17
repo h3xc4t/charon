@@ -34,7 +34,7 @@ use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
-use crate::op::{SocketDomain, SocketType, UnlinkKind};
+use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 #[cfg(unix)]
 use crate::sys::RawPath;
 use crate::sys::{
@@ -99,7 +99,21 @@ enum Work {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
     },
-    /// The path belongs to the engine's slot, like a buffer.
+    /// The path belongs to the engine's slot, like a buffer. Opening is
+    /// non-blocking, so it never waits for a FIFO's other end.
+    #[cfg(unix)]
+    OpenAt {
+        dir: Option<HeldDescriptor>,
+        path: RawPath,
+        access: FileAccess,
+        disposition: Disposition,
+    },
+    /// The engine owns the descriptor and closes nothing until the job's
+    /// result. `close` waits at most for a bounded flush or linger.
+    #[cfg(unix)]
+    Close {
+        descriptor: sys::RawDescriptor,
+    },
     #[cfg(unix)]
     MkdirAt {
         dir: Option<HeldDescriptor>,
@@ -126,9 +140,22 @@ impl Work {
             #[cfg(unix)]
             Self::Socket { domain, kind } => return sys::os::create_socket(domain, kind),
             #[cfg(unix)]
-            Self::MkdirAt { ref dir, path } => {
+            Self::OpenAt { ref dir, path, access, disposition } => {
                 // SAFETY: the engine keeps the path until this job's result
                 // has been reported.
+                let path = unsafe { path.as_c_str() };
+                return sys::os::open_at(borrow(dir.as_ref()), path, access, disposition);
+            }
+            #[cfg(unix)]
+            Self::Close { descriptor } => {
+                // SAFETY: the engine owns the descriptor, keeps it open until
+                // this job's result, and uses it no more unless the job was
+                // withdrawn, in which case it never runs.
+                return unsafe { sys::os::close(descriptor) }.map(|()| 0);
+            }
+            #[cfg(unix)]
+            Self::MkdirAt { ref dir, path } => {
+                // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
                 return sys::os::mkdir_at(borrow(dir.as_ref()), path).map(|()| 0);
             }
@@ -178,6 +205,47 @@ fn borrow(dir: Option<&HeldDescriptor>) -> Option<std::os::fd::BorrowedFd<'_>> {
 #[cfg(unix)]
 fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
     dir.map(|dir| dir.persist()).transpose()
+}
+
+/// The work for a call that touches no file contents and never waits for
+/// a peer, so any descriptor will do: `None` if the pool does not run it
+/// here, or the error from taking the references it needs.
+#[cfg(unix)]
+fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
+    let work = match *request {
+        Request::Socket { domain, kind } => Ok(Work::Socket { domain, kind }),
+        Request::Shutdown { target, how } => {
+            target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
+        }
+        Request::OpenAt { dir, path, access, disposition } => {
+            persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition })
+        }
+        Request::Close { descriptor } => Ok(Work::Close { descriptor }),
+        Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
+        Request::UnlinkAt { dir, path, kind } => {
+            persist(dir).map(|dir| Work::UnlinkAt { dir, path, kind })
+        }
+        Request::RenameAt { from_dir, from, to_dir, to } => {
+            persist(from_dir).and_then(|from_dir| {
+                Ok(Work::RenameAt { from_dir, from, to_dir: persist(to_dir)?, to })
+            })
+        }
+        Request::Read { .. }
+        | Request::Write { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::FsSync { .. }
+        | Request::Timeout { .. } => return None,
+    };
+    Some(work)
+}
+
+/// Windows runs none of these in the pool yet.
+#[cfg(windows)]
+const fn bounded_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
+    None
 }
 
 #[derive(Debug)]
@@ -302,6 +370,8 @@ impl Driver for Pool<'_> {
                 kind,
                 SyscallOpKind::Socket
                     | SyscallOpKind::Shutdown
+                    | SyscallOpKind::OpenAt
+                    | SyscallOpKind::Close
                     | SyscallOpKind::MkdirAt
                     | SyscallOpKind::UnlinkAt
                     | SyscallOpKind::RenameAt
@@ -315,48 +385,19 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
-            // Calls that never wait, so any socket will do.
-            #[cfg(unix)]
-            Request::Socket { domain, kind } => {
-                return self.enqueue(cookie, Work::Socket { domain, kind });
-            }
-            #[cfg(unix)]
-            Request::Shutdown { target, how } => {
-                return match target.persist() {
-                    Ok(descriptor) => self.enqueue(cookie, Work::Shutdown { descriptor, how }),
-                    Err(error) => Start::Rejected(error),
-                };
-            }
-            #[cfg(unix)]
-            Request::MkdirAt { dir, path } => {
-                return match persist(dir) {
-                    Ok(dir) => self.enqueue(cookie, Work::MkdirAt { dir, path }),
-                    Err(error) => Start::Rejected(error),
-                };
-            }
-            #[cfg(unix)]
-            Request::UnlinkAt { dir, path, kind } => {
-                return match persist(dir) {
-                    Ok(dir) => self.enqueue(cookie, Work::UnlinkAt { dir, path, kind }),
-                    Err(error) => Start::Rejected(error),
-                };
-            }
-            #[cfg(unix)]
-            Request::RenameAt { from_dir, from, to_dir, to } => {
-                let work = persist(from_dir).and_then(|from_dir| {
-                    Ok(Work::RenameAt { from_dir, from, to_dir: persist(to_dir)?, to })
-                });
-                return match work {
-                    Ok(work) => self.enqueue(cookie, work),
-                    Err(error) => Start::Rejected(error),
-                };
-            }
-            #[cfg(windows)]
             Request::Socket { .. }
             | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
-            | Request::RenameAt { .. } => return Start::Declined,
+            | Request::RenameAt { .. } => {
+                return match bounded_work(request) {
+                    Some(Ok(work)) => self.enqueue(cookie, work),
+                    Some(Err(error)) => Start::Rejected(error),
+                    None => Start::Declined,
+                };
+            }
             // Transfers on sockets, and waiting for a connection, can block
             // forever; the pool takes none.
             Request::Timeout { .. }
@@ -390,6 +431,8 @@ impl Driver for Pool<'_> {
             | Request::Accept { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {

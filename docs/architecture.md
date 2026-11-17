@@ -215,11 +215,11 @@ position is priority. Drivers exist today for these:
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
 | `Inline` | `inline.rs` | read/write on registered Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB (an unmeasured limit); zero-length timeouts | Runs during `submit`; `register` identifies devices by number (1:3, 1:5, 1:7), not path, so submission makes no probe syscall; declines borrowed descriptors and everything else, including other character devices |
-| `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, socket, accept, connect, shutdown, mkdir, unlink, rename, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL`; a connect address lives in a per-slot array, like a timeout's timespec; path operations' directories are held per slot (see **Paths**) |
+| `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, socket, accept, connect, shutdown, open, close, mkdir, unlink, rename, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL`; a connect address lives in a per-slot array, like a timeout's timespec; path operations' directories are held per slot (see **Paths**) |
 | `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, accept/connect on non-blocking sockets, timeout, cancel | Used when io_uring is unavailable; declines regular files |
 | `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
 | `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle; no socket creation, accept, connect or shutdown yet (`AcceptEx`/`ConnectEx` are open) |
-| `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, mkdir, unlink and rename on Unix | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents) |
+| `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
 
 **Sockets.** `Socket` and `Accept` create descriptors that are always
 non-blocking and close-on-exec (on macOS the flags are set right after the
@@ -239,7 +239,7 @@ socket has a peer. A cancelled connect is `CancelEffect::Uncertain`: the
 handshake runs on in the network stack (not pinned: a connect cannot be
 kept pending on loopback). Only IP addresses can be connected to so far.
 
-**Paths.** `MkdirAt`, `UnlinkAt` and `RenameAt` take their paths as
+**Paths.** `OpenAt`, `MkdirAt`, `UnlinkAt` and `RenameAt` take their paths as
 `path::KernelPath`, built from a `CString` (so no interior NUL) and handed
 back in `Done` without a copy. It owns its bytes through a raw pointer,
 not a `CString`, because the kernel reads them after `submit` returns
@@ -253,8 +253,25 @@ of its own per slot until the completion: the engine's descriptor for a
 registered directory (never its fixed-file index, which the kernel
 refuses for path opcodes), a duplicate for a borrowed one
 (`a_borrowed_directory_may_be_closed_once_submitted`, which fails without
-the hold). The pool holds the same references. Failures and cancels have
-no effect: each call changes the namespace atomically or not at all.
+the hold). The pool holds the same references. Failures and cancels of
+`MkdirAt`, `UnlinkAt` and `RenameAt` have no effect: each changes the
+namespace atomically or not at all. `OpenAt` takes `FileAccess` and a
+Win32-style `Disposition` instead of raw flags, always opens close-on-exec,
+without a controlling terminal and non-blocking (the flag stays set; a
+FIFO open must not hold a pool worker), creates with mode `0o666` less the
+umask, and is adopted like a created socket. Its failure is `Uncertain`
+when the disposition may create or empty a file; truncating without write
+access is rejected with `InvalidInput`.
+
+**Close.** `Close` takes an `OwnedDescriptor`; the engine keeps it in a
+`ManuallyDrop` while in flight, so an abandoned slot never closes a number
+that may already name another file. A cancellation reported before the
+close hands it back in `Done::Close(Some(..))`
+(`a_cancelled_close_hands_the_descriptor_back`, on the pool only: io_uring
+usually runs a close during submission, so its cancel path is not pinned);
+every other outcome counts as closed, since
+Linux releases the descriptor even when `close` fails (`Uncertain`). The
+pool reports `close`'s error through rustix's `try_close`.
 Windows declines path operations so far; macOS and the BSDs run them on
 the pool (type-checked only).
 
@@ -331,7 +348,7 @@ flight. `Heap` is the only implementation so far.
   macro, the only place discriminants are cast.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
-  `MkdirAt`, `UnlinkAt`, `RenameAt`, `FsSync`, `Timeout`.
+  `OpenAt`, `Close`, `MkdirAt`, `UnlinkAt`, `RenameAt`, `FsSync`, `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -832,8 +849,8 @@ Each phase unlocks the next without breaking earlier invariants:
       Unix-domain addresses, returning the peer address; `MkdirAt`/
       `UnlinkAt`/`RenameAt` on Unix with `KernelPath`, per-slot directory
       holds in io_uring, and the `AlreadyExists`, `NotADirectory`,
-      `IsADirectory` and `DirectoryNotEmpty` error kinds; *open there:*
-      `OpenAt`, `Close`, `Statx`, Windows): `SendZeroCopy`
+      `IsADirectory` and `DirectoryNotEmpty` error kinds; `OpenAt` and
+      `Close` on Unix; *open there:* `Statx`, Windows): `SendZeroCopy`
       (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
       `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
