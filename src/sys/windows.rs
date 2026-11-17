@@ -5,7 +5,7 @@
 //! Linux.
 #![allow(unsafe_code, reason = "Win32 system calls")]
 
-use core::ptr;
+use core::ptr::{self, NonNull};
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle, RawHandle,
 };
@@ -22,6 +22,37 @@ use windows_sys::core::BOOL;
 
 use super::{RawBuf, Request};
 use crate::error::{Error, ErrorKind};
+use crate::slab::PageSize;
+
+/// Commits `len` zeroed, readable and writable bytes for a slab.
+pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    match pages {
+        PageSize::Base => {}
+        // Large pages need `SeLockMemoryPrivilege`; not requested yet.
+        PageSize::Huge => return Err(Error::new(ErrorKind::Unsupported)),
+    }
+    // SAFETY: a new allocation at an address the system chooses replaces
+    // nothing that exists.
+    let address =
+        unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
+}
+
+/// Releases what [`map_anonymous`] committed.
+///
+/// # Safety
+///
+/// `address` came from one `map_anonymous` call, is not released yet, and
+/// nothing (no reference, no in-flight operation) uses it any more.
+pub(crate) unsafe fn unmap(address: NonNull<u8>, _len: usize) -> Result<(), Error> {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: the caller's contract; `MEM_RELEASE` takes size zero.
+    check(unsafe { VirtualFree(address.as_ptr().cast(), 0, MEM_RELEASE) })
+        .map_err(Error::from_win32)
+}
 
 /// The calling thread's last Win32 error code.
 pub(crate) fn last_error() -> u32 {

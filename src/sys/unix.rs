@@ -5,13 +5,53 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+use core::ptr::NonNull;
 use std::os::fd::BorrowedFd;
 
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
 use super::{Direction, RawBuf, Request};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
+use crate::slab::PageSize;
+
+/// Maps `len` zeroed, private, readable and writable bytes for a slab.
+pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    let flags = match pages {
+        PageSize::Base => MapFlags::PRIVATE,
+        #[cfg(target_os = "linux")]
+        PageSize::Huge => MapFlags::PRIVATE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
+        // Huge pages need an explicit request on these systems that this
+        // crate does not make yet.
+        #[cfg(not(target_os = "linux"))]
+        PageSize::Huge => return Err(Error::new(ErrorKind::Unsupported)),
+    };
+    // SAFETY: a new anonymous mapping at an address the kernel chooses
+    // replaces nothing that exists.
+    let address = unsafe {
+        rustix::mm::mmap_anonymous(
+            core::ptr::null_mut(),
+            len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            flags,
+        )
+    }?;
+    NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+/// Unmaps what [`map_anonymous`] mapped.
+///
+/// # Safety
+///
+/// `address` and `len` are exactly what one `map_anonymous` call returned
+/// and was given, the mapping is not unmapped yet, and nothing (no
+/// reference, no in-flight operation) uses it any more.
+pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error> {
+    // SAFETY: the caller's contract.
+    unsafe { rustix::mm::munmap(address.as_ptr().cast(), len) }?;
+    Ok(())
+}
 
 /// Whether `fd` refers to storage, where a read or write ends in bounded
 /// time: a regular file or a block device. Everything else (pipes, sockets,

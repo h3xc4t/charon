@@ -37,9 +37,11 @@ flat_enum! {
         Read,
         /// Write file data.
         Write,
-        /// Read into a pre-registered, pinned buffer.
+        /// Read into a pinned buffer: the io_uring lowering of `Read` into a
+        /// registered slab, not submitted as such.
         ReadFixed,
-        /// Write from a pre-registered, pinned buffer.
+        /// Write from a pinned buffer: the io_uring lowering of `Write` from
+        /// a registered slab, not submitted as such.
         WriteFixed,
         /// Block-aligned read bypassing the page cache.
         ReadDirect,

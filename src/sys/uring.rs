@@ -30,16 +30,18 @@ use rustix::io_uring::{
     IoringAsyncCancelFlags, IoringEnterFlags, IoringFsyncFlags, IoringOp, IoringOpFlags,
     IoringRegisterOp, IoringRsrcFlags, IoringSqFlags, IoringSqeFlags, io_uring_cqe, io_uring_enter,
     io_uring_files_update, io_uring_params, io_uring_ptr, io_uring_register,
-    io_uring_rsrc_register, io_uring_setup, io_uring_sqe, io_uring_user_data,
+    io_uring_rsrc_register, io_uring_rsrc_update2, io_uring_setup, io_uring_sqe,
+    io_uring_user_data, iovec,
 };
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
-use super::{Attachment, Driver as DriverTrait, Event, Request, Start, Target, Wait};
+use super::{Attachment, Driver as DriverTrait, Event, RawBuf, Request, Start, Target, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::Error;
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
+use crate::slab::Pinning;
 
 /// Offsets of the three ring mappings, from `<linux/io_uring.h>`.
 const OFF_SQ_RING: u64 = rustix::io_uring::IORING_OFF_SQ_RING;
@@ -232,6 +234,49 @@ impl Ring {
         Ok(())
     }
 
+    /// Registers an empty buffer table with `count` entries
+    /// (`IORING_REGISTER_BUFFERS2` with `IORING_RSRC_REGISTER_SPARSE`).
+    fn register_sparse_buffers(&self, count: u32) -> Result<(), Errno> {
+        let mut table = io_uring_rsrc_register::default();
+        table.nr = count;
+        table.flags = IoringRsrcFlags::REGISTER_SPARSE;
+        let size = u32::try_from(size_of::<io_uring_rsrc_register>()).map_err(|_| Errno::INVAL)?;
+        // SAFETY: as in `register_sparse_files`.
+        unsafe {
+            io_uring_register(
+                &self.fd,
+                IoringRegisterOp::RegisterBuffers2,
+                (&raw const table).cast(),
+                size,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// Pins `len` bytes at `base` as buffer `index`
+    /// (`IORING_REGISTER_BUFFERS_UPDATE`, which takes the struct's size as
+    /// its argument count and the number of buffers in `nr`).
+    fn update_buffer(&self, index: u16, base: NonNull<u8>, len: usize) -> Result<(), Errno> {
+        let buffers = [iovec { iov_base: base.as_ptr().cast(), iov_len: len }];
+        let mut update = io_uring_rsrc_update2::default();
+        update.offset = u32::from(index);
+        update.data = io_uring_ptr::new(buffers.as_ptr().cast_mut().cast());
+        update.nr = 1;
+        let size = u32::try_from(size_of::<io_uring_rsrc_update2>()).map_err(|_| Errno::INVAL)?;
+        // SAFETY: `update` points at one `iovec` in `buffers`; both outlive
+        // the call. The kernel pins the pages the iovec names and touches
+        // them only for fixed operations this driver issues into them.
+        let updated = unsafe {
+            io_uring_register(
+                &self.fd,
+                IoringRegisterOp::RegisterBuffersUpdate,
+                (&raw const update).cast(),
+                size,
+            )
+        }?;
+        if updated == 1 { Ok(()) } else { Err(Errno::IO) }
+    }
+
     /// Puts `fd` at `index` of the fixed-file table; -1 empties the entry.
     /// The kernel takes its own reference to the file, and operations
     /// already using the old entry keep theirs until they complete.
@@ -411,6 +456,30 @@ impl Ring {
 const CANCEL: u8 = 0;
 const WAKE: u8 = 1;
 
+/// Most buffers the kernel lets one ring register (`IORING_MAX_REG_BUFFERS`).
+const MAX_BUFFERS: u32 = 1 << 14;
+
+/// Most bytes the kernel pins as one buffer.
+const MAX_BUFFER_BYTES: usize = 1 << 30;
+
+/// Slabs pinned in the ring's buffer table.
+#[derive(Debug)]
+struct FixedBuffers {
+    /// Entries in the table.
+    size: u32,
+    /// `[start, end)` of each pinned slab; the position is the index.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl FixedBuffers {
+    /// The buffer that holds all of `[start, start + len)`, if any.
+    fn containing(&self, start: usize, len: u32) -> Option<u16> {
+        let end = start.checked_add(usize_from(len))?;
+        let position = self.ranges.iter().position(|&(low, high)| low <= start && end <= high)?;
+        u16::try_from(position).ok()
+    }
+}
+
 /// `POLLIN`.
 const POLLIN: u32 = 0x1;
 
@@ -431,6 +500,12 @@ pub(crate) struct Driver<'env> {
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
     fixed_files: Option<u32>,
+    /// Pinned memory ranges `[start, end)` by buffer index, if the kernel
+    /// has a sparse buffer table and the fixed opcodes; `None` otherwise.
+    fixed_buffers: Option<FixedBuffers>,
+    /// Fixed reads and writes issued, to show the lowering happens.
+    #[cfg(test)]
+    pub(crate) fixed_transfers: core::cell::Cell<u32>,
     #[cfg(test)]
     pub(crate) declined: Option<SyscallOpKind>,
 }
@@ -439,13 +514,19 @@ impl<'env> Driver<'env> {
     /// Sets up a ring with `entries` submission entries, probes its
     /// opcodes, and reserves a fixed-file table for `files` registered
     /// descriptors (as many as the engine's file table holds).
-    pub(crate) fn new(entries: u32, files: u32, eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
+    pub(crate) fn new(
+        entries: u32,
+        files: u32,
+        buffers: u32,
+        eventfd: BorrowedFd<'env>,
+    ) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
         let opcodes = ring.supported_opcodes()?;
         let files = files.max(1);
         // Without a table the descriptor itself serves, so a refusal only
         // costs the per-operation file lookup; it is not an error.
         let fixed_files = ring.register_sparse_files(files).ok().map(|()| files);
+
         let capacity = (ring.cq_entries.saturating_sub(2) >> 1_u32).max(1);
         let mut driver = Self {
             ring,
@@ -454,6 +535,9 @@ impl<'env> Driver<'env> {
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             fixed_files,
+            fixed_buffers: None,
+            #[cfg(test)]
+            fixed_transfers: core::cell::Cell::new(0),
             #[cfg(test)]
             declined: None,
         };
@@ -461,6 +545,19 @@ impl<'env> Driver<'env> {
             || !driver.opcode_supported(IoringOp::AsyncCancel)
         {
             return Err(Errno::NOSYS.into());
+        }
+        // Like files: without a buffer table, slabs stay unpinned ordinary
+        // memory, which is not an error.
+        let buffers = buffers.min(MAX_BUFFERS);
+        if buffers > 0
+            && driver.opcode_supported(IoringOp::ReadFixed)
+            && driver.opcode_supported(IoringOp::WriteFixed)
+            && driver.ring.register_sparse_buffers(buffers).is_ok()
+        {
+            driver.fixed_buffers = Some(FixedBuffers {
+                size: buffers,
+                ranges: Vec::with_capacity(usize_from(buffers)),
+            });
         }
         driver.arm_wake();
         Ok(driver)
@@ -519,12 +616,12 @@ impl<'env> Driver<'env> {
         let mut sqe = io_uring_sqe::default();
         match *request {
             Request::Read { target, buf, offset } => {
-                sqe.opcode = IoringOp::Read;
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Read, IoringOp::ReadFixed);
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
             }
             Request::Write { target, buf, offset } => {
-                sqe.opcode = IoringOp::Write;
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Write, IoringOp::WriteFixed);
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
             }
@@ -575,6 +672,28 @@ impl<'env> Driver<'env> {
         Ok(Attachment::Fixed(index))
     }
 
+    /// Pins the slab at `[base, base + len)` in the buffer table, if there
+    /// is one. Pinning the same range again changes nothing.
+    pub(crate) fn pin(&mut self, base: NonNull<u8>, len: usize) -> Result<Pinning, Error> {
+        let Some(fixed) = &mut self.fixed_buffers else {
+            return Ok(Pinning::Unpinned);
+        };
+        let start = base.as_ptr().addr();
+        let end = start.checked_add(len).ok_or(Errno::INVAL)?;
+        if fixed.ranges.contains(&(start, end)) {
+            return Ok(Pinning::Pinned);
+        }
+        if len > MAX_BUFFER_BYTES {
+            return Err(Errno::INVAL.into());
+        }
+        let full = u32::try_from(fixed.ranges.len()).map_or(true, |used| used >= fixed.size);
+        let index = u16::try_from(fixed.ranges.len()).ok().filter(|_| !full);
+        let index = index.ok_or(Error::new(crate::error::ErrorKind::Busy))?;
+        self.ring.update_buffer(index, base, len)?;
+        fixed.ranges.push((start, end));
+        Ok(Pinning::Pinned)
+    }
+
     /// Registers later files by descriptor number, as on a kernel without
     /// a sparse table.
     #[cfg(all(test, not(miri)))]
@@ -585,6 +704,29 @@ impl<'env> Driver<'env> {
     /// Empties a fixed-file entry before its descriptor is given back.
     pub(crate) fn detach(&self, index: i32) -> Result<(), Error> {
         Ok(self.ring.update_file(index, -1)?)
+    }
+
+    /// `fixed`, with the buffer index set, if all of `buf` lies in a pinned
+    /// slab; `plain` otherwise. The index comes from the range that holds
+    /// the buffer, so the kernel is never handed a buffer that is not it.
+    fn lower(
+        &self,
+        sqe: &mut io_uring_sqe,
+        buf: RawBuf,
+        plain: IoringOp,
+        fixed: IoringOp,
+    ) -> IoringOp {
+        let index = self
+            .fixed_buffers
+            .as_ref()
+            .and_then(|fixed| fixed.containing(buf.ptr.as_ptr().addr(), buf.len));
+        let Some(index) = index else {
+            return plain;
+        };
+        sqe.buf.buf_index = index;
+        #[cfg(test)]
+        self.fixed_transfers.set(self.fixed_transfers.get().saturating_add(1));
+        fixed
     }
 
     /// Like `start`, but leaves the entry in the ring for the next kernel

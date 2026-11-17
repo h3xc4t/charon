@@ -76,6 +76,7 @@ mod inline;
 mod num;
 pub mod op;
 mod pool;
+pub mod slab;
 mod slots;
 pub mod state;
 mod sys;

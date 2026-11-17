@@ -470,8 +470,12 @@ impl<'env> Primary<'env> {
     ) -> Self {
         use crate::backend::BackendMask;
         if config.backends.contains(BackendMask::LINUX_IO_URING)
-            && let Ok(driver) =
-                uring::Driver::new(config.ring_entries, config.registered_files, eventfd)
+            && let Ok(driver) = uring::Driver::new(
+                config.ring_entries,
+                config.registered_files,
+                config.registered_buffers,
+                eventfd,
+            )
         {
             return Self::Uring(driver);
         }
@@ -604,6 +608,34 @@ impl<'env> Primary<'env> {
             _ => {
                 let _: (u32, &OwnedDescriptor) = (slot, descriptor);
                 Ok(Attachment::Plain)
+            }
+        }
+    }
+
+    /// Pins a slab's memory in the kernel, where the primary supports it.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel refuses, or its buffer table is full.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only io_uring pins buffers"
+        )
+    )]
+    pub(crate) fn pin(
+        &mut self,
+        base: NonNull<u8>,
+        len: usize,
+    ) -> Result<crate::slab::Pinning, Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.pin(base, len),
+            _ => {
+                let _: (NonNull<u8>, usize) = (base, len);
+                Ok(crate::slab::Pinning::Unpinned)
             }
         }
     }

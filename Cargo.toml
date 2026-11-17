@@ -113,9 +113,9 @@ debug = "line-tables-only"
 strip = "none"
 
 # Raw Win32/NT bindings without wrappers: IOCP, overlapped file I/O, handle
-# modes. No default features.
+# modes, VirtualAlloc for slabs. No default features.
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory"] }
 
 # Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
 # eventfd, mmap. `std` feature: descriptors are the standard library's

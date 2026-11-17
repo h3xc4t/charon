@@ -701,11 +701,12 @@ allocator metadata from backing memory:
   userspace AEAD DAG fallback), `buf -> fd` / `fd -> fd` / `buf -> buf`
   zero-copy transfers, and protocol-dispatched `NetOp` (`Tcp`, `Udp` with
   GSO/GRO, `Quic`, `InfiniBand`/RDMA).
-- **Registered memory:** hugepage (`MAP_HUGETLB`) or CMA (`/dev/dma_heap`)
-  slabs, pinned once with `IORING_REGISTER_BUFFERS`, used via
-  `READ_FIXED`/`WRITE_FIXED`; `RIORegisterBuffer` and
-  `BuildIoRingRegisterBuffers` on Windows; RDMA memory regions. macOS has no
-  equivalent.
+- **Registered memory:** *(io_uring done; see build item 6.)* Still to
+  come: CMA (`/dev/dma_heap`) slabs, `RIORegisterBuffer` and
+  `BuildIoRingRegisterBuffers` on Windows, RDMA memory regions. macOS has
+  no equivalent. Fixed transfers are a hypothesis about this workload
+  until benchmarked here; plain `Read`/`Write` on `Heap` stays the
+  baseline.
 - **Kernel fixed-file table:** *(done for io_uring.)* The ring reserves a
   sparse table (`IORING_REGISTER_FILES2` + `IORING_RSRC_REGISTER_SPARSE`,
   Linux 5.19) as large as the engine's file table at setup. `register`
@@ -760,10 +761,20 @@ Each phase unlocks the next without breaking earlier invariants:
 2. **Registered resources & core syscall coverage:**
    5. *(Done.)* Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
       (sparse fixed-file table).
-   6. Split `CpuAccessible` from opaque/device `MemorySource` regions, add
-      pinned/registered slabs (`MAP_HUGETLB`, DMA-heap,
-      `IORING_REGISTER_BUFFERS`, `RIORegisterBuffer`, `BuildIoRingRegisterBuffers`),
-      `ReadFixed`/`WriteFixed`, and external-metadata sub-allocation (`RegionId`).
+   6. Registered memory, in parts:
+      - *(Done.)* Split `CpuAccessible` from `MemorySource`.
+      - *(Done.)* Slabs (`slab.rs`): base or `MAP_HUGETLB` pages, granules
+        handed out as `SlabSlice`s with host-side, generation-checked
+        metadata (`RegionId`), pinned per engine with
+        `IORING_REGISTER_BUFFERS_UPDATE` into a sparse table. Reads and
+        writes into pinned slabs lower to `READ_FIXED`/`WRITE_FIXED`
+        (Design decision 24).
+      - *Open:* DMA-heap slabs (`/dev/dma_heap`; not accessible to the
+        test user here, so not built untested), opaque/device regions that
+        are a `MemorySource` without `CpuAccessible`, and variable-size
+        sub-allocation within a slab.
+      - *Moved to item 15:* `RIORegisterBuffer` and
+        `BuildIoRingRegisterBuffers`, which need the RIO and IoRing drivers.
    7. Implement remaining `SyscallOpKind` operations: sockets, `SendZeroCopy`
       (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
       `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
@@ -796,8 +807,9 @@ Each phase unlocks the next without breaking earlier invariants:
    14. Expose the primary readiness handle and ship feature-gated runtime
        integrations (`tokio`, `async-io`/`smol`) over the stabilised
        engine/DAG API.
-   15. Add Windows `IoRing`/`RIO`, FreeBSD `BsdKernelAio` and `libaio`
-       drivers.
+   15. Add Windows `IoRing`/`RIO` (with `RIORegisterBuffer` and
+       `BuildIoRingRegisterBuffers` for slabs), FreeBSD `BsdKernelAio` and
+       `libaio` drivers.
 
 ## Open decisions
 
@@ -930,3 +942,18 @@ None. The questions previously open here are settled by Design decisions 6,
     forwarding thread would break the one-thread shard. Windows callers use
     `task::block_on` or call `turn` from their own loop until a design has
     been measured.
+24. **Fixed transfers are a lowering, not separate operations.** A `Read`
+    or `Write` whose buffer lies entirely inside a pinned slab goes out as
+    `READ_FIXED`/`WRITE_FIXED`, with the buffer index taken from the slab
+    whose range holds it (`unpinned_slabs_take_the_plain_path`). Explicit
+    `ReadFixed`/`WriteFixed` variants would need `S: Fixed` on one variant
+    of a `SyscallOp<S>` shared by all, so they could only reject other
+    memory at run time; the lowering cannot be handed a foreign index and
+    has no failure mode. `SyscallOpKind::ReadFixed`/`WriteFixed` remain
+    names for this lowering and are not submittable: `supports` reports
+    them `false`. Slabs are borrowed for the lifetime `'s` of the engine's
+    `SlabSlice<'s>` buffers (`register_slab` is on
+    `Engine<'_, SlabSlice<'s>>`), which the caller owns: a lifetime chosen
+    by `Engine::scope` would demand `'static`. A slab therefore outlives
+    every registration of it (`compile_fail,E0597` in `slab.rs`), and a
+    leaked slice keeps its slab's mapping alive.

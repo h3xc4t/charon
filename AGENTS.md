@@ -22,6 +22,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
+| `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
@@ -362,8 +363,9 @@ states why it cannot lose information.
 
 ## 9. `unsafe`
 
-- Keep `unsafe` in boundary modules: `buf.rs`, `sys/` and `pool.rs`, plus
-  the engine's calls into the in-flight typestate transitions (`engine.rs`).
+- Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
+  for slices, unmapping), `sys/` and `pool.rs`, plus the engine's calls
+  into the in-flight typestate transitions (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
   to that list needs the same justification.
   Every block has a `// SAFETY:` comment that states the specific fact relied

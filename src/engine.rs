@@ -53,6 +53,7 @@ use crate::op::{
     SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::pool::{self, Pool};
+use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
@@ -80,6 +81,8 @@ pub struct Config {
     pub backends: BackendMask,
     /// Most descriptors registered at once.
     pub registered_files: u32,
+    /// Most slabs pinned at once (io_uring's buffer table; at most 16384).
+    pub registered_buffers: u32,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             workers: 4,
             backends: BackendMask::all(),
             registered_files: 1024,
+            registered_buffers: 16,
         }
     }
 }
@@ -127,6 +131,13 @@ impl Config {
     #[must_use]
     pub const fn with_registered_files(mut self, files: u32) -> Self {
         self.registered_files = files;
+        self
+    }
+
+    /// Sets [`registered_buffers`](Self::registered_buffers).
+    #[must_use]
+    pub const fn with_registered_buffers(mut self, buffers: u32) -> Self {
+        self.registered_buffers = buffers;
         self
     }
 }
@@ -920,6 +931,29 @@ impl<S: MemorySource> Engine<'_, S> {
     }
 }
 
+/// Slabs, for an engine whose buffers are slab slices.
+impl<'s> Engine<'_, SlabSlice<'s>> {
+    /// Pins `slab` in the kernel where the primary supports it (io_uring's
+    /// buffer table). Reads and writes whose buffer lies in a pinned slab
+    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`).
+    /// Unpinned, the slab still works as ordinary memory on every backend.
+    ///
+    /// The slab is borrowed for as long as the engine's slices are, so it
+    /// outlives the registration, which lasts as long as the engine.
+    /// Registering it again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Busy`] if the buffer table is full
+    /// ([`Config::registered_buffers`]), [`ErrorKind::InvalidInput`] if the
+    /// slab is larger than one buffer may be (1 GiB), or the kernel's error
+    /// (such as `ENOMEM` when the pinned pages exceed `RLIMIT_MEMLOCK`).
+    pub fn register_slab(&mut self, slab: &'s Slab) -> Result<Pinning, Error> {
+        let (base, len) = slab.range();
+        self.primary.pin(base, len)
+    }
+}
+
 impl<S: MemorySource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
         if self.drain().is_err() {
@@ -1085,6 +1119,15 @@ impl<S: MemorySource> Engine<'_, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
         self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
+    }
+
+    /// Fixed reads and writes io_uring has issued, if it is the primary.
+    const fn fixed_transfers(&self) -> Option<u32> {
+        if let Primary::Uring(driver) = &self.primary {
+            Some(driver.fixed_transfers.get())
+        } else {
+            None
+        }
     }
 
     /// How the primary holds a registered file.
@@ -1944,6 +1987,79 @@ mod tests {
             let stale = engine.submit(read_op(id.into(), 8)).expect_err("stale registration");
             assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
         });
+    }
+
+    fn slab() -> Slab {
+        use crate::slab::{GranuleOrder, PageSize};
+        Slab::new(GranuleOrder::new(12).expect("order"), 4, PageSize::Base).expect("slab")
+    }
+
+    #[test]
+    fn slab_slices_transfer_on_every_primary() {
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                let uring = backends.contains(BackendMask::LINUX_IO_URING);
+                let pinning = engine.register_slab(&slab).expect("register");
+                assert_eq!(pinning, if uring { Pinning::Pinned } else { Pinning::Unpinned });
+                assert_eq!(engine.register_slab(&slab).expect("again"), pinning, "idempotent");
+
+                let file = memfd();
+                let mut buf = IoBuf::new(slab.take().expect("granule"));
+                buf.fill_from(b"obol");
+                let _ticket = engine
+                    .submit(SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) })
+                    .expect("submit");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+                let buf = IoBuf::new(slab.take().expect("granule"));
+                let _ticket = engine
+                    .submit(SyscallOp::Read { target: file.as_fd().into(), buf, offset: Some(0) })
+                    .expect("submit");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol"));
+                drop(done);
+                assert_eq!(slab.available(), 4, "every granule came back");
+                if uring {
+                    assert_eq!(engine.fixed_transfers(), Some(2), "both went out fixed");
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Negative control: only memory inside a pinned slab is lowered, and
+    /// its index comes from the slab that holds it.
+    #[test]
+    fn unpinned_slabs_take_the_plain_path() {
+        let (pinned, unpinned) = (slab(), slab());
+        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+            engine.register_slab(&pinned).expect("register");
+            let file = memfd();
+            for (slab, fixed) in [(&unpinned, 0), (&pinned, 1)] {
+                let mut buf = IoBuf::new(slab.take().expect("granule"));
+                buf.fill_from(b"x");
+                let _ticket = engine
+                    .submit(SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) })
+                    .expect("submit");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+                assert_eq!(engine.fixed_transfers(), Some(fixed));
+            }
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn slabs_beyond_one_buffer_are_refused() {
+        use crate::slab::{GranuleOrder, PageSize};
+        // Two 1 GiB granules: mapped lazily, never touched.
+        let order = GranuleOrder::new(GranuleOrder::MAX).expect("order");
+        let big = Slab::new(order, 2, PageSize::Base).expect("slab");
+        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+            let refused = engine.register_slab(&big).expect_err("larger than one buffer");
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        })
+        .expect("engine");
     }
 
     #[test]
