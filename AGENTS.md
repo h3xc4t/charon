@@ -349,8 +349,14 @@ states why it cannot lose information.
   if nothing happened, so the next backend can be offered the same operation.
 - **Capacity is explicit and exhaustion is a return value.** Admission is
   bounded (`Engine::capacity`); a full engine returns `Busy` with the
-  operation or graph intact. No unbounded queues, no silent truncation, no
-  hidden fallback to a slower path.
+  operation or graph intact. No unbounded queues, no silent truncation, and
+  a full backend never spills into a slower one.
+- **Falling down the backend chain is routing, not a fallback to report.**
+  A backend that is missing, fails its probe or fails to start (io_uring
+  setup refused, so epoll is primary) leaves the next tier to take the
+  operation, silently; that is the design of the chain. What stays
+  forbidden is degrading an operation within its backend (a copying send
+  for a zero-copy one) without the user's choice (§10).
 - **Reserve room for terminal results.** Any change to how many completion
   entries an operation (including zero-copy `NOTIF` or multishot nodes) can
   produce must keep the in-flight cap consistent with the completion queue

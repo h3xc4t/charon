@@ -250,6 +250,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
 
         // Pipes and IPC.
         K::Splice | K::Tee => URING_OR_POOL.union(B::LINUX_EPOLL),
+        // io_uring has no opcode for it, and it only takes regular files,
+        // so it never waits on a peer.
+        K::CopyFileRange => B::BLOCKING_POOL,
         K::MsgRing => B::LINUX_IO_URING // IORING_OP_MSG_RING
             .union(B::LINUX_EPOLL) // eventfd
             .union(B::WIN_IOCP) // PostQueuedCompletionStatus
@@ -421,11 +424,14 @@ mod tests {
         }
     }
 
-    /// With `io_uring` active, it serves everything except DNS.
+    /// With `io_uring` active, it serves everything except DNS and
+    /// file-range copies, which it has no opcode for.
     #[test]
     fn io_uring_only() {
+        use SyscallOpKind as K;
         for kind in SyscallOpKind::ALL {
-            let expected = (kind != SyscallOpKind::ResolveDns).then_some(Backend::LinuxIoUring);
+            let pool_only = matches!(kind, K::ResolveDns | K::CopyFileRange);
+            let expected = (!pool_only).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
         }
     }

@@ -471,6 +471,29 @@ pub(crate) enum Request<'a> {
         )]
         len: u32,
     },
+    CopyFileRange {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        from: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        from_offset: Option<u64>,
+        to: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        to_offset: Option<u64>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        len: u32,
+    },
     Timeout {
         duration: Duration,
     },
@@ -508,6 +531,7 @@ impl<'a> Request<'a> {
             | Self::Fallocate { .. }
             | Self::Splice { .. }
             | Self::Tee { .. }
+            | Self::CopyFileRange { .. }
             | Self::Timeout { .. } => return None,
         };
         Some((target, attempt))
@@ -538,6 +562,7 @@ impl<'a> Request<'a> {
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
+            Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }

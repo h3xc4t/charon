@@ -207,6 +207,7 @@ enum Held<S: MemorySource, P: Phase> {
     Fallocate,
     Splice,
     Tee,
+    CopyFileRange,
     Timeout,
 }
 
@@ -233,6 +234,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Fallocate { .. } => Self::Fallocate,
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
+            SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
     }
@@ -258,6 +260,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Fallocate => Held::Fallocate,
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
+            Self::CopyFileRange => Held::CopyFileRange,
             Self::Timeout => Held::Timeout,
         }
     }
@@ -285,6 +288,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Fallocate => SyscallOpKind::Fallocate,
             Self::Splice => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
+            Self::CopyFileRange => SyscallOpKind::CopyFileRange,
             Self::Timeout => SyscallOpKind::Timeout,
         }
     }
@@ -310,6 +314,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
+            | Self::CopyFileRange
             | Self::Timeout => false,
         }
     }
@@ -339,6 +344,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             Self::FsSync
             | Self::Fallocate
+            | Self::CopyFileRange
             | Self::Connect
             | Self::OpenAt { .. }
             | Self::Close(_) => FailureEffect::Uncertain,
@@ -369,6 +375,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
+            | Self::CopyFileRange
             | Self::Timeout => CancelEffect::NoEffect,
         }
     }
@@ -433,6 +440,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Fallocate => Done::Fallocate,
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
+            Self::CopyFileRange => Done::CopyFileRange,
             Self::Timeout => Done::Timeout,
         }
     }
@@ -1425,7 +1433,9 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Fallocate { target, .. }
         // io_uring holds its own reference to the input.
         | Request::Splice { to: target, .. }
-        | Request::Tee { to: target, .. } => {
+        | Request::Tee { to: target, .. }
+        // The pool holds its own references to both files.
+        | Request::CopyFileRange { to: target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
         // io_uring and the pool hold their own references to directories.
@@ -1540,6 +1550,19 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Tee { from, to, len } => {
             Request::Tee { from: resolve(files, from)?, to: resolve(files, to)?, len }
+        }
+        SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len } => {
+            // `loff_t`s, as for `Splice`.
+            if [from_offset, to_offset].into_iter().flatten().any(|o| i64::try_from(o).is_err()) {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::CopyFileRange {
+                from: resolve(files, from)?,
+                from_offset,
+                to: resolve(files, to)?,
+                to_offset,
+                len,
+            }
         }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
     })
@@ -1933,13 +1956,14 @@ mod tests {
                     K::Shutdown,
                     K::Splice,
                     K::Tee,
+                    K::CopyFileRange,
                     K::Timeout,
                     K::AsyncCancel,
                 ],
             ),
             // fsync and fallocate are not readiness operations; the pool
-            // provides them, and the path operations. Splice and tee wait
-            // on pipes, which the pool never does.
+            // provides them, the path operations and file-range copies.
+            // Splice and tee wait on pipes, which the pool never does.
             (
                 EPOLL,
                 &[
@@ -1959,6 +1983,7 @@ mod tests {
                     K::Send,
                     K::Recv,
                     K::Shutdown,
+                    K::CopyFileRange,
                     K::Timeout,
                     K::AsyncCancel,
                 ],
@@ -1978,6 +2003,7 @@ mod tests {
                     K::MkdirAt,
                     K::Socket,
                     K::Shutdown,
+                    K::CopyFileRange,
                     K::AsyncCancel,
                 ],
             ),
@@ -2430,6 +2456,149 @@ mod tests {
                 .expect_err("no backend takes it");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
             assert!(matches!(rejected.op, SyscallOp::Tee { len: 16, .. }));
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    const fn copy<'fd>(
+        from: TargetDescriptor<'fd>,
+        from_offset: Option<u64>,
+        to: TargetDescriptor<'fd>,
+        to_offset: Option<u64>,
+        len: u32,
+    ) -> SyscallOp<'fd, Heap> {
+        SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len }
+    }
+
+    /// A file's current position.
+    fn position(fd: impl AsFd) -> u64 {
+        rustix::fs::seek(fd, rustix::fs::SeekFrom::Current(0)).expect("seek")
+    }
+
+    #[test]
+    fn copy_file_range_copies_at_offsets_and_positions() {
+        each(&ALL, |engine| {
+            let source = File::from(memfd());
+            put(&source, b"hello, styx");
+            rustix::fs::seek(&source, rustix::fs::SeekFrom::Start(0)).expect("seek");
+            let sink = File::from(memfd());
+            let (from, to) = (source.as_fd().into(), sink.as_fd().into());
+
+            // At offsets: neither position moves.
+            let _ticket = engine.submit(copy(from, Some(7), to, Some(2), 64)).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "up to end of input");
+            assert!(matches!(done.done, Done::CopyFileRange));
+            assert_eq!((position(&source), position(&sink)), (0, 0));
+
+            // At each file's position, which advances.
+            let _ticket = engine.submit(copy(from, None, to, None, 2)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            assert_eq!((position(&source), position(&sink)), (2, 2));
+            let mut copied = [0_u8; 6];
+            sink.read_exact_at(&mut copied, 0).expect("read");
+            assert_eq!(&copied, b"hestyx");
+
+            // At end of input.
+            let _ticket = engine.submit(copy(from, Some(11), to, None, 8)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        });
+    }
+
+    #[test]
+    fn copy_file_range_between_registered_files() {
+        each(&ALL, |engine| {
+            let source = memfd();
+            put(&source, b"charon");
+            let sink = File::from(memfd());
+            let from = engine.register(source).expect("register");
+            let to =
+                engine.register(OwnedFd::from(sink.try_clone().expect("dup"))).expect("register");
+            let _ticket =
+                engine.submit(copy(from.into(), Some(0), to.into(), Some(0), 6)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
+            let mut copied = [0_u8; 6];
+            sink.read_exact_at(&mut copied, 0).expect("read");
+            assert_eq!(&copied, b"charon");
+        });
+    }
+
+    #[test]
+    fn copy_file_range_failures_are_uncertain() {
+        each(&ALL, |engine| {
+            let source = memfd();
+            put(&source, b"x");
+            // Read-only: the pool reaches the kernel, which refuses.
+            let sink = File::open("/proc/self/exe").expect("open");
+            let _ticket = engine
+                .submit(copy(source.as_fd().into(), Some(0), sink.as_fd().into(), Some(0), 1))
+                .expect("submit");
+            let done = only(engine);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("read-only, yet {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(effect, FailureEffect::Uncertain);
+        });
+    }
+
+    #[test]
+    fn copy_file_range_reports_crossing_file_systems() {
+        each(&ALL, |engine| {
+            // A memfd lives on the kernel's internal shmem mount; `/dev/shm`
+            // is a tmpfs of its own, which has no cross-device copy.
+            let source = memfd();
+            put(&source, b"x");
+            let path = format!("/dev/shm/charon-copy-{}", std::process::id());
+            let sink = File::create_new(&path).expect("create");
+            std::fs::remove_file(&path).expect("unlink");
+            let _ticket = engine
+                .submit(copy(source.as_fd().into(), Some(0), sink.as_fd().into(), Some(0), 1))
+                .expect("submit");
+            let TerminalOutcome::Failed { error, .. } = only(engine).outcome else {
+                panic!("copied across file systems")
+            };
+            assert_eq!(error.kind(), ErrorKind::CrossesDevices);
+        });
+    }
+
+    #[test]
+    fn copy_file_range_takes_no_pipe() {
+        each(&ALL, |engine| {
+            // A pipe could wait forever, so the pool declines it and no
+            // other backend copies file ranges.
+            let file = memfd();
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let (file, reader, writer) =
+                (file.as_fd().into(), reader.as_fd().into(), writer.as_fd().into());
+            for (from, to) in [(reader, file), (file, writer)] {
+                let rejected = engine
+                    .submit(copy(from, Some(0), to, Some(0), 16))
+                    .expect_err("no backend takes it");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                assert!(matches!(rejected.op, SyscallOp::CopyFileRange { len: 16, .. }));
+            }
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    #[test]
+    fn copy_file_range_rejects_offsets_past_i64() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let past = 1_u64 << 63_u32;
+            for (from_offset, to_offset) in [(Some(past), Some(0)), (None, Some(u64::MAX))] {
+                let fd = file.as_fd().into();
+                let rejected = engine
+                    .submit(copy(fd, from_offset, fd, to_offset, 1))
+                    .expect_err("past i64::MAX");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                assert!(matches!(
+                    rejected.op,
+                    SyscallOp::CopyFileRange { from_offset: f, to_offset: t, .. }
+                        if f == from_offset && t == to_offset
+                ));
+            }
             assert_eq!(engine.in_flight(), 0);
         });
     }
@@ -2917,6 +3086,7 @@ mod tests {
                     | Done::Fallocate
                     | Done::Splice
                     | Done::Tee
+                    | Done::CopyFileRange
                     | Done::Timeout) => panic!("unexpected {other:?}"),
                 }
             }
@@ -2998,6 +3168,7 @@ mod tests {
             | Done::Fallocate
             | Done::Splice
             | Done::Tee
+            | Done::CopyFileRange
             | Done::Timeout => None,
         };
         let fd = fd.expect("a created descriptor");

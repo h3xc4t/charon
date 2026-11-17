@@ -780,29 +780,42 @@ impl<'env> Driver<'env> {
                 sqe.op_flags.fsync_flags =
                     if data_only { IoringFsyncFlags::DATASYNC } else { IoringFsyncFlags::empty() };
             }
-            Request::Fallocate { .. } | Request::Splice { .. } | Request::Tee { .. } => {
+            Request::Fallocate { .. }
+            | Request::Splice { .. }
+            | Request::Tee { .. }
+            | Request::CopyFileRange { .. } => {
                 dirs = set_kernel_copy(&mut sqe, request)?;
             }
-            Request::Timeout { duration } => {
-                let Some(cell) = self.timespecs.get(usize_from(cookie.slot().value())) else {
-                    return Err(Start::Rejected(Errno::BUSY.into()));
-                };
-                let timespec = KernelTimespec {
-                    tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-                    tv_nsec: i64::from(duration.subsec_nanos()),
-                };
-                // SAFETY: the slot belongs to this operation, and the kernel
-                // reads the previous occupant's value only while preparing
-                // its entry, which has happened: that operation completed.
-                unsafe { cell.get().write(timespec) };
-                sqe.opcode = IoringOp::Timeout;
-                sqe.fd = -1;
-                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
-                sqe.len.len = 1;
-            }
+            Request::Timeout { duration } => self.set_timeout(&mut sqe, cookie, duration)?,
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
         Ok(Prepared { sqe, dirs })
+    }
+
+    /// Fills a timeout's entry, keeping its duration in the slot's
+    /// timespec, where the kernel reads it.
+    fn set_timeout(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        duration: Duration,
+    ) -> Result<(), Start> {
+        let Some(cell) = self.timespecs.get(usize_from(cookie.slot().value())) else {
+            return Err(Start::Rejected(Errno::BUSY.into()));
+        };
+        let timespec = KernelTimespec {
+            tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(duration.subsec_nanos()),
+        };
+        // SAFETY: the slot belongs to this operation, and the kernel reads
+        // the previous occupant's value only while preparing its entry,
+        // which has happened: that operation completed.
+        unsafe { cell.get().write(timespec) };
+        sqe.opcode = IoringOp::Timeout;
+        sqe.fd = -1;
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
+        sqe.len.len = 1;
+        Ok(())
     }
 
     /// Holds `dirs` until `cookie` completes.
@@ -1201,7 +1214,9 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::SignalWait
         | K::FutexWait
         | K::FutexWake
-        | K::ResolveDns => None,
+        | K::ResolveDns
+        // No opcode; the pool copies.
+        | K::CopyFileRange => None,
     }
 }
 
@@ -1272,6 +1287,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
+        | Request::CopyFileRange { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
@@ -1329,6 +1345,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
+        | Request::CopyFileRange { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)

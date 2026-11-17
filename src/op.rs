@@ -86,6 +86,8 @@ flat_enum! {
         Splice,
         /// Duplicate pipe contents inside the kernel.
         Tee,
+        /// Copy a range of one file into another inside the kernel.
+        CopyFileRange,
         /// Post a completion to another ring or thread.
         MsgRing,
         /// Complete after a duration.
@@ -519,6 +521,30 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The most bytes to copy.
         len: u32,
     },
+    /// Copy up to `len` bytes from the file `from` to the file `to` inside
+    /// the kernel (`copy_file_range(2)`), which may share storage instead
+    /// of copying it (a reflink). Both must be regular files; the two
+    /// ranges of one file must not overlap. An offset is where to read or
+    /// write, or `None` to use and advance the file's position. Completes
+    /// with the bytes copied, which is zero at end of input. Files on two
+    /// file systems fail with [`ErrorKind::CrossesDevices`] unless the file
+    /// system type supports copying between them. A failure may
+    /// have written part of the range (a server-side copy on a network
+    /// file system reports no count), so its effect is `Uncertain`.
+    /// Offsets must not exceed `i64::MAX`. Linux only so far, through the
+    /// blocking pool: io_uring has no such operation.
+    CopyFileRange {
+        /// The file to read.
+        from: TargetDescriptor<'fd>,
+        /// Where to read in `from`.
+        from_offset: Option<u64>,
+        /// The file to write.
+        to: TargetDescriptor<'fd>,
+        /// Where to write in `to`.
+        to_offset: Option<u64>,
+        /// The most bytes to copy.
+        len: u32,
+    },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
         /// How long to wait.
@@ -543,7 +569,9 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::FsSync { target, .. }
             | Self::Fallocate { target, .. } => Some(*target),
             // The output: what `splice(2)` and `tee(2)` name first.
-            Self::Splice { to, .. } | Self::Tee { to, .. } => Some(*to),
+            Self::Splice { to, .. } | Self::Tee { to, .. } | Self::CopyFileRange { to, .. } => {
+                Some(*to)
+            }
             Self::OpenAt { dir, .. }
             | Self::Statx { dir, .. }
             | Self::MkdirAt { dir, .. }
@@ -577,6 +605,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
+            Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }
@@ -646,6 +675,8 @@ pub enum Done<S: MemorySource> {
     Splice,
     /// Nothing to return; the outcome counts the bytes copied.
     Tee,
+    /// Nothing to return; the outcome counts the bytes copied.
+    CopyFileRange,
     /// Nothing to return.
     Timeout,
 }

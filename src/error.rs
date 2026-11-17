@@ -45,6 +45,9 @@ pub enum ErrorKind {
     IsADirectory,
     /// The directory to remove is not empty.
     DirectoryNotEmpty,
+    /// The operation cannot span two file systems (a rename or a
+    /// file-range copy between them).
+    CrossesDevices,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -122,6 +125,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::NOTDIR => ErrorKind::NotADirectory,
             Errno::ISDIR => ErrorKind::IsADirectory,
             Errno::NOTEMPTY => ErrorKind::DirectoryNotEmpty,
+            Errno::XDEV => ErrorKind::CrossesDevices,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -151,6 +155,7 @@ impl Error {
             F::ERROR_ALREADY_EXISTS | F::ERROR_FILE_EXISTS => ErrorKind::AlreadyExists,
             F::ERROR_DIRECTORY => ErrorKind::NotADirectory,
             F::ERROR_DIR_NOT_EMPTY => ErrorKind::DirectoryNotEmpty,
+            F::ERROR_NOT_SAME_DEVICE => ErrorKind::CrossesDevices,
             _ => ErrorKind::Other,
         };
         Self {
@@ -193,6 +198,7 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
             std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,
             std::io::ErrorKind::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
+            std::io::ErrorKind::CrossesDevices => ErrorKind::CrossesDevices,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

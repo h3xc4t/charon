@@ -342,6 +342,23 @@ splicing into a pipe whose readers are gone gives `BrokenPipe`; whether
 the kernel also raises `SIGPIPE` there is untested (Rust programs ignore
 it by default).
 
+**File-range copies.** `CopyFileRange` copies up to `len` bytes between
+two regular files inside the kernel (`copy_file_range(2)`), at explicit
+offsets or each file's position, and completes with the bytes copied (zero
+at end of input). io_uring has no opcode for it, so the routing table names
+only the pool, which takes it when both ends are regular files (the only
+kind the kernel accepts) and holds its own reference to each; anything
+else, including a pipe that could make a worker wait, is declined, leaving
+no backend (`Unsupported`, `copy_file_range_takes_no_pipe`, either end).
+Files on two file systems fail with `CrossesDevices` unless both are of a
+type that copies between its instances
+(`copy_file_range_reports_crossing_file_systems`; `docs/quirks.md`,
+Limits). Offsets past
+`i64::MAX` are rejected with `InvalidInput`. A failure is `Uncertain`:
+the system call reports a short count where it can, but a server-side copy
+on a network file system may have written part of the range before failing.
+Linux only; FreeBSD has the call too but is not routed yet.
+
 The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
 `SolarisEventPorts`, `SolarisDevPoll`, `PosixAio`, `PosixPoll`,
@@ -410,13 +427,14 @@ flight. `Heap` is the only implementation so far.
 
 ### Operations (`src/op.rs`)
 
-- `SyscallOpKind`: flat `#[repr(u8)]` enum of all 33 operations the router
+- `SyscallOpKind`: flat `#[repr(u8)]` enum of all 34 operations the router
   knows. `COUNT`, `ALL`, `index` and `pick` (table lookup) come from one
   macro, the only place discriminants are cast.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
   `SendZeroCopy`, `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`,
-  `RenameAt`, `FsSync`, `Fallocate`, `Splice`, `Tee`, `Timeout`.
+  `RenameAt`, `FsSync`, `Fallocate`, `Splice`, `Tee`, `CopyFileRange`,
+  `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -858,9 +876,8 @@ allocator metadata from backing memory:
   (`EVFILT_SIGNAL` on BSD/macOS, console handler posting to the port on
   Windows). Never block `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`; build the mask
   from an empty set so glibc's internal real-time signals stay unblocked.
-- **More operations:** path operations, DNS (pool), sockets, `Splice`/`Tee`/
-  `CopyFileRange`, `SendZeroCopy`/`RecvZeroCopy`, and the rest of
-  `SyscallOpKind`.
+- **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
+  `SyscallOpKind` (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
   and `RdmaVerbs` for InfiniBand/RDMA. Combining RIO, IoRing and IOCP needs
   one operation registry with separate registration identities.
@@ -920,8 +937,10 @@ Each phase unlocks the next without breaking earlier invariants:
       elsewhere; `Fallocate` on Linux; `Splice`/`Tee` on io_uring, *open
       there:* an epoll driver that waits on both ends; `SendZeroCopy` on
       io_uring, absorbing `IORING_CQE_F_NOTIF` in the driver, *open
-      there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`):
-      `RecvZeroCopy`, `CopyFileRange`, `ResolveDns`, `LinkTimeout`,
+      there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`;
+      `CopyFileRange` on the Linux pool, with `ErrorKind::CrossesDevices`,
+      *open there:* FreeBSD):
+      `RecvZeroCopy`, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
 3. **Compute backend & hardware probing:**
@@ -1123,6 +1142,8 @@ None. The questions previously open here are settled by Design decisions 6,
     send's release at teardown (Q1): waiting is the default because it is
     what `Engine::scope` promises everywhere else, and
     `LEAK_UNRELEASED_ZERO_COPY` with `release_grace` trades it for a leak.
+    Falling down the backend chain (a backend absent, refused by its probe
+    or failing to start) is routing, not a quirk, and happens silently.
     Limits with one sound answer (the ring size) are reported as errors or
     capacities and listed there as well. Ruled by the user: "document the
     behaviour and give the users the choice"; "the policy should always be

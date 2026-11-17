@@ -11,6 +11,12 @@ without a cost the user would notice: waiting with no bound, leaking
 memory, copying, falling back to a slower path, or refusing an operation.
 Charon never pays such a cost on the user's behalf without saying so.
 
+Routing down the backend chain is not a quirk: when a backend is missing,
+fails its probe or fails to start, the next tier takes the operation
+without notice (`AGENTS.md` §8). A "slower path" here means degrading an
+operation on the backend that took it, such as a copying send in place of a
+zero-copy one.
+
 - **The user decides.** Each quirk with more than one acceptable answer has
   a flag in `charon::quirks::Quirks` (a `bitflags` set in
   `Config::quirks`). A choice that needs a value as well as a flag gets a
@@ -107,3 +113,16 @@ real limit. More than 32768 entries is rejected with `InvalidInput` by
 Pinned by `oversized_rings_are_rejected_not_shrunk` (control: without the
 check the scope silently starts without io_uring) and, for every queue
 size, the Kani proof `capacity_leaves_room_for_every_entry`.
+
+### File-range copies across file systems
+
+`copy_file_range(2)` copies between two file systems only when both are of
+one type that implements it (Linux 5.19 and later, and stable kernels the
+change was backported to); otherwise it fails with `EXDEV`, which charon
+reports as `ErrorKind::CrossesDevices` rather than copying through user
+space itself. A caller that wants the copy anyway reads and writes.
+Between Linux 5.3 and 5.18 the kernel copied across file systems itself,
+and on some virtual file systems reported success without copying; charon
+cannot detect that and does not try. Pinned by
+`copy_file_range_reports_crossing_file_systems` (a memfd to `/dev/shm`;
+control: without the `EXDEV` mapping the kind is `Other`).

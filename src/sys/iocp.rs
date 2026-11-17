@@ -270,6 +270,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Fallocate { .. }
             | Request::Splice { .. }
             | Request::Tee { .. }
+            | Request::CopyFileRange { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }

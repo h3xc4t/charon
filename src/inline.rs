@@ -57,6 +57,7 @@ impl Driver for Inline {
             | Request::Fallocate { .. }
             | Request::Splice { .. }
             | Request::Tee { .. }
+            | Request::CopyFileRange { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }

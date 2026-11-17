@@ -98,6 +98,15 @@ enum Work {
         len: core::num::NonZeroU64,
         mode: crate::op::Allocation,
     },
+    /// Both are regular files, held for the job.
+    #[cfg(target_os = "linux")]
+    CopyFileRange {
+        from: HeldDescriptor,
+        from_offset: Option<u64>,
+        to: HeldDescriptor,
+        to_offset: Option<u64>,
+        len: u32,
+    },
     /// `socket(2)` returns at once.
     #[cfg(unix)]
     Socket {
@@ -194,6 +203,16 @@ impl Work {
                 let path = unsafe { path.as_c_str() };
                 return sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0);
             }
+            #[cfg(target_os = "linux")]
+            Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
+                return sys::os::copy_file_range(
+                    from.borrow(),
+                    from_offset,
+                    to.borrow(),
+                    to_offset,
+                    len,
+                );
+            }
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
                 // SAFETY: as for `MkdirAt`.
@@ -282,9 +301,28 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
+        | Request::CopyFileRange { .. }
         | Request::Timeout { .. } => return None,
     };
     Some(work)
+}
+
+/// The work for `copy_file_range(2)` between two regular files, or `None`
+/// if either is something else: the kernel refuses anything else, and a
+/// pipe or socket could make the pool wait.
+#[cfg(target_os = "linux")]
+fn copy_work(
+    from: Target<'_>,
+    from_offset: Option<u64>,
+    to: Target<'_>,
+    to_offset: Option<u64>,
+    len: u32,
+) -> Result<Option<Work>, Error> {
+    if !(sys::os::is_regular_file(from.descriptor)? && sys::os::is_regular_file(to.descriptor)?) {
+        return Ok(None);
+    }
+    let (from, to) = (from.persist()?, to.persist()?);
+    Ok(Some(Work::CopyFileRange { from, from_offset, to, to_offset, len }))
 }
 
 /// Windows runs none of these in the pool yet.
@@ -411,7 +449,10 @@ impl Driver for Pool<'_> {
                 | SyscallOpKind::FsSync
                 | SyscallOpKind::AsyncCancel
         ) || (cfg!(target_os = "linux")
-            && matches!(kind, SyscallOpKind::Statx | SyscallOpKind::Fallocate))
+            && matches!(
+                kind,
+                SyscallOpKind::Statx | SyscallOpKind::Fallocate | SyscallOpKind::CopyFileRange
+            ))
             || (cfg!(unix)
                 && matches!(
                     kind,
@@ -438,6 +479,16 @@ impl Driver for Pool<'_> {
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
+                return match copy_work(from, from_offset, to, to_offset, len) {
+                    Ok(Some(work)) => self.enqueue(cookie, work),
+                    Ok(None) => Start::Declined,
+                    Err(error) => Start::Rejected(error),
+                };
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::CopyFileRange { .. } => return Start::Declined,
             Request::Socket { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -485,7 +536,9 @@ impl Driver for Pool<'_> {
             }
             #[cfg(not(target_os = "linux"))]
             Request::Fallocate { .. } => return Start::Declined,
-            Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
+            Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
+                return Start::Declined;
+            }
             Request::Timeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }

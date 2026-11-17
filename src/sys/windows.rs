@@ -179,6 +179,7 @@ pub(crate) fn perform_blocking(
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
+        | Request::CopyFileRange { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }

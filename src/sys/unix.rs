@@ -58,6 +58,14 @@ pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error
     Ok(())
 }
 
+/// Whether `fd` is a regular file, the only kind `copy_file_range(2)`
+/// takes.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_regular_file(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
+    Ok(file_type == FileType::RegularFile)
+}
+
 /// Whether `fd` refers to storage, where a read or write ends in bounded
 /// time: a regular file or a block device. Everything else (pipes, sockets,
 /// terminals) can block indefinitely.
@@ -127,8 +135,11 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         }
         #[cfg(not(target_os = "linux"))]
         Request::Fallocate { .. } => return Err(Errno::INVAL.into()),
-        // Pipes can wait forever; the pool takes neither.
-        Request::Splice { .. } | Request::Tee { .. } => return Err(Errno::INVAL.into()),
+        // Pipes can wait forever; the pool takes neither. It copies file
+        // ranges with `copy_file_range`, which takes two descriptors.
+        Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
+            return Err(Errno::INVAL.into());
+        }
         Request::Shutdown { how, .. } => {
             shutdown(fd, how)?;
             0
@@ -154,6 +165,28 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         }
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// Copies up to `len` bytes from `from` to `to` (`copy_file_range(2)`),
+/// at the given offsets or each file's position, and returns the count.
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_file_range(
+    from: BorrowedFd<'_>,
+    from_offset: Option<u64>,
+    to: BorrowedFd<'_>,
+    to_offset: Option<u64>,
+    len: u32,
+) -> Result<u32, Error> {
+    let (mut from_offset, mut to_offset) = (from_offset, to_offset);
+    let copied = rustix::fs::copy_file_range(
+        from,
+        from_offset.as_mut(),
+        to,
+        to_offset.as_mut(),
+        crate::num::usize_from(len),
+    )?;
+    // At most `len`, which is a `u32`.
+    Ok(u32::try_from(copied).unwrap_or(u32::MAX))
 }
 
 /// `fallocate(2)`'s mode for `mode`.
@@ -597,6 +630,7 @@ pub(crate) fn perform_ready(
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
+        | Request::CopyFileRange { .. }
         | Request::Timeout { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
