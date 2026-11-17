@@ -14,9 +14,9 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, RawBuf, Request, Target};
 use crate::error::{Error, ErrorKind};
-use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(target_os = "linux")]
-use crate::op::{FileKind, Symlinks, Timestamp};
+use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
+use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 use crate::path::MetadataBuf;
 use crate::slab::PageSize;
 
@@ -120,6 +120,15 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
             fsync(fd, data_only)?;
             0
         }
+        #[cfg(target_os = "linux")]
+        Request::Fallocate { offset, len, mode, .. } => {
+            rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
+            0
+        }
+        #[cfg(not(target_os = "linux"))]
+        Request::Fallocate { .. } => return Err(Errno::INVAL.into()),
+        // Pipes can wait forever; the pool takes neither.
+        Request::Splice { .. } | Request::Tee { .. } => return Err(Errno::INVAL.into()),
         Request::Shutdown { how, .. } => {
             shutdown(fd, how)?;
             0
@@ -144,6 +153,18 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         }
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// `fallocate(2)`'s mode for `mode`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn allocation_flags(mode: Allocation) -> rustix::fs::FallocateFlags {
+    use rustix::fs::FallocateFlags as F;
+    match mode {
+        Allocation::Reserve => F::empty(),
+        Allocation::ReserveKeepSize => F::KEEP_SIZE,
+        Allocation::PunchHole => F::PUNCH_HOLE.union(F::KEEP_SIZE),
+        Allocation::ZeroRange => F::ZERO_RANGE,
+    }
 }
 
 /// The directory a path operation starts from: `dir`, or the current
@@ -571,6 +592,9 @@ pub(crate) fn perform_ready(
             send_nowait(fd, prefix(slice, limit))?
         }
         Request::FsSync { .. }
+        | Request::Fallocate { .. }
+        | Request::Splice { .. }
+        | Request::Tee { .. }
         | Request::Timeout { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }

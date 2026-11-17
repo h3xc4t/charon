@@ -735,6 +735,9 @@ impl<'env> Driver<'env> {
                 sqe.op_flags.fsync_flags =
                     if data_only { IoringFsyncFlags::DATASYNC } else { IoringFsyncFlags::empty() };
             }
+            Request::Fallocate { .. } | Request::Splice { .. } | Request::Tee { .. } => {
+                dirs = set_kernel_copy(&mut sqe, request)?;
+            }
             Request::Timeout { duration } => {
                 let Some(cell) = self.timespecs.get(usize_from(cookie.slot().value())) else {
                     return Err(Start::Rejected(Errno::BUSY.into()));
@@ -1043,18 +1046,18 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::MkdirAt => Some(IoringOp::Mkdirat),
         K::UnlinkAt => Some(IoringOp::Unlinkat),
         K::RenameAt => Some(IoringOp::Renameat),
+        K::Fallocate => Some(IoringOp::Fallocate),
+        K::Splice => Some(IoringOp::Splice),
+        K::Tee => Some(IoringOp::Tee),
         K::Timeout => Some(IoringOp::Timeout),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
         | K::WriteFixed
         | K::ReadDirect
         | K::WriteDirect
-        | K::Fallocate
         | K::WatchVnode
         | K::SendZeroCopy
         | K::RecvZeroCopy
-        | K::Splice
-        | K::Tee
         | K::MsgRing
         | K::LinkTimeout
         | K::SignalWait
@@ -1127,6 +1130,9 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
+        | Request::Fallocate { .. }
+        | Request::Splice { .. }
+        | Request::Tee { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
@@ -1134,6 +1140,68 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
 
 const fn set_path(sqe: &mut io_uring_sqe, path: RawPath) {
     sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(path.as_ptr().cast_mut().cast());
+}
+
+/// Fills the entry for an operation that allocates or moves file data
+/// inside the kernel, and returns the descriptor it holds for it.
+fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, Start> {
+    let mut dirs: Dirs = [None, None];
+    match *request {
+        Request::Fallocate { target, offset, len, mode } => {
+            // `io_fallocate_prep`: the length travels in `addr` (the
+            // union's plain 64-bit view of it), the mode in `len`.
+            sqe.opcode = IoringOp::Fallocate;
+            set_target(sqe, target);
+            sqe.off_or_addr2.off = offset;
+            sqe.addr_or_splice_off_in.splice_off_in = len.get();
+            sqe.len.len = super::unix::allocation_flags(mode).bits();
+        }
+        Request::Splice { from, from_offset, to, to_offset, len } => {
+            sqe.opcode = IoringOp::Splice;
+            set_target(sqe, to);
+            // -1: a pipe, or the file position (`io_splice_prep`).
+            sqe.off_or_addr2.off = to_offset.unwrap_or(u64::MAX);
+            sqe.addr_or_splice_off_in.splice_off_in = from_offset.unwrap_or(u64::MAX);
+            sqe.splice_fd_in_or_file_index_or_addr_len.splice_fd_in =
+                splice_input(&mut dirs, from)?;
+            sqe.len.len = len;
+        }
+        Request::Tee { from, to, len } => {
+            // `io_tee_prep` refuses any offset.
+            sqe.opcode = IoringOp::Tee;
+            set_target(sqe, to);
+            sqe.splice_fd_in_or_file_index_or_addr_len.splice_fd_in =
+                splice_input(&mut dirs, from)?;
+            sqe.len.len = len;
+        }
+        Request::Read { .. }
+        | Request::Write { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::Shutdown { .. }
+        | Request::OpenAt { .. }
+        | Request::Close { .. }
+        | Request::Statx { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. }
+        | Request::FsSync { .. }
+        | Request::Timeout { .. } => return Err(Start::Declined),
+    }
+    Ok(dirs)
+}
+
+/// The number a splice or tee reads from. The kernel looks the input up
+/// only when the operation runs, after `submit` has returned, so the entry
+/// names a reference held until its completion; never a fixed-file index
+/// (`SPLICE_F_FD_IN_FIXED` is looked up just as late).
+fn splice_input(held: &mut Dirs, from: Target<'_>) -> Result<RawFd, Start> {
+    let [first, _] = held;
+    let input = hold(first, Some(from))?;
+    Ok(input.map_or(-1, |input| input.borrow().as_raw_fd()))
 }
 
 /// Stores in `held` the reference that keeps `dir` open for the entry.

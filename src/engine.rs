@@ -174,6 +174,9 @@ enum Held<S: MemorySource, P: Phase> {
         to: KernelPath,
     },
     FsSync,
+    Fallocate,
+    Splice,
+    Tee,
     Timeout,
 }
 
@@ -196,6 +199,9 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
             SyscallOp::FsSync { .. } => Self::FsSync,
+            SyscallOp::Fallocate { .. } => Self::Fallocate,
+            SyscallOp::Splice { .. } => Self::Splice,
+            SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
     }
@@ -217,6 +223,9 @@ impl<S: MemorySource> Held<S, Running> {
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
             Self::FsSync => Held::FsSync,
+            Self::Fallocate => Held::Fallocate,
+            Self::Splice => Held::Splice,
+            Self::Tee => Held::Tee,
             Self::Timeout => Held::Timeout,
         }
     }
@@ -240,6 +249,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
+            Self::Fallocate => SyscallOpKind::Fallocate,
+            Self::Splice => SyscallOpKind::Splice,
+            Self::Tee => SyscallOpKind::Tee,
             Self::Timeout => SyscallOpKind::Timeout,
         }
     }
@@ -261,6 +273,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::Fallocate
+            | Self::Splice
+            | Self::Tee
             | Self::Timeout => false,
         }
     }
@@ -283,11 +298,15 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
+            | Self::Splice
+            | Self::Tee
             | Self::Timeout => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
-            Self::FsSync | Self::Connect | Self::OpenAt { .. } | Self::Close(_) => {
-                FailureEffect::Uncertain
-            }
+            Self::FsSync
+            | Self::Fallocate
+            | Self::Connect
+            | Self::OpenAt { .. }
+            | Self::Close(_) => FailureEffect::Uncertain,
         }
     }
 
@@ -311,6 +330,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::Fallocate
+            | Self::Splice
+            | Self::Tee
             | Self::Timeout => CancelEffect::NoEffect,
         }
     }
@@ -369,6 +391,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
             Self::FsSync => Done::FsSync,
+            Self::Fallocate => Done::Fallocate,
+            Self::Splice => Done::Splice,
+            Self::Tee => Done::Tee,
             Self::Timeout => Done::Timeout,
         }
     }
@@ -1286,7 +1311,11 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Accept { target }
         | Request::Connect { target, .. }
         | Request::Shutdown { target, .. }
-        | Request::FsSync { target, .. } => {
+        | Request::FsSync { target, .. }
+        | Request::Fallocate { target, .. }
+        // io_uring holds its own reference to the input.
+        | Request::Splice { to: target, .. }
+        | Request::Tee { to: target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
         // io_uring and the pool hold their own references to directories.
@@ -1373,6 +1402,31 @@ fn describe<'a, S: MemorySource>(
         },
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
+        }
+        SyscallOp::Fallocate { target, offset, len, mode } => {
+            // Both backends pass `loff_t`s: a range past `i64::MAX` would
+            // turn negative.
+            let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
+            if end.is_none() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::Fallocate { target: resolve(files, target)?, offset, len, mode }
+        }
+        SyscallOp::Splice { from, from_offset, to, to_offset, len } => {
+            // As for `Fallocate`; `u64::MAX` would also read as "no offset".
+            if [from_offset, to_offset].into_iter().flatten().any(|o| i64::try_from(o).is_err()) {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::Splice {
+                from: resolve(files, from)?,
+                from_offset,
+                to: resolve(files, to)?,
+                to_offset,
+                len,
+            }
+        }
+        SyscallOp::Tee { from, to, len } => {
+            Request::Tee { from: resolve(files, from)?, to: resolve(files, to)?, len }
         }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
     })
@@ -1501,8 +1555,13 @@ mod tests {
 
     use super::*;
     use crate::buf::Heap;
+    use core::num::NonZeroU64;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
     use crate::op::{
-        Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind,
+        Allocation, Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType,
+        Symlinks, UnlinkKind,
     };
     use crate::path::MetadataBuf;
     use crate::state::Unsubmitted;
@@ -1554,8 +1613,8 @@ mod tests {
         POOL.union(BackendMask::INLINE),
     ];
 
-    fn device(path: &str) -> std::fs::File {
-        std::fs::File::options().read(true).write(true).open(path).expect(path)
+    fn device(path: &str) -> File {
+        File::options().read(true).write(true).open(path).expect(path)
     }
 
     /// `path`, registered: only registered devices are classified inline.
@@ -1630,7 +1689,7 @@ mod tests {
                 not_inline(engine, &ticket);
             }
             // An unknown character device declines, even a harmless one.
-            let urandom = std::fs::File::open("/dev/urandom").expect("/dev/urandom");
+            let urandom = File::open("/dev/urandom").expect("/dev/urandom");
             let urandom = engine.register(urandom.into()).expect("register");
             if let Ok(ticket) = engine.submit(read_op(urandom.into(), 8)) {
                 not_inline(engine, &ticket);
@@ -1739,6 +1798,7 @@ mod tests {
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::Fallocate,
                     K::OpenAt,
                     K::Close,
                     K::Statx,
@@ -1751,18 +1811,22 @@ mod tests {
                     K::Send,
                     K::Recv,
                     K::Shutdown,
+                    K::Splice,
+                    K::Tee,
                     K::Timeout,
                     K::AsyncCancel,
                 ],
             ),
-            // fsync is not a readiness operation; the pool provides it,
-            // and the path operations.
+            // fsync and fallocate are not readiness operations; the pool
+            // provides them, and the path operations. Splice and tee wait
+            // on pipes, which the pool never does.
             (
                 EPOLL,
                 &[
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::Fallocate,
                     K::OpenAt,
                     K::Close,
                     K::Statx,
@@ -1785,6 +1849,7 @@ mod tests {
                     K::Read,
                     K::Write,
                     K::FsSync,
+                    K::Fallocate,
                     K::OpenAt,
                     K::Close,
                     K::Statx,
@@ -2004,12 +2069,251 @@ mod tests {
         });
     }
 
+    const fn allocate(
+        target: TargetDescriptor<'_>,
+        offset: u64,
+        len: u64,
+        mode: Allocation,
+    ) -> SyscallOp<'_, Heap> {
+        let len = NonZeroU64::new(len).expect("non-zero");
+        SyscallOp::Fallocate { target, offset, len, mode }
+    }
+
+    const fn splice<'fd>(
+        from: TargetDescriptor<'fd>,
+        from_offset: Option<u64>,
+        to: TargetDescriptor<'fd>,
+        to_offset: Option<u64>,
+    ) -> SyscallOp<'fd, Heap> {
+        SyscallOp::Splice { from, from_offset, to, to_offset, len: 16 }
+    }
+
+    /// Fills a pipe or file at its position.
+    fn put(fd: impl AsFd, bytes: &[u8]) {
+        let written = rustix::io::write(fd, bytes).expect("write");
+        assert_eq!(written, bytes.len());
+    }
+
+    /// Reads what is waiting in a pipe, up to 64 bytes.
+    fn take(fd: impl AsFd) -> Vec<u8> {
+        let mut buf = [0_u8; 64];
+        let read = rustix::io::read(fd, &mut buf).expect("read");
+        buf.get(..read).expect("in bounds").to_vec()
+    }
+
+    #[test]
+    fn fallocate_reserves_and_punches_holes() {
+        each(&ALL, |engine| {
+            let file = File::from(memfd());
+            put(&file, b"hello, styx");
+            let target = TargetDescriptor::Borrowed(file.as_fd());
+            let size = || file.metadata().expect("metadata").len();
+
+            let _ticket =
+                engine.submit(allocate(target, 0, 4096, Allocation::Reserve)).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            assert!(matches!(done.done, Done::Fallocate));
+            assert_eq!(size(), 4096, "grown to cover the range");
+
+            let _ticket = engine
+                .submit(allocate(target, 4096, 4096, Allocation::ReserveKeepSize))
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(size(), 4096, "size kept");
+
+            let _ticket =
+                engine.submit(allocate(target, 0, 5, Allocation::PunchHole)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            let mut start = [0xff_u8; 11];
+            file.read_exact_at(&mut start, 0).expect("read");
+            assert_eq!(&start, b"\0\0\0\0\0, styx");
+            assert_eq!(size(), 4096, "size kept");
+        });
+    }
+
+    #[test]
+    fn fallocate_failures_are_uncertain() {
+        each(&ALL, |engine| {
+            // Read-only: every backend reaches the kernel, which refuses.
+            let file = File::open("/proc/self/exe").expect("open");
+            let _ticket = engine
+                .submit(allocate(file.as_fd().into(), 0, 1, Allocation::Reserve))
+                .expect("submit");
+            let done = only(engine);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("read-only, yet {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(effect, FailureEffect::Uncertain);
+        });
+    }
+
+    #[test]
+    fn fallocate_rejects_ranges_past_i64() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let at_limit = 0_u64.wrapping_sub(1) >> 1_u32;
+            for (offset, len) in [(at_limit, 1), (1, at_limit), (u64::MAX, 1)] {
+                let rejected = engine
+                    .submit(allocate(file.as_fd().into(), offset, len, Allocation::Reserve))
+                    .expect_err("past i64::MAX");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                assert!(matches!(
+                    rejected.op,
+                    SyscallOp::Fallocate { offset: o, len: l, .. } if o == offset && l.get() == len
+                ));
+            }
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    #[test]
+    fn splice_moves_between_files_and_pipes() {
+        each(&[URING], |engine| {
+            let source = File::from(memfd());
+            put(&source, b"hello, styx");
+            let sink = File::from(memfd());
+            let (reader, writer) = std::io::pipe().expect("pipe");
+
+            // From a file at an offset into a pipe.
+            let _ticket = engine
+                .submit(splice(source.as_fd().into(), Some(7), writer.as_fd().into(), None))
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::Splice));
+
+            // From the pipe into a file at an offset.
+            let _ticket = engine
+                .submit(splice(reader.as_fd().into(), None, sink.as_fd().into(), Some(2)))
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut moved = [0xff_u8; 6];
+            sink.read_exact_at(&mut moved, 0).expect("read");
+            assert_eq!(&moved, b"\0\0styx");
+
+            // Neither end a pipe: the kernel refuses, and nothing moved.
+            let _ticket = engine
+                .submit(splice(source.as_fd().into(), Some(0), sink.as_fd().into(), Some(0)))
+                .expect("submit");
+            let done = only(engine);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("no pipe, yet {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(effect, FailureEffect::NoEffect);
+        });
+    }
+
+    #[test]
+    fn tee_copies_without_consuming() {
+        each(&[URING], |engine| {
+            let (a_reader, a_writer) = std::io::pipe().expect("pipe");
+            let (b_reader, b_writer) = std::io::pipe().expect("pipe");
+            let (c_reader, c_writer) = std::io::pipe().expect("pipe");
+            put(&a_writer, b"obol");
+
+            let _ticket = engine
+                .submit(SyscallOp::Tee {
+                    from: a_reader.as_fd().into(),
+                    to: b_writer.as_fd().into(),
+                    len: 16,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::Tee));
+
+            // The bytes are still in the first pipe: a splice from pipe to
+            // pipe takes them.
+            let _ticket = engine
+                .submit(splice(a_reader.as_fd().into(), None, c_writer.as_fd().into(), None))
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(take(&b_reader), b"obol");
+            assert_eq!(take(&c_reader), b"obol");
+        });
+    }
+
+    /// The kernel looks a splice's input up only when the splice runs,
+    /// after `submit` has returned; the driver's own reference keeps it.
+    #[test]
+    fn splice_input_may_be_closed_once_submitted() {
+        each(&[URING], |engine| {
+            let (a_reader, a_writer) = std::io::pipe().expect("pipe");
+            let (b_reader, b_writer) = std::io::pipe().expect("pipe");
+            let ticket = engine
+                .submit(splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None))
+                .expect("submit");
+            drop(a_reader);
+
+            put(&a_writer, b"lethe");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+            assert_eq!(take(&b_reader), b"lethe");
+        });
+    }
+
+    #[test]
+    fn splice_between_registered_files() {
+        each(&[URING], |engine| {
+            let source = memfd();
+            put(&source, b"charon");
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let source = engine.register(source).expect("register");
+            let writer = engine.register(OwnedFd::from(writer)).expect("register");
+            let _ticket =
+                engine.submit(splice(source.into(), Some(0), writer.into(), None)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
+            assert_eq!(take(&reader), b"charon");
+        });
+    }
+
+    #[test]
+    fn cancelled_splice_moves_nothing() {
+        each(&[URING], |engine| {
+            let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
+            let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
+            let ticket = engine
+                .submit(splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None))
+                .expect("submit");
+            let _canceling = engine.cancel(ticket);
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+            assert!(matches!(done.done, Done::Splice));
+        });
+    }
+
+    #[test]
+    fn splice_and_tee_need_io_uring() {
+        each(&[EPOLL, POOL], |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let rejected = engine
+                .submit(splice(reader.as_fd().into(), None, writer.as_fd().into(), None))
+                .expect_err("no backend takes it");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Splice { len: 16, .. }));
+            let rejected = engine
+                .submit(SyscallOp::Tee {
+                    from: reader.as_fd().into(),
+                    to: writer.as_fd().into(),
+                    len: 16,
+                })
+                .expect_err("no backend takes it");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Tee { len: 16, .. }));
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
     #[test]
     fn kernel_errors_are_normalised() {
         each(&ALL, |engine| {
             // A regular file opened read-only: every backend reaches the
             // kernel (io_uring itself, epoll through the pool).
-            let file = std::fs::File::open("/proc/self/exe").expect("open");
+            let file = File::open("/proc/self/exe").expect("open");
             let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: file.as_fd().into(),
@@ -2462,6 +2766,9 @@ mod tests {
                     | Done::UnlinkAt(_)
                     | Done::RenameAt { .. }
                     | Done::FsSync
+                    | Done::Fallocate
+                    | Done::Splice
+                    | Done::Tee
                     | Done::Timeout) => panic!("unexpected {other:?}"),
                 }
             }
@@ -2539,6 +2846,9 @@ mod tests {
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
             | Done::FsSync
+            | Done::Fallocate
+            | Done::Splice
+            | Done::Tee
             | Done::Timeout => None,
         };
         let fd = fd.expect("a created descriptor");

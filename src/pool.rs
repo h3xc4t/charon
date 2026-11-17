@@ -91,6 +91,13 @@ enum Work {
         descriptor: HeldDescriptor,
         data_only: bool,
     },
+    #[cfg(target_os = "linux")]
+    Fallocate {
+        descriptor: HeldDescriptor,
+        offset: u64,
+        len: core::num::NonZeroU64,
+        mode: crate::op::Allocation,
+    },
     /// `socket(2)` returns at once.
     #[cfg(unix)]
     Socket {
@@ -208,6 +215,11 @@ impl Work {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
                 (descriptor, Request::FsSync { target, data_only })
             }
+            #[cfg(target_os = "linux")]
+            Self::Fallocate { ref descriptor, offset, len, mode } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::Fallocate { target, offset, len, mode })
+            }
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
@@ -266,6 +278,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Accept { .. }
         | Request::Connect { .. }
         | Request::FsSync { .. }
+        | Request::Fallocate { .. }
+        | Request::Splice { .. }
+        | Request::Tee { .. }
         | Request::Timeout { .. } => return None,
     };
     Some(work)
@@ -394,7 +409,8 @@ impl Driver for Pool<'_> {
                 | SyscallOpKind::Write
                 | SyscallOpKind::FsSync
                 | SyscallOpKind::AsyncCancel
-        ) || (cfg!(target_os = "linux") && kind == SyscallOpKind::Statx)
+        ) || (cfg!(target_os = "linux")
+            && matches!(kind, SyscallOpKind::Statx | SyscallOpKind::Fallocate))
             || (cfg!(unix)
                 && matches!(
                     kind,
@@ -415,6 +431,12 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
+            #[cfg(target_os = "linux")]
+            Request::Fallocate { target, .. } => (target, Some(0)),
+            #[cfg(not(target_os = "linux"))]
+            Request::Fallocate { .. } => return Start::Declined,
+            // A pipe end can wait forever for its peer.
+            Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             Request::Socket { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -455,6 +477,13 @@ impl Driver for Pool<'_> {
             Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
             Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
+            #[cfg(target_os = "linux")]
+            Request::Fallocate { offset, len, mode, .. } => {
+                Work::Fallocate { descriptor, offset, len, mode }
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::Fallocate { .. } => return Start::Declined,
+            Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             Request::Timeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }

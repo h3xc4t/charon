@@ -1,7 +1,7 @@
 //! Operations: what can be asked of the engine, and what comes back.
 
 use core::marker::PhantomData;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
 use crate::buf::{IoBuf, MemorySource};
@@ -166,6 +166,24 @@ impl Disposition {
     pub const fn truncates(self) -> bool {
         matches!(self, Self::TruncateExisting | Self::CreateOrTruncate)
     }
+}
+
+/// What [`SyscallOp::Fallocate`] does to its range (`fallocate(2)`'s
+/// modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Allocation {
+    /// Allocate storage for the range, growing the file if the range ends
+    /// past it. Bytes not written before read as zero.
+    Reserve,
+    /// Allocate storage for the range without changing the file's size
+    /// (`FALLOC_FL_KEEP_SIZE`).
+    ReserveKeepSize,
+    /// Free the range's storage; it reads as zero afterwards, and the size
+    /// is unchanged (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`).
+    PunchHole,
+    /// Make the range read as zero, allocated, growing the file if the
+    /// range ends past it (`FALLOC_FL_ZERO_RANGE`).
+    ZeroRange,
 }
 
 /// Whether [`SyscallOp::Statx`] describes a symbolic link at the end of
@@ -446,6 +464,49 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// Skip metadata that is not needed to read the data back.
         data_only: bool,
     },
+    /// Allocate, zero or free storage for `len` bytes of `target` from
+    /// `offset` (`fallocate(2)`). A failure may have allocated part of the
+    /// range, so its effect is `Uncertain`. `offset + len` must not exceed
+    /// `i64::MAX`. Linux only so far.
+    Fallocate {
+        /// The file.
+        target: TargetDescriptor<'fd>,
+        /// Where the range starts.
+        offset: u64,
+        /// How long it is.
+        len: NonZeroU64,
+        /// What to do with it.
+        mode: Allocation,
+    },
+    /// Move up to `len` bytes from `from` to `to` inside the kernel
+    /// (`splice(2)`); at least one of them must be a pipe. An offset is
+    /// where to read or write in a file, or `None` to use and advance its
+    /// position; a pipe's must be `None`. Completes with the bytes moved,
+    /// which is zero at end of input. Waits while the input is empty or
+    /// the output full. Linux only so far.
+    Splice {
+        /// The input.
+        from: TargetDescriptor<'fd>,
+        /// Where to read in `from`.
+        from_offset: Option<u64>,
+        /// The output.
+        to: TargetDescriptor<'fd>,
+        /// Where to write in `to`.
+        to_offset: Option<u64>,
+        /// The most bytes to move.
+        len: u32,
+    },
+    /// Copy up to `len` bytes from the pipe `from` to the pipe `to`
+    /// without consuming them (`tee(2)`). Completes with the bytes copied.
+    /// Linux only so far.
+    Tee {
+        /// The pipe to copy from; its bytes stay there.
+        from: TargetDescriptor<'fd>,
+        /// The pipe to copy to.
+        to: TargetDescriptor<'fd>,
+        /// The most bytes to copy.
+        len: u32,
+    },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
         /// How long to wait.
@@ -466,7 +527,10 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Accept { target }
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
-            | Self::FsSync { target, .. } => Some(*target),
+            | Self::FsSync { target, .. }
+            | Self::Fallocate { target, .. } => Some(*target),
+            // The output: what `splice(2)` and `tee(2)` name first.
+            Self::Splice { to, .. } | Self::Tee { to, .. } => Some(*to),
             Self::OpenAt { dir, .. }
             | Self::Statx { dir, .. }
             | Self::MkdirAt { dir, .. }
@@ -496,6 +560,9 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::Fallocate { .. } => SyscallOpKind::Fallocate,
+            Self::Splice { .. } => SyscallOpKind::Splice,
+            Self::Tee { .. } => SyscallOpKind::Tee,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }
@@ -557,6 +624,12 @@ pub enum Done<S: MemorySource> {
     },
     /// Nothing to return.
     FsSync,
+    /// Nothing to return.
+    Fallocate,
+    /// Nothing to return; the outcome counts the bytes moved.
+    Splice,
+    /// Nothing to return; the outcome counts the bytes copied.
+    Tee,
     /// Nothing to return.
     Timeout,
 }

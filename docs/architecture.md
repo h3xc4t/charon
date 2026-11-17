@@ -286,6 +286,32 @@ pool reports `close`'s error through rustix's `try_close`.
 Windows declines path operations so far; macOS and the BSDs run them on
 the pool (type-checked only).
 
+**Fallocate.** `Fallocate` takes an `op::Allocation` (`Reserve`,
+`ReserveKeepSize`, `PunchHole`, `ZeroRange`) instead of raw
+`FALLOC_FL_*` flags, and a `NonZeroU64` length. A range ending past
+`i64::MAX` is rejected with `InvalidInput` before any backend sees it,
+since both backends hand the kernel signed offsets. A failure may have
+allocated part of the range, so it is `Uncertain`. io_uring and the pool
+(storage descriptors only, like `FsSync`) run it; Linux only.
+
+**Splice and tee.** `Splice` moves bytes between two descriptors, at least
+one a pipe, inside the kernel; `Tee` copies between two pipes without
+consuming. Both complete with the byte count, and a failure moved nothing
+(the kernel reports a short count instead). io_uring looks the input end
+up by number only when the operation runs, after `submit` returns, so the
+driver holds its own reference to it per slot, as for a path operation's
+directory, and never passes it as a fixed-file index
+(`splice_input_may_be_closed_once_submitted`, which fails without the
+hold); the output end is the entry's ordinary target. Only io_uring runs
+them: a pipe end can wait forever for its peer, which the pool must never
+do, and a readiness driver would have to wait on two descriptors at once,
+which the epoll driver does not yet do. The routing table still lists the
+pool and epoll; both decline. A cancelled splice waiting on an empty pipe
+is `Canceled(NoEffect)` (`cancelled_splice_moves_nothing`). *Not pinned:*
+splicing into a pipe whose readers are gone gives `BrokenPipe`; whether
+the kernel also raises `SIGPIPE` there is untested (Rust programs ignore
+it by default).
+
 The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
 `SolarisEventPorts`, `SolarisDevPoll`, `PosixAio`, `PosixPoll`,
@@ -360,7 +386,7 @@ flight. `Heap` is the only implementation so far.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
   `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`, `RenameAt`, `FsSync`,
-  `Timeout`.
+  `Fallocate`, `Splice`, `Tee`, `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -379,7 +405,7 @@ flight. `Heap` is the only implementation so far.
   its result plus what moved before an error (`sys::Moved`: nothing, a byte
   count, or unknown). The operation kind decides a failure that reported no
   bytes. A failed read or write moved nothing (the OS reports a short count
-  instead), and a failed `fsync` or `connect` is `Uncertain`. It also
+  instead), and a failed `fsync`, `fallocate` or `connect` is `Uncertain`. It also
   decides a cancel that reported no bytes: a cancelled `connect` is
   `Uncertain` (the handshake goes on), every other one `NoEffect`. Work
   that panicked in the pool is `Uncertain`.
@@ -864,9 +890,10 @@ Each phase unlocks the next without breaking earlier invariants:
       holds in io_uring, and the `AlreadyExists`, `NotADirectory`,
       `IsADirectory` and `DirectoryNotEmpty` error kinds; `OpenAt` and
       `Close` on Unix; `Statx` on Linux; *open there:* Windows, `Statx`
-      elsewhere): `SendZeroCopy`
-      (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
-      `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
+      elsewhere; `Fallocate` on Linux; `Splice`/`Tee` on io_uring, *open
+      there:* an epoll driver that waits on both ends): `SendZeroCopy`
+      (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`,
+      `CopyFileRange`, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
 3. **Compute backend & hardware probing:**

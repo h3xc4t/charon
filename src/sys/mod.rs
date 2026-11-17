@@ -412,6 +412,60 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         data_only: bool,
     },
+    Fallocate {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        offset: u64,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        len: core::num::NonZeroU64,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        mode: crate::op::Allocation,
+    },
+    Splice {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        from: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        from_offset: Option<u64>,
+        to: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        to_offset: Option<u64>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        len: u32,
+    },
+    Tee {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        from: Target<'a>,
+        to: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        len: u32,
+    },
     Timeout {
         duration: Duration,
     },
@@ -445,6 +499,9 @@ impl<'a> Request<'a> {
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
             | Self::FsSync { .. }
+            | Self::Fallocate { .. }
+            | Self::Splice { .. }
+            | Self::Tee { .. }
             | Self::Timeout { .. } => return None,
         };
         Some((target, attempt))
@@ -471,6 +528,9 @@ impl<'a> Request<'a> {
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::Fallocate { .. } => SyscallOpKind::Fallocate,
+            Self::Splice { .. } => SyscallOpKind::Splice,
+            Self::Tee { .. } => SyscallOpKind::Tee,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }
