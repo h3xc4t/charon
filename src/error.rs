@@ -70,6 +70,12 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+// Error types cross threads and outlive their source (guide §14).
+const _: () = {
+    const fn assert_error<T: core::error::Error + Copy + Send + Sync + 'static>() {}
+    assert_error::<Error>();
+};
+
 #[cfg(unix)]
 impl From<rustix::io::Errno> for Error {
     fn from(errno: rustix::io::Errno) -> Self {

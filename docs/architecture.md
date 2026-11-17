@@ -729,20 +729,8 @@ Each phase unlocks the next without breaking earlier invariants:
 
 ## Open decisions
 
-Previously open questions 1–5 have been resolved (see Design decisions 6 and
-14–17). Remaining open decisions for the upcoming phases:
-
-1. **Graph construction ergonomics.** Whether `OpGraph` is built via a
-   type-checked static arena/builder (`src < dst` enforced by handle tokens)
-   or validated at `submit_graph` from a descriptor slice, and how streaming
-   buffer-ring sizes map into `Config::capacity`.
-2. **Protocol & crypto crate selection.** Whether `Quic` uses an existing
-   sans-I/O state machine (`quinn-proto`) or an internal framing core, and
-   whether `Aead`/`Hash` SIMD kernels come from a minimal dependency or
-   target-feature dispatch in-crate.
-3. **Executor adapter scope.** Which feature-gated runtime adapters ship in
-   tree (`tokio`, `async-io`) versus as companion crates, and whether Windows
-   adapters use an IOCP wait thread or native poll hooks.
+None. The questions previously open here are settled by Design decisions 6,
+14–17 and 21–23.
 
 ## Design decisions
 
@@ -822,3 +810,44 @@ Previously open questions 1–5 have been resolved (see Design decisions 6 and
     sparse-unbound or device-local memory cannot be dereferenced from the CPU
     and `VmDecommit`/`MADV_DONTNEED` align cleanly with large-folio backing
     granules.
+21. **Graphs are built with a branded builder; shape is proven, resources are
+    checked.** `OpGraph::build(|builder| ..)` hands the closure a
+    `GraphBuilder<'g>` with an invariant brand. `add(op, after: &[NodeId<'g>])`
+    returns a `NodeId<'g>`, and a node can only name nodes added before it, so
+    `src < dst` (and therefore acyclicity) holds by construction and a handle
+    from another builder does not type-check (type-system rung, guide §3.4).
+    `submit_graph` re-checks nothing about shape; it reserves every node's
+    slot and resolves descriptors (resource rung), or returns the whole graph
+    in `Rejected`. The node list is one caller-side allocation per graph,
+    made before `submit_graph`; the engine copies it into its preallocated,
+    slot-indexed tables and allocates nothing. Multishot streams occupy one
+    slot of `Config::capacity`. Their provided-buffer rings are a separate
+    budget (`Config::stream_buffers`, count times size), allocated in
+    `Engine::scope`. Each active stream also reserves its ring's entry count
+    as completion-queue headroom, taken from the in-flight cap. A completion
+    queue that still overflows ends the stream with a terminal completion,
+    and the caller re-arms.
+22. **Protocol and crypto code comes from audited crates behind opt-in
+    features; there are no crypto kernels in this crate.** `Quic` uses the
+    sans-I/O `quinn-proto` state machine (feature `quic`). `Aead*` and `Hash`
+    use the RustCrypto crates (`aes-gcm`, `chacha20poly1305`, `sha2`; feature
+    `crypto`), which dispatch on CPU features internally. `HardwareCaps`
+    chooses between *algorithms* (for example ChaCha20-Poly1305 when there is
+    no AES instruction set), never between hand-written implementations. The
+    TLS handshake stays with the caller (for example `rustls`). Charon takes
+    the negotiated traffic secrets, then installs them with kTLS or keys its
+    AEAD fallback with them. `RdmaVerbs` will bind `libibverbs` through a
+    sys-level crate behind feature `rdma`; which crate is chosen when
+    stage 13 starts, and the criteria are raw bindings, no runtime and an
+    active release.
+23. **Executor adapters live in this repository behind features and start
+    with Unix.** Features `tokio` and `async-io` each add one adapter. The
+    adapter registers the primary's pollable descriptor (the io_uring,
+    epoll or kqueue descriptor) with the runtime's reactor (`AsyncFd`,
+    `Async`) and calls `reap` without waiting when it is readable. Keeping
+    them in the repository keeps adapter and engine versions in step, and
+    the features keep the core free of runtime dependencies. Windows has no
+    adapter yet: another runtime cannot wait on a completion port, and a
+    forwarding thread would break the one-thread shard. Windows callers use
+    `task::block_on` or call `turn` from their own loop until a design has
+    been measured.

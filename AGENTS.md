@@ -472,6 +472,11 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 
+Planned optional crates (architecture decisions 22–23), each behind its own
+feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
+`chacha20poly1305` and `sha2` (`crypto`), `tokio` and `async-io` (adapters).
+Never write cryptographic primitives in this crate.
+
 Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
 `once_cell` (use `OnceLock`/`LazyLock`), and crates pulled in for a macro you
 could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
