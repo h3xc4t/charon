@@ -27,10 +27,10 @@
 //! The bounds themselves stay nameable downstream:
 //!
 //! ```
-//! use charon::buf::{IoBuf, MemorySource};
+//! use charon::buf::{CpuAccessible, IoBuf};
 //! use charon::state::UserOwned;
 //!
-//! fn bytes<S: MemorySource, St: UserOwned>(buf: &IoBuf<S, St>) -> &[u8] {
+//! fn bytes<S: CpuAccessible, St: UserOwned>(buf: &IoBuf<S, St>) -> &[u8] {
 //!     buf.as_slice()
 //! }
 //! ```

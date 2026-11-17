@@ -628,11 +628,15 @@ allocator metadata from backing memory:
   inside the managed memory. Sub-allocating or returning a disjoint slice
   `(RegionId, offset, len)` is O(1) CPU work (`Inline`) and never faults on
   uncommitted or device-local memory.
-- **CPU access as a compile-time capability (`CpuAccessible`):** `MemorySource`
-  currently assumes a dereferenceable CPU pointer (`as_ptr`). Extending it
-  for device-local, unmapped `dma-buf`, Vulkan `VkDeviceMemory` or
-  `PROT_NONE` virtual reservations separates *addressable/handle-backed*
-  storage (`MemoryRegion` / `BufferSlice`) from `CpuAccessible` storage:
+- **CPU access as a compile-time capability (`CpuAccessible`):** *(done.)*
+  `MemorySource` promises only memory the kernel and the pool may transfer
+  through system calls; the unsafe marker `CpuAccessible: MemorySource`
+  adds that it is mapped, initialised and safe for plain CPU loads and
+  stores, and gates `as_slice`, `as_mut_slice`, `capacity_mut` and
+  `fill_from` (`compile_fail,E0599` in `buf.rs`). `Heap` is both. Still to
+  come for device-local, unmapped `dma-buf`, Vulkan `VkDeviceMemory` or
+  `PROT_NONE` virtual reservations: *addressable/handle-backed*
+  storage (`MemoryRegion` / `BufferSlice`) separate from `CpuAccessible` storage:
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.

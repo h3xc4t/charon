@@ -17,7 +17,7 @@ completions, with buffer ownership tracked in the type system.
 | Path | Holds |
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern |
-| `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `Heap` |
+| `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |

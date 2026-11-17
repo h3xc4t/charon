@@ -37,6 +37,29 @@
 //!     buf.fill_from(b"again"); // `reset` it first
 //! }
 //! ```
+//!
+//! Bytes are reachable from the CPU only if the memory says so
+//! ([`CpuAccessible`]). Memory the kernel or a device can address but the
+//! CPU must not touch (an uncommitted reservation, device-local or
+//! write-combined memory) is a [`MemorySource`] alone and has no accessor
+//! in any state:
+//!
+//! ```compile_fail,E0599
+//! use core::ptr::NonNull;
+//! use charon::buf::{IoBuf, MemorySource};
+//! use charon::state::Completed;
+//!
+//! struct Device(NonNull<u8>, usize);
+//! // SAFETY: (sketch) a device mapping the kernel may transfer into.
+//! unsafe impl MemorySource for Device {
+//!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
+//!     fn capacity(&self) -> usize { self.1 }
+//! }
+//!
+//! fn peek(buf: &IoBuf<Device, Completed>) -> &[u8] {
+//!     buf.as_slice() // `Device` is not `CpuAccessible`
+//! }
+//! ```
 #![allow(
     unsafe_code,
     reason = "MemorySource contract and raw access to in-flight memory; every block carries a SAFETY comment"
@@ -58,10 +81,14 @@ use crate::state::{
 ///
 /// * [`as_ptr`](Self::as_ptr) returns the same address, valid for reads and
 ///   writes of [`capacity`](Self::capacity) bytes;
-/// * all of those bytes are initialised;
 /// * nothing else reads or writes that memory;
 /// * the memory may be read and written from any thread while the buffer is
 ///   in flight, as a kernel or a blocking-pool worker does.
+///
+/// "Valid" here means valid for the kernel's and the blocking pool's
+/// transfers, which reach the memory through system calls. Whether the
+/// CPU may load and store it directly is a separate promise,
+/// [`CpuAccessible`].
 pub unsafe trait MemorySource {
     /// Start of the memory region.
     fn as_ptr(&self) -> NonNull<u8>;
@@ -69,6 +96,18 @@ pub unsafe trait MemorySource {
     /// Size of the memory region in bytes.
     fn capacity(&self) -> usize;
 }
+
+/// Backing memory the CPU may read and write directly, which unlocks the
+/// byte accessors of [`IoBuf`].
+///
+/// # Safety
+///
+/// In addition to the [`MemorySource`] contract, for as long as the value
+/// exists: the [`capacity`](MemorySource::capacity) bytes at
+/// [`as_ptr`](MemorySource::as_ptr) are mapped readable and writable in
+/// this process, are initialised, and ordinary loads and stores to them
+/// neither fault nor have side effects.
+pub unsafe trait CpuAccessible: MemorySource {}
 
 /// Zero-initialised heap memory.
 pub struct Heap {
@@ -118,6 +157,10 @@ unsafe impl MemorySource for Heap {
     }
 }
 
+// SAFETY: ordinary zero-initialised heap memory, mapped for the whole
+// life of the value.
+unsafe impl CpuAccessible for Heap {}
+
 /// A buffer whose ownership state `St` is tracked at compile time.
 ///
 /// `len` is the number of meaningful bytes: what a write sends, and what a
@@ -156,7 +199,7 @@ impl<S: MemorySource, St: BufState> fmt::Debug for IoBuf<S, St> {
     }
 }
 
-/// Access to the bytes, in every state where the user owns them.
+/// Length and ownership, in every state where the user owns the buffer.
 impl<S: MemorySource, St: UserOwned> IoBuf<S, St> {
     /// Number of meaningful bytes.
     #[must_use]
@@ -170,12 +213,22 @@ impl<S: MemorySource, St: UserOwned> IoBuf<S, St> {
         self.len == 0
     }
 
+    /// Gives the backing memory back.
+    #[must_use]
+    pub fn into_source(self) -> S {
+        self.source
+    }
+}
+
+/// Access to the bytes, in every state where the user owns them, for
+/// memory the CPU may touch.
+impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
     /// The meaningful bytes.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `MemorySource` guarantees `capacity` initialised bytes that
-        // nothing else touches, `len <= capacity`, and `St: UserOwned` means
-        // the kernel holds no pointer into them.
+        // SAFETY: `CpuAccessible` guarantees `capacity` mapped, initialised
+        // bytes that nothing else touches, `len <= capacity`, and
+        // `St: UserOwned` means the kernel holds no pointer into them.
         unsafe { core::slice::from_raw_parts(self.source.as_ptr().as_ptr(), self.len) }
     }
 
@@ -185,12 +238,6 @@ impl<S: MemorySource, St: UserOwned> IoBuf<S, St> {
         // SAFETY: as in `as_slice`, and `&mut self` makes the borrow unique.
         unsafe { core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.len) }
     }
-
-    /// Gives the backing memory back.
-    #[must_use]
-    pub fn into_source(self) -> S {
-        self.source
-    }
 }
 
 impl<S: MemorySource> IoBuf<S, Unsubmitted> {
@@ -198,16 +245,6 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
     #[must_use]
     pub fn new(source: S) -> Self {
         Self { source, len: 0, state: PhantomData }
-    }
-
-    /// The whole backing memory, regardless of `len`.
-    #[must_use]
-    pub fn capacity_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as in `as_mut_slice`; every byte up to `capacity` is
-        // initialised.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.source.capacity())
-        }
     }
 
     /// Sets the number of meaningful bytes.
@@ -220,6 +257,24 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
         self.len = len;
     }
 
+    /// Hands the memory to the kernel.
+    pub(crate) fn submit(self) -> IoBuf<S, InFlight<Running>> {
+        self.retag()
+    }
+}
+
+/// Filling, for memory the CPU may touch.
+impl<S: CpuAccessible> IoBuf<S, Unsubmitted> {
+    /// The whole backing memory, regardless of `len`.
+    #[must_use]
+    pub fn capacity_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_mut_slice`; every byte up to `capacity` is
+        // initialised.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.source.capacity())
+        }
+    }
+
     /// Copies as much of `bytes` as fits, sets `len` to that amount and
     /// returns it.
     pub fn fill_from(&mut self, bytes: &[u8]) -> usize {
@@ -229,11 +284,6 @@ impl<S: MemorySource> IoBuf<S, Unsubmitted> {
         }
         self.len = n;
         n
-    }
-
-    /// Hands the memory to the kernel.
-    pub(crate) fn submit(self) -> IoBuf<S, InFlight<Running>> {
-        self.retag()
     }
 }
 
