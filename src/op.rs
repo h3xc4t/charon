@@ -236,8 +236,9 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     },
     /// Connect a socket to `address`. Readiness backends require a
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
-    /// connect may still have connected, or still be connecting: its
-    /// effect is [`CancelEffect::Uncertain`]. Unix only so far.
+    /// connect may still have connected, or still be connecting, and a
+    /// failed one leaves the socket in an unspecified state (POSIX): both
+    /// effects are `Uncertain`. Unix only so far.
     Connect {
         /// The socket.
         target: TargetDescriptor<'fd>,

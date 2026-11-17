@@ -231,7 +231,8 @@ finished leaks only when the engine leaks its slots after a failed drain.
 Readiness drivers accept and connect only on non-blocking sockets (a
 blocking one is rejected with `InvalidInput`), because `accept` and
 `connect` take no per-call "do not wait" flag; io_uring takes either
-(`blocking_listeners_are_refused_by_readiness_only`). A readiness connect is
+(`blocking_listeners_are_refused_by_readiness_only`; verified on Linux 7.3
+only, like io_uring's connect completing only once connected). A readiness connect is
 registered for writability before `connect` is called, so declining stays
 side-effect free, and it succeeds only once `SO_ERROR` is clear and the
 socket has a peer. A cancelled connect is `CancelEffect::Uncertain`: the
@@ -310,7 +311,8 @@ flight. `Heap` is the only implementation so far.
   knows. `COUNT`, `ALL`, `index` and `pick` (table lookup) come from one
   macro, the only place discriminants are cast.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
-  `Write`, `FsSync`, `Timeout`.
+  `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
+  `FsSync`, `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -329,8 +331,10 @@ flight. `Heap` is the only implementation so far.
   its result plus what moved before an error (`sys::Moved`: nothing, a byte
   count, or unknown). The operation kind decides a failure that reported no
   bytes. A failed read or write moved nothing (the OS reports a short count
-  instead), and a failed `fsync` is `Uncertain`. Work that panicked in the
-  pool is `Uncertain`.
+  instead), and a failed `fsync` or `connect` is `Uncertain`. It also
+  decides a cancel that reported no bytes: a cancelled `connect` is
+  `Uncertain` (the handshake goes on), every other one `NoEffect`. Work
+  that panicked in the pool is `Uncertain`.
 
 ### Routing (`src/backend.rs`)
 

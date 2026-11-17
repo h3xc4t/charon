@@ -224,7 +224,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
 
     /// What a failure that reported no byte count did. A failed `read` or
     /// `write` moved nothing (POSIX and Win32 report a short count instead
-    /// of an error); a failed `fsync` may have flushed part of the data.
+    /// of an error); a failed `fsync` may have flushed part of the data,
+    /// and POSIX leaves a socket's state unspecified after a failed
+    /// `connect` (some systems refuse to retry on it).
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             Self::Read(_)
@@ -233,10 +235,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::Socket
             | Self::Accept
-            | Self::Connect
             | Self::Shutdown
             | Self::Timeout => FailureEffect::NoEffect,
-            Self::FsSync => FailureEffect::Uncertain,
+            Self::FsSync | Self::Connect => FailureEffect::Uncertain,
         }
     }
 
@@ -1304,7 +1305,8 @@ mod outcome_tests {
             (Moved::Unknown, CancelEffect::Uncertain),
         ];
         for (moved, effect) in cases {
-            // The kind's quiet-failure rule never applies to a cancel.
+            // The kind's quiet-failure rule never applies to a cancel, and
+            // a reported `Moved` overrides the kind's quiet-cancel rule.
             let got = outcome(
                 event(Err(CANCELED), moved),
                 FailureEffect::Uncertain,
@@ -2414,7 +2416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_connect_fails_without_effect() {
+    fn a_refused_connect_fails() {
         each(&POLLERS, |engine| {
             // A port that was just free: nothing listens on it any more.
             let address = listener().1;
@@ -2426,11 +2428,59 @@ mod tests {
             assert!(
                 matches!(
                     outcome,
-                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                    TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
                         if error.kind() == ErrorKind::ConnectionRefused
                 ),
                 "{outcome:?}"
             );
+        });
+    }
+
+    /// A staged connect is prepared at a later kernel entry, so its
+    /// address must live in the engine, not on the caller's stack. Also
+    /// covers registered targets for every new socket operation.
+    #[test]
+    fn staged_connects_on_registered_sockets() {
+        each(&POLLERS, |engine| {
+            let (listener, address) = listener();
+            let listening = engine.register(listener.into()).expect("register listener");
+            let client = new_socket(engine);
+            let client = engine.register(client).expect("register client");
+            let _connect =
+                engine.queue(SyscallOp::Connect { target: client.into(), address }).expect("queue");
+            let accept =
+                engine.submit(SyscallOp::Accept { target: listening.into() }).expect("accept");
+            let mut server = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                if done.cookie == accept.cookie() {
+                    server = Some(created(done));
+                } else {
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(0), "connected");
+                }
+            }
+            drop(server.expect("accepted"));
+            let _shutdown = engine
+                .submit(SyscallOp::Shutdown {
+                    target: client.into(),
+                    how: std::net::Shutdown::Both,
+                })
+                .expect("shutdown");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        });
+    }
+
+    /// A connect that fails at once (wrong address family) is a
+    /// completion, not a rejection, on readiness backends too.
+    #[test]
+    fn an_immediately_failing_connect_completes() {
+        each(&POLLERS, |engine| {
+            let client = new_socket(engine);
+            let address = core::net::SocketAddr::from((core::net::Ipv6Addr::LOCALHOST, 9));
+            let _connect = engine
+                .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+                .expect("accepted, then failed");
+            let outcome = only(engine).outcome;
+            assert!(matches!(outcome, TerminalOutcome::Failed { .. }), "{outcome:?}");
         });
     }
 

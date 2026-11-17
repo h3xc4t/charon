@@ -385,7 +385,8 @@ pub(crate) enum Moved {
     /// Nothing, as far as the operating system's contract says: a failed
     /// `read` or `write` moved no byte, and a cancel reported by the kernel
     /// came before any transfer. The operation kind may still make the
-    /// failure uncertain (a failed `fsync`).
+    /// failure or cancel uncertain (a failed `fsync`, a cancelled or
+    /// failed `connect`).
     Nothing,
     /// This many bytes moved before the end (an aborted overlapped
     /// transfer).
