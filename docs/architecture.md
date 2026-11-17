@@ -710,9 +710,12 @@ allocator metadata from backing memory:
   `IOSQE_FIXED_FILE`. `unregister` empties the entry before handing the
   descriptor back, and fails, leaving it registered, if the kernel refuses
   (`unregistering_releases_the_kernels_reference`). A kernel without the
-  sparse table falls back to descriptor numbers (`Attachment::Plain`);
-  that fallback is not exercised by a test. Other primaries keep using the
-  engine's descriptor.
+  sparse table falls back to descriptor numbers (`Attachment::Plain`,
+  `io_uring_without_a_fixed_table_uses_descriptor_numbers`). One-shot
+  operations hold no registration: their entry may be emptied and reused
+  while they are pending, and the kernel keeps the file they started with
+  (`a_pending_operation_keeps_its_file_when_the_slot_is_reused`). Other
+  primaries keep using the engine's descriptor.
 - **Signals as completions:** block the handled signals on the main thread
   before any other thread starts, then read a `signalfd` through the ring
   (`EVFILT_SIGNAL` on BSD/macOS, console handler posting to the port on

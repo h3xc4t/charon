@@ -575,6 +575,13 @@ impl<'env> Driver<'env> {
         Ok(Attachment::Fixed(index))
     }
 
+    /// Registers later files by descriptor number, as on a kernel without
+    /// a sparse table.
+    #[cfg(all(test, not(miri)))]
+    pub(crate) const fn forget_fixed_files(&mut self) {
+        self.fixed_files = None;
+    }
+
     /// Empties a fixed-file entry before its descriptor is given back.
     pub(crate) fn detach(&self, index: i32) -> Result<(), Error> {
         Ok(self.ring.update_file(index, -1)?)

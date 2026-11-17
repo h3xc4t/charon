@@ -910,6 +910,14 @@ impl<S: MemorySource> Engine<'_, S> {
             driver.declined = Some(kind);
         }
     }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
+    pub(crate) fn forget_fixed_files_on_uring(&mut self) {
+        if let Primary::Uring(driver) = &mut self.primary {
+            driver.forget_fixed_files();
+        }
+    }
 }
 
 impl<S: MemorySource> Drop for Engine<'_, S> {
@@ -1952,6 +1960,52 @@ mod tests {
         });
     }
 
+    #[test]
+    fn io_uring_without_a_fixed_table_uses_descriptor_numbers() {
+        use crate::sys::Attachment;
+        each(&[URING], |engine| {
+            engine.forget_fixed_files_on_uring();
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            assert_eq!(engine.attachment_of(id), Some(Attachment::Plain));
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+            assert_eq!(file_contents(&file, 1), b"x");
+            drop(engine.unregister(id).expect("unregister"));
+        });
+    }
+
+    /// A one-shot operation holds no registration, so its fixed-file entry
+    /// may be emptied and reused while it is pending. The kernel keeps the
+    /// file the operation started with (pins that claim).
+    #[test]
+    fn a_pending_operation_keeps_its_file_when_the_slot_is_reused() {
+        each(&[URING], |engine| {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let _ticket = engine
+                .submit(SyscallOp::Read {
+                    target: id.into(),
+                    buf: IoBuf::new(Heap::new(1)),
+                    offset: None,
+                })
+                .expect("submit");
+            drop(engine.unregister(id).expect("one-shot operations hold nothing"));
+            let other = memfd();
+            let reused = engine.register(other.try_clone().expect("dup")).expect("register");
+            assert_eq!(reused.index, id.index, "the slot is reused");
+            std::io::Write::write_all(&mut writer, b"!").expect("write");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+            assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"!"));
+            assert_eq!(file_contents(&other, 1), b"", "the new file was not touched");
+        });
+    }
+
+    /// Assumes the kernel drops a fixed-file entry's reference before the
+    /// update returns, as it does here; older kernels may defer it.
     #[test]
     fn unregistering_releases_the_kernels_reference() {
         each(&ALL, |engine| {
