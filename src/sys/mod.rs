@@ -481,6 +481,59 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.cancel(cookie), None => ());
     }
 
+    /// Starts `request` but may leave it for the next kernel entry. Only
+    /// io_uring batches; other drivers start it at once.
+    pub(crate) fn stage(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.stage(cookie, request),
+            other => other.start(cookie, request),
+        }
+    }
+
+    /// Hands everything staged to the kernel.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only io_uring stages"
+        )
+    )]
+    pub(crate) fn flush(&self) -> Result<(), Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.flush(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether this primary can link operations in the kernel.
+    pub(crate) const fn links(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Starts `chain` as one linked sequence, all or nothing. Only
+    /// io_uring links operations in the kernel; every other driver
+    /// declines.
+    pub(crate) fn start_chain<'r>(
+        &mut self,
+        chain: impl ExactSizeIterator<Item = (CompletionCookie, &'r Request<'r>)> + Clone,
+    ) -> Start {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.start_chain(chain),
+            _ => {
+                drop(chain);
+                Start::Declined
+            }
+        }
+    }
+
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }

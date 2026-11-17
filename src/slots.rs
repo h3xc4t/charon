@@ -84,6 +84,20 @@ impl<T> Slots<T> {
         Some(Vacant { entry, free, index })
     }
 
+    /// The keys the next `N` values inserted through [`vacant`](Self::vacant)
+    /// will get, in insertion order, or `None` if fewer than `N` slots are
+    /// free. Nothing is reserved: the keys hold as long as nothing else is
+    /// inserted or removed first.
+    pub(crate) fn next_keys<const N: usize>(&self) -> Option<[(u32, u16); N]> {
+        let first = self.free.len().checked_sub(N)?;
+        let mut keys = [(0, 0); N];
+        // `free` pops from the end, so insertion order is its reverse.
+        for (key, &index) in keys.iter_mut().zip(self.free.get(first..)?.iter().rev()) {
+            *key = (index, self.entries.get(usize_from(index))?.generation);
+        }
+        Some(keys)
+    }
+
     pub(crate) fn remove(&mut self, index: u32, generation: u16) -> Option<T> {
         let entry = self.entry_mut(index, generation)?;
         entry.generation = entry.generation.wrapping_add(1);

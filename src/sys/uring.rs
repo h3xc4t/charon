@@ -3,9 +3,14 @@
 //! Every `start` enters the kernel once, so the kernel holds its own
 //! reference to the target file before `start` returns; a borrowed
 //! descriptor may be closed afterwards (pinned by the
-//! `target_may_be_closed_once_submitted` engine test). Batching several
-//! operations into one kernel entry would need targets the kernel can hold
-//! without that borrow.
+//! `target_may_be_closed_once_submitted` engine test).
+//!
+//! `stage` writes an entry without entering the kernel; the next `flush`,
+//! `start`, `cancel` or `poll` hands every staged entry over. Linked chains
+//! (`start_chain`) enter at once, but the kernel resolves a linked entry's
+//! file only when the entry is issued, after its predecessor finished. Both
+//! therefore need targets that outlive the call; the engine admits only
+//! `'static` borrows and registered files to them.
 //!
 //! Wakeups from blocking-pool workers arrive through an eventfd that is
 //! watched by a single-shot `IORING_OP_POLL_ADD`, re-armed after each
@@ -14,6 +19,7 @@
 #![allow(unsafe_code, reason = "io_uring ring mappings and system calls")]
 
 use alloc::collections::VecDeque;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -22,8 +28,8 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAsyncCancelFlags, IoringEnterFlags, IoringFsyncFlags, IoringOp, IoringOpFlags,
-    IoringRegisterOp, IoringSqFlags, io_uring_cqe, io_uring_enter, io_uring_params, io_uring_ptr,
-    io_uring_register, io_uring_setup, io_uring_sqe, io_uring_user_data,
+    IoringRegisterOp, IoringSqFlags, IoringSqeFlags, io_uring_cqe, io_uring_enter, io_uring_params,
+    io_uring_ptr, io_uring_register, io_uring_setup, io_uring_sqe, io_uring_user_data,
 };
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
@@ -40,6 +46,7 @@ const OFF_CQ_RING: u64 = rustix::io_uring::IORING_OFF_CQ_RING;
 const OFF_SQES: u64 = rustix::io_uring::IORING_OFF_SQES;
 
 /// `struct __kernel_timespec`.
+#[derive(Debug, Default)]
 #[repr(C)]
 struct KernelTimespec {
     tv_sec: i64,
@@ -255,7 +262,70 @@ impl Ring {
         flags & IoringSqFlags::CQ_OVERFLOW.bits() != 0
     }
 
-    /// Queues `sqe` and hands it to the kernel before returning.
+    /// Entries written to the ring that the kernel has not consumed yet.
+    fn pending(&self) -> u32 {
+        // Acquire pairs with the kernel's release when it consumes entries.
+        self.sq_tail().load(Ordering::Relaxed).wrapping_sub(self.sq_head().load(Ordering::Acquire))
+    }
+
+    /// Room for `count` more entries, handing staged ones to the kernel
+    /// first if that makes room.
+    fn make_room(&self, count: u32) -> bool {
+        let free = |ring: &Self| ring.sq_entries.saturating_sub(ring.pending());
+        if free(self) < count && self.pending() > 0 {
+            // A failure leaves the entries staged; the check below decides.
+            self.enter(self.pending(), 0).ok();
+        }
+        free(self) >= count
+    }
+
+    /// Writes `sqe` into the ring without entering the kernel. The next
+    /// entry ([`submit_pending`](Self::submit_pending), `push`, or a poll)
+    /// hands it over.
+    ///
+    /// # Safety
+    ///
+    /// Memory the SQE points at must stay valid until the operation's CQE
+    /// has been popped.
+    unsafe fn stage(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
+        if !self.make_room(1) {
+            return Err(Errno::BUSY);
+        }
+        let start = self.sq_tail().load(Ordering::Relaxed);
+        let index = start & self.sq_mask;
+        let slot = usize_from(index);
+        // SAFETY: `index` is below the entry count of the SQE array, and the
+        // kernel does not read the slot before the tail moves past it.
+        unsafe { self.sqes.wrapping_add(slot).write(sqe) };
+        // SAFETY: as above, for the index array.
+        unsafe { self.sq_array.wrapping_add(slot).write(index) };
+        // Release publishes the entry to the kernel.
+        self.sq_tail().store(start.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Hands every staged entry to the kernel.
+    fn submit_pending(&self) -> Result<(), Errno> {
+        match self.pending() {
+            0 => Ok(()),
+            pending => self.enter(pending, 0).map(|_| ()),
+        }
+    }
+
+    /// Takes back the entries from `start` on, which the kernel has not
+    /// consumed.
+    fn unstage(&self, start: u32) {
+        self.sq_tail().store(start, Ordering::Release);
+    }
+
+    /// Whether the kernel has consumed the entry at `start`.
+    fn consumed(&self, start: u32, staged: u32) -> bool {
+        let past = self.sq_head().load(Ordering::Acquire).wrapping_sub(start);
+        (1..=staged).contains(&past)
+    }
+
+    /// Queues `sqe` and hands it, with everything staged before it, to the
+    /// kernel before returning.
     ///
     /// On `Err` the kernel has not consumed the entry and holds none of the
     /// pointers in it.
@@ -266,26 +336,13 @@ impl Ring {
     /// has been popped (or, on `Err`, until this call returns).
     unsafe fn push(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
         let start = self.sq_tail().load(Ordering::Relaxed);
-        // Acquire pairs with the kernel's release when it consumes entries.
-        if start.wrapping_sub(self.sq_head().load(Ordering::Acquire)) >= self.sq_entries {
-            return Err(Errno::BUSY);
-        }
-
-        let index = start & self.sq_mask;
-        let slot = usize_from(index);
-        // SAFETY: `index` is below the entry count of the SQE array, and the
-        // kernel does not read the slot before the tail moves past it.
-        unsafe { self.sqes.wrapping_add(slot).write(sqe) };
-        // SAFETY: as above, for the index array.
-        unsafe { self.sq_array.wrapping_add(slot).write(index) };
-        // Release publishes the entry to the kernel.
-        self.sq_tail().store(start.wrapping_add(1), Ordering::Release);
-
-        let entered = self.enter(1, 0);
-        if self.sq_head().load(Ordering::Acquire) == start {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.stage(sqe) }?;
+        let entered = self.enter(self.pending(), 0);
+        if !self.consumed(start, 1) {
             // Not consumed: take the entry back so it is never submitted
             // behind the caller's back.
-            self.sq_tail().store(start, Ordering::Release);
+            self.unstage(start);
             return Err(entered.err().unwrap_or(Errno::AGAIN));
         }
         Ok(())
@@ -322,6 +379,11 @@ pub(crate) struct Driver<'env> {
     eventfd: BorrowedFd<'env>,
     /// Whether the eventfd poll is pending in the kernel.
     wake_armed: bool,
+    /// One timeout per engine slot. The kernel reads it while preparing
+    /// the entry, which for a staged entry happens at a later kernel entry,
+    /// so it cannot live on the stack. Only shared references are taken;
+    /// the kernel writes nothing back.
+    timespecs: Box<[UnsafeCell<KernelTimespec>]>,
     #[cfg(test)]
     pub(crate) declined: Option<SyscallOpKind>,
 }
@@ -332,11 +394,13 @@ impl<'env> Driver<'env> {
     pub(crate) fn new(entries: u32, eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
         let opcodes = ring.supported_opcodes()?;
+        let capacity = (ring.cq_entries.saturating_sub(2) >> 1_u32).max(1);
         let mut driver = Self {
             ring,
             opcodes,
             eventfd,
             wake_armed: false,
+            timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             #[cfg(test)]
             declined: None,
         };
@@ -385,29 +449,21 @@ impl<'env> Driver<'env> {
     fn opcode_supported(&self, op: IoringOp) -> bool {
         self.opcodes.get(usize::from(op as u8)).copied().unwrap_or(false)
     }
-}
 
-impl DriverTrait for Driver<'_> {
-    fn backend(&self) -> Backend {
-        Backend::LinuxIoUring
-    }
-
-    fn supports(&self, kind: SyscallOpKind) -> bool {
-        opcode(kind).is_some_and(|op| self.opcode_supported(op))
-    }
-
-    fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+    /// Builds the entry for `request`, or says why there is none.
+    fn prepare(
+        &self,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+    ) -> Result<io_uring_sqe, Start> {
         #[cfg(test)]
         if self.declined == Some(request.kind()) {
-            return Start::Declined;
+            return Err(Start::Declined);
         }
         if !self.supports(request.kind()) {
-            return Start::Declined;
+            return Err(Start::Declined);
         }
-
         let mut sqe = io_uring_sqe::default();
-        // Read by the kernel while the SQE is prepared, i.e. inside `push`.
-        let mut timespec = KernelTimespec { tv_sec: 0, tv_nsec: 0 };
         match *request {
             Request::Read { target, buf, offset } => {
                 sqe.opcode = IoringOp::Read;
@@ -426,19 +482,113 @@ impl DriverTrait for Driver<'_> {
                     if data_only { IoringFsyncFlags::DATASYNC } else { IoringFsyncFlags::empty() };
             }
             Request::Timeout { duration } => {
-                timespec.tv_sec = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-                timespec.tv_nsec = i64::from(duration.subsec_nanos());
+                let Some(cell) = self.timespecs.get(usize_from(cookie.slot().value())) else {
+                    return Err(Start::Rejected(Errno::BUSY.into()));
+                };
+                let timespec = KernelTimespec {
+                    tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(duration.subsec_nanos()),
+                };
+                // SAFETY: the slot belongs to this operation, and the kernel
+                // reads the previous occupant's value only while preparing
+                // its entry, which has happened: that operation completed.
+                unsafe { cell.get().write(timespec) };
                 sqe.opcode = IoringOp::Timeout;
                 sqe.fd = -1;
-                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new((&raw mut timespec).cast());
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
                 sqe.len.len = 1;
             }
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
+        Ok(sqe)
+    }
 
-        // SAFETY: buffers the SQE points at are owned by the engine's slot
-        // until this operation's CQE is reported; `timespec` lives until
-        // `push` returns, which is after the kernel copied it.
+    /// Like `start`, but leaves the entry in the ring for the next kernel
+    /// entry.
+    pub(crate) fn stage(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        let sqe = match self.prepare(cookie, request) {
+            Ok(sqe) => sqe,
+            Err(start) => return start,
+        };
+        // SAFETY: as in `start`; the engine only stages operations whose
+        // targets outlive the staging (`'static` borrows or registered).
+        match unsafe { self.ring.stage(sqe) } {
+            Ok(()) => Start::Accepted,
+            Err(errno) => Start::Rejected(errno.into()),
+        }
+    }
+
+    /// Hands every staged entry to the kernel.
+    pub(crate) fn flush(&self) -> Result<(), Error> {
+        Ok(self.ring.submit_pending()?)
+    }
+
+    /// Starts `chain` as one linked sequence (`IOSQE_IO_LINK`): each entry
+    /// starts once the previous one succeeded in full, and a failure or a
+    /// short transfer cancels the rest. All of it is accepted, or nothing.
+    ///
+    /// If the kernel consumes only part of the chain (it ran out of memory
+    /// half-way), the rest stays staged and is submitted later without the
+    /// link to its predecessor; each operation still completes once.
+    pub(crate) fn start_chain<'r>(
+        &mut self,
+        chain: impl ExactSizeIterator<Item = (CompletionCookie, &'r Request<'r>)> + Clone,
+    ) -> Start {
+        let count = u32::try_from(chain.len()).unwrap_or(u32::MAX);
+        if count == 0 {
+            return Start::Accepted;
+        }
+        // Validate every entry before staging any, so a decline leaves the
+        // ring untouched. Preparing twice only rewrites the operations' own
+        // timespec slots.
+        for (cookie, request) in chain.clone() {
+            if let Err(start) = self.prepare(cookie, request) {
+                return start;
+            }
+        }
+        if !self.ring.make_room(count) {
+            return Start::Rejected(Errno::BUSY.into());
+        }
+        let start = self.ring.sq_tail().load(Ordering::Relaxed);
+        let last = chain.len().saturating_sub(1);
+        for (position, (cookie, request)) in chain.enumerate() {
+            let link =
+                if position < last { IoringSqeFlags::IO_LINK } else { IoringSqeFlags::empty() };
+            let staged = self.prepare(cookie, request).map(|mut sqe| {
+                sqe.flags |= link;
+                // SAFETY: as in `stage`. Room was made above.
+                unsafe { self.ring.stage(sqe) }
+            });
+            if !matches!(staged, Ok(Ok(()))) {
+                self.ring.unstage(start);
+                return Start::Rejected(Errno::BUSY.into());
+            }
+        }
+        let entered = self.ring.enter(self.ring.pending(), 0);
+        if !self.ring.consumed(start, count) {
+            self.ring.unstage(start);
+            return Start::Rejected(entered.err().unwrap_or(Errno::AGAIN).into());
+        }
+        Start::Accepted
+    }
+}
+
+impl DriverTrait for Driver<'_> {
+    fn backend(&self) -> Backend {
+        Backend::LinuxIoUring
+    }
+
+    fn supports(&self, kind: SyscallOpKind) -> bool {
+        opcode(kind).is_some_and(|op| self.opcode_supported(op))
+    }
+
+    fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        let sqe = match self.prepare(cookie, request) {
+            Ok(sqe) => sqe,
+            Err(start) => return start,
+        };
+        // SAFETY: buffers and the timespec the SQE points at belong to the
+        // operation's engine slot until its CQE is reported.
         match unsafe { self.ring.push(sqe) } {
             Ok(()) => Start::Accepted,
             Err(errno) => Start::Rejected(errno.into()),
@@ -459,12 +609,14 @@ impl DriverTrait for Driver<'_> {
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         self.arm_wake();
+        // Staged entries go to the kernel with this entry at the latest.
+        let pending = self.ring.pending();
         if wait == Wait::Yes && self.ring.is_cq_empty() {
-            self.ring.enter(0, 1)?;
-        } else if self.ring.cq_overflowed() {
+            self.ring.enter(pending, 1)?;
+        } else if pending > 0 || self.ring.cq_overflowed() {
             // Completions the kernel had to hold back are only moved into
             // the ring on entry.
-            self.ring.enter(0, 0)?;
+            self.ring.enter(pending, 0)?;
         }
         while let Some((user_data, res)) = self.ring.pop() {
             let cookie = CompletionCookie::new_with_raw_value(user_data);

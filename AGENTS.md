@@ -53,6 +53,7 @@ cargo test --release                # optimiser- and overflow-check-dependent di
 cargo build --release
 cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
+cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
 ```
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
@@ -174,8 +175,8 @@ state that changes at run time in response to events (the slot table's
    consuming transitions. Do not replace it with an untyped flag.
 7. **Every sealed trait and every forbidden transition has a `compile_fail`
    doctest**, annotated with the error it expects (` ```compile_fail,E0277 `).
-   Stable rustdoc does not check that code, so verify the actual error once
-   by hand; where the reason must stay checked, use `trybuild`.
+   Stable rustdoc does not check that code; `cargo +nightly test --doc`
+   does. Where the full diagnostic must stay checked, use `trybuild`.
 8. **Tag types derive the full set** (`Debug, Clone, Copy, PartialEq, Eq,
    PartialOrd, Ord, Hash`), so derives on containers generic over them never
    gain unsatisfiable bounds (guide §18.3).
@@ -316,8 +317,9 @@ states why it cannot lose information.
 - **A borrowed descriptor is only used while its borrow is alive.** A backend
   that acts after `submit` returns holds its own reference: io_uring's file
   reference, a duplicate (`Target::persist`, `Target::duplicate`), or the
-  engine's registered descriptor. Batched submissions and linked DAG chains
-  require `Registered(FileId)` or eager persistence before leaving `submit`.
+  engine's registered descriptor. Staged (`queue`) and linked
+  (`submit_chain`) operations take `SyscallOp<'static, S>`, which keeps
+  short borrows out at compile time; DAG chains follow the same rule.
 - **Windows pipes and sockets require explicit registration.** Associating a
   handle with IOCP is permanent; never register handles implicitly on submit.
 - **`Inline` ops must never block.** Probing for non-blocking, bounded

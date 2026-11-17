@@ -369,7 +369,7 @@ makes that setting a memory budget even when io_uring lowers the effective
 limit: the slot table and its free list, the registered-file table,
 the drivers' per-slot state (`BySlot`), the ready queue, the pool's job and
 result channels and its per-slot state array, and on Windows the `OVERLAPPED`
-array, and the state shared by every `Remote` (an `Arc`, one duplicated
+array, io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
 notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
@@ -377,7 +377,20 @@ reserved up front but can grow while cancelled timers wait to surface.
 
 ### Drivers (`src/sys/`)
 
-- **io_uring:** raw `rustix::io_uring`, one kernel entry per submission.
+- **io_uring:** raw `rustix::io_uring`, one kernel entry per `submit`.
+  `queue` stages an entry without entering the kernel, and the next
+  `flush`, `submit`, `cancel` or poll hands every staged entry over. When
+  the submission queue is full, staging hands the staged entries over first.
+  `submit_chain` stages its entries contiguously with `IOSQE_IO_LINK` on
+  all but the last. It validates every entry first, then makes room and
+  enters once. If the kernel consumes nothing, the chain is taken back and
+  rejected. If the kernel runs out of memory half-way through, the rest
+  stays staged and is submitted later without its link; each operation
+  still completes once. Timeouts keep their `__kernel_timespec` in a
+  per-slot array, because a staged entry is prepared at a later kernel
+  entry. `unregister` flushes first, so the kernel holds its own file
+  reference before the engine closes the descriptor
+  (`unregistering_hands_staged_operations_over_first`).
   Pool wakeups come through an eventfd watched by a single-shot
   `IORING_OP_POLL_ADD`, re-armed after each wakeup; it references no user
   memory, so tearing down the ring with it pending is harmless.
@@ -653,8 +666,8 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
-- **Batched submission and kernel chaining:** queue/flush separation,
-  `submit_batch`, and `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK`.
+- **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
+  on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
   threshold, once those operations exist.
 - **`CpuBound` backend:** scoped Rayon execution for parallelizable
@@ -711,9 +724,9 @@ Each phase unlocks the next without breaking earlier invariants:
       is `Remote` / `Engine::wait_or_wake`.
    3. *(Done.)* Implement `Backend::Inline` (bit 0) with conservative
       boundedness checks and immediate ready-queue completion.
-   4. Separate staging from flushing (`queue`/`flush`/`submit_batch`) using
-      `Registered(FileId)` or eager descriptor persistence, plus
-      `io_uring` `IOSQE_IO_LINK`.
+   4. *(Done.)* Separate staging from flushing (`queue`/`flush`; the batch is
+      repeated `queue` calls) for `'static` or `Registered(FileId)` targets,
+      plus `io_uring` `IOSQE_IO_LINK` (`submit_chain`).
 2. **Registered resources & core syscall coverage:**
    5. Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
       (sparse fixed-file table).
@@ -779,9 +792,13 @@ None. The questions previously open here are settled by Design decisions 6,
 6. **Eager single-op submission with explicit batching over borrow-free
    targets.** Single `submit` remains eager so `TargetDescriptor::Borrowed`
    needs no lifetime beyond the call (`target_may_be_closed_once_submitted`).
-   Batched submission and linked DAG chains separate staging from flushing
-   and require `Registered(FileId)` or eager descriptor persistence before
-   the batch leaves `submit_batch`.
+   `queue` (staged until the next kernel entry) and `submit_chain` (linked)
+   take `SyscallOp<'static, S>`, so a borrowed descriptor shorter than
+   `'static` cannot be staged or linked (`compile_fail,E0597`). That leaves
+   registered files and `'static` borrows. The type rung replaced the
+   runtime option of duplicating the descriptor eagerly. There is no
+   `submit_batch`: repeated `queue` calls followed by one `flush` are the
+   batch.
 7. **The cookie's slot field indexes the in-flight table**, typed `u24` so a
    cookie can only be built for a slot that fits.
 8. **Opcode probing uses its own `u8` layout.** `rustix` types probe opcodes

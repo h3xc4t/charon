@@ -269,6 +269,17 @@ pub struct Rejected<'fd, S: MemorySource> {
     pub op: SyscallOp<'fd, S>,
 }
 
+/// A chain the engine did not accept, handed back intact.
+#[derive(Debug)]
+pub struct RejectedChain<S: MemorySource, const N: usize> {
+    /// Why it was not accepted: [`ErrorKind::Unsupported`] if the primary
+    /// cannot link operations or run one of them, [`ErrorKind::Busy`] if
+    /// fewer than `N` slots are free.
+    pub error: Error,
+    /// The operations, buffers included, exactly as submitted.
+    pub ops: [SyscallOp<'static, S>; N],
+}
+
 /// A completion engine: one primary backend (io_uring or epoll on Linux,
 /// kqueue on macOS and FreeBSD, an I/O completion port on Windows) plus
 /// the blocking pool.
@@ -512,6 +523,13 @@ impl<S: MemorySource> Engine<'_, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight.
     pub fn unregister(&mut self, id: FileId) -> Result<OwnedDescriptor, Error> {
+        if self.files.get(id.index, id.generation).is_none() {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        }
+        // A staged operation reaches the kernel, which then takes its own
+        // reference to the file, only when it is handed over. Hand it over
+        // before the engine may close the descriptor.
+        self.primary.flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
@@ -544,6 +562,124 @@ impl<S: MemorySource> Engine<'_, S> {
         &mut self,
         op: SyscallOp<'fd, S>,
     ) -> Result<Ticket<Running>, Rejected<'fd, S>> {
+        self.admit(op, Entry::Now)
+    }
+
+    /// Like [`submit`](Self::submit), but the operation may wait in the
+    /// primary's submission queue until the next [`flush`](Self::flush),
+    /// [`submit`](Self::submit), [`cancel`](Self::cancel), [`reap`](Self::reap)
+    /// or [`wait`](Self::wait), so several operations share one kernel
+    /// entry. Only io_uring stages; other backends start the operation at
+    /// once. Either way it is accepted, and in flight, when this returns.
+    ///
+    /// The kernel looks the target up only when the entry is handed over,
+    /// so the target must outlive this call: a `'static` borrow (standard
+    /// streams) or a registered file. A borrowed descriptor does not
+    /// compile:
+    ///
+    /// ```compile_fail,E0597
+    /// # use std::os::fd::AsFd;
+    /// # use charon::{buf::{Heap, IoBuf}, engine::Engine, op::SyscallOp};
+    /// fn stage(engine: &mut Engine<'_, Heap>) {
+    ///     let (reader, _writer) = std::io::pipe().unwrap();
+    ///     let buf = IoBuf::new(Heap::new(8));
+    ///     let _ = engine.queue(SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None });
+    /// } // `reader` dropped here while still borrowed
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As for [`submit`](Self::submit).
+    pub fn queue(
+        &mut self,
+        op: SyscallOp<'static, S>,
+    ) -> Result<Ticket<Running>, Rejected<'static, S>> {
+        self.admit(op, Entry::Staged)
+    }
+
+    /// Hands every operation staged by [`queue`](Self::queue) to the kernel.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel refuses the entry. The operations stay staged and are
+    /// retried with the next kernel entry.
+    pub fn flush(&mut self) -> Result<(), Error> {
+        self.primary.flush()
+    }
+
+    /// Starts `ops` as one linked chain: each starts only after the one
+    /// before it completed in full. A failure, a cancellation or a short
+    /// transfer ends the chain, and every later operation completes with
+    /// [`TerminalOutcome::Canceled`]. All are accepted, or none is.
+    ///
+    /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
+    /// primary the chain is rejected with [`ErrorKind::Unsupported`].
+    /// Operation graphs will link on every backend.
+    ///
+    /// The kernel looks a linked operation's target up when the operation
+    /// starts, after its predecessor finished, so targets must be `'static`
+    /// borrows or registered files, as for [`queue`](Self::queue):
+    ///
+    /// ```compile_fail,E0597
+    /// # use std::os::fd::AsFd;
+    /// # use charon::{buf::{Heap, IoBuf}, engine::Engine, op::SyscallOp};
+    /// fn link(engine: &mut Engine<'_, Heap>) {
+    ///     let (reader, _writer) = std::io::pipe().unwrap();
+    ///     let buf = IoBuf::new(Heap::new(8));
+    ///     let read = SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None };
+    ///     let _ = engine.submit_chain([read]);
+    /// } // `reader` dropped here while still borrowed
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns every operation back, untouched, if the primary cannot link
+    /// them ([`ErrorKind::Unsupported`]), fewer than `N` slots are free
+    /// ([`ErrorKind::Busy`]), a registered target is stale
+    /// ([`ErrorKind::BadDescriptor`]), or the kernel refuses the entries.
+    pub fn submit_chain<const N: usize>(
+        &mut self,
+        ops: [SyscallOp<'static, S>; N],
+    ) -> Result<[Ticket<Running>; N], RejectedChain<S, N>> {
+        if !self.primary.links() || !ops.iter().all(|op| self.primary.supports(op.kind())) {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
+        }
+        let requests = match describe_all(&ops, &self.files) {
+            Ok(requests) => requests,
+            Err(error) => return Err(RejectedChain { error, ops }),
+        };
+        let Some(cookies) = self.slots.next_keys::<N>().and_then(|keys| chain_cookies(&ops, keys))
+        else {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
+        };
+        let backend = Backend::LinuxIoUring;
+        match self.primary.start_chain(cookies.iter().copied().zip(requests.iter())) {
+            Start::Accepted => {}
+            Start::Declined => {
+                return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
+            }
+            Start::Rejected(error) => return Err(RejectedChain { error, ops }),
+        }
+        for (op, cookie) in ops.into_iter().zip(cookies) {
+            let phase = FlightPhase::Running(Held::submit(op));
+            let Some(vacant) = self.slots.vacant() else {
+                // `next_keys` found room and nothing was inserted since.
+                // Should it ever fail, the kernel owns the memory: leak it.
+                debug_assert!(false, "a reserved chain slot vanished");
+                let _leaked = core::mem::ManuallyDrop::new(phase);
+                continue;
+            };
+            debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
+            vacant.insert(Flight { backend, phase });
+        }
+        Ok(cookies.map(Ticket::new))
+    }
+
+    fn admit<'fd>(
+        &mut self,
+        op: SyscallOp<'fd, S>,
+        entry: Entry,
+    ) -> Result<Ticket<Running>, Rejected<'fd, S>> {
         let kind = op.kind();
         // Checked before capacity, so a full engine still says "never"
         // rather than "retry" for an operation no backend takes.
@@ -570,7 +706,7 @@ impl<S: MemorySource> Engine<'_, S> {
                 primary: &mut self.primary,
                 pool: self.pool.as_mut(),
             };
-            match lanes.offer(backend, cookie, &request) {
+            match lanes.offer(backend, cookie, &request, entry) {
                 Start::Accepted => {
                     let phase = FlightPhase::Running(Held::submit(op));
                     vacant.insert(Flight { backend, phase });
@@ -777,15 +913,33 @@ struct Lanes<'a, 'env> {
 
 impl Lanes<'_, '_> {
     /// Offers `request` to the driver that runs `backend`.
-    fn offer(self, backend: Backend, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+    fn offer(
+        self,
+        backend: Backend,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+        entry: Entry,
+    ) -> Start {
         match Lane::of(backend) {
             Lane::Inline => {
                 self.inline.map_or(Start::Declined, |inline| inline.start(cookie, request))
             }
-            Lane::Primary => self.primary.start(cookie, request),
+            Lane::Primary => match entry {
+                Entry::Now => self.primary.start(cookie, request),
+                Entry::Staged => self.primary.stage(cookie, request),
+            },
             Lane::Pool => self.pool.map_or(Start::Declined, |pool| pool.start(cookie, request)),
         }
     }
+}
+
+/// When an accepted operation reaches the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// Before `submit` returns.
+    Now,
+    /// With the next kernel entry; only for targets that outlive the call.
+    Staged,
 }
 
 /// Which of the engine's drivers runs a backend.
@@ -845,6 +999,31 @@ fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
 /// unsubmitted. The buffer's address is stable across moves (the
 /// `MemorySource` contract), so it stays valid once the operation is
 /// parked.
+/// [`describe`] for every operation of a chain.
+fn describe_all<'a, S: MemorySource, const N: usize>(
+    ops: &[SyscallOp<'a, S>; N],
+    files: &'a Slots<Registered>,
+) -> Result<[Request<'a>; N], Error> {
+    // Placeholder entries, each overwritten below.
+    let mut requests = [Request::Timeout { duration: core::time::Duration::ZERO }; N];
+    for (request, op) in requests.iter_mut().zip(ops) {
+        *request = describe(op, files)?;
+    }
+    Ok(requests)
+}
+
+/// The cookies a chain's operations get in the slots `keys`.
+fn chain_cookies<S: MemorySource, const N: usize>(
+    ops: &[SyscallOp<'_, S>; N],
+    keys: [(u32, u16); N],
+) -> Option<[CompletionCookie; N]> {
+    let mut cookies = [CompletionCookie::new_with_raw_value(0); N];
+    for ((cookie, op), (index, generation)) in cookies.iter_mut().zip(ops).zip(keys) {
+        *cookie = CompletionCookie::for_slot(op.kind(), u24::try_new(index).ok()?, generation);
+    }
+    Some(cookies)
+}
+
 fn describe<'a, S: MemorySource>(
     op: &SyscallOp<'a, S>,
     files: &'a Slots<Registered>,
@@ -1488,6 +1667,149 @@ mod tests {
             assert_eq!(engine.in_flight(), 1);
         })
         .expect("engine");
+    }
+
+    fn file_contents(file: &OwnedFd, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        let read = rustix::io::pread(file, &mut bytes, 0).expect("pread");
+        bytes.truncate(read);
+        bytes
+    }
+
+    #[test]
+    fn queued_operations_run_on_every_primary() {
+        each(&ALL, |engine| {
+            let id = engine.register(memfd()).expect("register");
+            let write =
+                SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) };
+            let ticket = engine.queue(write).expect("queue");
+            assert_eq!(engine.in_flight(), 1, "accepted when queue returns");
+            engine.flush().expect("flush");
+            let done = only(engine);
+            assert_eq!(
+                (done.cookie, done.outcome),
+                (ticket.cookie(), TerminalOutcome::Completed(4))
+            );
+        });
+    }
+
+    #[test]
+    fn io_uring_stages_until_the_next_kernel_entry() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let write =
+                SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) };
+            let _ticket = engine.queue(write).expect("queue");
+            assert_eq!(file_contents(&file, 4), b"", "staged, not yet handed over");
+            // No explicit flush: waiting hands staged entries over.
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(file_contents(&file, 4), b"obol");
+        });
+    }
+
+    #[test]
+    fn unregistering_hands_staged_operations_over_first() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let write =
+                SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) };
+            let _ticket = engine.queue(write).expect("queue");
+            // Closing the engine's descriptor must not strand the entry.
+            drop(engine.unregister(id).expect("unregister"));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(file_contents(&file, 4), b"obol");
+        });
+    }
+
+    #[test]
+    fn chains_run_in_order() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(0),
+                    },
+                ])
+                .expect("chain");
+            let mut read = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{:?}", done.cookie);
+                if let Done::Read(buf) = done.done {
+                    assert_eq!(done.cookie, tickets[1].cookie());
+                    read = Some(buf);
+                }
+            }
+            // Without the link the read could have run first and seen nothing.
+            assert_eq!(read.expect("read completed").as_slice(), b"styx");
+        });
+    }
+
+    #[test]
+    fn a_failed_link_cancels_the_rest() {
+        each(&[URING], |engine| {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let [write, timeout] = engine
+                .submit_chain([
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: None },
+                    // Unlinked, it would run its course and complete.
+                    SyscallOp::Timeout { duration: Duration::from_secs(2) },
+                ])
+                .expect("chain");
+            let mut outcomes = [None, None];
+            while let Some(done) = engine.wait().expect("wait") {
+                let at = usize::from(done.cookie == timeout.cookie());
+                outcomes[at] = Some(done.outcome);
+            }
+            assert!(
+                matches!(outcomes[0], Some(TerminalOutcome::Failed { .. })),
+                "{:?} {write:?}",
+                outcomes[0]
+            );
+            assert_eq!(outcomes[1], Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)));
+        });
+    }
+
+    #[test]
+    fn rejected_chains_come_back_intact() {
+        // No kernel linking without io_uring.
+        each(&[EPOLL, POOL], |engine| {
+            let id = engine.register(memfd()).expect("register");
+            let chain =
+                [SyscallOp::Write { target: id.into(), buf: filled(b"abc"), offset: Some(0) }];
+            let rejected = engine.submit_chain(chain).expect_err("cannot link");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let [SyscallOp::Write { buf, .. }] = rejected.ops else { panic!("changed") };
+            assert_eq!(buf.as_slice(), b"abc");
+            assert_eq!(engine.in_flight(), 0);
+        });
+        each(&[URING], |engine| {
+            // More links than slots.
+            let too_long: [SyscallOp<'static, Heap>; 9] =
+                core::array::from_fn(|_| SyscallOp::Timeout { duration: Duration::ZERO });
+            let rejected = engine.submit_chain(too_long).expect_err("8 slots");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            // A stale file anywhere rejects the whole chain.
+            let id = engine.register(memfd()).expect("register");
+            drop(engine.unregister(id).expect("unregister"));
+            let rejected = engine
+                .submit_chain([
+                    SyscallOp::Timeout { duration: Duration::ZERO },
+                    SyscallOp::FsSync { target: id.into(), data_only: false },
+                ])
+                .expect_err("stale");
+            assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(engine.in_flight(), 0);
+            // An empty chain is trivially accepted.
+            let [] = engine.submit_chain::<0>([]).expect("empty");
+        });
     }
 
     #[test]
