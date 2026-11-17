@@ -34,7 +34,7 @@
 //!
 //! use charon::buf::{Heap, IoBuf};
 //! use charon::engine::{Config, Engine};
-//! use charon::op::{Done, SyscallOp};
+//! use charon::op::{Done, SyscallOp, TerminalOutcome};
 //!
 //! let (reader, writer) = std::io::pipe()?;
 //! Engine::<Heap>::scope(&Config::default(), |engine| {
@@ -45,7 +45,7 @@
 //!
 //!     let completion = engine.wait()?.expect("one operation is in flight");
 //!     assert_eq!(completion.cookie, ticket.cookie());
-//!     assert_eq!(completion.result, Ok(4));
+//!     assert_eq!(completion.outcome, TerminalOutcome::Completed(4));
 //!
 //!     // The buffer comes back, ready to be reused.
 //!     let Done::Write(buf) = completion.done else { unreachable!() };

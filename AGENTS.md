@@ -18,7 +18,7 @@ completions, with buffer ownership tracked in the type system.
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern |
 | `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `Heap` |
-| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `Ticket<P>` |
+| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
@@ -225,7 +225,7 @@ cannot be zero, zero-sized capability tokens, and branded indices
 - **Immediate rejection and failure are different things.** `Rejected`
   returns the operation (or full `OpGraph`) intact; an accepted operation
   produces a `Completion` with a `TerminalOutcome` (`Completed`,
-  `Canceled(CancelEffect)`, `Failed(FailureEffect)`) so partial, committed,
+  `Canceled(CancelEffect)`, `Failed { error, effect }`) so partial, committed,
   uncertain and no-effect outcomes stay explicit. Keep rejection and failure
   apart in every new API.
 - **`Option` for one reason of absence, `Result` for several** (guide §5.2).

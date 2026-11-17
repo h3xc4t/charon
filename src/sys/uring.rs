@@ -469,7 +469,7 @@ impl DriverTrait for Driver<'_> {
         while let Some((user_data, res)) = self.ring.pop() {
             let cookie = CompletionCookie::new_with_raw_value(user_data);
             if !cookie.is_internal() {
-                out.push_back(Event { cookie, result: result_of(cookie, res) });
+                out.push_back(Event::new(cookie, result_of(cookie, res)));
             } else if cookie.kind_index() == WAKE {
                 self.wake_armed = false;
                 self.drain_wake();

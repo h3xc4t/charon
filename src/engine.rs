@@ -46,12 +46,15 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::{
-    Completion, Done, FileId, OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, Ticket,
+    CancelEffect, Completion, Done, FailureEffect, FileId, OwnedDescriptor, SyscallOp,
+    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::pool::{self, Pool};
 use crate::slots::Slots;
 use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
-use crate::sys::{Driver as _, Event, Primary, RawBuf, Registered, Request, Start, Target, Wait};
+use crate::sys::{
+    Driver as _, Event, Moved, Primary, RawBuf, Registered, Request, Start, Target, Wait,
+};
 
 /// How to set up an engine. Start from [`Config::default`].
 #[derive(Debug, Clone)]
@@ -165,16 +168,26 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
         }
     }
 
+    /// What a failure that reported no byte count did. A failed `read` or
+    /// `write` moved nothing (POSIX and Win32 report a short count instead
+    /// of an error); a failed `fsync` may have flushed part of the data.
+    const fn quiet_failure(&self) -> FailureEffect {
+        match self {
+            Self::Read(_) | Self::Write(_) | Self::Timeout => FailureEffect::NoEffect,
+            Self::FsSync => FailureEffect::Uncertain,
+        }
+    }
+
     /// Takes everything back from the backend.
     ///
     /// # Safety
     ///
     /// The backend must have reported the operation's terminal result, so
     /// it holds no pointer into the operation's memory any more.
-    unsafe fn complete(self, transferred: Option<u32>) -> Done<S> {
+    unsafe fn complete(self, transferred: u32) -> Done<S> {
         match self {
             Self::Read(buf) => {
-                let len = usize_from(transferred.unwrap_or(0));
+                let len = usize_from(transferred);
                 // SAFETY: forwarded from the caller.
                 Done::Read(unsafe { buf.complete_with_len(len) })
             }
@@ -184,6 +197,28 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Timeout => Done::Timeout,
         }
     }
+}
+
+/// Classifies a driver's terminal event. `quiet_failure` is what the
+/// operation's kind says about a failure that reported no byte count.
+const fn outcome(event: Event, quiet_failure: FailureEffect) -> TerminalOutcome {
+    let error = match event.result {
+        Ok(bytes) => return TerminalOutcome::Completed(bytes),
+        Err(error) => error,
+    };
+    if matches!(error.kind(), ErrorKind::Canceled) {
+        return TerminalOutcome::Canceled(match event.moved {
+            Moved::Nothing => CancelEffect::NoEffect,
+            Moved::Bytes(bytes) => CancelEffect::Partial(bytes),
+            Moved::Unknown => CancelEffect::Uncertain,
+        });
+    }
+    let effect = match event.moved {
+        Moved::Nothing => quiet_failure,
+        Moved::Bytes(bytes) => FailureEffect::Partial(bytes),
+        Moved::Unknown => FailureEffect::Uncertain,
+    };
+    TerminalOutcome::Failed { error, effect }
 }
 
 /// A slot's content: which backend runs it, and whether it is running or in
@@ -201,10 +236,17 @@ enum FlightPhase<S: MemorySource> {
 }
 
 impl<S: MemorySource> FlightPhase<S> {
+    const fn quiet_failure(&self) -> FailureEffect {
+        match self {
+            Self::Running(held) => held.quiet_failure(),
+            Self::Canceling(held) => held.quiet_failure(),
+        }
+    }
+
     /// # Safety
     ///
     /// As for [`Held::complete`].
-    unsafe fn complete(self, transferred: Option<u32>) -> Done<S> {
+    unsafe fn complete(self, transferred: u32) -> Done<S> {
         match self {
             // SAFETY: forwarded from the caller.
             Self::Running(held) => unsafe { held.complete(transferred) },
@@ -556,10 +598,11 @@ impl<S: MemorySource> Engine<'_, S> {
             debug_assert!(false, "completion for an unknown operation: {cookie:?}");
             return None;
         };
+        let outcome = outcome(event, flight.phase.quiet_failure());
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more.
-        let done = unsafe { flight.phase.complete(event.result.as_ref().ok().copied()) };
-        Some(Completion { cookie, result: event.result, done })
+        let done = unsafe { flight.phase.complete(outcome.transferred()) };
+        Some(Completion { cookie, outcome, done })
     }
 
     /// Cancels everything and waits until every backend has released every
@@ -682,6 +725,74 @@ impl<S: MemorySource> Engine<'_, S> {
     }
 }
 
+/// The classification needs no kernel, so it also runs under Miri.
+#[cfg(test)]
+mod outcome_tests {
+    use core::num::NonZeroU32;
+
+    use arbitrary_int::u24;
+
+    use super::*;
+
+    const CANCELED: Error = Error::new(ErrorKind::Canceled);
+    const OTHER: Error = Error::new(ErrorKind::Other);
+    const SEVEN: NonZeroU32 = NonZeroU32::MIN.saturating_add(6);
+
+    fn event(result: Result<u32, Error>, moved: Moved) -> Event {
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(1), 0);
+        Event { cookie, result, moved }
+    }
+
+    #[test]
+    fn success_ignores_moved() {
+        let got = outcome(event(Ok(5), Moved::Unknown), FailureEffect::Uncertain);
+        assert_eq!(got, TerminalOutcome::Completed(5));
+        assert_eq!(got.transferred(), 5);
+    }
+
+    #[test]
+    fn cancel_effects() {
+        let cases = [
+            (Moved::Nothing, CancelEffect::NoEffect),
+            (Moved::Bytes(SEVEN), CancelEffect::Partial(SEVEN)),
+            (Moved::Unknown, CancelEffect::Uncertain),
+        ];
+        for (moved, effect) in cases {
+            // The kind's quiet-failure rule never applies to a cancel.
+            let got = outcome(event(Err(CANCELED), moved), FailureEffect::Uncertain);
+            assert_eq!(got, TerminalOutcome::Canceled(effect));
+            assert_eq!(got.to_result(), Err(CANCELED));
+        }
+    }
+
+    #[test]
+    fn failure_effects() {
+        let failed = |moved, quiet| outcome(event(Err(OTHER), moved), quiet);
+        for quiet in [FailureEffect::NoEffect, FailureEffect::Uncertain] {
+            let got = failed(Moved::Nothing, quiet);
+            assert_eq!(got, TerminalOutcome::Failed { error: OTHER, effect: quiet });
+            assert_eq!(got.transferred(), 0);
+        }
+        let partial = failed(Moved::Bytes(SEVEN), FailureEffect::Uncertain);
+        let expected =
+            TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::Partial(SEVEN) };
+        assert_eq!(partial, expected);
+        assert_eq!(partial.transferred(), 7);
+        let unknown = failed(Moved::Unknown, FailureEffect::NoEffect);
+        assert_eq!(
+            unknown,
+            TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::Uncertain }
+        );
+    }
+
+    #[test]
+    fn only_fsync_fails_uncertainly() {
+        use crate::buf::Heap;
+        assert_eq!(Held::<Heap, Running>::FsSync.quiet_failure(), FailureEffect::Uncertain);
+        assert_eq!(Held::<Heap, Running>::Timeout.quiet_failure(), FailureEffect::NoEffect);
+    }
+}
+
 #[cfg(all(test, target_os = "linux", not(miri)))]
 #[expect(
     clippy::expect_used,
@@ -774,20 +885,20 @@ mod tests {
                 .expect("submit write");
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(done.result, Ok(11));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(11));
             assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"hello, styx"));
 
             let _ticket =
                 engine.submit(SyscallOp::FsSync { target, data_only: true }).expect("submit");
             let done = only(engine);
-            assert_eq!(done.result, Ok(0));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
             assert!(matches!(done.done, Done::FsSync));
 
             let _ticket = engine
                 .submit(SyscallOp::Read { target, buf: IoBuf::new(Heap::new(64)), offset: Some(7) })
                 .expect("submit");
             let done = only(engine);
-            assert_eq!(done.result, Ok(4));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
             let Done::Read(buf) = done.done else { panic!("not a read") };
             assert_eq!(buf.as_slice(), b"styx");
 
@@ -846,7 +957,7 @@ mod tests {
                     offset: None,
                 })
                 .expect("submit");
-            assert_eq!(only(engine).result, Ok(4));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
             let _ticket = engine.submit(read_op(reader.as_fd().into(), 16)).expect("submit");
             let done = only(engine);
             assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol"));
@@ -868,7 +979,7 @@ mod tests {
                     offset: None,
                 })
                 .expect("submit");
-            let written = only(engine).result.expect("write");
+            let written = only(engine).outcome.to_result().expect("write");
             assert!(written > 0 && written < 1 << 20, "{written}");
             assert!(started.elapsed() < Duration::from_secs(5));
         });
@@ -884,7 +995,7 @@ mod tests {
             assert!(engine.reap().is_none());
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(done.result, Ok(0));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
             assert!(started.elapsed() >= Duration::from_millis(30));
         });
     }
@@ -901,7 +1012,7 @@ mod tests {
             assert_eq!(engine.in_limbo(), 1);
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(done.result.expect_err("cancelled").kind(), ErrorKind::Canceled);
+            assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
             let Done::Read(buf) = done.done else { panic!("not a read") };
             assert!(buf.is_empty());
             assert_eq!(buf.capacity(), 32);
@@ -917,7 +1028,7 @@ mod tests {
                 .expect("submit");
             let _canceling = engine.cancel(ticket);
             let done = only(engine);
-            assert_eq!(done.result.expect_err("cancelled").kind(), ErrorKind::Canceled);
+            assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
         });
     }
 
@@ -932,11 +1043,11 @@ mod tests {
                     offset: None,
                 })
                 .expect("submit");
-            assert_eq!(only(engine).result, Ok(4));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
 
             let read = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
             let done = only(engine);
-            assert_eq!(done.result, Ok(4));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
             // Reaped already: cancelling is a no-op.
             let _canceling = engine.cancel(read);
             assert_eq!(engine.in_flight(), 0);
@@ -956,7 +1067,7 @@ mod tests {
             std::io::Write::write_all(&mut &writer, b"lethe").expect("write");
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(done.result, Ok(5));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
             assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"lethe"));
         });
     }
@@ -975,7 +1086,10 @@ mod tests {
                 })
                 .expect("submit");
             let done = only(engine);
-            let error = done.result.expect_err("not writable");
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("not writable, yet {:?}", done.outcome)
+            };
+            assert_eq!(effect, FailureEffect::NoEffect);
             assert_eq!(error.kind(), ErrorKind::BadDescriptor);
             assert_eq!(error.os_code(), rustix::io::Errno::BADF.raw_os_error());
             assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x"));
@@ -1068,7 +1182,7 @@ mod tests {
                     offset: Some(0),
                 })
                 .expect("submit");
-            assert_eq!(only(engine).result, Ok(6));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
             let _ticket = engine
                 .submit(SyscallOp::Read {
                     target: id.into(),
@@ -1119,7 +1233,7 @@ mod tests {
                     offset: None,
                 })
                 .expect("submit");
-            let error = only(engine).result.expect_err("read end is not writable");
+            let error = only(engine).outcome.to_result().expect_err("read end is not writable");
             assert_eq!(error.kind(), ErrorKind::BadDescriptor);
         });
     }
@@ -1205,10 +1319,11 @@ mod tests {
                     }
                     let mut completed = 0;
                     while let Some(done) = engine.wait().expect("wait") {
-                        assert!(
-                            done.result.is_ok()
-                                || done.result.is_err_and(|e| e.kind() == ErrorKind::Canceled)
-                        );
+                        assert!(matches!(
+                            done.outcome,
+                            TerminalOutcome::Completed(_)
+                                | TerminalOutcome::Canceled(CancelEffect::NoEffect)
+                        ));
                         assert!(matches!(done.done, Done::Read(ref buf) if buf.capacity() == 8));
                         completed += 1;
                     }

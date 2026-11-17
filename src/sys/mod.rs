@@ -13,6 +13,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::time::Duration;
 
@@ -201,16 +202,45 @@ pub(crate) enum Start {
     Rejected(Error),
 }
 
+/// What an operation did before a cancel or a failure ended it, as far as
+/// the driver can tell. The engine turns it into a
+/// [`CancelEffect`](crate::op::CancelEffect) or
+/// [`FailureEffect`](crate::op::FailureEffect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// Nothing, as far as the operating system's contract says: a failed
+    /// `read` or `write` moved no byte, and a cancel reported by the kernel
+    /// came before any transfer. The operation kind may still make the
+    /// failure uncertain (a failed `fsync`).
+    Nothing,
+    /// This many bytes moved before the end (an aborted overlapped
+    /// transfer).
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only completion ports report bytes with an error")
+    )]
+    Bytes(NonZeroU32),
+    /// Unknown, for example after the work panicked.
+    Unknown,
+}
+
 /// The terminal result of one operation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Event {
     pub(crate) cookie: CompletionCookie,
     pub(crate) result: Result<u32, Error>,
+    /// Meaningful only when `result` is an error.
+    pub(crate) moved: Moved,
 }
 
 impl Event {
+    /// A result whose error, if any, moved nothing.
+    pub(crate) const fn new(cookie: CompletionCookie, result: Result<u32, Error>) -> Self {
+        Self { cookie, result, moved: Moved::Nothing }
+    }
+
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
-        Self { cookie, result: Err(Error::new(ErrorKind::Canceled)) }
+        Self::new(cookie, Err(Error::new(ErrorKind::Canceled)))
     }
 }
 

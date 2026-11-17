@@ -139,7 +139,7 @@ impl<'env> Driver<'env> {
             Err(errno) => Err(errno.into()),
         };
         self.finish(cookie);
-        out.push_back(Event { cookie, result });
+        out.push_back(Event::new(cookie, result));
     }
 }
 
@@ -176,7 +176,7 @@ impl DriverTrait for Driver<'_> {
         match super::unix::allows(target.descriptor, direction) {
             Ok(true) => {}
             Ok(false) => {
-                self.ready.push_back(Event { cookie, result: Err(Errno::BADF.into()) });
+                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
                 return Start::Accepted;
             }
             Err(error) => return Start::Rejected(error),

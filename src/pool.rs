@@ -30,7 +30,9 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
-use crate::sys::{self, Driver, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait};
+use crate::sys::{
+    self, Driver, Event, HeldDescriptor, Moved, RawBuf, Request, Start, Target, Wait,
+};
 
 /// Job states, one per engine slot.
 const QUEUED: u8 = 0;
@@ -145,16 +147,18 @@ fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
         let started = shared.state(cookie).is_some_and(|state| {
             state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
         });
-        let result = if started {
-            catch_unwind(AssertUnwindSafe(|| work.run()))
-                .unwrap_or_else(|_| Err(Error::new(ErrorKind::Other)))
+        let event = if !started {
+            Event::canceled(cookie)
+        } else if let Ok(result) = catch_unwind(AssertUnwindSafe(|| work.run())) {
+            Event::new(cookie, result)
         } else {
-            Err(Error::new(ErrorKind::Canceled))
+            // The work panicked part-way: nobody knows what it did.
+            Event { cookie, result: Err(Error::new(ErrorKind::Other)), moved: Moved::Unknown }
         };
         // Close the duplicate before reporting, so the descriptor is
         // released by the time the caller sees the completion.
         drop(work);
-        if done.send(Event { cookie, result }).is_err() {
+        if done.send(event).is_err() {
             return;
         }
         shared.notifier().notify();

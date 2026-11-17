@@ -61,7 +61,7 @@ impl Timers {
             self.heap.pop();
             let cookie = CompletionCookie::new_with_raw_value(raw);
             if self.live.remove(cookie).is_some() {
-                out.push_back(Event { cookie, result: Ok(0) });
+                out.push_back(Event::new(cookie, Ok(0)));
             }
         }
     }

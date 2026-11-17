@@ -126,7 +126,9 @@ model and cancellation contract.
 What the engine promises, whatever the backend:
 
 - **Exactly one completion per accepted operation**, and none for a rejected
-  one. Completions arrive in no particular order.
+  one. Completions arrive in no particular order. Each carries a
+  `TerminalOutcome` that says whether the operation completed, was
+  cancelled or failed, and what it did before a cancel or a failure.
 - **A rejected operation comes back intact** (`Rejected`): `Unsupported` if
   no active backend takes it, `Busy` if the engine is full, `BadDescriptor`
   for a stale registration, or the backend's own refusal.
@@ -171,11 +173,15 @@ What the engine promises, whatever the backend:
 
 | Backend | Cancel request | Outcome |
 |---|---|---|
-| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled`, or the real result if it finished first |
-| epoll, kqueue | Deregister the readiness wait | `Canceled` at once if no transfer happened yet |
-| IOCP | `CancelIoEx` | `Canceled` (`ERROR_OPERATION_ABORTED`), or the real result |
-| Timers (all) | Remove the deadline | `Canceled` at once if it has not fired |
-| Blocking pool | Withdraw the job | `Canceled` if no worker started it; otherwise the real result |
+| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)` (`-ECANCELED` comes only before any transfer), or the real result if it finished first |
+| epoll, kqueue | Deregister the readiness wait | `Canceled(NoEffect)` at once if no transfer happened yet |
+| IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
+| Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
+| Blocking pool | Withdraw the job | `Canceled(NoEffect)` if no worker started it; otherwise the real result |
+
+No backend reports `Canceled(Committed)` yet. That value is for operations whose
+effect cannot be undone and that report no byte count (planned path
+operations).
 
 ## Kernel landscape
 
@@ -284,8 +290,20 @@ flight. `Heap` is the only implementation so far.
   stale one is rejected with `BadDescriptor`.
 - `Ticket<P: Phase>`: non-clonable token returned by `submit`. `cancel`
   consumes `Ticket<Running>` and returns `Ticket<Canceling>`.
-- `Completion<S>`: cookie, `Result<u32, Error>`, and `Done<S>` carrying the
+- `Completion<S>`: cookie, `TerminalOutcome`, and `Done<S>` carrying the
   buffer back as `Completed`.
+- `TerminalOutcome`: `Completed(u32)`, `Canceled(CancelEffect)` or
+  `Failed { error, effect: FailureEffect }`. `CancelEffect` is `NoEffect`,
+  `Partial(NonZeroU32)`, `Committed` or `Uncertain`; `FailureEffect` is
+  `NoEffect`, `Partial(NonZeroU32)` or `Uncertain`. `Partial` is non-zero by
+  type, and a read buffer's length is the partial count. `to_result()`
+  collapses an outcome into the classic `Result<u32, Error>`.
+- The engine classifies once, at the completion boundary: a driver reports
+  its result plus what moved before an error (`sys::Moved`: nothing, a byte
+  count, or unknown). The operation kind decides a failure that reported no
+  bytes. A failed read or write moved nothing (the OS reports a short count
+  instead), and a failed `fsync` is `Uncertain`. Work that panicked in the
+  pool is `Uncertain`.
 
 ### Routing (`src/backend.rs`)
 
@@ -404,14 +422,10 @@ buffers.
 
 ### Planned execution extensions
 
-- **Terminal outcomes (`TerminalOutcome`):** completions will distinguish
-  `Completed`, `Canceled(CancelEffect)` (`NoEffect`, `Partial(u32)`,
-  `Committed`, `Uncertain`) and `Failed(FailureEffect)` (`NoEffect`,
-  `Partial(u32)`, `Uncertain`) instead of encoding cancellation only through
-  `ErrorKind::Canceled`. Zero-copy operations with delayed release
+- **Zero-copy release notifications:** operations with delayed release
   notifications (`IORING_CQE_F_NOTIF`) absorb the intermediate event inside
-  the driver and surface one terminal completion only after the last native
-  access ends.
+  the driver and surface one terminal completion, with its
+  `TerminalOutcome`, only after the last native access ends.
 - **`Inline` and `CpuBound` backends:** `Inline` sits at bit 0 of `Backend`
   for operations proven never to block and to finish in bounded O(1) time
   (verified memory/character devices such as `/dev/null`, `/dev/zero` and
@@ -622,8 +636,6 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
-- **Rich terminal outcomes:** `TerminalOutcome` carrying cancellation and
-  failure effect states (`NoEffect`, `Partial`, `Committed`, `Uncertain`).
 - **Batched submission and kernel chaining:** queue/flush separation,
   `submit_batch`, and `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK`.
 - **`Inline` backend:** bit-0 fast path for bounded, never-blocking ops
@@ -674,8 +686,8 @@ allocator metadata from backing memory:
 Each phase unlocks the next without breaking earlier invariants:
 
 1. **Outcome semantics & wakeup foundations:**
-   1. Add `TerminalOutcome` (`Completed`, `Canceled(CancelEffect)`,
-      `Failed(FailureEffect)`). Needed before zero-copy and DAGs so partial
+   1. *(Done.)* Add `TerminalOutcome` (`Completed`, `Canceled(CancelEffect)`,
+      `Failed { error, effect }`). Needed before zero-copy and DAGs so partial
       effects and cancel-before-start have an explicit contract.
    2. Enforce explicit registration for Windows pipes/sockets and add
       cross-thread wakeup to `Primary`/`Notifier` (unblocks `block_on` and
@@ -780,7 +792,10 @@ None. The questions previously open here are settled by Design decisions 6,
 14. **Terminal outcomes carry explicit effect state.** Rather than inferring
     side effects from `ErrorKind::Canceled` vs byte counts, `TerminalOutcome`
     explicitly reports `Completed`, `Canceled(CancelEffect)` (`NoEffect`,
-    `Partial`, `Committed`, `Uncertain`) and `Failed(FailureEffect)`.
+    `Partial`, `Committed`, `Uncertain`) and `Failed { error, effect }`
+    (`FailureEffect`: `NoEffect`, `Partial`, `Uncertain`). Drivers report
+    only facts (result, bytes moved); the engine classifies, so the rules
+    sit in one place.
 15. **`Inline` sits at the top of `Backend`; `CpuBound` sits above
     `BlockingPool`.** Proven non-blocking O(1) operations execute immediately
     on `Inline` without ring overhead; unbounded-runtime parallelizable work

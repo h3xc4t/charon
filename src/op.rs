@@ -1,11 +1,12 @@
 //! Operations: what can be asked of the engine, and what comes back.
 
 use core::marker::PhantomData;
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -222,14 +223,93 @@ pub enum Done<S: MemorySource> {
     Timeout,
 }
 
+/// What a cancelled operation did before it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelEffect {
+    /// Nothing happened: no byte moved and no state changed.
+    NoEffect,
+    /// This many bytes moved before the operation stopped; for a read they
+    /// are in the returned buffer.
+    Partial(NonZeroU32),
+    /// The operation's effect took place and cannot be undone, but its
+    /// result was not reported (for operations without a byte count).
+    Committed,
+    /// The backend cannot tell how much happened.
+    Uncertain,
+}
+
+/// What a failed operation did before it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureEffect {
+    /// Nothing happened: no byte moved and no state changed.
+    NoEffect,
+    /// This many bytes moved before the failure; for a read they are in the
+    /// returned buffer.
+    Partial(NonZeroU32),
+    /// Some of the effect may have taken place. A failed `FsSync` is always
+    /// uncertain: some data may have reached storage and some not.
+    Uncertain,
+}
+
+/// How an accepted operation ended.
+///
+/// Rejection is not an outcome: a rejected operation never had one and comes
+/// back intact in [`Rejected`](crate::engine::Rejected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TerminalOutcome {
+    /// It ran to the end; this many bytes moved (zero for operations that
+    /// move none, and at end of file).
+    Completed(u32),
+    /// Cancellation stopped it first.
+    Canceled(CancelEffect),
+    /// It failed.
+    Failed {
+        /// The normalised error.
+        error: Error,
+        /// What happened before the failure.
+        effect: FailureEffect,
+    },
+}
+
+impl TerminalOutcome {
+    /// Bytes that moved: the full count on success, the partial count after
+    /// a cancel or failure, zero otherwise.
+    #[must_use]
+    pub const fn transferred(&self) -> u32 {
+        match *self {
+            Self::Completed(bytes) => bytes,
+            Self::Canceled(CancelEffect::Partial(bytes))
+            | Self::Failed { effect: FailureEffect::Partial(bytes), .. } => bytes.get(),
+            Self::Canceled(
+                CancelEffect::NoEffect | CancelEffect::Committed | CancelEffect::Uncertain,
+            )
+            | Self::Failed { effect: FailureEffect::NoEffect | FailureEffect::Uncertain, .. } => 0,
+        }
+    }
+
+    /// Collapses the outcome into the classic shape, losing the effect: a
+    /// cancellation becomes [`ErrorKind::Canceled`].
+    ///
+    /// # Errors
+    ///
+    /// The error of a failed operation, or [`ErrorKind::Canceled`] for a
+    /// cancelled one.
+    pub const fn to_result(&self) -> Result<u32, Error> {
+        match *self {
+            Self::Completed(bytes) => Ok(bytes),
+            Self::Canceled(_) => Err(Error::new(ErrorKind::Canceled)),
+            Self::Failed { error, .. } => Err(error),
+        }
+    }
+}
+
 /// The terminal result of one submitted operation.
 #[derive(Debug)]
 pub struct Completion<S: MemorySource> {
     /// Identifies the operation; equal to its ticket's cookie.
     pub cookie: CompletionCookie,
-    /// Bytes transferred, or the normalised error. A cancelled operation
-    /// reports [`ErrorKind::Canceled`](crate::error::ErrorKind::Canceled).
-    pub result: Result<u32, Error>,
+    /// How the operation ended, and what it did.
+    pub outcome: TerminalOutcome,
     /// Resources returned to the caller.
     pub done: Done<S>,
 }

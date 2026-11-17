@@ -200,12 +200,12 @@ impl<'env> Driver<'env> {
             }
         };
         self.pending.remove_slot(index);
-        out.push_back(Event { cookie, result });
+        out.push_back(Event::new(cookie, result));
     }
 
     fn on_timer(&mut self, index: usize, out: &mut VecDeque<Event>) {
         if let Some((cookie, ())) = self.timers.remove_slot(index) {
-            out.push_back(Event { cookie, result: Ok(0) });
+            out.push_back(Event::new(cookie, Ok(0)));
         }
     }
 }
@@ -243,7 +243,7 @@ impl DriverTrait for Driver<'_> {
         match super::unix::allows(target.descriptor, direction) {
             Ok(true) => {}
             Ok(false) => {
-                self.ready.push_back(Event { cookie, result: Err(Errno::BADF.into()) });
+                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
                 return Start::Accepted;
             }
             Err(error) => return Start::Rejected(error),

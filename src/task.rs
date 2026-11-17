@@ -284,7 +284,7 @@ mod tests {
     use crate::buf::{Heap, IoBuf};
     use crate::engine::Config;
     use crate::error::ErrorKind;
-    use crate::op::Done;
+    use crate::op::{Done, TerminalOutcome};
 
     /// Runs `test` once with each Linux primary backend.
     fn each_primary(test: impl Fn(&Driver<'_, '_, Heap>)) {
@@ -325,7 +325,7 @@ mod tests {
                         })
                         .expect("submit");
                     let completion = read.await;
-                    assert_eq!(completion.result, Ok(4));
+                    assert_eq!(completion.outcome, TerminalOutcome::Completed(4));
                     let Done::Read(buf) = completion.done else { panic!("not a read") };
                     buf.as_slice().to_vec()
                 })
@@ -382,7 +382,10 @@ mod tests {
                     (first, slow.await)
                 })
                 .expect("block_on");
-            assert_eq!((first.result, second.result), (Ok(0), Ok(0)));
+            assert_eq!(
+                (first.outcome, second.outcome),
+                (TerminalOutcome::Completed(0), TerminalOutcome::Completed(0))
+            );
         });
     }
 
@@ -394,7 +397,7 @@ mod tests {
                 .expect("submit");
             assert_eq!(driver.turn(true).expect("turn"), 1);
             let completion = driver.block_on(timeout).expect("block_on");
-            assert_eq!(completion.result, Ok(0));
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(0));
         });
     }
 

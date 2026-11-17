@@ -23,6 +23,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
@@ -37,7 +38,7 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Threading::INFINITE;
 
 use super::windows::{check, eof_as_zero, last_error, split_offset};
-use super::{Driver as DriverTrait, Event, Request, Start, Wait};
+use super::{Driver as DriverTrait, Event, Moved, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
@@ -218,7 +219,10 @@ impl<'env> Driver<'env> {
             // SAFETY: a pure status conversion.
             eof_as_zero(unsafe { RtlNtStatusToDosError(status) })
         };
-        out.push_back(Event { cookie, result });
+        // An aborted or failed transfer still reports what it moved.
+        let moved =
+            NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
+        out.push_back(Event { cookie, result, moved });
     }
 }
 
@@ -292,7 +296,7 @@ impl DriverTrait for Driver<'_> {
             if code != ERROR_IO_PENDING {
                 // Failed at once: no packet will be queued.
                 self.pending.remove(cookie);
-                self.ready.push_back(Event { cookie, result: eof_as_zero(code) });
+                self.ready.push_back(Event::new(cookie, eof_as_zero(code)));
             }
         }
         // Success or pending: a packet will be queued either way, since
