@@ -702,8 +702,17 @@ allocator metadata from backing memory:
   `READ_FIXED`/`WRITE_FIXED`; `RIORegisterBuffer` and
   `BuildIoRingRegisterBuffers` on Windows; RDMA memory regions. macOS has no
   equivalent.
-- **Kernel fixed-file table:** registered files are engine-owned descriptors;
-  io_uring's `IORING_REGISTER_FILES` is not used yet.
+- **Kernel fixed-file table:** *(done for io_uring.)* The ring reserves a
+  sparse table (`IORING_REGISTER_FILES2` + `IORING_RSRC_REGISTER_SPARSE`,
+  Linux 5.19) as large as the engine's file table at setup. `register`
+  puts the descriptor at its `FileId` index (`IORING_REGISTER_FILES_UPDATE`)
+  and records `Attachment::Fixed`; operations on it carry
+  `IOSQE_FIXED_FILE`. `unregister` empties the entry before handing the
+  descriptor back, and fails, leaving it registered, if the kernel refuses
+  (`unregistering_releases_the_kernels_reference`). A kernel without the
+  sparse table falls back to descriptor numbers (`Attachment::Plain`);
+  that fallback is not exercised by a test. Other primaries keep using the
+  engine's descriptor.
 - **Signals as completions:** block the handled signals on the main thread
   before any other thread starts, then read a `signalfd` through the ring
   (`EVFILT_SIGNAL` on BSD/macOS, console handler posting to the port on
@@ -742,7 +751,7 @@ Each phase unlocks the next without breaking earlier invariants:
       repeated `queue` calls) for `'static` or `Registered(FileId)` targets,
       plus `io_uring` `IOSQE_IO_LINK` (`submit_chain`).
 2. **Registered resources & core syscall coverage:**
-   5. Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
+   5. *(Done.)* Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
       (sparse fixed-file table).
    6. Split `CpuAccessible` from opaque/device `MemorySource` regions, add
       pinned/registered slabs (`MAP_HUGETLB`, DMA-heap,

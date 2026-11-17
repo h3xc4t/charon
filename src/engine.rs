@@ -509,18 +509,15 @@ impl<S: MemorySource> Engine<'_, S> {
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
-        let associated = match self.primary.register(&descriptor) {
-            Ok(associated) => associated,
+        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
+            Ok(attachment) => attachment,
             Err(error) => return Err((error, descriptor)),
         };
         let (index, generation) = vacant.insert(Registered {
             inline: Registered::classify(&descriptor),
             descriptor: Arc::new(descriptor),
-            #[cfg(windows)]
-            associated,
+            attachment,
         });
-        #[cfg(not(windows))]
-        let _: bool = associated;
         Ok(FileId { index, generation })
     }
 
@@ -530,7 +527,8 @@ impl<S: MemorySource> Engine<'_, S> {
     ///
     /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more),
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
-    /// in flight.
+    /// in flight, or the kernel's error if it refuses to let go of the
+    /// descriptor (io_uring's fixed-file table). It then stays registered.
     pub fn unregister(&mut self, id: FileId) -> Result<OwnedDescriptor, Error> {
         if self.files.get(id.index, id.generation).is_none() {
             return Err(Error::new(ErrorKind::BadDescriptor));
@@ -547,6 +545,7 @@ impl<S: MemorySource> Engine<'_, S> {
         if Arc::get_mut(&mut registered.descriptor).is_none() {
             return Err(Error::new(ErrorKind::Busy));
         }
+        self.primary.unregister(registered.attachment)?;
         self.files
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
@@ -1078,6 +1077,11 @@ impl<S: MemorySource> Engine<'_, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
         self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
+    }
+
+    /// How the primary holds a registered file.
+    fn attachment_of(&self, id: FileId) -> Option<crate::sys::Attachment> {
+        self.files.get(id.index, id.generation).map(|registered| registered.attachment)
     }
 }
 
@@ -1931,6 +1935,57 @@ mod tests {
             assert_eq!(engine.unregister(id).expect_err("gone").kind(), ErrorKind::BadDescriptor);
             let stale = engine.submit(read_op(id.into(), 8)).expect_err("stale registration");
             assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
+        });
+    }
+
+    #[test]
+    fn io_uring_registers_files_in_its_fixed_table() {
+        use crate::sys::Attachment;
+        each(&ALL, |engine| {
+            let id = engine.register(memfd()).expect("register");
+            let expected = if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
+                Attachment::Fixed(i32::try_from(id.index).expect("small index"))
+            } else {
+                Attachment::Plain
+            };
+            assert_eq!(engine.attachment_of(id), Some(expected));
+        });
+    }
+
+    #[test]
+    fn unregistering_releases_the_kernels_reference() {
+        each(&ALL, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking");
+            let id = engine.register(writer.into()).expect("register");
+            let mut byte = [0_u8; 1];
+            let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
+            assert_eq!(open, rustix::io::Errno::AGAIN);
+            // If a fixed-file entry still held the file, this would not be
+            // the last writer and the read would not see end of file.
+            drop(engine.unregister(id).expect("unregister"));
+            assert_eq!(rustix::io::read(&reader, &mut byte), Ok(0));
+        });
+    }
+
+    #[test]
+    fn a_reused_file_slot_reaches_the_new_file() {
+        each(&ALL, |engine| {
+            let (old, new) = (memfd(), memfd());
+            let first = engine.register(old.try_clone().expect("dup")).expect("register");
+            drop(engine.unregister(first).expect("unregister"));
+            let second = engine.register(new.try_clone().expect("dup")).expect("register");
+            assert_eq!(second.index, first.index, "the slot is reused");
+            let _ticket = engine
+                .submit(SyscallOp::Write {
+                    target: second.into(),
+                    buf: filled(b"x"),
+                    offset: Some(0),
+                })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+            assert_eq!(file_contents(&new, 1), b"x");
+            assert_eq!(file_contents(&old, 1), b"");
         });
     }
 

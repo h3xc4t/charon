@@ -38,7 +38,7 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Threading::INFINITE;
 
 use super::windows::{check, eof_as_zero, last_error, split_offset};
-use super::{Driver as DriverTrait, Event, Moved, Request, Start, Wait};
+use super::{Attachment, Driver as DriverTrait, Event, Moved, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
@@ -259,7 +259,9 @@ impl DriverTrait for Driver<'_> {
             Request::Timeout { duration } => return self.start_timer(cookie, duration),
             Request::FsSync { .. } => return Start::Declined,
         };
-        let Some(registered) = target.registered.filter(|registered| registered.associated) else {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
             return Start::Declined;
         };
         // An overlapped handle has no file position; refuse rather than

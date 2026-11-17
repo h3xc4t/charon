@@ -23,17 +23,18 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAsyncCancelFlags, IoringEnterFlags, IoringFsyncFlags, IoringOp, IoringOpFlags,
-    IoringRegisterOp, IoringSqFlags, IoringSqeFlags, io_uring_cqe, io_uring_enter, io_uring_params,
-    io_uring_ptr, io_uring_register, io_uring_setup, io_uring_sqe, io_uring_user_data,
+    IoringRegisterOp, IoringRsrcFlags, IoringSqFlags, IoringSqeFlags, io_uring_cqe, io_uring_enter,
+    io_uring_files_update, io_uring_params, io_uring_ptr, io_uring_register,
+    io_uring_rsrc_register, io_uring_setup, io_uring_sqe, io_uring_user_data,
 };
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
-use super::{Driver as DriverTrait, Event, Request, Start, Target, Wait};
+use super::{Attachment, Driver as DriverTrait, Event, Request, Start, Target, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::Error;
@@ -210,6 +211,48 @@ impl Ring {
         Ok(supported)
     }
 
+    /// Registers an empty fixed-file table with `count` entries
+    /// (`IORING_REGISTER_FILES2` with `IORING_RSRC_REGISTER_SPARSE`).
+    fn register_sparse_files(&self, count: u32) -> Result<(), Errno> {
+        let mut table = io_uring_rsrc_register::default();
+        table.nr = count;
+        table.flags = IoringRsrcFlags::REGISTER_SPARSE;
+        let size = u32::try_from(size_of::<io_uring_rsrc_register>()).map_err(|_| Errno::INVAL)?;
+        // SAFETY: `table` is a valid `struct io_uring_rsrc_register` that
+        // outlives the call; a sparse table has no data or tag arrays to
+        // read.
+        unsafe {
+            io_uring_register(
+                &self.fd,
+                IoringRegisterOp::RegisterFiles2,
+                (&raw const table).cast(),
+                size,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// Puts `fd` at `index` of the fixed-file table; -1 empties the entry.
+    /// The kernel takes its own reference to the file, and operations
+    /// already using the old entry keep theirs until they complete.
+    fn update_file(&self, index: i32, fd: RawFd) -> Result<(), Errno> {
+        let fds = [fd];
+        let mut update = io_uring_files_update::default();
+        update.offset = u32::try_from(index).map_err(|_| Errno::INVAL)?;
+        update.fds = io_uring_ptr::new(fds.as_ptr().cast_mut().cast());
+        // SAFETY: `update` points at one descriptor number in `fds`; both
+        // outlive the call, and the kernel only reads them.
+        let updated = unsafe {
+            io_uring_register(
+                &self.fd,
+                IoringRegisterOp::RegisterFilesUpdate,
+                (&raw const update).cast(),
+                1,
+            )
+        }?;
+        if updated == 1 { Ok(()) } else { Err(Errno::IO) }
+    }
+
     const fn sq_head(&self) -> &AtomicU32 {
         // SAFETY: a live, aligned `u32` in the SQ mapping, which lives as
         // long as `self`; the kernel only accesses it atomically.
@@ -384,16 +427,25 @@ pub(crate) struct Driver<'env> {
     /// so it cannot live on the stack. Only shared references are taken;
     /// the kernel writes nothing back.
     timespecs: Box<[UnsafeCell<KernelTimespec>]>,
+    /// Entries in the sparse fixed-file table, or `None` if the kernel has
+    /// none (before Linux 5.19, or refused): registered files then go by
+    /// descriptor number.
+    fixed_files: Option<u32>,
     #[cfg(test)]
     pub(crate) declined: Option<SyscallOpKind>,
 }
 
 impl<'env> Driver<'env> {
-    /// Sets up a ring with `entries` submission entries and probes its
-    /// opcodes.
-    pub(crate) fn new(entries: u32, eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
+    /// Sets up a ring with `entries` submission entries, probes its
+    /// opcodes, and reserves a fixed-file table for `files` registered
+    /// descriptors (as many as the engine's file table holds).
+    pub(crate) fn new(entries: u32, files: u32, eventfd: BorrowedFd<'env>) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
         let opcodes = ring.supported_opcodes()?;
+        let files = files.max(1);
+        // Without a table the descriptor itself serves, so a refusal only
+        // costs the per-operation file lookup; it is not an error.
+        let fixed_files = ring.register_sparse_files(files).ok().map(|()| files);
         let capacity = (ring.cq_entries.saturating_sub(2) >> 1_u32).max(1);
         let mut driver = Self {
             ring,
@@ -401,6 +453,7 @@ impl<'env> Driver<'env> {
             eventfd,
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
+            fixed_files,
             #[cfg(test)]
             declined: None,
         };
@@ -501,6 +554,30 @@ impl<'env> Driver<'env> {
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
         Ok(sqe)
+    }
+
+    /// Puts a newly registered descriptor in the fixed-file table at the
+    /// engine's `slot` for it, if there is a table.
+    pub(crate) fn attach(
+        &self,
+        slot: u32,
+        descriptor: BorrowedFd<'_>,
+    ) -> Result<Attachment, Error> {
+        let Some(size) = self.fixed_files else {
+            return Ok(Attachment::Plain);
+        };
+        // The table has an entry for every slot of the engine's.
+        let index = i32::try_from(slot)
+            .ok()
+            .filter(|_| slot < size)
+            .ok_or(Error::new(crate::error::ErrorKind::Busy))?;
+        self.ring.update_file(index, descriptor.as_raw_fd())?;
+        Ok(Attachment::Fixed(index))
+    }
+
+    /// Empties a fixed-file entry before its descriptor is given back.
+    pub(crate) fn detach(&self, index: i32) -> Result<(), Error> {
+        Ok(self.ring.update_file(index, -1)?)
     }
 
     /// Like `start`, but leaves the entry in the ring for the next kernel
@@ -697,9 +774,16 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
 }
 
 fn set_target(sqe: &mut io_uring_sqe, target: Target<'_>) {
-    // A registered target is the engine's own descriptor; the kernel's
-    // fixed-file table is not used yet.
-    sqe.fd = target.descriptor.as_raw_fd();
+    if let Some(registered) = target.registered
+        && let Attachment::Fixed(index) = registered.attachment
+    {
+        // The kernel skips the descriptor-table lookup and its reference
+        // count; the table holds the file.
+        sqe.fd = index;
+        sqe.flags |= IoringSqeFlags::FIXED_FILE;
+    } else {
+        sqe.fd = target.descriptor.as_raw_fd();
+    }
 }
 
 fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: Option<u64>) {

@@ -98,12 +98,27 @@ pub(crate) enum Direction {
 #[derive(Debug)]
 pub(crate) struct Registered {
     pub(crate) descriptor: Arc<OwnedDescriptor>,
+    /// How the primary driver holds it.
+    pub(crate) attachment: Attachment,
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
-    /// Associated with this engine's completion port.
+}
+
+/// How the primary driver holds a registered descriptor, decided once at
+/// registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Attachment {
+    /// The driver uses the descriptor itself.
+    Plain,
+    /// Associated with this engine's completion port. Permanent: the
+    /// association outlives the registration.
     #[cfg(windows)]
-    pub(crate) associated: bool,
+    Associated,
+    /// At this index of the io_uring fixed-file table, which holds its own
+    /// reference to the file. Never negative: it goes in the entry's `fd`.
+    #[cfg(target_os = "linux")]
+    Fixed(i32),
 }
 
 impl Registered {
@@ -455,7 +470,8 @@ impl<'env> Primary<'env> {
     ) -> Self {
         use crate::backend::BackendMask;
         if config.backends.contains(BackendMask::LINUX_IO_URING)
-            && let Ok(driver) = uring::Driver::new(config.ring_entries, eventfd)
+            && let Ok(driver) =
+                uring::Driver::new(config.ring_entries, config.registered_files, eventfd)
         {
             return Self::Uring(driver);
         }
@@ -553,24 +569,66 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
-    /// Prepares a descriptor for registration. Returns whether this
-    /// driver associated it with itself (a completion port on Windows).
+    /// Prepares a descriptor for registration in the engine's file table
+    /// at `slot`: a completion port associates it (Windows), io_uring puts
+    /// it in its fixed-file table.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel refuses; the descriptor is then not registered.
     #[cfg_attr(
-        not(windows),
+        not(any(windows, target_os = "linux")),
         expect(
-            clippy::unused_self,
             clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
-            reason = "only completion ports need registration"
+            reason = "only completion ports and io_uring keep registrations"
         )
     )]
-    pub(crate) fn register(&mut self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
-        #[cfg(windows)]
-        if let Self::Iocp(driver) = self {
-            return driver.associate(descriptor);
+    pub(crate) fn register(
+        &mut self,
+        slot: u32,
+        descriptor: &OwnedDescriptor,
+    ) -> Result<Attachment, Error> {
+        match self {
+            #[cfg(windows)]
+            Self::Iocp(driver) => Ok(if driver.associate(descriptor)? {
+                Attachment::Associated
+            } else {
+                Attachment::Plain
+            }),
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => {
+                use std::os::fd::AsFd as _;
+                driver.attach(slot, descriptor.as_fd())
+            }
+            _ => {
+                let _: (u32, &OwnedDescriptor) = (slot, descriptor);
+                Ok(Attachment::Plain)
+            }
         }
-        #[cfg(not(windows))]
-        let _: &OwnedDescriptor = descriptor;
-        Ok(false)
+    }
+
+    /// Undoes what [`register`](Self::register) did, before the engine
+    /// gives the descriptor back.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel refuses; the descriptor then stays registered.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only io_uring's fixed-file table is undone"
+        )
+    )]
+    pub(crate) fn unregister(&mut self, attachment: Attachment) -> Result<(), Error> {
+        match (self, attachment) {
+            #[cfg(target_os = "linux")]
+            (Self::Uring(driver), Attachment::Fixed(slot)) => driver.detach(slot),
+            // A completion-port association is permanent; nothing else
+            // holds anything.
+            _ => Ok(()),
+        }
     }
 }
