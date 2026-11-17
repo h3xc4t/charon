@@ -449,6 +449,21 @@ mod proofs {
         }
     }
 
+    /// An update changes only the value under the live key.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn update_changes_only_the_live_value() {
+        let mut slots = any_valid_table();
+        let len = slots.len();
+        let key = any_key();
+        let expected = live(&slots, key);
+        let value: u8 = kani::any();
+        assert_eq!(slots.update(key.0, key.1, |_| value), expected.is_some());
+        assert_eq!(live(&slots, key), expected.map(|_| value));
+        assert_eq!(slots.len(), len);
+        check_free_list(&slots);
+    }
+
     /// `next_keys` names the keys the next inserts get, in order.
     #[kani::proof]
     #[kani::unwind(4)]

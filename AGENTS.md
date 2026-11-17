@@ -553,6 +553,8 @@ The guide's baseline (guide §2.1) is enforced in `Cargo.toml` and
   `missing_const_for_fn`, `missing_copy_implementations`,
   `std_instead_of_core`/`std_instead_of_alloc`, `wildcard_enum_match_arm`,
   `excessive_nesting`, and the rest of the baseline.
+- **Configured:** `unexpected_cfgs` knows `cfg(kani)`, the proof
+  harnesses' cfg (`build.rs` adds `cfg(kqueue)`).
 - **Profiles:** `overflow-checks = true` in dev and release.
 
 Patterns the lints push towards, already in use:

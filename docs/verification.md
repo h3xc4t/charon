@@ -34,15 +34,19 @@ What charon asks of a tool, in order:
 
 ## The candidates
 
+Only Kani was installed and run on charon. The other rows come from each
+tool's documentation as last read and were not tried here; check them
+before relying on a detail.
+
 | Tool | How it works | Checks the real code | Counterexamples | `unsafe`, std, deps | Cost per property | Verdict |
 |---|---|---|---|---|---|---|
-| **Kani** | Bounded model checking of the compiled MIR, through CBMC | Yes | Yes, as a generated unit test (concrete playback) | Yes: raw pointers, `Box`, `Vec`, `RefCell`; no FFI or threads | A harness of a few lines, like a property test | **Chosen** |
+| **Kani** | Bounded model checking of the compiled MIR, through CBMC | Yes | Yes, as a generated unit test (concrete playback) | Yes: raw pointers, `Box`, `Vec`, `RefCell`; no FFI (including the C `strlen` that `CStr` calls) and no threads | A harness of a few lines, like a property test | **Chosen** |
 | Verus | SMT-based proofs; code and specifications written inside `verus!` | Only code moved into `verus!` | Rarely; failures name the unproved assertion | Own pointer model; partial std; its own toolchain | High: ghost state, loop invariants | Too invasive for the gain |
 | Creusot | Deductive; Pearlite contracts as attributes, discharged by Why3 solvers | Yes, safe Rust | No | Safe Rust only; partial std | High: contracts and loop invariants | Cannot reach the unsafe modules |
-| Prusti | Deductive, on the Viper toolchain | Yes, safe Rust | Partial | Safe Rust; pinned to an old nightly | High | Lagging behind the language |
-| Lean 4 via Aeneas | Translates safe Rust into a pure Lean model; proofs written in Lean | A translation of it (Aeneas's front end is also named Charon) | No; interactive proof | Safe Rust only; no raw pointers, limited `RefCell` and closures | Highest: every property is a manual proof | Strongest guarantees, but cannot reach `slab.rs`, `path.rs` or `sys/` |
+| Prusti | Deductive, on the Viper toolchain | Yes, safe Rust | Partial | Safe Rust; tied to a specific older nightly | High | Development has slowed |
+| Lean 4 via Aeneas | Translates safe Rust into a pure Lean model; proofs written in Lean | A translation of it (Aeneas's front end is also named Charon) | No; interactive proof | Safe Rust only; no raw pointers; interior mutability and closures limited | Highest: every property is a manual proof | Strongest guarantees, but cannot reach `slab.rs`, `path.rs` or `sys/` |
 | Lean 4, hand-written model | Model the design in Lean and prove its invariants | No: a separate model | `plausible` finds counterexamples for decidable properties | Not applicable | High, plus keeping the model in step | Reserved for unbounded design proofs (below) |
-| hax | Translates safe Rust to F*, Rocq or Lean; built for cryptographic code | A translation | No | Safe, mostly loop-free Rust | High | Fits audited crypto crates, which charon does not write (AGENTS §12) |
+| hax | Translates safe Rust to F* or Rocq (other back ends in progress); built for cryptographic code | A translation | No | Safe, mostly loop-free Rust | High | Fits audited crypto crates, which charon does not write (AGENTS §12) |
 | Rocq: RefinedRust, rocq-of-rust | Separation logic over Rust in Rocq | A translation | No | RefinedRust covers `unsafe` | Very high; research tools | Not practical here |
 | TLA+, P, Alloy | Model checking of a hand-written design model | No | Yes, as traces | Not applicable | Medium, plus keeping the model in step | Candidate for the slot lifecycle protocol (below) |
 | Dafny, F*, Isabelle | Separate verified languages | No | Varies | Not applicable | High | No route to Rust code |
@@ -54,8 +58,8 @@ What charon asks of a tool, in order:
 the code that ships, including `unsafe` code; a failure prints the
 violated assertion and, with `--concrete-playback`, a unit test that
 reproduces it; harnesses sit in a `#[cfg(kani)]` module next to the code
-and add nothing to `Cargo.toml` beyond one `check-cfg` entry. Amazon uses
-it for the standard library verification effort.
+and add nothing to `Cargo.toml` beyond one `check-cfg` entry. It is
+developed at AWS and used in the effort to verify Rust's standard library.
 
 Its limits decide where proofs go:
 
@@ -70,6 +74,9 @@ Its limits decide where proofs go:
   fixed at one, four steps took seven minutes. Fix such sizes as
   constants per harness, prefer induction to sequences, and state the
   bound in the harness's comment.
+- **No foreign functions.** `KernelPath` has no proof because
+  `CString::from_raw` and `CStr::from_ptr` call the C `strlen`; Miri
+  covers it instead. Proving it would need a stub for `strlen`.
 - **No system calls and no threads.** The drivers, the pool and the
   kernel's behaviour stay with tests, Miri and loom.
 
@@ -85,7 +92,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 19 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 21 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -102,20 +109,30 @@ operation proofs at 15–25 seconds each.
 | | `insert_takes_only_vacant_slots` | From any valid table: an insert takes a vacant slot under the key it announced |
 | | `remove_hits_only_the_live_key` | From any valid table: a removal hits exactly the live key, which misses afterwards |
 | | `a_removed_key_never_names_the_next_occupant` | Including when the generation wraps from 65 535 to 0 |
+| | `update_changes_only_the_live_value` | From any valid table: an update changes only the live key's value |
 | | `next_keys_predict_inserts` | The predicted keys are the keys inserts get |
 | | `by_slot_answers_only_its_cookie` | Driver state answers only to the exact cookie stored |
+| `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index
-past the table included. Each also leaves the free-list invariant intact,
-so by induction it holds after any sequence of operations on such a table.
+past the table included. A new table satisfies the free-list invariant,
+and `insert`, `remove` and `update` each preserve it (`get`, `get_mut`,
+`next_keys` and `iter` do not change the table's structure), so by
+induction it holds after any sequence of those operations. `leak` breaks
+it on purpose: it empties every slot without freeing it, and is called
+only when the engine is abandoned.
 
-Each module's proofs were checked against a deliberately broken copy of the
-code, and each copy failed: a cookie that drops the top generation bit, a
-removal that does not bump the generation or does not return the slot to
-the free list, and a mapping one granule too short.
+Every harness has a negative control: the code it covers was broken on
+purpose, the harness failed, and the code was restored. For example, a
+cookie that drops the top generation bit, a removal that does not bump
+the generation or free the slot, an update that frees a live slot, a
+`next_keys` without the reversal, an `element_index` that accepts the
+index one past the end, a mapping one granule short, and a metadata read
+one element past the buffer (reported as a dereference outside the
+allocation).
 
 ## Writing a proof
 

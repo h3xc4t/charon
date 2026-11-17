@@ -758,7 +758,7 @@ allocator metadata from backing memory:
 | Type-level rules | `compile_fail` doctests with error codes | Linux |
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
 | `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux |
-| Cookies, slot table, slab offsets, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
+| Cookies, slot table, slab offsets, metadata buffer, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
 | kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet

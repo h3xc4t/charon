@@ -271,3 +271,36 @@ mod tests {
         drop(path);
     }
 }
+
+/// Kani proofs over the metadata buffer's raw-pointer ownership: `cargo kani --lib` (see
+/// `docs/verification.md`). Kani checks every dereference, the alignment of
+/// every read and write, and that each allocation is freed at most once.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // `KernelPath` has no proof: `CString::from_raw` and `CStr::from_ptr`
+    // call the C `strlen`, which Kani cannot execute. Its ownership stays
+    // covered by Miri (`round_trips_without_copying`, `drops_once`).
+
+    /// What a worker writes through the raw address is what the engine
+    /// reads back, and the buffer is freed once.
+    #[cfg(target_os = "linux")]
+    #[kani::proof]
+    fn metadata_buffers_hold_what_was_written() {
+        let buf = MetadataBuf::new();
+        let raw = buf.raw();
+        let moved = buf;
+        // SAFETY: every field of `struct statx` is an integer, for which
+        // zero is valid.
+        let mut value: StatStorage = unsafe { core::mem::zeroed() };
+        value.stx_size = kani::any();
+        value.stx_mask = kani::any();
+        // SAFETY: nothing else accesses the buffer.
+        unsafe { raw.write(value) };
+        // SAFETY: the buffer was just written in full.
+        let read = unsafe { moved.read() };
+        assert_eq!(read.stx_size, value.stx_size);
+        assert_eq!(read.stx_mask, value.stx_mask);
+    }
+}
