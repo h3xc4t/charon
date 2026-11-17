@@ -18,6 +18,10 @@ only document, so most rules here move **up** the enforcement ladder.
   `ultraviolet 0.10`, `serde 1` and `defmt 1` (both optional), all with
   `default-features = false`. Cargo's MSRV-aware resolver picks `fixed 1.30` under a 1.88
   floor, because `fixed 1.31` needs Rust 1.93.
+- **Sources:** besides the C codebase, the API, unsafe, semver, feature and testing rules draw
+  on *Rust for Rustaceans* (Gjengset). Where it differs from this guide, the guide wins in three
+  places: every truthful trait is still derived, `#[must_use]` stays broad, and
+  `unwrap`/`expect` stay denied.
 - **Adopting:** copy §2 into `Cargo.toml` / `clippy.toml` / `rustfmt.toml`, then follow the rest.
   Per-repo documents can override any rule, but must say why.
 
@@ -119,6 +123,10 @@ missing_const_for_fn = "warn"
 must_use_candidate = "warn"
 needless_pass_by_value = "warn"
 module_name_repetitions = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
 
 [profile.release]
 overflow-checks = true    # bare `+` that slips past the lint still never wraps silently
@@ -1016,6 +1024,16 @@ in the generator, and emit `const _: () = assert!(..)` for every invariant you d
   display refresh.
 - On targets without native RMW atomics, use `portable-atomic` instead of rolling your own.
 
+- **Separate hot atomics by cache line.** Counters or indices written by different threads sit
+  in their own `#[repr(align(64))]` wrapper (or `crossbeam_utils::CachePadded`); false sharing
+  is a measured slowdown, not a correctness bug, so do it where profiling points.
+- **Read-modify-write loops** use `fetch_update` or `compare_exchange_weak` in a loop, never a
+  separate load and store.
+- **Futures follow the waker contract.** `poll` stores the waker from *every* call (skip the
+  clone only when `will_wake` says it is the same), never blocks, and is cancellation-safe:
+  dropping the future at any `.await` point leaves no half-done state behind. Wakers are
+  called after every lock and `RefCell` borrow is released.
+
 ```rust
 use core::sync::atomic::{AtomicU32, Ordering};
 use heapless::spsc::{Consumer, Producer, Queue};
@@ -1240,6 +1258,25 @@ a bit.
   niches (`NonZero`, `NonNull`, `Option<&T>`), ZST tokens and invariant brands.
 - Run every crate with `unsafe` under **Miri** (`cargo +nightly miri test`) in CI. Use host
   fakes for MMIO addresses.
+- **Unwind safety.** Unless the profile aborts on panic, unsafe code must leave every invariant
+  valid at every point where a panic can unwind: a user callback, an overflow check, an
+  allocation, an `Index`. Commit state changes after the last call that can panic, or restore
+  them in a drop guard. A panic may leak; it must never leave a dangling pointer or a
+  double-free behind.
+- **Drop order is part of soundness.** Struct fields drop in declaration order, locals in reverse
+  order. Where one field must outlive another (a kernel ring before the memory it points into),
+  write the order down next to the fields or enforce it in an explicit `Drop` with
+  `ManuallyDrop` fields. Do not rely on a reader noticing the declaration order.
+- **`ManuallyDrop` instead of `mem::forget`** (which the lints deny) when ownership is handed
+  elsewhere: it is visible in the type and cannot be forgotten halfway through a function.
+- **Validity versus safety invariants.** A value must always be *valid* (no uninitialised
+  `bool`, no null `&T`, no out-of-range enum); a *safety* invariant (`String` is UTF-8, a
+  length fits a buffer) may be broken temporarily inside a private module, but never across
+  a safe public function. Name which kind a `// SAFETY:` comment relies on.
+- **Audit `Send` and `Sync` as API.** Auto traits leak through every field, so adding a raw
+  pointer or `Rc` silently removes them and adding an `Arc<Mutex<_>>` silently grants them.
+  Lock the intended set with a `const` assertion (§18.4); opt out on purpose with a
+  `PhantomData<*const ()>` field.
 
 ### 12.2 Example: typed MMIO register + singleton token
 
@@ -1306,6 +1343,9 @@ access modes. For real chips, prefer the vendor PAC/HAL (generated with `svd2rus
 return codes into `Result<_, PlatformError>` (a `thiserror` enum with an `#[error("..")] Raw(i32)`
 fallback), converts pointer/length pairs to slices, and ties lifetimes to the borrowed
 arguments. Use `#[repr(C)]` types only on that boundary, and `bindgen` output only inside `sys`.
+A panic must not unwind across an `extern "C"` boundary (it aborts since Rust 1.81); callbacks
+handed to C either catch it with `std::panic::catch_unwind` or are declared `extern "C-unwind"`
+on both sides.
 
 ### 12.4 Inline assembly and SIMD
 
@@ -1396,6 +1436,19 @@ one function, and any crate pulled in just for a macro you could write in ten li
 Set `default-features = false` everywhere and enable features one at a time. Run `cargo deny`
 (licenses, advisories, duplicates) and `cargo udeps` or `cargo machete` in CI.
 
+- **Add dependencies with `cargo add`** (`cargo add name --no-default-features -F feat`), not
+  by typing into `Cargo.toml`: it resolves a current version and checks feature names. Then
+  add the "gap it closes" comment by hand.
+- **Features are additive.** Enabling a feature may add items and implementations; it must
+  never remove or change one, because Cargo unifies features across the whole build graph.
+  No `cfg(not(feature = ..))` that changes a public signature, and no mutually exclusive
+  features. Optional backends are features that add a variant's driver, not ones that swap
+  behaviour.
+- **Check the feature matrix.** `cargo hack check --each-feature` (or `--feature-powerset`
+  when features interact) proves every combination builds.
+- **MSRV is part of the contract.** Declare `rust-version` in `Cargo.toml`, test it in CI, and
+  raise it in a minor release only with a changelog line.
+
 ---
 
 ## 14. Naming, API Shape and Documentation
@@ -1405,13 +1458,51 @@ Set `default-features = false` everywhere and enable features one at a time. Run
   `_mut`, `iter`/`iter_mut`/`into_iter`.
 - A suffix means the same contract everywhere: `*_bound` is a worst-case size, `*_in` takes an
   allocator or arena, `try_*` returns `Result`/`Option`.
-- Prefer `impl Trait` arguments and generic `const N` over `dyn` and runtime sizes. Use `dyn`
-  only where code size has been measured and matters more.
+- Prefer generics and generic `const N` over `dyn` and runtime sizes. Use `dyn` only where code
+  size has been measured and matters more. Use `impl Trait` for an argument callers never need
+  to name; use a named `<T>` when the type appears more than once or a caller may need the
+  turbofish (`impl Trait` arguments forbid it).
+- **Thin generic shell, non-generic core.** A public function generic over a conversion
+  (`impl AsRef<Path>`, `impl Into<Vec<u8>>`) converts and immediately calls a private
+  non-generic function, so only the shell is monomorphised per caller type.
+- **Accept the most general borrow** (`&[T]` over `&Vec<T>`, `&str` over `&String`,
+  `AsRef`/`Borrow` where callers hold several forms); **return the most specific owned type**.
+- **Keep traits object-safe** unless there is a reason not to: put generic or `Self`-returning
+  methods behind `where Self: Sized` so `dyn Trait` stays possible.
+- **Seal traits that downstream code must not implement** (§3.2), so adding a method later is
+  not a breaking change.
+- **`Deref` only for smart pointers.** A newtype exposes what it wants with methods or
+  `AsRef`; it does not inherit its inner type's whole API through `Deref`.
+- **Error types** implement `std::error::Error` (or `core::error::Error`) and `Display`, are
+  `Send + Sync + 'static`, and keep `source()` chains intact. A library never returns
+  `Box<dyn Error>` from a public function.
+- **Doc lints:** keep `rustdoc::broken_intra_doc_links` and `rustdoc::private_intra_doc_links`
+  at zero (`cargo doc --no-deps`), link items with intra-doc links, and hide examples' setup
+  with `# ` lines rather than leaving the example uncompiled.
+- **Declarative macros** refer to crate items through `$crate::`, document every arm, and stay
+  `macro_rules!` until a proc macro clearly pays for its build time.
 - Prefer `From`/`TryFrom` impls over ad-hoc `from_x` functions, and don't use `as`.
 - Mark everything `#[must_use]` if ignoring it is a bug (builders, pure getters, `Step` events).
 - Keep items `pub(crate)` unless they're part of the public API (`unreachable_pub`).
 - Docs: `# Errors`, `# Panics` (should be empty, since the lint denies undocumented panics),
   `# Safety`, and an example. Doctests are tests (§15).
+
+---
+
+### 14.1 Semver hygiene
+
+A public item is a promise. These changes are **breaking** even though they look additive:
+
+- adding a public field to a struct whose fields are all public, or a variant to an enum
+  that is not `#[non_exhaustive]`;
+- adding a trait method without a default to an unsealed trait, or a blanket `impl`;
+- removing an auto trait (`Send`, `Sync`, `Unpin`) by changing a private field;
+- removing `Copy`, `Clone`, `Default` or any other derive;
+- adding a generic parameter without a default, or tightening a bound.
+
+Use `#[non_exhaustive]` on public enums and structs that are expected to grow (errors, kinds,
+configuration), and leave it off types whose shape is the point (a typestate tag, a two-variant
+choice). Run `cargo semver-checks` before every release of a published crate.
 
 ---
 
@@ -1432,10 +1523,17 @@ Set `default-features = false` everywhere and enable features one at a time. Run
 | No allocation | `disallowed_types` + (target) link with no global allocator / `nm` for `__rust_alloc` | hidden heap use |
 | Targets | `cargo build --target <each>` in dev and release | target-specific `cfg` and width bugs |
 | Supply chain | `cargo deny check`, `cargo machete` | licenses, advisories, unused dependencies |
+| Feature matrix | `cargo hack check --each-feature` | features that only build together, non-additive features (§13) |
+| API compatibility | `cargo semver-checks` | accidental breaking changes (§14.1) |
+| Benchmarks | `criterion` (or `divan`) with `core::hint::black_box` on inputs and outputs | a "speed-up" the optimiser invented; compare several runs, not one |
 
 Test across: empty/full/one-element, `MAX`/wraparound, every truncation of a wire input, every
 split point of a streaming input, invalid enum/flag values, stale handles, and exhaustion.
 Assert that **state is unchanged** after every failure.
+
+Unit tests live in a `#[cfg(test)] mod tests` beside the code and may reach private items;
+integration tests in `tests/` see only the public API and are the first user of it. Test-only
+helpers on production types are `#[cfg(test)]`, never `pub` with a "do not use" comment.
 
 ---
 
@@ -1676,6 +1774,10 @@ and from arrays, wider and narrower types), `Display` for user-facing values,
 only when they can't overflow (otherwise give `checked_sum` a name). C-COMMON-TRAITS in the Rust
 API Guidelines is the reference.
 
+Derives are promises (§14.1): removing one later is a breaking change. Derive `Copy` only on
+types whose representation will stay plain data, such as ids, tags, flags and small values. A type
+that may later own a resource or a handle gets `Clone` without `Copy`.
+
 ### 18.2 Optional ecosystem traits behind features
 
 Library crates forward ecosystem derives as **off-by-default features**, so users opt in
@@ -1793,5 +1895,10 @@ then found nine types that could be `Copy`. Eight gained it (six tag enums, `Ste
       behind a feature and crosses into fixed only through `TryFrom` (§17).
 - [ ] Every public type derives all truthful common traits, forwards `serde`/`defmt` as
       features, and asserts its trait contract at compile time; tokens are not `Copy` (§18).
-- [ ] Each new dependency names the gap it closes (§13).
+- [ ] Each new dependency names the gap it closes; features are additive and every
+      combination builds (§13).
+- [ ] Unsafe code is unwind-safe; drop order that soundness depends on is written down;
+      `Send`/`Sync` are asserted, not inherited by accident (§12.1).
+- [ ] Generic shells forward to non-generic cores; traits stay object-safe or sealed; no
+      accidental breaking changes (§14, §14.1).
 - [ ] Tests include compile-fail cases, a reference model, mutants killed, and both profiles (§15).

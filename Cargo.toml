@@ -82,6 +82,10 @@ must_use_candidate = "warn"
 needless_pass_by_value = "warn"
 module_name_repetitions = "allow"
 
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
 [profile.dev]
 overflow-checks = true
 # Line tables and full variable info, but kept out of the linked binary so

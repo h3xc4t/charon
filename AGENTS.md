@@ -495,6 +495,16 @@ the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
   event types the same; capability tokens and owners of buffers `Debug`
   only. Lock a type's trait contract in with a `const` assertion next to it
   when downstream code relies on it.
+- Public API follows guide §14 and §14.1: thin generic shells over
+  non-generic cores, object-safe or sealed traits, `Error` is
+  `Send + Sync + 'static`, and removing a derive or an auto trait counts as a
+  breaking change. Optional features (`rayon`, executor adapters) are
+  additive only: they add a backend or an adapter and never change an
+  existing signature.
+- Unsafe code is unwind-safe (guide §12.1): unwinding is kept (§0), so state
+  is committed after the last call that can panic. Field drop order that
+  soundness relies on is written next to the fields or enforced by an
+  explicit `Drop`.
 - Public items are documented (`missing_docs`); docs state contracts
   (ownership, errors, panics, safety), not restatements of the signature.
   Doctests are tests.
@@ -510,7 +520,8 @@ The guide's baseline (guide §2.1) is enforced in `Cargo.toml` and
   `unreachable`, `indexing_slicing`, `arithmetic_side_effects`,
   `as_conversions`, the `cast_*` family, `undocumented_unsafe_blocks`,
   `multiple_unsafe_ops_per_block`, `mem_forget`, `disallowed_types`,
-  `disallowed_methods`, `let_underscore_must_use`, `missing_panics_doc`.
+  `disallowed_methods`, `let_underscore_must_use`, `missing_panics_doc`;
+  rustdoc `broken_intra_doc_links`, `private_intra_doc_links`.
 - **Warned, kept at zero:** clippy `pedantic`, `missing_docs`,
   `missing_const_for_fn`, `missing_copy_implementations`,
   `std_instead_of_core`/`std_instead_of_alloc`, `wildcard_enum_match_arm`,
