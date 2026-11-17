@@ -555,8 +555,10 @@ impl<S: MemorySource> Engine<'_, S> {
     ///
     /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more),
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
-    /// in flight, or the kernel's error if it refuses to let go of the
-    /// descriptor (io_uring's fixed-file table). It then stays registered.
+    /// in flight or while staged operations could not all be handed to the
+    /// kernel (see [`flush`](Self::flush)), or the kernel's error if it
+    /// refuses to let go of the descriptor (io_uring's fixed-file table).
+    /// It then stays registered.
     pub fn unregister(&mut self, id: FileId) -> Result<OwnedDescriptor, Error> {
         if self.files.get(id.index, id.generation).is_none() {
             return Err(Error::new(ErrorKind::BadDescriptor));
@@ -637,15 +639,17 @@ impl<S: MemorySource> Engine<'_, S> {
     ///
     /// # Errors
     ///
-    /// If the kernel refuses the entry. The operations stay staged and are
-    /// retried with the next kernel entry.
+    /// If the kernel refuses the entry, or takes only part of the staged
+    /// operations ([`ErrorKind::Busy`]). What it did not take stays staged
+    /// and is retried with the next kernel entry.
     pub fn flush(&mut self) -> Result<(), Error> {
         self.primary.flush()
     }
 
     /// Starts `ops` as one linked chain: each starts only after the one
     /// before it completed in full. A failure, a cancellation or a short
-    /// transfer ends the chain, and every later operation completes with
+    /// read or write ends the chain (a short [`SyscallOp::Recv`] does not:
+    /// without `MSG_WAITALL` the kernel counts it as a success), and every later operation completes with
     /// [`TerminalOutcome::Canceled`]. All are accepted, or none is.
     ///
     /// An expiring [`SyscallOp::Timeout`] also ends the chain: it reports
@@ -1917,6 +1921,31 @@ mod tests {
                 [TerminalOutcome::Completed(0), TerminalOutcome::Canceled(CancelEffect::NoEffect)]
             );
             assert!(file_contents(&file, 4).is_empty(), "the write never ran");
+        });
+    }
+
+    /// Without `MSG_WAITALL` a short receive is a success to the kernel,
+    /// so it does not end the chain the way a short file transfer does.
+    #[test]
+    fn a_short_receive_does_not_end_the_chain() {
+        each(&[URING], |engine| {
+            let (mut left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            std::io::Write::write_all(&mut left, b"ab").expect("send");
+            let socket = engine.register(right.into()).expect("register socket");
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let _tickets = engine
+                .submit_chain([
+                    SyscallOp::Recv { target: socket.into(), buf: IoBuf::new(Heap::new(8)) },
+                    SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
+                ])
+                .expect("chain");
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push(done.outcome);
+            }
+            assert_eq!(outcomes, [TerminalOutcome::Completed(2), TerminalOutcome::Completed(4)]);
+            assert_eq!(file_contents(&file, 4), b"obol", "the write ran");
         });
     }
 

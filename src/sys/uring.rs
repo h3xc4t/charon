@@ -393,10 +393,19 @@ impl Ring {
     }
 
     /// Hands every staged entry to the kernel.
+    ///
+    /// `Ok` means nothing is staged any more: `Engine::unregister` relies
+    /// on it before closing a descriptor a staged entry names. If the
+    /// kernel consumes only part of the entries (it ran short of memory),
+    /// the rest stay staged and this reports `EBUSY`.
     fn submit_pending(&self) -> Result<(), Errno> {
+        let pending = self.pending();
+        if pending > 0 {
+            self.enter(pending, 0)?;
+        }
         match self.pending() {
             0 => Ok(()),
-            pending => self.enter(pending, 0).map(|_| ()),
+            _ => Err(Errno::BUSY),
         }
     }
 
@@ -763,7 +772,7 @@ impl<'env> Driver<'env> {
 
     /// Starts `chain` as one linked sequence (`IOSQE_IO_LINK`): each entry
     /// starts once the previous one succeeded in full, and a failure or a
-    /// short transfer cancels the rest. All of it is accepted, or nothing.
+    /// short read or write cancels the rest (a short receive does not). All of it is accepted, or nothing.
     ///
     /// If the kernel consumes only part of the chain (it ran out of memory
     /// half-way), the rest stays staged and is submitted later without the
