@@ -11,6 +11,8 @@ completions, with buffer ownership tracked in the type system.
 - **`docs/architecture.md`** holds the design, invariants, open decisions and
   design decisions. Read it before changing behaviour, and update it in the
   same change.
+- **`docs/verification.md`** holds the formal verification: why Kani, what
+  is proven, and how to write and read a proof.
 
 ## Layout
 
@@ -56,6 +58,7 @@ cargo build --release
 cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
+cargo kani --lib                    # proofs; needs: cargo install --locked kani-verifier && cargo kani setup
 ```
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
@@ -66,6 +69,9 @@ cargo +nightly test --doc           # also checks compile_fail error codes (stab
 - Engine and task tests run once per Linux primary (io_uring, epoll,
   pool-only). A new engine behaviour is tested on every primary it applies
   to.
+- Kani proofs (`#[cfg(kani)] mod proofs`) are compiled only by
+  `cargo kani`; clippy and the other commands never see them. See
+  `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
   Tests only run on Linux: report kqueue and IOCP code as *type-checked, not
   executed*.
@@ -96,8 +102,16 @@ reason. Anything not listed here follows the guide.
 Every invariant goes on the highest rung that can hold it:
 
 ```text
-type system  >  const evaluation  >  lint  >  unit test  >  debug_assert  >  runtime error
+type system  >  const evaluation  >  lint  >  proof  >  unit test  >  debug_assert  >  runtime error
 ```
+
+A **proof** is a Kani harness: the property is checked for every input
+within stated bounds, against the code that ships, with a counterexample
+when it fails (`docs/verification.md`). It sits below lints because it runs
+outside the compiler, and above unit tests because it covers every input,
+not a sample. Use it for arithmetic, encodings and bookkeeping that must
+hold for all values (cookies, slot tables, slab offsets). It cannot reach
+system calls, the kernel or threads; those stay with tests, Miri and loom.
 
 - Moving a check **down** the ladder needs a stated reason: a comment, or
   `reason = ".."` on an `#[expect]`.
@@ -489,7 +503,9 @@ could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
 runtime crates for executor integrations, protocol/RDMA crates) must stay
 behind opt-in Cargo features (`default-features = false`, off by default) so
 the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
-`loom`) are dev-dependencies.
+`loom`) are dev-dependencies. Kani is a cargo subcommand with its own
+toolchain, not a dependency; its only trace in `Cargo.toml` is the
+`check-cfg` entry for `cfg(kani)`.
 
 ## 13. Naming, derives and documentation
 
@@ -568,6 +584,12 @@ When a lint's setting changes, update this section and the override table
 - **Concurrency:** stress loops for every wakeup and cancel race (see
   `pool_results_always_wake_the_engine`); `loom` for new lock-free code.
 - **Both profiles:** `cargo test` and `cargo test --release`.
+- **Proofs:** a property that must hold for every value of a pure input
+  (a decoder, an index computation, a table's free list) gets a Kani
+  harness, and the harness gets a negative control: break the code, see
+  the proof fail, restore it. Proofs start from any valid state and apply
+  one operation rather than enumerating sequences; bounds the solver needs
+  are constants with a comment (`docs/verification.md`).
 - **Optional, when the code calls for it:** `proptest` against a reference
   model, `cargo mutants` (every new test kills at least one mutant),
   `cargo fuzz` on anything that decodes kernel or wire data.
@@ -586,7 +608,8 @@ When a lint's setting changes, update this section and the override table
 
 ## 17. Review checklist
 
-- [ ] Every invariant sits on the highest possible rung (§1).
+- [ ] Every invariant sits on the highest possible rung (§1); properties
+      over all values of a pure input have a Kani proof (§15).
 - [ ] States are typestates with sealed markers; misuse is proven to fail to
       compile (§2).
 - [ ] Tables are `const` and derived; matches on crate enums are exhaustive

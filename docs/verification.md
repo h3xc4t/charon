@@ -1,0 +1,171 @@
+# Formal verification
+
+Where charon uses formal verification, why the tool is Kani, and how to
+write and run proofs. The ladder it sits on is in `AGENTS.md` §1; the
+summary of all verification is in `docs/architecture.md`, "Verification".
+
+## What charon needs from it
+
+Charon's soundness rests on three kinds of claim, and each needs a
+different check:
+
+| Claim | Example | Checked by |
+|---|---|---|
+| Type-level protocol | an in-flight buffer cannot be dropped by user code | typestates, `compile_fail` doctests |
+| What the kernel does | io_uring reads a path only when it prepares the entry | tests against the real kernel (`target_may_be_closed_once_submitted`) |
+| Arithmetic and bookkeeping in our own code | a stale cookie never names a slot's next occupant; every granule lies inside its slab's mapping | **proofs** (this file), backed by unit tests |
+
+Formal verification can only reach the third kind: it reasons about
+charon's source, not about the kernel. Within it, what pays off is a
+property that has to hold for *every* input (every 64-bit cookie, every slot
+order, every granule index), where tests can only sample.
+
+What charon asks of a tool, in order:
+
+1. It checks the Rust that ships, not a hand-written copy of it, so a proof
+   cannot drift from the code.
+2. A failed proof comes with a concrete counterexample, ideally as a
+   runnable unit test, so it reads like a failing test.
+3. It handles `unsafe` code, raw pointers, `Box`, `Vec` and `RefCell`, and
+   the crates charon depends on (`bitbybit`, `arbitrary-int`).
+4. Proofs live next to the code, run through `cargo`, and do not change the
+   crate's dependencies, toolchain or lints.
+5. Writing a proof costs about what writing a property test does.
+
+## The candidates
+
+| Tool | How it works | Checks the real code | Counterexamples | `unsafe`, std, deps | Cost per property | Verdict |
+|---|---|---|---|---|---|---|
+| **Kani** | Bounded model checking of the compiled MIR, through CBMC | Yes | Yes, as a generated unit test (concrete playback) | Yes: raw pointers, `Box`, `Vec`, `RefCell`; no FFI or threads | A harness of a few lines, like a property test | **Chosen** |
+| Verus | SMT-based proofs; code and specifications written inside `verus!` | Only code moved into `verus!` | Rarely; failures name the unproved assertion | Own pointer model; partial std; its own toolchain | High: ghost state, loop invariants | Too invasive for the gain |
+| Creusot | Deductive; Pearlite contracts as attributes, discharged by Why3 solvers | Yes, safe Rust | No | Safe Rust only; partial std | High: contracts and loop invariants | Cannot reach the unsafe modules |
+| Prusti | Deductive, on the Viper toolchain | Yes, safe Rust | Partial | Safe Rust; pinned to an old nightly | High | Lagging behind the language |
+| Lean 4 via Aeneas | Translates safe Rust into a pure Lean model; proofs written in Lean | A translation of it (Aeneas's front end is also named Charon) | No; interactive proof | Safe Rust only; no raw pointers, limited `RefCell` and closures | Highest: every property is a manual proof | Strongest guarantees, but cannot reach `slab.rs`, `path.rs` or `sys/` |
+| Lean 4, hand-written model | Model the design in Lean and prove its invariants | No: a separate model | `plausible` finds counterexamples for decidable properties | Not applicable | High, plus keeping the model in step | Reserved for unbounded design proofs (below) |
+| hax | Translates safe Rust to F*, Rocq or Lean; built for cryptographic code | A translation | No | Safe, mostly loop-free Rust | High | Fits audited crypto crates, which charon does not write (AGENTS §12) |
+| Rocq: RefinedRust, rocq-of-rust | Separation logic over Rust in Rocq | A translation | No | RefinedRust covers `unsafe` | Very high; research tools | Not practical here |
+| TLA+, P, Alloy | Model checking of a hand-written design model | No | Yes, as traces | Not applicable | Medium, plus keeping the model in step | Candidate for the slot lifecycle protocol (below) |
+| Dafny, F*, Isabelle | Separate verified languages | No | Varies | Not applicable | High | No route to Rust code |
+| loom, Miri | Exhaustive thread schedules; an interpreter that detects undefined behaviour | Yes | Yes | Yes | Low | Already in use; not proofs, but complementary |
+
+## The choice: Kani for code, Lean in reserve for design
+
+**Kani** is the only candidate that meets all five requirements. It checks
+the code that ships, including `unsafe` code; a failure prints the
+violated assertion and, with `--concrete-playback`, a unit test that
+reproduces it; harnesses sit in a `#[cfg(kani)]` module next to the code
+and add nothing to `Cargo.toml` beyond one `check-cfg` entry. Amazon uses
+it for the standard library verification effort.
+
+Its limits decide where proofs go:
+
+- **Bounded.** Loops are unrolled to a fixed depth, so a proof covers every
+  input up to a size. Proofs that start from *any* valid state and apply
+  one operation (induction, as in `slots.rs`) remove the bound on the
+  number of operations.
+- **Solver cost.** Symbolic 64-bit division and symbolic allocation sizes
+  can exhaust the solver: a symbolic element size in `element_index`
+  timed out after ten minutes; a five-step operation sequence on a table
+  of symbolic capacity exhausted a 62 GB machine; even with the capacity
+  fixed at one, four steps took seven minutes. Fix such sizes as
+  constants per harness, prefer induction to sequences, and state the
+  bound in the harness's comment.
+- **No system calls and no threads.** The drivers, the pool and the
+  kernel's behaviour stay with tests, Miri and loom.
+
+**Lean 4** is kept for one job Kani cannot do: proving a property of the
+design for unbounded state, such as the slot lifecycle once multishot
+streams, zero-copy notifications and DAG edges arrive (build order 8 and
+later). If a model is written then, it goes in `verification/lean/`,
+names the code it models, and is updated in the same change as that code
+and `docs/architecture.md`. TLA+ is the alternative if counterexample
+traces matter more than unbounded proofs; the decision is taken when the
+model is needed, not before. Aeneas is not used: it cannot translate the
+unsafe modules, which are where proofs pay most.
+
+## What is proven
+
+Run with `cargo kani --lib`: 19 harnesses, about 100 seconds on the
+development machine (x86-64 Linux), most of it the four `slots.rs`
+operation proofs at 15–25 seconds each.
+
+| Module | Harness | Property |
+|---|---|---|
+| `cookie.rs` | `user_cookies_round_trip` | Every kind, slot and generation comes back unchanged |
+| | `user_cookies_are_injective` | Equal cookies mean equal kind, slot and generation |
+| | `internal_cookies_are_disjoint` | No internal cookie equals a user cookie |
+| | `any_bits_decode_safely` | Any 64 bits decode to a kind exactly when the low byte is a valid discriminant |
+| `num.rs` | `usize_from_is_lossless`, `split_u64_recombines` | The casts and splits lose nothing |
+| | `round_up_to_millis_never_fires_early` | Never shorter, less than 1 ms longer, whole milliseconds unless saturated at `Duration::MAX` |
+| | `element_index_is_exact_for_*`, `element_index_rejects_zero_sizes` | `Some(i)` exactly for the address of element `i`, for element sizes 3, 32 (`OVERLAPPED`) and 4096 |
+| `slots.rs` | `new_tables_are_valid` | A new table is empty, its free list complete |
+| | `insert_takes_only_vacant_slots` | From any valid table: an insert takes a vacant slot under the key it announced |
+| | `remove_hits_only_the_live_key` | From any valid table: a removal hits exactly the live key, which misses afterwards |
+| | `a_removed_key_never_names_the_next_occupant` | Including when the generation wraps from 65 535 to 0 |
+| | `next_keys_predict_inserts` | The predicted keys are the keys inserts get |
+| | `by_slot_answers_only_its_cookie` | Driver state answers only to the exact cookie stored |
+| `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
+| | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
+
+The `slots.rs` proofs explore every valid table of three slots (any
+generations, any values, any free-list order) and every key, one index
+past the table included. Each also leaves the free-list invariant intact,
+so by induction it holds after any sequence of operations on such a table.
+
+Each module's proofs were checked against a deliberately broken copy of the
+code, and each copy failed: a cookie that drops the top generation bit, a
+removal that does not bump the generation or does not return the slot to
+the free list, and a mapping one granule too short.
+
+## Writing a proof
+
+- Put harnesses in a `#[cfg(kani)] mod proofs` at the end of the module, so
+  they can see private fields. Normal builds never compile them; clippy
+  does not lint them.
+- Name a harness after the property, as a sentence (`granules_fit_the_mapping`),
+  and write the property in its doc comment.
+- Constrain inputs with `kani::assume` to the states the code can reach,
+  and say in a comment why each constraint is not hiding a real case.
+- Prefer one operation from any valid state over long operation sequences.
+  Build the arbitrary valid state in a helper (`any_valid_table`) and check
+  the invariant in another (`check_free_list`), so every operation's proof
+  ends by re-checking it.
+- Where a value must be fixed for the solver, use a const generic and one
+  harness per value, and say why in the comment.
+- Pure arithmetic hidden in a method that also maps memory or calls the
+  kernel is moved into a free function the proof can call (`mapped_len`,
+  `granule_offset` in `slab.rs`).
+- A new harness gets a negative control: break the code it covers, see it
+  fail, and restore the code. Mention the control in the commit message.
+
+## Reading a failure
+
+`cargo kani --lib --harness <name>` prints `VERIFICATION:- FAILED` and
+the failed assertion with its file and line. To reproduce it as an
+ordinary test:
+
+```sh
+cargo kani --lib --harness <name> -Z concrete-playback --concrete-playback=print
+```
+
+prints a `#[test]` that feeds the counterexample's values to the harness;
+`--concrete-playback=inplace` adds it to the source. Debug it like any
+failing test, then delete the generated test or turn it into a regular
+regression test.
+
+Kani also prints warnings for unsupported constructs on the
+allocation-failure path of `Vec` and `Box` (`handle_alloc_error`). They
+are reached only if allocation fails, which Kani does not model, and do
+not affect the result.
+
+## Setup
+
+```sh
+cargo install --locked kani-verifier
+cargo kani setup                # downloads Kani's own nightly toolchain and CBMC
+cargo kani --lib                # every harness
+```
+
+Kani brings its own toolchain, so the crate's `rust-version` and the
+stable toolchain are unaffected. Version 0.68.0 was used for the results
+above.

@@ -758,6 +758,7 @@ allocator metadata from backing memory:
 | Type-level rules | `compile_fail` doctests with error codes | Linux |
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
 | `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux |
+| Cookies, slot table, slab offsets, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
 | kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet
@@ -1045,3 +1046,13 @@ None. The questions previously open here are settled by Design decisions 6,
     by `Engine::scope` would demand `'static`. A slab therefore outlives
     every registration of it (`compile_fail,E0597` in `slab.rs`), and a
     leaked slice keeps its slab's mapping alive.
+25. **Proofs are Kani harnesses over the shipped code; design models wait
+    until they are needed.** Kani is the only tool compared
+    (`docs/verification.md`) that checks the Rust that ships, `unsafe`
+    included, gives counterexamples as unit tests, and adds no dependency.
+    Its harnesses cover pure arithmetic and bookkeeping; system calls,
+    kernel behaviour and threads stay with tests, Miri and loom. Deductive
+    tools (Verus, Creusot, Prusti) and translations to Lean (Aeneas) were
+    rejected: they cannot reach the unsafe modules or cost a manual proof
+    per property. A model of the slot lifecycle, in Lean 4 or TLA+, is
+    decided when multishot streams and zero-copy notifications land.

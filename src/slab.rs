@@ -142,11 +142,7 @@ impl Slab {
         if count == 0 {
             return Err(invalid());
         }
-        let mapped = usize::try_from(count)
-            .ok()
-            .and_then(|count| order.bytes().checked_mul(count))
-            .and_then(|bytes| bytes.checked_next_multiple_of(pages.bytes()))
-            .ok_or_else(invalid)?;
+        let mapped = mapped_len(order, count, pages).ok_or_else(invalid)?;
         let base = sys::os::map_anonymous(mapped, pages)?;
         Ok(Self { base, mapped, granule: order, count, regions: RefCell::new(Slots::new(count)) })
     }
@@ -157,8 +153,9 @@ impl Slab {
         let mut regions = self.regions.try_borrow_mut().ok()?;
         let vacant = regions.vacant()?;
         let (index, generation) = vacant.key();
-        let offset = usize::try_from(index).ok()?.checked_mul(self.granule.bytes())?;
-        // In bounds: `index < count`, and `count` granules fit the mapping.
+        let offset = granule_offset(self.granule, index)?;
+        // In bounds: `index < count`, and `count` granules fit the mapping
+        // (`granules_fit_the_mapping`).
         let address = self.base.as_ptr().wrapping_add(offset);
         let address = NonNull::new(address)?;
         vacant.insert(());
@@ -197,6 +194,20 @@ impl Slab {
     pub(crate) const fn range(&self) -> (NonNull<u8>, usize) {
         (self.base, self.mapped)
     }
+}
+
+/// Bytes to map for `count` granules of `order`: the granules, rounded up
+/// to whole pages, or `None` if that overflows.
+fn mapped_len(order: GranuleOrder, count: u32, pages: PageSize) -> Option<usize> {
+    usize::try_from(count)
+        .ok()
+        .and_then(|count| order.bytes().checked_mul(count))
+        .and_then(|bytes| bytes.checked_next_multiple_of(pages.bytes()))
+}
+
+/// Where granule `index` starts, from the slab's base.
+fn granule_offset(order: GranuleOrder, index: u32) -> Option<usize> {
+    usize::try_from(index).ok()?.checked_mul(order.bytes())
 }
 
 impl Drop for Slab {
@@ -365,5 +376,50 @@ mod tests {
         // Still mapped: reading it does not fault (Miri checks the access).
         // SAFETY: the mapping was deliberately not unmapped.
         assert_eq!(unsafe { base.as_ptr().read() }, 0);
+    }
+}
+
+/// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_order() -> GranuleOrder {
+        let order: u8 = kani::any();
+        kani::assume(order <= GranuleOrder::MAX);
+        GranuleOrder(order)
+    }
+
+    fn any_pages() -> PageSize {
+        if kani::any() { PageSize::Base } else { PageSize::Huge }
+    }
+
+    /// Granules are whole powers of two, never zero.
+    #[kani::proof]
+    fn granules_are_powers_of_two() {
+        let bytes = any_order().bytes();
+        assert!(bytes.is_power_of_two());
+    }
+
+    /// Every granule `Slab::take` can hand out lies wholly inside the
+    /// mapping `Slab::new` made, and two granules never overlap.
+    #[kani::proof]
+    fn granules_fit_the_mapping() {
+        let (order, count, pages) = (any_order(), kani::any::<u32>(), any_pages());
+        let Some(mapped) = mapped_len(order, count, pages) else { return };
+        assert_eq!(mapped % pages.bytes(), 0, "the mapping is whole pages");
+        let (first, second): (u32, u32) = (kani::any(), kani::any());
+        kani::assume(first < second && second < count);
+        let start = granule_offset(order, first);
+        let next = granule_offset(order, second);
+        let (Some(start), Some(next)) = (start, next) else {
+            panic!("an in-range granule's offset overflowed");
+        };
+        let end = next.checked_add(order.bytes());
+        assert!(end.is_some_and(|end| end <= mapped), "a granule runs past the mapping");
+        assert!(
+            start.checked_add(order.bytes()).is_some_and(|end| end <= next),
+            "granules overlap"
+        );
     }
 }

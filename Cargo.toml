@@ -30,6 +30,8 @@ private_interfaces = "deny"
 unused_qualifications = "warn"
 trivial_numeric_casts = "warn"
 missing_copy_implementations = "warn"
+# `cfg(kani)`: proof harnesses, compiled only by `cargo kani`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
