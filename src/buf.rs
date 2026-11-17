@@ -38,11 +38,14 @@
 //! }
 //! ```
 //!
-//! Bytes are reachable from the CPU only if the memory says so
-//! ([`CpuAccessible`]). Memory the kernel or a device can address but the
-//! CPU must not touch (an uncommitted reservation, device-local or
-//! write-combined memory) is a [`MemorySource`] alone and has no accessor
-//! in any state:
+//! Bytes are reachable from user code only if the memory says so
+//! ([`CpuAccessible`]). Memory the engine may transfer through but that
+//! user code should not load from or store to directly (write-combined or
+//! uncached mappings, where plain loads are slow or have side effects) is
+//! a [`MemorySource`] alone and has no accessor in any state. Memory that
+//! is not mapped and initialised at all (uncommitted reservations,
+//! device-local memory) cannot be a `MemorySource` yet: the engine's own
+//! backends form slices over it.
 //!
 //! ```compile_fail,E0599
 //! use core::ptr::NonNull;
@@ -50,7 +53,7 @@
 //! use charon::state::Completed;
 //!
 //! struct Device(NonNull<u8>, usize);
-//! // SAFETY: (sketch) a device mapping the kernel may transfer into.
+//! // SAFETY: (sketch) a mapped, initialised, uncached device window.
 //! unsafe impl MemorySource for Device {
 //!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
 //!     fn capacity(&self) -> usize { self.1 }
@@ -80,15 +83,17 @@ use crate::state::{
 /// For as long as the value exists, **including across moves of the value**:
 ///
 /// * [`as_ptr`](Self::as_ptr) returns the same address, valid for reads and
-///   writes of [`capacity`](Self::capacity) bytes;
+///   writes of [`capacity`](Self::capacity) bytes: mapped readable and
+///   writable in this process;
+/// * all of those bytes are initialised;
 /// * nothing else reads or writes that memory;
 /// * the memory may be read and written from any thread while the buffer is
 ///   in flight, as a kernel or a blocking-pool worker does.
 ///
-/// "Valid" here means valid for the kernel's and the blocking pool's
-/// transfers, which reach the memory through system calls. Whether the
-/// CPU may load and store it directly is a separate promise,
-/// [`CpuAccessible`].
+/// The engine's backends rely on all of this: readiness drivers, the
+/// blocking pool and `Inline` form `&[u8]`/`&mut [u8]` over the memory
+/// while the operation is in flight. Whether *user code* may load and
+/// store it directly is a separate promise, [`CpuAccessible`].
 pub unsafe trait MemorySource {
     /// Start of the memory region.
     fn as_ptr(&self) -> NonNull<u8>;
@@ -103,10 +108,10 @@ pub unsafe trait MemorySource {
 /// # Safety
 ///
 /// In addition to the [`MemorySource`] contract, for as long as the value
-/// exists: the [`capacity`](MemorySource::capacity) bytes at
-/// [`as_ptr`](MemorySource::as_ptr) are mapped readable and writable in
-/// this process, are initialised, and ordinary loads and stores to them
-/// neither fault nor have side effects.
+/// exists: ordinary loads and stores to the
+/// [`capacity`](MemorySource::capacity) bytes at
+/// [`as_ptr`](MemorySource::as_ptr) have no side effects, so user code may
+/// view them as plain slices.
 pub unsafe trait CpuAccessible: MemorySource {}
 
 /// Zero-initialised heap memory.
@@ -226,9 +231,10 @@ impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
     /// The meaningful bytes.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `CpuAccessible` guarantees `capacity` mapped, initialised
-        // bytes that nothing else touches, `len <= capacity`, and
-        // `St: UserOwned` means the kernel holds no pointer into them.
+        // SAFETY: `MemorySource` guarantees `capacity` mapped, initialised
+        // bytes that nothing else touches, `CpuAccessible` that plain loads
+        // are fine, `len <= capacity`, and `St: UserOwned` means the kernel
+        // holds no pointer into them.
         unsafe { core::slice::from_raw_parts(self.source.as_ptr().as_ptr(), self.len) }
     }
 

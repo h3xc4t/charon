@@ -260,8 +260,8 @@ impl fmt::Debug for SlabSlice<'_> {
 // SAFETY: the granule lies inside the slab's mapping, which stays mapped
 // while any slice borrows the slab (and forever if one is leaked); its
 // address is fixed at `take`, so moves do not change it; granules are
-// disjoint and each is held by one slice at a time; the mapping is plain
-// process memory, usable from any thread.
+// disjoint and each is held by one slice at a time; the mapping is plain,
+// zero-filled (so initialised) process memory, usable from any thread.
 unsafe impl MemorySource for SlabSlice<'_> {
     fn as_ptr(&self) -> NonNull<u8> {
         self.address
@@ -272,8 +272,8 @@ unsafe impl MemorySource for SlabSlice<'_> {
     }
 }
 
-// SAFETY: anonymous mappings are zero-filled, readable and writable, and
-// ordinary loads and stores to them have no side effects.
+// SAFETY: ordinary loads and stores to an anonymous mapping have no side
+// effects.
 unsafe impl CpuAccessible for SlabSlice<'_> {}
 
 #[cfg(test)]

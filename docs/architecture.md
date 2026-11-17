@@ -628,15 +628,19 @@ allocator metadata from backing memory:
   inside the managed memory. Sub-allocating or returning a disjoint slice
   `(RegionId, offset, len)` is O(1) CPU work (`Inline`) and never faults on
   uncommitted or device-local memory.
-- **CPU access as a compile-time capability (`CpuAccessible`):** *(done.)*
-  `MemorySource` promises only memory the kernel and the pool may transfer
-  through system calls; the unsafe marker `CpuAccessible: MemorySource`
-  adds that it is mapped, initialised and safe for plain CPU loads and
-  stores, and gates `as_slice`, `as_mut_slice`, `capacity_mut` and
-  `fill_from` (`compile_fail,E0599` in `buf.rs`). `Heap` is both. Still to
-  come for device-local, unmapped `dma-buf`, Vulkan `VkDeviceMemory` or
-  `PROT_NONE` virtual reservations: *addressable/handle-backed*
-  storage (`MemoryRegion` / `BufferSlice`) separate from `CpuAccessible` storage:
+- **CPU access as a compile-time capability (`CpuAccessible`):** *(split
+  done; unmapped memory open.)* `MemorySource` still promises mapped,
+  initialised memory, because readiness drivers, the pool and `Inline`
+  form slices over in-flight buffers. The unsafe marker
+  `CpuAccessible: MemorySource` adds that plain loads and stores by user
+  code have no side effects, and gates `as_slice`, `as_mut_slice`,
+  `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`); an
+  uncached device window can be a `MemorySource` without it. `Heap` and
+  `SlabSlice` are both. Still to come for device-local, unmapped
+  `dma-buf`, Vulkan `VkDeviceMemory` or `PROT_NONE` virtual reservations:
+  *addressable/handle-backed* storage (`MemoryRegion` / `BufferSlice`),
+  which needs a contract below `MemorySource` and backends that never
+  dereference it, separate from `CpuAccessible` storage:
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
@@ -762,7 +766,8 @@ Each phase unlocks the next without breaking earlier invariants:
    5. *(Done.)* Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
       (sparse fixed-file table).
    6. Registered memory, in parts:
-      - *(Done.)* Split `CpuAccessible` from `MemorySource`.
+      - *(Done.)* Split `CpuAccessible` from `MemorySource` (user access
+        only; `MemorySource` still requires mapped, initialised memory).
       - *(Done.)* Slabs (`slab.rs`): base or `MAP_HUGETLB` pages, granules
         handed out as `SlabSlice`s with host-side, generation-checked
         metadata (`RegionId`), pinned per engine with
