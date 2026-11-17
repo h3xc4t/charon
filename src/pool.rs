@@ -134,10 +134,21 @@ impl<'env> Pool<'env> {
         Ok(Self { jobs, results, shared })
     }
 
-    /// Blocks until one result arrives, then takes whatever else is ready.
-    pub(crate) fn wait(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
-        let event = self.results.recv().map_err(|_| Error::new(ErrorKind::Other))?;
-        out.push_back(event);
+    /// Blocks until one result arrives or `wake` is signalled, then takes
+    /// whatever else is ready.
+    pub(crate) fn wait(
+        &mut self,
+        out: &mut VecDeque<Event>,
+        wake: &Receiver<()>,
+    ) -> Result<(), Error> {
+        crossbeam_channel::select! {
+            recv(self.results) -> event => {
+                out.push_back(event.map_err(|_| Error::new(ErrorKind::Other))?);
+            }
+            // Only the engine's own sender could disconnect it, and the
+            // engine outlives this call.
+            recv(wake) -> _ => {}
+        }
         self.poll(out, Wait::No)
     }
 }

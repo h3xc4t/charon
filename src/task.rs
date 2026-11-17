@@ -16,9 +16,10 @@
 //! A [`Driver`] is a strict shard: it is neither `Send` nor `Sync`, and the
 //! futures it hands out must be polled on the thread that owns it.
 //! [`Driver::block_on`] is a minimal single-future executor for that thread.
-//! While it waits in the kernel it can only be woken by this driver's own
-//! completions; a wakeup from another thread is noticed at the next
-//! completion (a descriptor-free cross-thread wakeup is not built yet).
+//! Its waker may be called from any thread: it wakes the engine's wait
+//! through a [`Remote`], so a future waiting on
+//! something other than this driver's operations is polled again promptly
+//! even while operations are in flight.
 
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -32,7 +33,7 @@ use std::thread::{self, Thread};
 
 use crate::buf::MemorySource;
 use crate::cookie::CompletionCookie;
-use crate::engine::{Engine, Rejected};
+use crate::engine::{Engine, Rejected, Remote, Wakeup};
 use crate::error::Error;
 use crate::op::{Completion, SyscallOp, Ticket};
 use crate::slots::BySlot;
@@ -92,8 +93,14 @@ impl<S: MemorySource> Shared<'_, '_, S> {
         let mut wakers = Vec::new();
         let mut delivered = 0_usize;
         loop {
-            let completion =
-                if wait && delivered == 0 { self.engine.wait()? } else { self.engine.reap() };
+            let completion = if wait && delivered == 0 {
+                match self.engine.wait_or_wake()? {
+                    Wakeup::Completion(completion) => Some(completion),
+                    Wakeup::Remote | Wakeup::Idle => None,
+                }
+            } else {
+                self.engine.reap()
+            };
             let Some(completion) = completion else {
                 return Ok((delivered, wakers));
             };
@@ -141,7 +148,8 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     }
 
     /// Delivers finished operations to their futures. With `wait`, blocks
-    /// until at least one operation has finished, unless none is in flight.
+    /// until at least one operation has finished, unless none is in flight
+    /// or a [`Remote`] wakes the engine.
     ///
     /// Returns the number of completions delivered.
     ///
@@ -162,7 +170,9 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     ///
     /// If waiting in the kernel fails.
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Error> {
-        let signal = Arc::new(Signal { woken: AtomicBool::new(false), thread: thread::current() });
+        let remote = self.shared.borrow().engine.remote();
+        let signal =
+            Arc::new(Signal { woken: AtomicBool::new(false), thread: thread::current(), remote });
         let waker = Waker::from(Arc::clone(&signal));
         let mut context = Context::from_waker(&waker);
         let mut future = pin!(future);
@@ -179,9 +189,13 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
     fn wait_for(&self, signal: &Signal) -> Result<(), Error> {
         // Acquire pairs with the Release in `Signal::wake`.
         while !signal.woken.swap(false, Ordering::Acquire) {
-            // Nothing of ours in flight: the future waits for something
-            // else, which will unpark this thread.
-            if self.turn(true)? == 0 && !signal.woken.load(Ordering::Acquire) {
+            // `turn` returned without a completion. With nothing of ours in
+            // flight the future waits for something else, which will unpark
+            // this thread; otherwise the engine was woken, so look again.
+            if self.turn(true)? == 0
+                && self.shared.borrow().engine.in_flight() == 0
+                && !signal.woken.load(Ordering::Acquire)
+            {
                 thread::park();
             }
         }
@@ -193,6 +207,8 @@ impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
 struct Signal {
     woken: AtomicBool,
     thread: Thread,
+    /// Interrupts the engine's wait in the kernel.
+    remote: Remote,
 }
 
 impl Wake for Signal {
@@ -200,6 +216,7 @@ impl Wake for Signal {
         // Release pairs with the Acquire in `Driver::wait_for`.
         self.woken.store(true, Ordering::Release);
         self.thread.unpark();
+        self.remote.wake();
     }
 }
 
@@ -298,6 +315,51 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    /// Ready once another thread has set its flag and woken it.
+    struct External<'a> {
+        flag: &'a AtomicBool,
+        waker: &'a std::sync::Mutex<Option<Waker>>,
+    }
+
+    impl Future for External<'_> {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            if self.flag.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            *self.waker.lock().expect("lock") = Some(context.waker().clone());
+            // Re-check after publishing the waker, so a set in between is seen.
+            if self.flag.load(Ordering::Acquire) { Poll::Ready(()) } else { Poll::Pending }
+        }
+    }
+
+    #[test]
+    fn foreign_wakeup_interrupts_the_kernel_wait() {
+        each_primary(|driver| {
+            // Keeps the engine busy, so `block_on` waits in the kernel, not
+            // in `park`.
+            let timeout = driver
+                .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
+                .expect("submit");
+            let flag = AtomicBool::new(false);
+            let waker = std::sync::Mutex::new(None::<Waker>);
+            let started = std::time::Instant::now();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(20));
+                    flag.store(true, Ordering::Release);
+                    if let Some(waker) = waker.lock().expect("lock").take() {
+                        waker.wake();
+                    }
+                });
+                driver.block_on(External { flag: &flag, waker: &waker }).expect("block_on");
+            });
+            assert!(started.elapsed() < Duration::from_secs(60));
+            drop(timeout); // requests cancellation; teardown drains it
+        });
     }
 
     #[test]

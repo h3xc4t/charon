@@ -79,7 +79,7 @@ reason. Anything not listed here follows the guide.
 |---|---|---|
 | Libraries are `#![no_std]` (§8.1) | `std` crate | Threads, `OwnedFd`/`OwnedHandle`, `std::thread::scope` and OS errors are the job. Still write `core::` paths where an item lives there (`std_instead_of_core`) |
 | `Vec`, `VecDeque`, `Box` banned (§2.2) | Allowed, sized in `Engine::scope` | Host-side engine allocated once at start-up; per-operation allocation needs a reason (§8). `HashMap` and `HashSet` stay banned: per-operation state is slot-indexed |
-| `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files only | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy` |
+| `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files; one `Arc` per engine behind `Remote`; `task`'s waker | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy`. `std::task::Wake` needs `Arc`, and a `Remote` inside a `'static` waker cannot borrow from the scope |
 | `Rc<RefCell<_>>` banned (§8.5) | Used by `task::Driver` | Futures on one thread share one engine; the borrow never crosses a waker call |
 | `panic = "abort"` in release (§2.1) | Unwinding kept | `Engine::scope` promises teardown (drain, join) when the closure panics, and tests check it |
 | Error enums via `thiserror` (§5.1) | `Error { kind: ErrorKind, os_code }` | One normalised kind plus the raw OS code across three platforms; no dependency needed. `ErrorKind` is `#[non_exhaustive]` |

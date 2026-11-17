@@ -36,9 +36,11 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
 
 use arbitrary_int::u24;
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::{Backend, BackendMask, candidates};
 use crate::buf::{IoBuf, MemorySource};
@@ -53,7 +55,7 @@ use crate::pool::{self, Pool};
 use crate::slots::Slots;
 use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Moved, Primary, RawBuf, Registered, Request, Start, Target, Wait,
+    Driver as _, Event, Moved, Notifier, Primary, RawBuf, Registered, Request, Start, Target, Wait,
 };
 
 /// How to set up an engine. Start from [`Config::default`].
@@ -281,8 +283,68 @@ pub struct Engine<'env, S: MemorySource> {
     /// Terminal events taken from backends, not yet turned into
     /// completions.
     ready: VecDeque<Event>,
+    /// Shared with every [`Remote`] handed out.
+    remote: Arc<RemoteShared>,
+    /// Signalled by a [`Remote`] when there is no primary to notify.
+    wake: Receiver<()>,
     _thread: PhantomData<*const ()>,
 }
+
+/// What [`Engine::wait_or_wake`] returned for.
+#[derive(Debug)]
+#[must_use = "a completion carries the operation's buffer"]
+pub enum Wakeup<S: MemorySource> {
+    /// An operation finished.
+    Completion(Completion<S>),
+    /// A [`Remote`] asked the engine to return.
+    Remote,
+    /// Nothing is in flight, so nothing could finish.
+    Idle,
+}
+
+/// State behind every [`Remote`]: allocated once, in [`Engine::scope`].
+#[derive(Debug)]
+struct RemoteShared {
+    /// Set by [`Remote::wake`], cleared by the engine when it reports
+    /// [`Wakeup::Remote`].
+    requested: AtomicBool,
+    /// A duplicate of the primary's notifier, owned so it can outlive the
+    /// scope.
+    notifier: Notifier,
+    /// Wakes a pool-only engine, which waits on the pool's channel.
+    pool: Sender<()>,
+}
+
+/// Wakes an engine's [`wait_or_wake`](Engine::wait_or_wake) from any thread.
+///
+/// A `Remote` owns its own handle to the engine's wakeup mechanism, so it
+/// may outlive the engine: waking a finished engine does nothing. Wakeups
+/// do not queue; several before the engine looks are reported once.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    shared: Arc<RemoteShared>,
+}
+
+impl Remote {
+    /// Makes the engine's current or next `wait_or_wake` return
+    /// [`Wakeup::Remote`].
+    pub fn wake(&self) {
+        // Release pairs with the Acquire swap in `Engine::wait_or_wake`;
+        // post the request, then notify, so a waiter woken by the notifier
+        // sees it.
+        self.shared.requested.store(true, Ordering::Release);
+        self.shared.notifier.notify();
+        // Full means a wakeup is already pending; disconnected means the
+        // engine is gone. Neither needs another.
+        self.shared.pool.try_send(()).ok();
+    }
+}
+
+// A `Remote` exists to cross threads (wakers must be `Send + Sync`).
+const _: () = {
+    const fn assert_remote<T: Send + Sync + Clone + 'static>() {}
+    assert_remote::<Remote>();
+};
 
 impl<S: MemorySource> Engine<'_, S> {
     /// Creates an engine, runs `f` with it, and tears it down.
@@ -335,6 +397,12 @@ impl<'env> Parts<'env> {
         if pool.is_some() {
             active |= BackendMask::BLOCKING_POOL;
         }
+        let (wake_sender, wake) = crossbeam_channel::bounded(1);
+        let remote = Arc::new(RemoteShared {
+            requested: AtomicBool::new(false),
+            notifier: self.shared.notifier().try_clone()?,
+            pool: wake_sender,
+        });
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
@@ -342,6 +410,8 @@ impl<'env> Parts<'env> {
             primary,
             pool,
             ready: VecDeque::with_capacity(usize_from(self.capacity)),
+            remote,
+            wake,
             _thread: PhantomData,
         };
         // Dropping the engine drains it and disconnects the workers, also
@@ -570,26 +640,59 @@ impl<S: MemorySource> Engine<'_, S> {
 
     /// Takes one finished operation, blocking until there is one.
     ///
-    /// Returns `Ok(None)` if nothing is in flight.
+    /// Returns `Ok(None)` if nothing is in flight. [`Remote`] wakeups are
+    /// consumed and ignored; use [`wait_or_wake`](Self::wait_or_wake) to
+    /// see them.
     ///
     /// # Errors
     ///
     /// If waiting in the kernel fails.
     pub fn wait(&mut self) -> Result<Option<Completion<S>>, Error> {
         loop {
+            match self.wait_or_wake()? {
+                Wakeup::Completion(completion) => return Ok(Some(completion)),
+                Wakeup::Idle => return Ok(None),
+                Wakeup::Remote => {}
+            }
+        }
+    }
+
+    /// Takes one finished operation, blocking until there is one or a
+    /// [`Remote`] wakes the engine.
+    ///
+    /// A pending completion is reported before a pending wakeup, and a
+    /// pending wakeup before [`Wakeup::Idle`].
+    ///
+    /// # Errors
+    ///
+    /// If waiting in the kernel fails.
+    pub fn wait_or_wake(&mut self) -> Result<Wakeup<S>, Error> {
+        loop {
             if let Some(completion) = self.reap() {
-                return Ok(Some(completion));
+                return Ok(Wakeup::Completion(completion));
+            }
+            // Acquire pairs with the Release store in `Remote::wake`.
+            if self.remote.requested.swap(false, Ordering::Acquire) {
+                return Ok(Wakeup::Remote);
             }
             if self.slots.is_empty() {
-                return Ok(None);
+                return Ok(Wakeup::Idle);
             }
             match (self.primary.backend(), &mut self.pool) {
                 (Some(_), _) => self.primary.poll(&mut self.ready, Wait::Yes)?,
-                (None, Some(pool)) => pool.wait(&mut self.ready)?,
+                (None, Some(pool)) => pool.wait(&mut self.ready, &self.wake)?,
                 // No backend is active, so nothing can have been accepted.
-                (None, None) => return Ok(None),
+                (None, None) => return Ok(Wakeup::Idle),
             }
         }
+    }
+
+    /// A handle that wakes [`wait_or_wake`](Self::wait_or_wake) from any
+    /// thread. Cheap: every `Remote` shares state allocated with the
+    /// engine.
+    #[must_use]
+    pub fn remote(&self) -> Remote {
+        Remote { shared: Arc::clone(&self.remote) }
     }
 
     fn finish(&mut self, event: Event) -> Option<Completion<S>> {
@@ -846,6 +949,57 @@ mod tests {
 
     fn read_op(target: TargetDescriptor<'_>, len: usize) -> SyscallOp<'_, Heap> {
         SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
+    }
+
+    #[test]
+    fn pending_wakeup_comes_before_idle() {
+        each(&ALL, |engine| {
+            // Negative control: nothing in flight and nobody woke it.
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle));
+            let remote = engine.remote();
+            remote.wake();
+            remote.wake(); // wakeups do not queue
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle));
+        });
+    }
+
+    #[test]
+    fn plain_wait_ignores_wakeups() {
+        each(&ALL, |engine| {
+            engine.remote().wake();
+            assert!(engine.wait().expect("wait").is_none());
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle), "consumed");
+        });
+    }
+
+    #[test]
+    fn remote_interrupts_a_blocked_wait() {
+        each(&POLLERS, |engine| {
+            let ticket = engine
+                .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
+                .expect("submit");
+            let remote = engine.remote();
+            let started = Instant::now();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    remote.wake();
+                });
+                assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
+            });
+            assert!(started.elapsed() < Duration::from_secs(60));
+            assert_eq!(engine.in_flight(), 1, "the timeout is still running");
+            let _canceling = engine.cancel(ticket);
+            assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        });
+    }
+
+    #[test]
+    fn remote_outlives_its_engine() {
+        let remote =
+            Engine::<Heap>::scope(&config(URING), |engine| engine.remote()).expect("engine");
+        remote.wake(); // reaches a notifier nobody waits on
     }
 
     #[test]

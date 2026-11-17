@@ -340,6 +340,18 @@ threads, runs the closure, and tears everything down: cancel all, wait for
 every terminal result, disconnect and join the workers. Teardown also runs
 when the closure panics.
 
+**Cross-thread wakeup.** `Engine::remote()` hands out a `Remote`
+(`Send + Sync + Clone + 'static`). `Remote::wake` sets a flag (Release),
+then notifies through its own duplicate of the primary's notifier. When
+there is no primary it signals a one-slot channel that the pool's wait
+selects on. `wait_or_wake` reports a completion first, then a pending
+wakeup (`Wakeup::Remote`), then `Wakeup::Idle`. `wait` consumes and
+ignores wakeups. `task::Driver::block_on`'s waker wakes through a
+`Remote`, so a future woken from another thread is polled again even
+while the engine waits in the kernel
+(`foreign_wakeup_interrupts_the_kernel_wait`). A `Remote` may outlive the
+engine; waking it then reaches a notifier nobody waits on.
+
 `reap` polls the primary driver before reading the pool's channel. Consuming
 the primary's wakeup resets the notifier first, so a worker that posts after
 the channel read notifies again and its result cannot be missed while the
@@ -353,7 +365,8 @@ makes that setting a memory budget even when io_uring lowers the effective
 limit: the slot table and its free list, the registered-file table,
 the drivers' per-slot state (`BySlot`), the ready queue, the pool's job and
 result channels and its per-slot state array, and on Windows the `OVERLAPPED`
-array. Per operation, the remaining costs are an `Arc` clone for registered
+array, and the state shared by every `Remote` (an `Arc`, one duplicated
+notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
 reserved up front but can grow while cancelled timers wait to surface.
@@ -672,8 +685,7 @@ allocator metadata from backing memory:
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
   and `RdmaVerbs` for InfiniBand/RDMA. Combining RIO, IoRing and IOCP needs
   one operation registry with separate registration identities.
-- **Cross-thread wakeup & feature-gated executor integrations:** primary
-  readiness handle, cross-thread wakeup for `block_on`, and feature-gated
+- **Executor integrations:** primary readiness handle and feature-gated
   adapters for common runtimes (`tokio`, `async-io`/`smol`).
 - **Asynchronous prefault & virtual/device memory ops:** `MemAdvise`
   (`IORING_OP_MADVISE` with `MADV_POPULATE_READ`/`WRITE`, `MADV_DONTNEED`,
@@ -689,9 +701,11 @@ Each phase unlocks the next without breaking earlier invariants:
    1. *(Done.)* Add `TerminalOutcome` (`Completed`, `Canceled(CancelEffect)`,
       `Failed { error, effect }`). Needed before zero-copy and DAGs so partial
       effects and cancel-before-start have an explicit contract.
-   2. Enforce explicit registration for Windows pipes/sockets and add
+   2. *(Done.)* Enforce explicit registration for Windows pipes/sockets and add
       cross-thread wakeup to `Primary`/`Notifier` (unblocks `block_on` and
-      runtime hooks).
+      runtime hooks). Registration was already enforced: IOCP declines
+      unregistered handles and the pool takes disk handles only. The wakeup
+      is `Remote` / `Engine::wait_or_wake`.
    3. Implement `Backend::Inline` (bit 0) with conservative boundedness
       checks and immediate ready-queue completion.
    4. Separate staging from flushing (`queue`/`flush`/`submit_batch`) using

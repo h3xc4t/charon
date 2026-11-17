@@ -290,6 +290,26 @@ pub(crate) enum Notifier {
 }
 
 impl Notifier {
+    /// A second handle to the same notifier, owned, so it can outlive the
+    /// engine's scope (a [`Remote`](crate::engine::Remote) inside a
+    /// `'static` waker). Notifying through it after the scope ended reaches
+    /// a kernel object nobody waits on, which is harmless.
+    ///
+    /// # Errors
+    ///
+    /// If the descriptor cannot be duplicated.
+    pub(crate) fn try_clone(&self) -> Result<Self, Error> {
+        Ok(match self {
+            Self::None => Self::None,
+            #[cfg(target_os = "linux")]
+            Self::EventFd(fd) => Self::EventFd(fd.try_clone()?),
+            #[cfg(kqueue)]
+            Self::Kqueue(kq) => Self::Kqueue(kq.try_clone()?),
+            #[cfg(windows)]
+            Self::Port(port) => Self::Port(port.try_clone()?),
+        })
+    }
+
     /// Wakes the primary driver. Errors are ignored: a lost wakeup can only
     /// come from a broken notifier, and the waiter's own syscall will then
     /// fail too.
