@@ -52,6 +52,7 @@ use crate::op::{
     CancelEffect, Completion, Done, FailureEffect, FileId, OwnedDescriptor, SyscallOp,
     SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
+use crate::path::{KernelPath, RawPath};
 use crate::pool::{self, Pool};
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
@@ -153,6 +154,9 @@ enum Held<S: MemorySource, P: Phase> {
     Accept,
     Connect,
     Shutdown,
+    MkdirAt(KernelPath),
+    UnlinkAt(KernelPath),
+    RenameAt { from: KernelPath, to: KernelPath },
     FsSync,
     Timeout,
 }
@@ -169,6 +173,9 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Accept { .. } => Self::Accept,
             SyscallOp::Connect { .. } => Self::Connect,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
+            SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
+            SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
+            SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
@@ -184,6 +191,9 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Accept => Held::Accept,
             Self::Connect => Held::Connect,
             Self::Shutdown => Held::Shutdown,
+            Self::MkdirAt(path) => Held::MkdirAt(path),
+            Self::UnlinkAt(path) => Held::UnlinkAt(path),
+            Self::RenameAt { from, to } => Held::RenameAt { from, to },
             Self::FsSync => Held::FsSync,
             Self::Timeout => Held::Timeout,
         }
@@ -201,6 +211,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Accept => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
             Self::Shutdown => SyscallOpKind::Shutdown,
+            Self::MkdirAt(_) => SyscallOpKind::MkdirAt,
+            Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
+            Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::Timeout => SyscallOpKind::Timeout,
         }
@@ -217,6 +230,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::Connect
             | Self::Shutdown
+            | Self::MkdirAt(_)
+            | Self::UnlinkAt(_)
+            | Self::RenameAt { .. }
             | Self::FsSync
             | Self::Timeout => false,
         }
@@ -236,6 +252,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
+            | Self::MkdirAt(_)
+            | Self::UnlinkAt(_)
+            | Self::RenameAt { .. }
             | Self::Timeout => FailureEffect::NoEffect,
             Self::FsSync | Self::Connect => FailureEffect::Uncertain,
         }
@@ -254,6 +273,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
+            | Self::MkdirAt(_)
+            | Self::UnlinkAt(_)
+            | Self::RenameAt { .. }
             | Self::FsSync
             | Self::Timeout => CancelEffect::NoEffect,
         }
@@ -289,6 +311,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Accept => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
             Self::Shutdown => Done::Shutdown,
+            Self::MkdirAt(path) => Done::MkdirAt(path),
+            Self::UnlinkAt(path) => Done::UnlinkAt(path),
+            Self::RenameAt { from, to } => Done::RenameAt { from, to },
             Self::FsSync => Done::FsSync,
             Self::Timeout => Done::Timeout,
         }
@@ -1165,6 +1190,15 @@ fn resolve<'a>(
     }
 }
 
+/// Resolves the directory a path operation starts from; `None` is the
+/// current directory.
+fn resolve_dir<'a>(
+    files: &'a Slots<Registered>,
+    dir: Option<TargetDescriptor<'a>>,
+) -> Result<Option<Target<'a>>, Error> {
+    dir.map(|dir| resolve(files, dir)).transpose()
+}
+
 /// The raw parts of an unsubmitted buffer, for a request.
 fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
     let (address, capacity, len) = buf.raw_parts();
@@ -1201,7 +1235,12 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::FsSync { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
-        Request::Socket { .. } | Request::Timeout { .. } => None,
+        // io_uring and the pool hold their own references to directories.
+        Request::Socket { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. }
+        | Request::Timeout { .. } => None,
     }
 }
 
@@ -1242,6 +1281,18 @@ fn describe<'a, S: MemorySource>(
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
         }
+        SyscallOp::MkdirAt { dir, ref path } => {
+            Request::MkdirAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path) }
+        }
+        SyscallOp::UnlinkAt { dir, ref path, kind } => {
+            Request::UnlinkAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path), kind }
+        }
+        SyscallOp::RenameAt { from_dir, ref from, to_dir, ref to } => Request::RenameAt {
+            from_dir: resolve_dir(files, from_dir)?,
+            from: RawPath::new(from),
+            to_dir: resolve_dir(files, to_dir)?,
+            to: RawPath::new(to),
+        },
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
         }
@@ -1372,7 +1423,7 @@ mod tests {
 
     use super::*;
     use crate::buf::Heap;
-    use crate::op::{SocketDomain, SocketType};
+    use crate::op::{SocketDomain, SocketType, UnlinkKind};
     use crate::state::Unsubmitted;
 
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
@@ -1597,30 +1648,72 @@ mod tests {
 
     #[test]
     fn supported_kinds_follow_the_active_backends() {
-        each(&[URING], |engine| {
-            for kind in [
-                SyscallOpKind::Read,
-                SyscallOpKind::Write,
-                SyscallOpKind::FsSync,
-                SyscallOpKind::Timeout,
-                SyscallOpKind::AsyncCancel,
-                SyscallOpKind::Send,
-                SyscallOpKind::Recv,
-            ] {
-                assert!(engine.supports(kind), "{kind:?}");
-            }
-            assert!(!engine.supports(SyscallOpKind::OpenAt), "no driver code for it yet");
-            assert!(!engine.supports(SyscallOpKind::ResolveDns));
-        });
-        each(&[EPOLL], |engine| {
-            // fsync is not a readiness operation; the pool provides it.
-            assert!(engine.supports(SyscallOpKind::FsSync));
-            assert!(engine.supports(SyscallOpKind::Timeout));
-        });
-        each(&[POOL], |engine| {
-            assert!(engine.supports(SyscallOpKind::Read));
-            assert!(!engine.supports(SyscallOpKind::Timeout));
-        });
+        use SyscallOpKind as K;
+        // Everything each primary routes, so a stranded or newly routed
+        // kind fails here.
+        let expected: [(BackendMask, &[SyscallOpKind]); 3] = [
+            (
+                URING,
+                &[
+                    K::Read,
+                    K::Write,
+                    K::FsSync,
+                    K::UnlinkAt,
+                    K::RenameAt,
+                    K::MkdirAt,
+                    K::Socket,
+                    K::Accept,
+                    K::Connect,
+                    K::Send,
+                    K::Recv,
+                    K::Shutdown,
+                    K::Timeout,
+                    K::AsyncCancel,
+                ],
+            ),
+            // fsync is not a readiness operation; the pool provides it,
+            // and the path operations.
+            (
+                EPOLL,
+                &[
+                    K::Read,
+                    K::Write,
+                    K::FsSync,
+                    K::UnlinkAt,
+                    K::RenameAt,
+                    K::MkdirAt,
+                    K::Socket,
+                    K::Accept,
+                    K::Connect,
+                    K::Send,
+                    K::Recv,
+                    K::Shutdown,
+                    K::Timeout,
+                    K::AsyncCancel,
+                ],
+            ),
+            (
+                POOL,
+                &[
+                    K::Read,
+                    K::Write,
+                    K::FsSync,
+                    K::UnlinkAt,
+                    K::RenameAt,
+                    K::MkdirAt,
+                    K::Socket,
+                    K::Shutdown,
+                    K::AsyncCancel,
+                ],
+            ),
+        ];
+        for (backends, kinds) in expected {
+            each(&[backends], |engine| {
+                let supported: Vec<_> =
+                    K::ALL.into_iter().filter(|&kind| engine.supports(kind)).collect();
+                assert_eq!(supported, kinds, "{backends:?}");
+            });
+        }
     }
 
     #[test]
@@ -2272,6 +2365,9 @@ mod tests {
                     | Done::Accept(_)
                     | Done::Connect
                     | Done::Shutdown
+                    | Done::MkdirAt(_)
+                    | Done::UnlinkAt(_)
+                    | Done::RenameAt { .. }
                     | Done::FsSync
                     | Done::Timeout) => panic!("unexpected {other:?}"),
                 }
@@ -2344,6 +2440,9 @@ mod tests {
             | Done::Send(_)
             | Done::Connect
             | Done::Shutdown
+            | Done::MkdirAt(_)
+            | Done::UnlinkAt(_)
+            | Done::RenameAt { .. }
             | Done::FsSync
             | Done::Timeout => None,
         };
@@ -2785,5 +2884,185 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    /// A new, empty directory under the system's temporary directory, open
+    /// as a descriptor, removed with everything in it when dropped.
+    struct Scratch {
+        path: std::path::PathBuf,
+        dir: OwnedFd,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            use core::sync::atomic::AtomicU32;
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("charon-{tag}-{}-{unique}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir(&path).expect("scratch directory");
+            let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
+            let dir = rustix::fs::open(&path, flags, rustix::fs::Mode::empty()).expect("open");
+            Self { path, dir }
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.path.join(name).exists()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Best effort; a leftover directory fails no test.
+            std::fs::remove_dir_all(&self.path).ok();
+        }
+    }
+
+    fn path(name: &str) -> KernelPath {
+        KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"))
+    }
+
+    #[track_caller]
+    fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
+        assert!(
+            matches!(
+                outcome,
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                    if error.kind() == kind
+            ),
+            "expected {kind:?}, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn directories_are_created_renamed_and_removed() {
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("paths");
+            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let borrowed = Some(scratch.dir.as_fd().into());
+            let registered = Some(id.into());
+            let expected = if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
+                Backend::LinuxIoUring
+            } else {
+                Backend::BlockingPool
+            };
+
+            let ticket = engine
+                .submit(SyscallOp::MkdirAt { dir: borrowed, path: path("asphodel") })
+                .expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::MkdirAt(back) = done.done else { panic!("not a mkdir") };
+            assert_eq!(back.as_c_str(), c"asphodel");
+            assert!(scratch.has("asphodel"));
+
+            // It exists now. Registered directories go by number, never by
+            // fixed-file index, which io_uring refuses for paths.
+            let _ticket =
+                engine.submit(SyscallOp::MkdirAt { dir: registered, path: back }).expect("submit");
+            assert_failed(only(engine).outcome, ErrorKind::AlreadyExists);
+
+            let _ticket = engine
+                .submit(SyscallOp::RenameAt {
+                    from_dir: registered,
+                    from: path("asphodel"),
+                    to_dir: borrowed,
+                    to: path("elysium"),
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::RenameAt { from, to } = done.done else { panic!("not a rename") };
+            assert_eq!((from.as_c_str(), to.as_c_str()), (c"asphodel", c"elysium"));
+            assert!(!scratch.has("asphodel") && scratch.has("elysium"));
+
+            let unlink =
+                |name, kind| SyscallOp::UnlinkAt { dir: registered, path: path(name), kind };
+            let _ticket = engine.submit(unlink("elysium", UnlinkKind::File)).expect("submit");
+            assert_failed(only(engine).outcome, ErrorKind::IsADirectory);
+            assert!(scratch.has("elysium"), "unchanged after the failure");
+            let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            assert!(matches!(done.done, Done::UnlinkAt(ref back) if back.as_c_str() == c"elysium"));
+            assert!(!scratch.has("elysium"));
+            let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
+            assert_failed(only(engine).outcome, ErrorKind::NotFound);
+
+            // Every hold on the directory ended with its operation.
+            drop(engine.unregister(id).expect("unregister"));
+        });
+    }
+
+    #[test]
+    fn absolute_paths_need_no_directory() {
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("absolute");
+            let absolute = scratch.path.join("tartarus");
+            let absolute = absolute.to_str().expect("UTF-8 temporary directory");
+            let _ticket = engine
+                .submit(SyscallOp::MkdirAt { dir: None, path: path(absolute) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(scratch.has("tartarus"));
+        });
+    }
+
+    /// io_uring looks a path operation's directory up by number in a worker
+    /// thread, after `submit` returned; the driver's own reference keeps
+    /// the number naming the same directory.
+    #[test]
+    fn a_borrowed_directory_may_be_closed_once_submitted() {
+        each(&[URING], |engine| {
+            let (target, decoy) = (Scratch::new("target"), Scratch::new("decoy"));
+            for round in 0..20 {
+                let name = format!("shade-{round}");
+                let dir = target.dir.try_clone().expect("dup");
+                let _ticket = engine
+                    .submit(SyscallOp::MkdirAt { dir: Some(dir.as_fd().into()), path: path(&name) })
+                    .expect("submit");
+                drop(dir);
+                // Most likely takes the number `dir` had.
+                let reused = decoy.dir.try_clone().expect("dup");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                drop(reused);
+                assert!(target.has(&name) && !decoy.has(&name), "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn path_operations_link() {
+        each(&[URING], |engine| {
+            let scratch = Scratch::new("chain");
+            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let dir = Some(id.into());
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::MkdirAt { dir, path: path("lethe") },
+                    SyscallOp::RenameAt {
+                        from_dir: dir,
+                        from: path("lethe"),
+                        to_dir: dir,
+                        to: path("mnemosyne"),
+                    },
+                    SyscallOp::UnlinkAt { dir, path: path("mnemosyne"), kind: UnlinkKind::File },
+                ])
+                .expect("chain");
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push((done.cookie, done.outcome));
+            }
+            outcomes.sort_by_key(|&(cookie, _)| {
+                tickets.iter().position(|ticket| ticket.cookie() == cookie)
+            });
+            let outcomes: Vec<_> = outcomes.into_iter().map(|(_, outcome)| outcome).collect();
+            // The unlink fails on a directory; the first two ran in order.
+            assert_eq!(outcomes[..2], [TerminalOutcome::Completed(0); 2]);
+            assert_failed(outcomes[2], ErrorKind::IsADirectory);
+            assert!(scratch.has("mnemosyne") && !scratch.has("lethe"));
+            drop(engine.unregister(id).expect("unregister"));
+        });
     }
 }

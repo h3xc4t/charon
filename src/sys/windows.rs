@@ -173,14 +173,18 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
-        // The pool takes no sockets here, and timeouts never reach it.
+        // The pool takes no sockets or paths here, and timeouts never
+        // reach it.
         Request::Timeout { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
-        | Request::Shutdown { .. } => Err(Error::new(ErrorKind::InvalidInput)),
+        | Request::Shutdown { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
 }
 

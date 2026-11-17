@@ -59,7 +59,10 @@ impl Driver for Inline {
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }
-            | Request::Shutdown { .. } => return Start::Declined,
+            | Request::Shutdown { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. } => return Start::Declined,
         };
         // Only registered descriptors were classified; probing a borrowed
         // one would cost a syscall on every small transfer.

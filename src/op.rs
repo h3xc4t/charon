@@ -7,6 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::path::KernelPath;
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -123,6 +124,15 @@ pub enum SocketType {
     Stream,
     /// Datagrams (`SOCK_DGRAM`; UDP for the IP families).
     Datagram,
+}
+
+/// What [`SyscallOp::UnlinkAt`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnlinkKind {
+    /// Anything but a directory (`unlink`).
+    File,
+    /// An empty directory (`rmdir`).
+    Directory,
 }
 
 /// A descriptor registered with an engine
@@ -253,6 +263,37 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// Which side.
         how: std::net::Shutdown,
     },
+    /// Create the directory `path` (mode `0o777`, less the process's
+    /// umask). Linux only so far.
+    MkdirAt {
+        /// The directory a relative `path` is resolved in, or `None` for
+        /// the process's current directory when the operation runs.
+        dir: Option<TargetDescriptor<'fd>>,
+        /// The directory to create. Comes back in [`Done::MkdirAt`].
+        path: KernelPath,
+    },
+    /// Remove the directory entry `path`. Linux only so far.
+    UnlinkAt {
+        /// As for [`MkdirAt`](Self::MkdirAt).
+        dir: Option<TargetDescriptor<'fd>>,
+        /// The entry to remove. Comes back in [`Done::UnlinkAt`].
+        path: KernelPath,
+        /// Whether `path` must be a directory or must not be one.
+        kind: UnlinkKind,
+    },
+    /// Rename `from` to `to`, replacing what `to` names, as `rename(2)`
+    /// does. Linux only so far.
+    RenameAt {
+        /// The directory a relative `from` is resolved in, as for
+        /// [`MkdirAt`](Self::MkdirAt).
+        from_dir: Option<TargetDescriptor<'fd>>,
+        /// The entry to rename.
+        from: KernelPath,
+        /// The directory a relative `to` is resolved in.
+        to_dir: Option<TargetDescriptor<'fd>>,
+        /// Its new name.
+        to: KernelPath,
+    },
     /// Flush to stable storage.
     FsSync {
         /// The file to flush.
@@ -268,7 +309,8 @@ pub enum SyscallOp<'fd, S: MemorySource> {
 }
 
 impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
-    /// What the operation acts on, if anything.
+    /// What the operation acts on, if anything: for a path operation, the
+    /// directory its (first) path is resolved in.
     #[must_use]
     pub const fn target(&self) -> Option<TargetDescriptor<'fd>> {
         match self {
@@ -280,6 +322,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. } => Some(*target),
+            Self::MkdirAt { dir, .. } | Self::UnlinkAt { dir, .. } => *dir,
+            Self::RenameAt { from_dir, .. } => *from_dir,
             Self::Socket { .. } | Self::Timeout { .. } => None,
         }
     }
@@ -296,6 +340,9 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
+            Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
+            Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
@@ -324,6 +371,17 @@ pub enum Done<S: MemorySource> {
     Connect,
     /// Nothing to return.
     Shutdown,
+    /// The path, for reuse.
+    MkdirAt(KernelPath),
+    /// The path, for reuse.
+    UnlinkAt(KernelPath),
+    /// The paths, for reuse.
+    RenameAt {
+        /// The old name.
+        from: KernelPath,
+        /// The new name.
+        to: KernelPath,
+    },
     /// Nothing to return.
     FsSync,
     /// Nothing to return.

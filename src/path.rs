@@ -1,0 +1,157 @@
+//! Paths handed to the kernel.
+//!
+//! A path operation's path stays with the engine until the operation's
+//! terminal completion: io_uring copies it only when it prepares the entry,
+//! which for a staged or linked operation happens after `submit` returns,
+//! and pool workers read it on another thread.
+#![allow(
+    unsafe_code,
+    reason = "the kernel reads the path through a raw pointer; a `CString` held instead would \
+              assert uniqueness on every move (AGENTS §9)"
+)]
+
+use alloc::ffi::CString;
+use core::ffi::{CStr, c_char};
+use core::ptr::NonNull;
+
+/// A NUL-terminated path the engine can hand to the kernel.
+///
+/// Built from a [`CString`], which rules out interior NUL bytes, and turned
+/// back into one with [`into_c_string`](Self::into_c_string), so a path
+/// travels through an operation and back without being copied.
+///
+/// A relative path is resolved against its operation's directory, or the
+/// process's current directory, when the operation runs, not when it is
+/// submitted.
+pub struct KernelPath {
+    /// From `CString::into_raw`; freed by `CString::from_raw` exactly once,
+    /// in `into_c_string` or `drop`.
+    ptr: NonNull<c_char>,
+}
+
+// SAFETY: `KernelPath` owns its allocation exclusively, like the `CString`
+// it came from, which is `Send`; nothing about it is tied to a thread.
+unsafe impl Send for KernelPath {}
+
+// SAFETY: shared access only reads the bytes, as for `CString`, which is
+// `Sync`.
+unsafe impl Sync for KernelPath {}
+
+impl KernelPath {
+    /// The path, borrowed.
+    #[must_use]
+    pub const fn as_c_str(&self) -> &CStr {
+        // SAFETY: `ptr` came from `CString::into_raw`, so it points at a
+        // NUL-terminated allocation that lives as long as `self`, and only
+        // shared references to it are ever made.
+        unsafe { CStr::from_ptr(self.ptr.as_ptr()) }
+    }
+
+    /// The path back as a [`CString`], without copying it.
+    #[must_use]
+    pub fn into_c_string(self) -> CString {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `ptr` came from `CString::into_raw` and is reclaimed only
+        // here, since `drop` will not run for `this`.
+        unsafe { CString::from_raw(this.ptr.as_ptr()) }
+    }
+
+    /// The address the kernel reads, valid until `self` is dropped or
+    /// turned back into a `CString`. Moving `self` does not move it.
+    pub(crate) const fn as_ptr(&self) -> NonNull<c_char> {
+        self.ptr
+    }
+}
+
+impl From<CString> for KernelPath {
+    fn from(path: CString) -> Self {
+        let ptr = CString::into_raw(path);
+        // SAFETY: `into_raw` returns the address of a live allocation,
+        // which is never null.
+        Self { ptr: unsafe { NonNull::new_unchecked(ptr) } }
+    }
+}
+
+impl Drop for KernelPath {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `CString::into_raw`, and `into_c_string`
+        // (the only other reclaimer) keeps `drop` from running.
+        drop(unsafe { CString::from_raw(self.ptr.as_ptr()) });
+    }
+}
+
+impl core::fmt::Debug for KernelPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("KernelPath").field(&self.as_c_str()).finish()
+    }
+}
+
+impl PartialEq for KernelPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_c_str() == other.as_c_str()
+    }
+}
+
+impl Eq for KernelPath {}
+
+/// A path's address, as a driver sees it. The engine keeps the
+/// [`KernelPath`] it came from alive until the operation's terminal event.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawPath(NonNull<c_char>);
+
+impl RawPath {
+    pub(crate) const fn new(path: &KernelPath) -> Self {
+        Self(path.as_ptr())
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only io_uring takes it")
+    )]
+    pub(crate) const fn as_ptr(self) -> *const c_char {
+        self.0.as_ptr()
+    }
+
+    /// The path, for a pool worker.
+    ///
+    /// # Safety
+    ///
+    /// The operation must be in flight: the engine keeps the path alive and
+    /// unchanged until its terminal event.
+    #[cfg(unix)]
+    pub(crate) const unsafe fn as_c_str<'a>(self) -> &'a CStr {
+        // SAFETY: a `KernelPath`'s address, NUL-terminated and alive for as
+        // long as the caller's contract says.
+        unsafe { CStr::from_ptr(self.0.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_without_copying() {
+        let original = CString::new("styx/acheron").expect("no NUL");
+        let address = original.as_ptr();
+        let path = KernelPath::from(original);
+        let raw = RawPath::new(&path);
+        // Moving the owner leaves the kernel's address where it was.
+        let moved = path;
+        assert_eq!(moved.as_ptr().as_ptr().cast_const(), address);
+        assert_eq!(raw.as_ptr(), address);
+        assert_eq!(moved.as_c_str(), c"styx/acheron");
+        assert_eq!(moved, KernelPath::from(CString::from(c"styx/acheron")));
+        let back = moved.into_c_string();
+        assert_eq!(back.as_ptr(), address);
+        assert_eq!(back.as_c_str(), c"styx/acheron");
+    }
+
+    #[test]
+    fn drops_once() {
+        // Miri reports a leak or a double free if `Drop` is wrong.
+        let path = KernelPath::from(CString::from(c"lethe"));
+        assert_eq!(format!("{path:?}"), "KernelPath(\"lethe\")");
+        drop(path);
+    }
+}

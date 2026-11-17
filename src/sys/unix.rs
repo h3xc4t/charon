@@ -5,6 +5,7 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+use core::ffi::CStr;
 use core::ptr::NonNull;
 use std::os::fd::BorrowedFd;
 
@@ -13,7 +14,7 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, RawBuf, Request, Target};
 use crate::error::{Error, ErrorKind};
-use crate::op::{SocketDomain, SocketType};
+use crate::op::{SocketDomain, SocketType, UnlinkKind};
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -121,18 +122,57 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
             0
         }
         // The pool transfers on no socket, waits for no connection, and
-        // creates sockets without a target (`create_socket`); timeouts
-        // never reach it.
+        // creates sockets and resolves paths without a target
+        // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
+        // it.
         Request::Timeout { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
-        | Request::Connect { .. } => {
+        | Request::Connect { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. } => {
             return Err(Errno::INVAL.into());
         }
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// The directory a path operation starts from: `dir`, or the current
+/// directory.
+fn base(dir: Option<BorrowedFd<'_>>) -> BorrowedFd<'_> {
+    dir.unwrap_or(rustix::fs::CWD)
+}
+
+/// `mkdirat(2)` with mode `0o777` (less the umask).
+pub(crate) fn mkdir_at(dir: Option<BorrowedFd<'_>>, path: &CStr) -> Result<(), Error> {
+    use rustix::fs::Mode;
+    Ok(rustix::fs::mkdirat(base(dir), path, Mode::RWXU | Mode::RWXG | Mode::RWXO)?)
+}
+
+/// `unlinkat(2)`; `AT_REMOVEDIR` for a directory.
+pub(crate) fn unlink_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    kind: UnlinkKind,
+) -> Result<(), Error> {
+    let flags = match kind {
+        UnlinkKind::File => rustix::fs::AtFlags::empty(),
+        UnlinkKind::Directory => rustix::fs::AtFlags::REMOVEDIR,
+    };
+    Ok(rustix::fs::unlinkat(base(dir), path, flags)?)
+}
+
+/// `renameat(2)`.
+pub(crate) fn rename_at(
+    from_dir: Option<BorrowedFd<'_>>,
+    from: &CStr,
+    to_dir: Option<BorrowedFd<'_>>,
+    to: &CStr,
+) -> Result<(), Error> {
+    Ok(rustix::fs::renameat(base(from_dir), from, base(to_dir), to)?)
 }
 
 /// Takes ownership of a descriptor an operation created, which a driver
@@ -402,7 +442,10 @@ pub(crate) fn perform_ready(
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
-        | Request::Shutdown { .. } => return Err(Errno::INVAL),
+        | Request::Shutdown { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. } => return Err(Errno::INVAL),
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
 }

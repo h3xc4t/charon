@@ -20,7 +20,10 @@ use core::time::Duration;
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::op::{BorrowedDescriptor, OwnedDescriptor, SocketDomain, SocketType, SyscallOpKind};
+use crate::op::{
+    BorrowedDescriptor, OwnedDescriptor, SocketDomain, SocketType, SyscallOpKind, UnlinkKind,
+};
+pub(crate) use crate::path::RawPath;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -308,6 +311,57 @@ pub(crate) enum Request<'a> {
         )]
         how: std::net::Shutdown,
     },
+    MkdirAt {
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        dir: Option<Target<'a>>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        path: RawPath,
+    },
+    UnlinkAt {
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        dir: Option<Target<'a>>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        path: RawPath,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        kind: UnlinkKind,
+    },
+    RenameAt {
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        from_dir: Option<Target<'a>>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        from: RawPath,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        to_dir: Option<Target<'a>>,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        to: RawPath,
+    },
     FsSync {
         target: Target<'a>,
         data_only: bool,
@@ -338,6 +392,9 @@ impl<'a> Request<'a> {
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
             | Self::Shutdown { .. }
+            | Self::MkdirAt { .. }
+            | Self::UnlinkAt { .. }
+            | Self::RenameAt { .. }
             | Self::FsSync { .. }
             | Self::Timeout { .. } => return None,
         };
@@ -358,6 +415,9 @@ impl<'a> Request<'a> {
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
+            Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
+            Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }

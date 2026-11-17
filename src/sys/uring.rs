@@ -37,18 +37,42 @@ use rustix::io_uring::{
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
-use super::{Attachment, Driver as DriverTrait, Event, RawBuf, Request, Start, Target, Wait};
+use super::{
+    Attachment, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, RawPath, Request, Start,
+    Target, Wait,
+};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::Error;
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
+use crate::op::UnlinkKind;
 use crate::slab::Pinning;
+use crate::slots::BySlot;
 
 /// Offsets of the three ring mappings, from `<linux/io_uring.h>`.
 const OFF_SQ_RING: u64 = rustix::io_uring::IORING_OFF_SQ_RING;
 const OFF_CQ_RING: u64 = rustix::io_uring::IORING_OFF_CQ_RING;
 const OFF_SQES: u64 = rustix::io_uring::IORING_OFF_SQES;
+
+/// The directories a path operation's entry names by number. The kernel
+/// looks a number up only when it issues the entry, which may be in a
+/// worker thread after `submit` returned, so the driver holds a reference
+/// of its own until the completion: the engine's for a registered
+/// directory, a duplicate for a borrowed one.
+type Dirs = [Option<HeldDescriptor>; 2];
+
+/// An entry, and the directories it names.
+struct Prepared {
+    sqe: io_uring_sqe,
+    dirs: Dirs,
+}
+
+impl core::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Prepared").field("dirs", &self.dirs).finish_non_exhaustive()
+    }
+}
 
 /// `struct __kernel_timespec`.
 #[derive(Debug, Default)]
@@ -510,6 +534,8 @@ pub(crate) struct Driver<'env> {
     /// One connect address per engine slot, for the same reason: the
     /// kernel copies it when it prepares the entry.
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
+    /// Directories held for in-flight path operations, by engine slot.
+    dirs: BySlot<Dirs>,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
@@ -549,6 +575,7 @@ impl<'env> Driver<'env> {
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+            dirs: BySlot::new(usize_from(capacity)),
             fixed_files,
             fixed_buffers: None,
             #[cfg(test)]
@@ -616,11 +643,7 @@ impl<'env> Driver<'env> {
     }
 
     /// Builds the entry for `request`, or says why there is none.
-    fn prepare(
-        &self,
-        cookie: CompletionCookie,
-        request: &Request<'_>,
-    ) -> Result<io_uring_sqe, Start> {
+    fn prepare(&self, cookie: CompletionCookie, request: &Request<'_>) -> Result<Prepared, Start> {
         #[cfg(test)]
         if self.declined == Some(request.kind()) {
             return Err(Start::Declined);
@@ -629,6 +652,7 @@ impl<'env> Driver<'env> {
             return Err(Start::Declined);
         }
         let mut sqe = io_uring_sqe::default();
+        let mut dirs: Dirs = [None, None];
         match *request {
             Request::Read { target, buf, offset } => {
                 sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Read, IoringOp::ReadFixed);
@@ -692,6 +716,9 @@ impl<'env> Driver<'env> {
                     std::net::Shutdown::Both => 2,
                 };
             }
+            Request::MkdirAt { .. } | Request::UnlinkAt { .. } | Request::RenameAt { .. } => {
+                dirs = set_path_op(&mut sqe, request)?;
+            }
             Request::FsSync { target, data_only } => {
                 sqe.opcode = IoringOp::Fsync;
                 set_target(&mut sqe, target);
@@ -717,7 +744,17 @@ impl<'env> Driver<'env> {
             }
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
-        Ok(sqe)
+        Ok(Prepared { sqe, dirs })
+    }
+
+    /// Holds `dirs` until `cookie` completes.
+    fn keep(&mut self, cookie: CompletionCookie, dirs: Dirs) -> Result<(), Start> {
+        if dirs.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        // The engine never reuses a live slot, so this only fails on a bug
+        // elsewhere; refusing then is still sound.
+        self.dirs.insert(cookie, dirs).map_err(|_| Start::Rejected(Errno::BUSY.into()))
     }
 
     /// Puts a newly registered descriptor in the fixed-file table at the
@@ -799,15 +836,21 @@ impl<'env> Driver<'env> {
     /// Like `start`, but leaves the entry in the ring for the next kernel
     /// entry.
     pub(crate) fn stage(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let sqe = match self.prepare(cookie, request) {
-            Ok(sqe) => sqe,
+        let Prepared { sqe, dirs } = match self.prepare(cookie, request) {
+            Ok(prepared) => prepared,
             Err(start) => return start,
         };
+        if let Err(start) = self.keep(cookie, dirs) {
+            return start;
+        }
         // SAFETY: as in `start`; the engine only stages operations whose
         // targets outlive the staging (`'static` borrows or registered).
         match unsafe { self.ring.stage(sqe) } {
             Ok(()) => Start::Accepted,
-            Err(errno) => Start::Rejected(errno.into()),
+            Err(errno) => {
+                self.dirs.remove(cookie);
+                Start::Rejected(errno.into())
+            }
         }
     }
 
@@ -844,25 +887,39 @@ impl<'env> Driver<'env> {
         }
         let start = self.ring.sq_tail().load(Ordering::Relaxed);
         let last = chain.len().saturating_sub(1);
-        for (position, (cookie, request)) in chain.enumerate() {
+        for (position, (cookie, request)) in chain.clone().enumerate() {
             let link =
                 if position < last { IoringSqeFlags::IO_LINK } else { IoringSqeFlags::empty() };
-            let staged = self.prepare(cookie, request).map(|mut sqe| {
+            let staged = self.prepare(cookie, request).and_then(|Prepared { mut sqe, dirs }| {
+                self.keep(cookie, dirs)?;
                 sqe.flags |= link;
                 // SAFETY: as in `stage`. Room was made above.
-                unsafe { self.ring.stage(sqe) }
+                unsafe { self.ring.stage(sqe) }.map_err(|errno| Start::Rejected(errno.into()))
             });
-            if !matches!(staged, Ok(Ok(()))) {
-                self.ring.unstage(start);
+            if staged.is_err() {
+                self.withdraw(start, chain);
                 return Start::Rejected(Errno::BUSY.into());
             }
         }
         let entered = self.ring.enter(self.ring.pending(), 0);
         if !self.ring.consumed(start, count) {
-            self.ring.unstage(start);
+            self.withdraw(start, chain);
             return Start::Rejected(entered.err().unwrap_or(Errno::AGAIN).into());
         }
         Start::Accepted
+    }
+
+    /// Takes back a chain the kernel did not consume: its entries from
+    /// `start` on, and the directories held for them.
+    fn withdraw<'r>(
+        &mut self,
+        start: u32,
+        chain: impl Iterator<Item = (CompletionCookie, &'r Request<'r>)>,
+    ) {
+        self.ring.unstage(start);
+        for (cookie, _) in chain {
+            self.dirs.remove(cookie);
+        }
     }
 }
 
@@ -876,15 +933,21 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let sqe = match self.prepare(cookie, request) {
-            Ok(sqe) => sqe,
+        let Prepared { sqe, dirs } = match self.prepare(cookie, request) {
+            Ok(prepared) => prepared,
             Err(start) => return start,
         };
-        // SAFETY: buffers and the timespec the SQE points at belong to the
-        // operation's engine slot until its CQE is reported.
+        if let Err(start) = self.keep(cookie, dirs) {
+            return start;
+        }
+        // SAFETY: buffers, paths and the timespec the SQE points at belong
+        // to the operation's engine slot until its CQE is reported.
         match unsafe { self.ring.push(sqe) } {
             Ok(()) => Start::Accepted,
-            Err(errno) => Start::Rejected(errno.into()),
+            Err(errno) => {
+                self.dirs.remove(cookie);
+                Start::Rejected(errno.into())
+            }
         }
     }
 
@@ -914,6 +977,8 @@ impl DriverTrait for Driver<'_> {
         while let Some((user_data, res)) = self.ring.pop() {
             let cookie = CompletionCookie::new_with_raw_value(user_data);
             if !cookie.is_internal() {
+                // The kernel is done with the entry's directories.
+                self.dirs.remove(cookie);
                 out.push_back(Event::new(cookie, result_of(cookie, res)));
             } else if cookie.kind_index() == WAKE {
                 self.wake_armed = false;
@@ -962,6 +1027,9 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Accept => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
         K::Shutdown => Some(IoringOp::Shutdown),
+        K::MkdirAt => Some(IoringOp::Mkdirat),
+        K::UnlinkAt => Some(IoringOp::Unlinkat),
+        K::RenameAt => Some(IoringOp::Renameat),
         K::Timeout => Some(IoringOp::Timeout),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
@@ -972,9 +1040,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::OpenAt
         | K::Close
         | K::Statx
-        | K::UnlinkAt
-        | K::RenameAt
-        | K::MkdirAt
         | K::WatchVnode
         | K::SendZeroCopy
         | K::RecvZeroCopy
@@ -987,6 +1052,73 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::FutexWake
         | K::ResolveDns => None,
     }
+}
+
+/// The number an entry names a directory by: never a fixed-file index,
+/// which the kernel refuses for path operations (`EBADF`).
+fn dirfd(dir: Option<&HeldDescriptor>) -> RawFd {
+    dir.map_or(rustix::fs::CWD, HeldDescriptor::borrow).as_raw_fd()
+}
+
+/// Fills the entry for a path operation, and returns the directories it
+/// names.
+fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, Start> {
+    let mut dirs: Dirs = [None, None];
+    let [first, second] = &mut dirs;
+    match *request {
+        Request::MkdirAt { dir, path } => {
+            sqe.opcode = IoringOp::Mkdirat;
+            sqe.fd = dirfd(hold(first, dir)?);
+            set_path(sqe, path);
+            // The mode; the umask still applies.
+            sqe.len.len = 0o777;
+        }
+        Request::UnlinkAt { dir, path, kind } => {
+            sqe.opcode = IoringOp::Unlinkat;
+            sqe.fd = dirfd(hold(first, dir)?);
+            set_path(sqe, path);
+            sqe.op_flags.unlink_flags = match kind {
+                UnlinkKind::File => rustix::fs::AtFlags::empty(),
+                UnlinkKind::Directory => rustix::fs::AtFlags::REMOVEDIR,
+            };
+        }
+        Request::RenameAt { from_dir, from, to_dir, to } => {
+            sqe.opcode = IoringOp::Renameat;
+            sqe.fd = dirfd(hold(first, from_dir)?);
+            set_path(sqe, from);
+            // The new directory goes in `len`, read back as an `int`.
+            sqe.len.len = dirfd(hold(second, to_dir)?).cast_unsigned();
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(to.as_ptr().cast_mut().cast());
+            // `rename_flags` stays empty: replace, as `rename(2)` does.
+        }
+        Request::Read { .. }
+        | Request::Write { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::Shutdown { .. }
+        | Request::FsSync { .. }
+        | Request::Timeout { .. } => return Err(Start::Declined),
+    }
+    Ok(dirs)
+}
+
+const fn set_path(sqe: &mut io_uring_sqe, path: RawPath) {
+    sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(path.as_ptr().cast_mut().cast());
+}
+
+/// Stores in `held` the reference that keeps `dir` open for the entry.
+fn hold<'h>(
+    held: &'h mut Option<HeldDescriptor>,
+    dir: Option<Target<'_>>,
+) -> Result<Option<&'h HeldDescriptor>, Start> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let descriptor = dir.persist().map_err(Start::Rejected)?;
+    Ok(Some(held.insert(descriptor)))
 }
 
 fn set_target(sqe: &mut io_uring_sqe, target: Target<'_>) {

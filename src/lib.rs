@@ -75,6 +75,7 @@ pub mod error;
 mod inline;
 mod num;
 pub mod op;
+pub mod path;
 mod pool;
 pub mod slab;
 mod slots;

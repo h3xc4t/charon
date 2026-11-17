@@ -37,6 +37,14 @@ pub enum ErrorKind {
     ConnectionAborted,
     /// The socket is not connected.
     NotConnected,
+    /// The path names an existing entry where none may exist.
+    AlreadyExists,
+    /// A path component that must be a directory is not one.
+    NotADirectory,
+    /// The path names a directory where none is allowed.
+    IsADirectory,
+    /// The directory to remove is not empty.
+    DirectoryNotEmpty,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -110,6 +118,10 @@ impl From<rustix::io::Errno> for Error {
             Errno::CONNRESET => ErrorKind::ConnectionReset,
             Errno::CONNABORTED => ErrorKind::ConnectionAborted,
             Errno::NOTCONN => ErrorKind::NotConnected,
+            Errno::EXIST => ErrorKind::AlreadyExists,
+            Errno::NOTDIR => ErrorKind::NotADirectory,
+            Errno::ISDIR => ErrorKind::IsADirectory,
+            Errno::NOTEMPTY => ErrorKind::DirectoryNotEmpty,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -136,6 +148,9 @@ impl Error {
             F::ERROR_NETNAME_DELETED => ErrorKind::ConnectionReset,
             F::ERROR_CONNECTION_ABORTED => ErrorKind::ConnectionAborted,
             F::ERROR_NOT_CONNECTED => ErrorKind::NotConnected,
+            F::ERROR_ALREADY_EXISTS | F::ERROR_FILE_EXISTS => ErrorKind::AlreadyExists,
+            F::ERROR_DIRECTORY => ErrorKind::NotADirectory,
+            F::ERROR_DIR_NOT_EMPTY => ErrorKind::DirectoryNotEmpty,
             _ => ErrorKind::Other,
         };
         Self {
@@ -174,6 +189,10 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::ConnectionReset => ErrorKind::ConnectionReset,
             std::io::ErrorKind::ConnectionAborted => ErrorKind::ConnectionAborted,
             std::io::ErrorKind::NotConnected => ErrorKind::NotConnected,
+            std::io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
+            std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
+            std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,
+            std::io::ErrorKind::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

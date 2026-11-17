@@ -13,7 +13,8 @@
 //! sockets and terminals are declined: a worker blocked on one forever
 //! would keep the engine's scope from ever ending. The exceptions are
 //! socket calls that never wait (Unix only): creating a socket and
-//! shutting one down.
+//! shutting one down. Path operations that create, remove or rename an
+//! entry (Unix only) touch no file's contents and end in bounded time.
 //!
 //! Cancellation withdraws a job no worker has started. A job already
 //! running finishes normally.
@@ -33,7 +34,9 @@ use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
-use crate::op::{SocketDomain, SocketType};
+use crate::op::{SocketDomain, SocketType, UnlinkKind};
+#[cfg(unix)]
+use crate::sys::RawPath;
 use crate::sys::{
     self, Driver, Event, HeldDescriptor, Moved, RawBuf, Request, Start, Target, Wait,
 };
@@ -96,6 +99,25 @@ enum Work {
         descriptor: HeldDescriptor,
         how: std::net::Shutdown,
     },
+    /// The path belongs to the engine's slot, like a buffer.
+    #[cfg(unix)]
+    MkdirAt {
+        dir: Option<HeldDescriptor>,
+        path: RawPath,
+    },
+    #[cfg(unix)]
+    UnlinkAt {
+        dir: Option<HeldDescriptor>,
+        path: RawPath,
+        kind: UnlinkKind,
+    },
+    #[cfg(unix)]
+    RenameAt {
+        from_dir: Option<HeldDescriptor>,
+        from: RawPath,
+        to_dir: Option<HeldDescriptor>,
+        to: RawPath,
+    },
 }
 
 impl Work {
@@ -103,6 +125,28 @@ impl Work {
         let (descriptor, request) = match *self {
             #[cfg(unix)]
             Self::Socket { domain, kind } => return sys::os::create_socket(domain, kind),
+            #[cfg(unix)]
+            Self::MkdirAt { ref dir, path } => {
+                // SAFETY: the engine keeps the path until this job's result
+                // has been reported.
+                let path = unsafe { path.as_c_str() };
+                return sys::os::mkdir_at(borrow(dir.as_ref()), path).map(|()| 0);
+            }
+            #[cfg(unix)]
+            Self::UnlinkAt { ref dir, path, kind } => {
+                // SAFETY: as for `MkdirAt`.
+                let path = unsafe { path.as_c_str() };
+                return sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0);
+            }
+            #[cfg(unix)]
+            Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
+                // SAFETY: as for `MkdirAt`.
+                let from = unsafe { from.as_c_str() };
+                // SAFETY: as for `MkdirAt`.
+                let to = unsafe { to.as_c_str() };
+                let (from_dir, to_dir) = (borrow(from_dir.as_ref()), borrow(to_dir.as_ref()));
+                return sys::os::rename_at(from_dir, from, to_dir, to).map(|()| 0);
+            }
             Self::Read { ref descriptor, buf, offset } => {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
                 (descriptor, Request::Read { target, buf, offset })
@@ -125,15 +169,27 @@ impl Work {
     }
 }
 
+#[cfg(unix)]
+fn borrow(dir: Option<&HeldDescriptor>) -> Option<std::os::fd::BorrowedFd<'_>> {
+    dir.map(HeldDescriptor::borrow)
+}
+
+/// The directory a path operation starts from, held for the job.
+#[cfg(unix)]
+fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
+    dir.map(|dir| dir.persist()).transpose()
+}
+
 #[derive(Debug)]
 struct Job {
     cookie: CompletionCookie,
     work: Work,
 }
 
-// SAFETY: the raw buffer pointer inside `Work` refers to memory the engine
-// keeps alive and untouched until the job's result is reported, and the
-// `MemorySource` contract allows access from any thread while in flight.
+// SAFETY: the raw buffer and path pointers inside `Work` refer to memory
+// the engine keeps alive and untouched until the job's result is reported.
+// The `MemorySource` contract allows access to a buffer from any thread
+// while in flight, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
 
 /// The engine's side of the pool.
@@ -241,7 +297,15 @@ impl Driver for Pool<'_> {
                 | SyscallOpKind::Write
                 | SyscallOpKind::FsSync
                 | SyscallOpKind::AsyncCancel
-        ) || (cfg!(unix) && matches!(kind, SyscallOpKind::Socket | SyscallOpKind::Shutdown))
+        ) || (cfg!(unix)
+            && matches!(
+                kind,
+                SyscallOpKind::Socket
+                    | SyscallOpKind::Shutdown
+                    | SyscallOpKind::MkdirAt
+                    | SyscallOpKind::UnlinkAt
+                    | SyscallOpKind::RenameAt
+            ))
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -263,8 +327,36 @@ impl Driver for Pool<'_> {
                     Err(error) => Start::Rejected(error),
                 };
             }
+            #[cfg(unix)]
+            Request::MkdirAt { dir, path } => {
+                return match persist(dir) {
+                    Ok(dir) => self.enqueue(cookie, Work::MkdirAt { dir, path }),
+                    Err(error) => Start::Rejected(error),
+                };
+            }
+            #[cfg(unix)]
+            Request::UnlinkAt { dir, path, kind } => {
+                return match persist(dir) {
+                    Ok(dir) => self.enqueue(cookie, Work::UnlinkAt { dir, path, kind }),
+                    Err(error) => Start::Rejected(error),
+                };
+            }
+            #[cfg(unix)]
+            Request::RenameAt { from_dir, from, to_dir, to } => {
+                let work = persist(from_dir).and_then(|from_dir| {
+                    Ok(Work::RenameAt { from_dir, from, to_dir: persist(to_dir)?, to })
+                });
+                return match work {
+                    Ok(work) => self.enqueue(cookie, work),
+                    Err(error) => Start::Rejected(error),
+                };
+            }
             #[cfg(windows)]
-            Request::Socket { .. } | Request::Shutdown { .. } => return Start::Declined,
+            Request::Socket { .. }
+            | Request::Shutdown { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. } => return Start::Declined,
             // Transfers on sockets, and waiting for a connection, can block
             // forever; the pool takes none.
             Request::Timeout { .. }
@@ -297,7 +389,10 @@ impl Driver for Pool<'_> {
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }
-            | Request::Shutdown { .. } => {
+            | Request::Shutdown { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. } => {
                 return Start::Declined;
             }
         };
