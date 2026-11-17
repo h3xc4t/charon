@@ -717,6 +717,7 @@ impl<'env> Driver<'env> {
                 };
             }
             Request::OpenAt { .. }
+            | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {
@@ -1038,6 +1039,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Shutdown => Some(IoringOp::Shutdown),
         K::OpenAt => Some(IoringOp::Openat),
         K::Close => Some(IoringOp::Close),
+        K::Statx => Some(IoringOp::Statx),
         K::MkdirAt => Some(IoringOp::Mkdirat),
         K::UnlinkAt => Some(IoringOp::Unlinkat),
         K::RenameAt => Some(IoringOp::Renameat),
@@ -1048,7 +1050,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::ReadDirect
         | K::WriteDirect
         | K::Fallocate
-        | K::Statx
         | K::WatchVnode
         | K::SendZeroCopy
         | K::RecvZeroCopy
@@ -1081,6 +1082,15 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
             set_path(sqe, path);
             sqe.len.len = super::unix::open_mode().bits();
             sqe.op_flags.open_flags = super::unix::open_flags(access, disposition);
+        }
+        Request::Statx { dir, path, symlinks, out } => {
+            sqe.opcode = IoringOp::Statx;
+            sqe.fd = dirfd(hold(first, dir)?);
+            set_path(sqe, path);
+            sqe.len.len = rustix::fs::StatxFlags::BASIC_STATS.bits();
+            sqe.op_flags.statx_flags = super::unix::statx_flags(symlinks);
+            // The kernel writes the result here, in the operation's buffer.
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(out.as_ptr().cast());
         }
         Request::MkdirAt { dir, path } => {
             sqe.opcode = IoringOp::Mkdirat;

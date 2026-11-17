@@ -32,9 +32,13 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
+#[cfg(target_os = "linux")]
+use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+#[cfg(target_os = "linux")]
+use crate::sys::RawMetadata;
 #[cfg(unix)]
 use crate::sys::RawPath;
 use crate::sys::{
@@ -114,6 +118,14 @@ enum Work {
     Close {
         descriptor: sys::RawDescriptor,
     },
+    /// The buffer belongs to the engine's slot, like a read buffer.
+    #[cfg(target_os = "linux")]
+    Statx {
+        dir: Option<HeldDescriptor>,
+        path: RawPath,
+        symlinks: Symlinks,
+        out: RawMetadata,
+    },
     #[cfg(unix)]
     MkdirAt {
         dir: Option<HeldDescriptor>,
@@ -152,6 +164,16 @@ impl Work {
                 // this job's result, and uses it no more unless the job was
                 // withdrawn, in which case it never runs.
                 return unsafe { sys::os::close(descriptor) }.map(|()| 0);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Statx { ref dir, path, symlinks, out } => {
+                // SAFETY: as for `OpenAt`.
+                let path = unsafe { path.as_c_str() };
+                let statx = sys::os::statx_at(borrow(dir.as_ref()), path, symlinks)?;
+                // SAFETY: the engine keeps the buffer, untouched, until this
+                // job's result has been reported.
+                unsafe { out.write(statx) };
+                return Ok(0);
             }
             #[cfg(unix)]
             Self::MkdirAt { ref dir, path } => {
@@ -221,6 +243,13 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
+        #[cfg(target_os = "linux")]
+        Request::Statx { dir, path, symlinks, out } => {
+            persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
+        }
+        // `statx` is Linux's.
+        #[cfg(not(target_os = "linux"))]
+        Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {
             persist(dir).map(|dir| Work::UnlinkAt { dir, path, kind })
@@ -365,17 +394,18 @@ impl Driver for Pool<'_> {
                 | SyscallOpKind::Write
                 | SyscallOpKind::FsSync
                 | SyscallOpKind::AsyncCancel
-        ) || (cfg!(unix)
-            && matches!(
-                kind,
-                SyscallOpKind::Socket
-                    | SyscallOpKind::Shutdown
-                    | SyscallOpKind::OpenAt
-                    | SyscallOpKind::Close
-                    | SyscallOpKind::MkdirAt
-                    | SyscallOpKind::UnlinkAt
-                    | SyscallOpKind::RenameAt
-            ))
+        ) || (cfg!(target_os = "linux") && kind == SyscallOpKind::Statx)
+            || (cfg!(unix)
+                && matches!(
+                    kind,
+                    SyscallOpKind::Socket
+                        | SyscallOpKind::Shutdown
+                        | SyscallOpKind::OpenAt
+                        | SyscallOpKind::Close
+                        | SyscallOpKind::MkdirAt
+                        | SyscallOpKind::UnlinkAt
+                        | SyscallOpKind::RenameAt
+                ))
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -389,6 +419,7 @@ impl Driver for Pool<'_> {
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
+            | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {
@@ -433,6 +464,7 @@ impl Driver for Pool<'_> {
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
+            | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {

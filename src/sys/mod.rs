@@ -22,7 +22,7 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::op::{
     BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
-    SyscallOpKind, UnlinkKind,
+    Symlinks, SyscallOpKind, UnlinkKind,
 };
 
 /// A descriptor's number, owned elsewhere.
@@ -31,7 +31,7 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 /// A handle's value, owned elsewhere.
 #[cfg(windows)]
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
-pub(crate) use crate::path::RawPath;
+pub(crate) use crate::path::{RawMetadata, RawPath};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -347,6 +347,16 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend closes yet"))]
         descriptor: RawDescriptor,
     },
+    Statx {
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        dir: Option<Target<'a>>,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        path: RawPath,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        symlinks: Symlinks,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        out: RawMetadata,
+    },
     MkdirAt {
         #[cfg_attr(
             windows,
@@ -430,6 +440,7 @@ impl<'a> Request<'a> {
             | Self::Shutdown { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
+            | Self::Statx { .. }
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
@@ -455,6 +466,7 @@ impl<'a> Request<'a> {
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
+            Self::Statx { .. } => SyscallOpKind::Statx,
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,

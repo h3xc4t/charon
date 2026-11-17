@@ -14,7 +14,10 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, RawBuf, Request, Target};
 use crate::error::{Error, ErrorKind};
-use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
+#[cfg(target_os = "linux")]
+use crate::op::{FileKind, Symlinks, Timestamp};
+use crate::path::MetadataBuf;
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -133,6 +136,7 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         | Request::Connect { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
+        | Request::Statx { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => {
@@ -204,6 +208,75 @@ pub(crate) fn raw(fd: &std::os::fd::OwnedFd) -> super::RawDescriptor {
 pub(crate) unsafe fn close(fd: super::RawDescriptor) -> Result<(), Error> {
     // SAFETY: forwarded from the caller.
     Ok(unsafe { rustix::io::try_close(fd) }?)
+}
+
+/// The flags a `Statx` passes: an empty path names the directory itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_flags(symlinks: Symlinks) -> rustix::fs::AtFlags {
+    use rustix::fs::AtFlags;
+    match symlinks {
+        Symlinks::Follow => AtFlags::EMPTY_PATH,
+        Symlinks::DoNotFollow => AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+    }
+}
+
+/// `statx(2)` for the basic fields.
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Statx, Error> {
+    let mask = rustix::fs::StatxFlags::BASIC_STATS;
+    Ok(rustix::fs::statx(base(dir), path, statx_flags(symlinks), mask)?)
+}
+
+/// Decodes what a successful `Statx` wrote, trusting no field the kernel
+/// did not mark valid (`stx_mask`) and no out-of-range nanoseconds.
+///
+/// # Safety
+///
+/// As for [`MetadataBuf::read`].
+#[cfg(target_os = "linux")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as on targets without `statx`")]
+pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
+    use rustix::fs::StatxFlags;
+    // SAFETY: forwarded from the caller.
+    let statx = unsafe { buf.read() };
+    let valid = StatxFlags::from_bits_retain(statx.stx_mask);
+    let has = |flag| valid.contains(flag).then_some(());
+    let mode = u32::from(statx.stx_mode);
+    let kind = has(StatxFlags::TYPE).map(|()| match FileType::from_raw_mode(mode) {
+        FileType::RegularFile => FileKind::File,
+        FileType::Directory => FileKind::Directory,
+        FileType::Symlink => FileKind::Symlink,
+        FileType::Fifo => FileKind::Fifo,
+        FileType::Socket => FileKind::Socket,
+        FileType::CharacterDevice => FileKind::CharDevice,
+        FileType::BlockDevice => FileKind::BlockDevice,
+        FileType::Unknown => FileKind::Other,
+    });
+    let mtime = statx.stx_mtime;
+    Some(Metadata {
+        kind,
+        permissions: has(StatxFlags::MODE).map(|()| statx.stx_mode & 0o7777),
+        size: has(StatxFlags::SIZE).map(|()| statx.stx_size),
+        links: has(StatxFlags::NLINK).map(|()| statx.stx_nlink),
+        inode: has(StatxFlags::INO).map(|()| statx.stx_ino),
+        modified: has(StatxFlags::MTIME)
+            .filter(|()| mtime.tv_nsec < 1_000_000_000)
+            .map(|()| Timestamp { seconds: mtime.tv_sec, nanoseconds: mtime.tv_nsec }),
+    })
+}
+
+/// No backend fills a metadata buffer here yet.
+///
+/// # Safety
+///
+/// None needed; `unsafe` only to match Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
+    None
 }
 
 /// `mkdirat(2)` with mode `0o777` (less the umask).
@@ -505,6 +578,7 @@ pub(crate) fn perform_ready(
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
+        | Request::Statx { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => return Err(Errno::INVAL),
@@ -639,5 +713,59 @@ fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result
             Err(Errno::INTR) => {}
             other => return other,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use rustix::fs::{Statx, StatxFlags};
+
+    use super::*;
+
+    /// A buffer holding `statx`, as if the kernel had written it.
+    fn written(statx: Statx) -> MetadataBuf {
+        let buf = MetadataBuf::new();
+        // SAFETY: the buffer is fresh and only this test touches it.
+        unsafe { buf.raw().write(statx) };
+        buf
+    }
+
+    const fn statx(mask: StatxFlags) -> Statx {
+        // SAFETY: `struct statx` is all integers (and integer bit sets), so
+        // all-zero bytes are a valid value.
+        let mut statx: Statx = unsafe { core::mem::zeroed() };
+        statx.stx_mask = mask.bits();
+        statx.stx_mode = 0o100_644;
+        statx.stx_size = 42;
+        statx.stx_mtime.tv_sec = -1;
+        statx.stx_mtime.tv_nsec = 5;
+        statx
+    }
+
+    #[test]
+    fn decodes_only_fields_the_kernel_marked_valid() {
+        let all = written(statx(StatxFlags::BASIC_STATS));
+        // SAFETY: written in full above.
+        let metadata = unsafe { decode_metadata(&all) }.expect("metadata");
+        assert_eq!(metadata.kind, Some(FileKind::File));
+        assert_eq!(metadata.permissions, Some(0o644));
+        assert_eq!(metadata.size, Some(42));
+        assert_eq!(metadata.modified, Some(Timestamp { seconds: -1, nanoseconds: 5 }));
+
+        let some = written(statx(StatxFlags::TYPE));
+        // SAFETY: as above.
+        let metadata = unsafe { decode_metadata(&some) }.expect("metadata");
+        assert_eq!(metadata.kind, Some(FileKind::File));
+        assert_eq!((metadata.permissions, metadata.size, metadata.modified), (None, None, None));
+    }
+
+    #[test]
+    fn rejects_impossible_nanoseconds() {
+        let mut bad = statx(StatxFlags::MTIME);
+        bad.stx_mtime.tv_nsec = 1_000_000_000;
+        let buf = written(bad);
+        // SAFETY: written in full above.
+        let metadata = unsafe { decode_metadata(&buf) }.expect("metadata");
+        assert_eq!(metadata.modified, None);
     }
 }

@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::path::KernelPath;
+use crate::path::{KernelPath, MetadataBuf};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -166,6 +166,66 @@ impl Disposition {
     pub const fn truncates(self) -> bool {
         matches!(self, Self::TruncateExisting | Self::CreateOrTruncate)
     }
+}
+
+/// Whether [`SyscallOp::Statx`] describes a symbolic link at the end of
+/// its path, or what the link points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Symlinks {
+    /// Describe the file the link points to.
+    Follow,
+    /// Describe the link itself (`AT_SYMLINK_NOFOLLOW`).
+    DoNotFollow,
+}
+
+/// What kind of file [`Metadata`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link.
+    Symlink,
+    /// A named pipe.
+    Fifo,
+    /// A Unix-domain socket.
+    Socket,
+    /// A character device.
+    CharDevice,
+    /// A block device.
+    BlockDevice,
+    /// A type this crate does not know.
+    Other,
+}
+
+/// A point in time as seconds and nanoseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    /// Seconds; negative before 1970.
+    pub seconds: i64,
+    /// Nanoseconds within the second, below 1 000 000 000.
+    pub nanoseconds: u32,
+}
+
+/// What [`SyscallOp::Statx`] found out about a file. A field is `None`
+/// when the file system did not report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// Regular file, directory, link and so on.
+    pub kind: Option<FileKind>,
+    /// The permission bits, including set-user-ID, set-group-ID and sticky
+    /// (`mode & 0o7777`).
+    pub permissions: Option<u16>,
+    /// Size in bytes.
+    pub size: Option<u64>,
+    /// Number of hard links.
+    pub links: Option<u32>,
+    /// Inode number.
+    pub inode: Option<u64>,
+    /// Last modification.
+    pub modified: Option<Timestamp>,
 }
 
 /// What [`SyscallOp::UnlinkAt`] removes.
@@ -335,6 +395,19 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The descriptor to close.
         descriptor: OwnedDescriptor,
     },
+    /// Describe the file at `path` (`statx`). An empty path describes `dir`
+    /// itself, or the current directory (`AT_EMPTY_PATH`). The result
+    /// comes back in [`Done::Statx`]. Linux only so far.
+    Statx {
+        /// As for [`MkdirAt`](Self::MkdirAt).
+        dir: Option<TargetDescriptor<'fd>>,
+        /// The file to describe. Comes back in [`Done::Statx`].
+        path: KernelPath,
+        /// Whether a final symbolic link is followed.
+        symlinks: Symlinks,
+        /// Where the kernel writes. Comes back in [`Done::Statx`].
+        buf: MetadataBuf,
+    },
     /// Create the directory `path` (mode `0o777`, less the process's
     /// umask). Unix only so far.
     MkdirAt {
@@ -394,9 +467,10 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. } => Some(*target),
-            Self::OpenAt { dir, .. } | Self::MkdirAt { dir, .. } | Self::UnlinkAt { dir, .. } => {
-                *dir
-            }
+            Self::OpenAt { dir, .. }
+            | Self::Statx { dir, .. }
+            | Self::MkdirAt { dir, .. }
+            | Self::UnlinkAt { dir, .. } => *dir,
             Self::RenameAt { from_dir, .. } => *from_dir,
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. } | Self::Close { .. } | Self::Timeout { .. } => None,
@@ -417,6 +491,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
+            Self::Statx { .. } => SyscallOpKind::Statx,
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
@@ -459,6 +534,16 @@ pub enum Done<S: MemorySource> {
     /// The descriptor, if a cancellation stopped the close before it
     /// happened; `None` once it is closed.
     Close(Option<OwnedDescriptor>),
+    /// What was found out, or `None` if the operation failed or was
+    /// cancelled, and the path and buffer, for reuse.
+    Statx {
+        /// The file's metadata.
+        metadata: Option<Metadata>,
+        /// The path.
+        path: KernelPath,
+        /// The buffer.
+        buf: MetadataBuf,
+    },
     /// The path, for reuse.
     MkdirAt(KernelPath),
     /// The path, for reuse.

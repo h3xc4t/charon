@@ -19,7 +19,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/state.rs` | Typestate markers and the sealing pattern |
 | `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
-| `src/path.rs` | `KernelPath`: a path the kernel reads after `submit`, owned through a raw pointer |
+| `src/path.rs` | `KernelPath` and `MetadataBuf`: a path the kernel reads, and metadata it writes, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
@@ -365,7 +365,7 @@ states why it cannot lose information.
 ## 9. `unsafe`
 
 - Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
-  for slices, unmapping), `path.rs` (kernel-read paths), `sys/` and `pool.rs`, plus the engine's calls
+  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
   to that list needs the same justification.

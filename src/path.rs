@@ -1,13 +1,15 @@
-//! Paths handed to the kernel.
+//! Paths handed to the kernel, and the buffer file metadata comes back in.
 //!
 //! A path operation's path stays with the engine until the operation's
 //! terminal completion: io_uring copies it only when it prepares the entry,
 //! which for a staged or linked operation happens after `submit` returns,
-//! and pool workers read it on another thread.
+//! and pool workers read it on another thread. A metadata buffer is
+//! written by the kernel or a worker after `submit` returns, in the same
+//! way.
 #![allow(
     unsafe_code,
-    reason = "the kernel reads the path through a raw pointer; a `CString` held instead would \
-              assert uniqueness on every move (AGENTS §9)"
+    reason = "the kernel reads paths and writes metadata through raw pointers; a `CString` or \
+              `Box` held instead would assert uniqueness on every move (AGENTS §9)"
 )]
 
 use alloc::ffi::CString;
@@ -126,6 +128,110 @@ impl RawPath {
     }
 }
 
+/// What a metadata buffer holds: `struct statx` on Linux. Elsewhere no
+/// backend fills one yet, so a byte stands in.
+#[cfg(target_os = "linux")]
+pub(crate) type StatStorage = rustix::fs::Statx;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type StatStorage = u8;
+
+/// Room for the metadata [`SyscallOp::Statx`](crate::op::SyscallOp::Statx)
+/// asks for. The kernel writes it after `submit` returns; the engine
+/// decodes it into a [`Metadata`](crate::op::Metadata) on success and hands
+/// the buffer back in [`Done::Statx`](crate::op::Done::Statx), so it can be
+/// reused without another allocation.
+pub struct MetadataBuf {
+    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// `drop`.
+    ptr: NonNull<core::mem::MaybeUninit<StatStorage>>,
+}
+
+// SAFETY: `MetadataBuf` owns its allocation exclusively, like the `Box` it
+// came from; the engine writes it only while it owns the buffer.
+unsafe impl Send for MetadataBuf {}
+
+// SAFETY: no method reads or writes the buffer through `&self` outside the
+// engine, which holds the buffer exclusively while it is written.
+unsafe impl Sync for MetadataBuf {}
+
+impl MetadataBuf {
+    /// Allocates an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::<StatStorage>::uninit()));
+        // SAFETY: `Box::into_raw` never returns null.
+        Self { ptr: unsafe { NonNull::new_unchecked(ptr) } }
+    }
+
+    /// Where the kernel writes.
+    pub(crate) const fn raw(&self) -> RawMetadata {
+        RawMetadata(self.ptr)
+    }
+
+    /// The metadata a successful operation wrote.
+    ///
+    /// # Safety
+    ///
+    /// An operation that fills the buffer completed successfully, and
+    /// nothing writes it any more.
+    #[cfg(target_os = "linux")]
+    pub(crate) const unsafe fn read(&self) -> StatStorage {
+        // SAFETY: the allocation is live and aligned, and nothing writes it
+        // meanwhile (the caller's contract).
+        let value = unsafe { self.ptr.as_ptr().read() };
+        // SAFETY: the caller's contract: the kernel or a worker wrote the
+        // whole `struct statx`, every field of which is an integer.
+        unsafe { value.assume_init() }
+    }
+}
+
+impl Default for MetadataBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MetadataBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
+        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+    }
+}
+
+impl core::fmt::Debug for MetadataBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MetadataBuf").finish_non_exhaustive()
+    }
+}
+
+/// A metadata buffer's address, as a driver sees it. The engine keeps the
+/// [`MetadataBuf`] alive and untouched until the operation's terminal event.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawMetadata(NonNull<core::mem::MaybeUninit<StatStorage>>);
+
+impl RawMetadata {
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only Linux fills it")
+    )]
+    pub(crate) const fn as_ptr(self) -> *mut StatStorage {
+        self.0.as_ptr().cast()
+    }
+
+    /// Stores a worker's result.
+    ///
+    /// # Safety
+    ///
+    /// The operation must be in flight, and nothing else may access the
+    /// buffer meanwhile.
+    #[cfg(target_os = "linux")]
+    pub(crate) const unsafe fn write(self, value: StatStorage) {
+        // SAFETY: the buffer is allocated, aligned and exclusively the
+        // operation's while it is in flight.
+        unsafe { self.as_ptr().write(value) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +251,16 @@ mod tests {
         let back = moved.into_c_string();
         assert_eq!(back.as_ptr(), address);
         assert_eq!(back.as_c_str(), c"styx/acheron");
+    }
+
+    #[test]
+    fn metadata_buffers_drop_once() {
+        let buf = MetadataBuf::new();
+        let raw = buf.raw();
+        let moved = buf;
+        assert_eq!(moved.raw().as_ptr(), raw.as_ptr());
+        assert_eq!(format!("{moved:?}"), "MetadataBuf { .. }");
+        drop(moved);
     }
 
     #[test]

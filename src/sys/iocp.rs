@@ -272,6 +272,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
+            | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => return Start::Declined,

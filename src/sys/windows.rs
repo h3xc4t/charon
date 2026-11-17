@@ -184,10 +184,22 @@ pub(crate) fn perform_blocking(
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
+        | Request::Statx { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
+}
+
+/// No backend fills a metadata buffer on Windows yet.
+///
+/// # Safety
+///
+/// None needed; `unsafe` only to match Linux.
+pub(crate) const unsafe fn decode_metadata(
+    _buf: &crate::path::MetadataBuf,
+) -> Option<crate::op::Metadata> {
+    None
 }
 
 /// A handle's value, for an operation that takes over its ownership.

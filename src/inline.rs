@@ -62,6 +62,7 @@ impl Driver for Inline {
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
+            | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => return Start::Declined,

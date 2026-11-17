@@ -53,7 +53,7 @@ use crate::op::{
     CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
     OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
-use crate::path::{KernelPath, RawPath};
+use crate::path::{KernelPath, MetadataBuf, RawPath};
 use crate::pool::{self, Pool};
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
@@ -163,6 +163,10 @@ enum Held<S: MemorySource, P: Phase> {
     /// it, the number can name another file. `complete` hands it back only
     /// after a cancellation that stopped the close.
     Close(ManuallyDrop<OwnedDescriptor>),
+    Statx {
+        path: KernelPath,
+        buf: MetadataBuf,
+    },
     MkdirAt(KernelPath),
     UnlinkAt(KernelPath),
     RenameAt {
@@ -187,6 +191,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
+            SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
             SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
@@ -207,6 +212,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Shutdown => Held::Shutdown,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
+            Self::Statx { path, buf } => Held::Statx { path, buf },
             Self::MkdirAt(path) => Held::MkdirAt(path),
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
@@ -229,6 +235,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Shutdown => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
+            Self::Statx { .. } => SyscallOpKind::Statx,
             Self::MkdirAt(_) => SyscallOpKind::MkdirAt,
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
@@ -249,6 +256,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Connect
             | Self::Shutdown
             | Self::Close(_)
+            | Self::Statx { .. }
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
@@ -271,6 +279,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
+            | Self::Statx { .. }
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
@@ -297,6 +306,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Shutdown
             | Self::OpenAt { .. }
             | Self::Close(_)
+            | Self::Statx { .. }
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
@@ -345,6 +355,16 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
                 matches!(outcome, TerminalOutcome::Canceled(_))
                     .then(|| ManuallyDrop::into_inner(descriptor)),
             ),
+            Self::Statx { path, buf } => {
+                let metadata = if matches!(outcome, TerminalOutcome::Completed(_)) {
+                    // SAFETY: the operation succeeded, so its backend wrote
+                    // the buffer in full, and it is done with it.
+                    unsafe { crate::sys::os::decode_metadata(&buf) }
+                } else {
+                    None
+                };
+                Done::Statx { metadata, path, buf }
+            }
             Self::MkdirAt(path) => Done::MkdirAt(path),
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
@@ -1273,6 +1293,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         Request::Socket { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
+        | Request::Statx { .. }
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
@@ -1332,6 +1353,12 @@ fn describe<'a, S: MemorySource>(
         SyscallOp::Close { ref descriptor } => {
             Request::Close { descriptor: crate::sys::os::raw(descriptor) }
         }
+        SyscallOp::Statx { dir, ref path, symlinks, ref buf } => Request::Statx {
+            dir: resolve_dir(files, dir)?,
+            path: RawPath::new(path),
+            symlinks,
+            out: buf.raw(),
+        },
         SyscallOp::MkdirAt { dir, ref path } => {
             Request::MkdirAt { dir: resolve_dir(files, dir)?, path: RawPath::new(path) }
         }
@@ -1474,7 +1501,10 @@ mod tests {
 
     use super::*;
     use crate::buf::Heap;
-    use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+    use crate::op::{
+        Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind,
+    };
+    use crate::path::MetadataBuf;
     use crate::state::Unsubmitted;
 
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
@@ -1711,6 +1741,7 @@ mod tests {
                     K::FsSync,
                     K::OpenAt,
                     K::Close,
+                    K::Statx,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -1734,6 +1765,7 @@ mod tests {
                     K::FsSync,
                     K::OpenAt,
                     K::Close,
+                    K::Statx,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -1755,6 +1787,7 @@ mod tests {
                     K::FsSync,
                     K::OpenAt,
                     K::Close,
+                    K::Statx,
                     K::UnlinkAt,
                     K::RenameAt,
                     K::MkdirAt,
@@ -2424,6 +2457,7 @@ mod tests {
                     | Done::Shutdown
                     | Done::OpenAt { .. }
                     | Done::Close(_)
+                    | Done::Statx { .. }
                     | Done::MkdirAt(_)
                     | Done::UnlinkAt(_)
                     | Done::RenameAt { .. }
@@ -2500,6 +2534,7 @@ mod tests {
             | Done::Connect
             | Done::Shutdown
             | Done::Close(_)
+            | Done::Statx { .. }
             | Done::MkdirAt(_)
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
@@ -3270,5 +3305,67 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    /// Describes `name` in `dir`, checking the operation succeeded, and
+    /// hands the buffer back.
+    fn describe_file(
+        engine: &mut Engine<'_, Heap>,
+        dir: Option<TargetDescriptor<'_>>,
+        name: &str,
+        symlinks: Symlinks,
+        buf: MetadataBuf,
+    ) -> (Option<Metadata>, MetadataBuf, TerminalOutcome) {
+        let _ticket = engine
+            .submit(SyscallOp::Statx { dir, path: path(name), symlinks, buf })
+            .expect("submit");
+        let done = only(engine);
+        let Done::Statx { metadata, path: back, buf } = done.done else {
+            return (None, MetadataBuf::new(), done.outcome);
+        };
+        assert_eq!(back.as_c_str().to_bytes(), name.as_bytes());
+        (metadata, buf, done.outcome)
+    }
+
+    #[test]
+    fn files_are_described() {
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("statx");
+            std::fs::write(scratch.path.join("lethe"), b"forget").expect("write");
+            std::os::unix::fs::symlink("lethe", scratch.path.join("river")).expect("symlink");
+            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let dir = Some(scratch.dir.as_fd().into());
+
+            let (metadata, buf, outcome) =
+                describe_file(engine, dir, "lethe", Symlinks::DoNotFollow, MetadataBuf::new());
+            assert_eq!(outcome, TerminalOutcome::Completed(0));
+            let file = metadata.expect("metadata");
+            assert_eq!(file.kind, Some(FileKind::File));
+            assert_eq!(file.size, Some(6));
+            assert_eq!(file.links, Some(1));
+            assert!(file.permissions.is_some_and(|bits| bits & 0o600 == 0o600), "{file:?}");
+            assert!(file.inode.is_some() && file.modified.is_some());
+
+            // The link itself, then what it points to; the buffer is reused.
+            let (metadata, buf, _) =
+                describe_file(engine, dir, "river", Symlinks::DoNotFollow, buf);
+            assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
+            let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::Follow, buf);
+            assert_eq!(
+                metadata.map(|target| (target.kind, target.inode)),
+                Some((file.kind, file.inode))
+            );
+
+            // An empty path describes the (registered) directory itself.
+            let (metadata, buf, _) =
+                describe_file(engine, Some(id.into()), "", Symlinks::Follow, buf);
+            assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
+
+            let (metadata, _, outcome) =
+                describe_file(engine, dir, "acheron", Symlinks::Follow, buf);
+            assert_failed(outcome, ErrorKind::NotFound);
+            assert_eq!(metadata, None);
+            drop(engine.unregister(id).expect("unregister"));
+        });
     }
 }
