@@ -52,7 +52,7 @@ use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
+    Advice, CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
     OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::path::{KernelPath, MetadataBuf, RawPath};
@@ -208,6 +208,10 @@ enum Held<S: MemorySource, P: Phase> {
     Splice,
     Tee,
     CopyFileRange,
+    MemAdvise {
+        buf: IoBuf<S, InFlight<P>>,
+        advice: Advice,
+    },
     Timeout,
 }
 
@@ -235,6 +239,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
+            SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
     }
@@ -261,6 +266,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
             Self::CopyFileRange => Held::CopyFileRange,
+            Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::Timeout => Held::Timeout,
         }
     }
@@ -289,6 +295,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Splice => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
             Self::CopyFileRange => SyscallOpKind::CopyFileRange,
+            Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout => SyscallOpKind::Timeout,
         }
     }
@@ -315,6 +322,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::CopyFileRange
+            | Self::MemAdvise { .. }
             | Self::Timeout => false,
         }
     }
@@ -342,13 +350,31 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::Timeout => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
-            Self::FsSync
+            // Every advice but `DontNeed` leaves the bytes as they were;
+            // `madvise` may fail part-way, after emptying some pages.
+            Self::MemAdvise { advice, .. } if !matches!(advice, Advice::DontNeed) => {
+                FailureEffect::NoEffect
+            }
+            Self::MemAdvise { .. }
+            | Self::FsSync
             | Self::Fallocate
             | Self::CopyFileRange
             | Self::Connect
             | Self::OpenAt { .. }
             | Self::Close(_) => FailureEffect::Uncertain,
         }
+    }
+
+    /// The address range a `DontNeed` empties, as `(start, end)`; `None`
+    /// for every other operation.
+    #[cfg(target_os = "linux")]
+    fn dont_need_range(&self) -> Option<(usize, usize)> {
+        let Self::MemAdvise { buf, advice: Advice::DontNeed } = self else {
+            return None;
+        };
+        let (address, capacity, _) = buf.raw_parts();
+        let start = address.as_ptr().addr();
+        Some((start, start.saturating_add(capacity)))
     }
 
     /// What a cancellation that reported no byte count did. A cancelled
@@ -376,6 +402,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::CopyFileRange
+            | Self::MemAdvise { .. }
             | Self::Timeout => CancelEffect::NoEffect,
         }
     }
@@ -441,6 +468,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
             Self::CopyFileRange => Done::CopyFileRange,
+            // SAFETY: forwarded from the caller.
+            Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::Timeout => Done::Timeout,
         }
     }
@@ -504,6 +533,14 @@ impl<S: MemorySource> FlightPhase<S> {
         match self {
             Self::Running(held) => held.quiet_cancel(),
             Self::Canceling(held) => held.quiet_cancel(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dont_need_range(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Running(held) => held.dont_need_range(),
+            Self::Canceling(held) => held.dont_need_range(),
         }
     }
 
@@ -941,7 +978,7 @@ impl<S: MemorySource> Engine<'_, S> {
         if !self.primary.links() || !ops.iter().all(|op| self.primary.supports(op.kind())) {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
-        let requests = match describe_all(&ops, &self.files) {
+        let requests = match describe_all(&ops, &self.files, &self.primary) {
             Ok(requests) => requests,
             Err(error) => return Err(RejectedChain { error, ops }),
         };
@@ -984,7 +1021,7 @@ impl<S: MemorySource> Engine<'_, S> {
         if candidates(kind, self.active).next().is_none() {
             return Err(Rejected { error: Error::new(ErrorKind::Unsupported), op });
         }
-        let request = match describe(&op, &self.files) {
+        let request = match describe(&op, &self.files, &self.primary) {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
@@ -1282,12 +1319,35 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     /// # Errors
     ///
     /// [`ErrorKind::Busy`] if the buffer table is full
-    /// ([`Config::registered_buffers`]), [`ErrorKind::InvalidInput`] if the
-    /// slab is larger than one buffer may be (1 GiB), or the kernel's error
-    /// (such as `ENOMEM` when the pinned pages exceed `RLIMIT_MEMLOCK`).
+    /// ([`Config::registered_buffers`]) or a [`Advice::DontNeed`] on part
+    /// of the slab is still in flight (pinning first would keep the pages
+    /// the advice is about to replace; retry once it completes),
+    /// [`ErrorKind::InvalidInput`] if the slab is larger than one buffer
+    /// may be (1 GiB), or the kernel's error (such as `ENOMEM` when the
+    /// pinned pages exceed `RLIMIT_MEMLOCK`).
     pub fn register_slab(&mut self, slab: &'s Slab) -> Result<Pinning, Error> {
         let (base, len) = slab.range();
+        #[cfg(target_os = "linux")]
+        if self.would_pin_dont_need(base, len) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
         self.primary.pin(base, len)
+    }
+
+    /// Whether pinning `len` bytes from `base` would catch a `DontNeed`
+    /// still in flight on them: io_uring would keep the old pages for
+    /// fixed transfers while the advice gives the buffer fresh ones. Only
+    /// io_uring pins.
+    #[cfg(target_os = "linux")]
+    fn would_pin_dont_need(&self, base: core::ptr::NonNull<u8>, len: usize) -> bool {
+        if !matches!(self.primary, Primary::Uring(_)) {
+            return false;
+        }
+        let start = base.as_ptr().addr();
+        let end = start.saturating_add(len);
+        self.slots.iter().any(|(_, _, flight)| {
+            flight.phase.dont_need_range().is_some_and(|(low, high)| low < end && start < high)
+        })
     }
 }
 
@@ -1409,11 +1469,12 @@ fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
 fn describe_all<'a, S: MemorySource, const N: usize>(
     ops: &[SyscallOp<'a, S>; N],
     files: &'a Slots<Registered>,
+    primary: &Primary<'_>,
 ) -> Result<[Request<'a>; N], Error> {
     // Placeholder entries, each overwritten below.
     let mut requests = [Request::Timeout { duration: Duration::ZERO }; N];
     for (request, op) in requests.iter_mut().zip(ops) {
-        *request = describe(op, files)?;
+        *request = describe(op, files, primary)?;
     }
     Ok(requests)
 }
@@ -1446,6 +1507,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
+        | Request::MemAdvise { .. }
         | Request::Timeout { .. } => None,
     }
 }
@@ -1465,6 +1527,7 @@ fn chain_cookies<S: MemorySource, const N: usize>(
 fn describe<'a, S: MemorySource>(
     op: &SyscallOp<'a, S>,
     files: &'a Slots<Registered>,
+    primary: &Primary<'_>,
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
@@ -1564,8 +1627,52 @@ fn describe<'a, S: MemorySource>(
                 len,
             }
         }
+        SyscallOp::MemAdvise { ref buf, advice } => {
+            Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
+        }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
     })
+}
+
+/// The range `madvise` gets for `buf`: its whole capacity, which must
+/// start on a page and span whole pages of the size mapping it (the kernel
+/// rounds a base-page range up, which would reach memory the buffer does
+/// not own, and a huge-page range down, which would advise less) and fit the 32-bit
+/// length io_uring takes. `DontNeed` on a pinned slab is refused: the
+/// kernel would map fresh pages for the buffer while fixed transfers go on
+/// using the pinned ones.
+#[cfg(target_os = "linux")]
+fn advised<S: MemorySource>(
+    buf: &IoBuf<S, Unsubmitted>,
+    advice: Advice,
+    primary: &Primary<'_>,
+) -> Result<RawBuf, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let (address, capacity, _) = buf.raw_parts();
+    let page = match buf.page_size() {
+        crate::slab::PageSize::Base => rustix::param::page_size(),
+        huge @ crate::slab::PageSize::Huge => huge.bytes(),
+    };
+    let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
+    let len = u32::try_from(capacity).map_err(|_| invalid())?;
+    if !aligned || len == 0 {
+        return Err(invalid());
+    }
+    let raw = RawBuf::new(address, capacity);
+    if matches!(advice, Advice::DontNeed) && primary.pins(raw) {
+        return Err(invalid());
+    }
+    Ok(raw)
+}
+
+/// Only Linux backends advise memory.
+#[cfg(not(target_os = "linux"))]
+const fn advised<S: MemorySource>(
+    _buf: &IoBuf<S, Unsubmitted>,
+    _advice: Advice,
+    _primary: &Primary<'_>,
+) -> Result<RawBuf, Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
@@ -1674,6 +1781,35 @@ mod outcome_tests {
             Held::<Heap, Running>::Connect.quiet_cancel(),
         );
         assert_eq!(got, TerminalOutcome::Canceled(CancelEffect::Uncertain));
+    }
+
+    /// `madvise` may fail part-way, after `DontNeed` emptied some pages;
+    /// every other advice leaves the bytes, and a cancelled advice never
+    /// ran.
+    #[test]
+    fn only_dont_need_fails_uncertainly() {
+        use crate::buf::{Heap, IoBuf};
+        use crate::op::{Advice, SyscallOp};
+        for advice in [
+            Advice::WillNeed,
+            Advice::DontNeed,
+            Advice::Cold,
+            Advice::PageOut,
+            Advice::PopulateRead,
+            Advice::PopulateWrite,
+            Advice::HugePage,
+            Advice::NoHugePage,
+        ] {
+            let buf = IoBuf::new(Heap::new(8));
+            let held = Held::<Heap, Running>::submit(SyscallOp::MemAdvise { buf, advice });
+            let expected = if advice == Advice::DontNeed {
+                FailureEffect::Uncertain
+            } else {
+                FailureEffect::NoEffect
+            };
+            assert_eq!(held.quiet_failure(), expected, "{advice:?}");
+            assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect, "{advice:?}");
+        }
     }
 
     #[test]
@@ -1957,6 +2093,7 @@ mod tests {
                     K::Splice,
                     K::Tee,
                     K::CopyFileRange,
+                    K::MemAdvise,
                     K::Timeout,
                     K::AsyncCancel,
                 ],
@@ -1984,6 +2121,7 @@ mod tests {
                     K::Recv,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemAdvise,
                     K::Timeout,
                     K::AsyncCancel,
                 ],
@@ -2004,6 +2142,7 @@ mod tests {
                     K::Socket,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemAdvise,
                     K::AsyncCancel,
                 ],
             ),
@@ -2603,6 +2742,370 @@ mod tests {
         });
     }
 
+    /// Submits `MemAdvise` for `buf`, checks it ran on the expected
+    /// backend, and returns the buffer.
+    fn advise<S: MemorySource + core::fmt::Debug>(
+        engine: &mut Engine<'_, S>,
+        buf: IoBuf<S, Unsubmitted>,
+        advice: Advice,
+    ) -> IoBuf<S, crate::state::Completed> {
+        let uring = engine.active_backends().contains(BackendMask::LINUX_IO_URING);
+        let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
+        let expected = if uring { Backend::LinuxIoUring } else { Backend::BlockingPool };
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let buf = if let Done::MemAdvise(buf) = done.done { Some(buf) } else { None };
+        buf.expect("a MemAdvise completion")
+    }
+
+    /// Whether the page holding `address` is mapped in this process: bit 63
+    /// of its `/proc/self/pagemap` entry, which unprivileged readers see.
+    fn resident(address: *const u8) -> bool {
+        let page = rustix::param::page_size();
+        let entry = address.addr().checked_div(page).and_then(|index| index.checked_mul(8));
+        let entry = u64::try_from(entry.expect("in range")).expect("offset");
+        let pagemap = File::open("/proc/self/pagemap").expect("pagemap");
+        let mut bytes = [0_u8; 8];
+        pagemap.read_exact_at(&mut bytes, entry).expect("entry");
+        u64::from_ne_bytes(bytes) >> 63 == 1
+    }
+
+    #[test]
+    fn mem_advise_dont_need_empties_the_buffer() {
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                let mut buf = IoBuf::new(slab.take().expect("granule"));
+                buf.fill_from(b"lethe");
+                let buf = advise(engine, buf, Advice::DontNeed);
+                assert_eq!(buf.len(), 5, "len unchanged");
+                assert_eq!(buf.as_slice(), [0; 5], "private anonymous memory reads as zero");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Control for the one above: advice that keeps the contents does.
+    #[test]
+    fn mem_advise_keeps_the_bytes_for_other_advice() {
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                for advice in [
+                    Advice::WillNeed,
+                    Advice::Cold,
+                    Advice::PageOut,
+                    Advice::HugePage,
+                    Advice::NoHugePage,
+                ] {
+                    let mut buf = IoBuf::new(slab.take().expect("granule"));
+                    buf.fill_from(b"mnemosyne");
+                    let buf = advise(engine, buf, advice);
+                    assert_eq!(buf.as_slice(), b"mnemosyne", "{advice:?}");
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn mem_advise_populates_pages() {
+        for &backends in &ALL {
+            for advice in [Advice::PopulateRead, Advice::PopulateWrite] {
+                let slab = slab();
+                Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                    let buf = IoBuf::new(slab.take().expect("granule"));
+                    let address = buf.raw_parts().0.as_ptr().cast_const();
+                    assert!(!resident(address), "a fresh mapping is not populated yet");
+                    let buf = advise(engine, buf, advice);
+                    assert!(resident(address), "{advice:?} mapped the page");
+                    drop(buf);
+                })
+                .expect("engine");
+            }
+        }
+    }
+
+    /// The kernel rounds an advised range out to whole pages, so a buffer
+    /// that does not span whole pages is rejected before its advice could
+    /// empty a neighbour.
+    #[test]
+    fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
+        use crate::slab::{GranuleOrder, PageSize};
+        for &backends in &ALL {
+            // Two half-page granules share one page.
+            let order = GranuleOrder::new(11).expect("order");
+            let slab = Slab::new(order, 2, PageSize::Base).expect("slab");
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                let mut first = IoBuf::new(slab.take().expect("granule"));
+                let mut second = IoBuf::new(slab.take().expect("granule"));
+                first.fill_from(b"charon");
+                second.fill_from(b"styx");
+                let rejected = engine
+                    .submit(SyscallOp::MemAdvise { buf: first, advice: Advice::DontNeed })
+                    .expect_err("half a page");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::MemAdvise { buf: first, .. } = rejected.op else {
+                    panic!("not the operation")
+                };
+                assert_eq!(first.as_slice(), b"charon", "returned intact");
+                // The second granule starts mid-page.
+                let rejected = engine
+                    .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed })
+                    .expect_err("starts mid-page");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(first.as_slice(), b"charon", "the neighbour is untouched");
+                assert_eq!(engine.in_flight(), 0);
+            })
+            .expect("engine");
+        }
+        // Heap memory is not page-aligned whole pages either.
+        each(&ALL, |engine| {
+            let buf = filled(b"obol");
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+                .expect_err("heap");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    /// `DontNeed` would give the buffer fresh pages while io_uring's
+    /// buffer table keeps the pinned ones, so fixed transfers would see
+    /// other bytes than the buffer: it is refused on pinned memory, and
+    /// advice that keeps the pages is not.
+    #[test]
+    fn mem_advise_refuses_dont_need_on_pinned_slabs() {
+        let slab = slab();
+        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+            assert_eq!(engine.register_slab(&slab).expect("register"), Pinning::Pinned);
+            let mut buf = IoBuf::new(slab.take().expect("granule"));
+            buf.fill_from(b"obol");
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .expect_err("pinned");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::MemAdvise { buf, .. } = rejected.op else { panic!("not the operation") };
+            let buf = advise(engine, buf, Advice::Cold);
+            assert_eq!(buf.as_slice(), b"obol");
+        })
+        .expect("engine");
+    }
+
+    /// Pins the kernel behaviour the refusal above rests on: after
+    /// `MADV_DONTNEED`, a pinned page stays in io_uring's buffer table
+    /// while the process maps a fresh one, so a fixed write sends the old
+    /// bytes. Should a kernel stop doing so, this fails and the refusal
+    /// can go.
+    #[test]
+    fn dont_need_splits_a_pinned_page_from_its_mapping() {
+        let slab = slab();
+        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+            engine.register_slab(&slab).expect("register");
+            let mut buf = IoBuf::new(slab.take().expect("granule"));
+            buf.fill_from(b"aaaa");
+            let (address, capacity, _) = buf.raw_parts();
+            // SAFETY: the buffer is not submitted, the test owns it alone,
+            // and it is one whole page of the slab's mapping.
+            unsafe { crate::sys::os::madvise(RawBuf::new(address, capacity), Advice::DontNeed) }
+                .expect("madvise");
+            assert_eq!(buf.as_slice(), [0; 4], "the process sees a fresh page");
+            buf.fill_from(b"obol");
+            let file = memfd();
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(engine.fixed_transfers(), Some(1), "went out fixed");
+            let mut sent = [0_u8; 4];
+            File::from(file).read_exact_at(&mut sent, 0).expect("read back");
+            assert_eq!(&sent, b"aaaa", "the pinned page still held the old bytes");
+        })
+        .expect("engine");
+    }
+
+    /// The refusal above is checked when the advice is described, so a
+    /// slab registered while the advice is in flight would be pinned with
+    /// the old page and fixed writes would send its bytes (seen: "aaaa"
+    /// for "obol"). `register_slab` waits it out with `Busy` instead.
+    #[test]
+    fn register_slab_refuses_while_dont_need_is_in_flight() {
+        let pinned = slab();
+        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+            let mut buf = IoBuf::new(pinned.take().expect("granule"));
+            buf.fill_from(b"aaaa");
+            let _ticket = engine
+                .queue(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .expect("queue");
+            let refused = engine.register_slab(&pinned).expect_err("advice in flight");
+            assert_eq!(refused.kind(), ErrorKind::Busy);
+            engine.flush().expect("flush");
+            let Done::MemAdvise(buf) = only(engine).done else { panic!("not the operation") };
+            assert_eq!(engine.register_slab(&pinned).expect("register"), Pinning::Pinned);
+            let mut buf = buf.reset();
+            buf.fill_from(b"obol");
+            let file = memfd();
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            assert_eq!(engine.fixed_transfers(), Some(1), "went out fixed");
+            let mut sent = [0_u8; 4];
+            File::from(file).read_exact_at(&mut sent, 0).expect("read back");
+            assert_eq!(&sent, b"obol", "the pinned page is the buffer's");
+        })
+        .expect("engine");
+        // Other advice keeps the pages, and other primaries do not pin.
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                let buf = IoBuf::new(slab.take().expect("granule"));
+                let advice = if backends == URING { Advice::Cold } else { Advice::DontNeed };
+                let _ticket = engine.queue(SyscallOp::MemAdvise { buf, advice }).expect("queue");
+                engine.register_slab(&slab).expect("nothing to wait for");
+                engine.flush().expect("flush");
+                drop(only(engine));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A base-page granule that claims huge pages, standing in for a
+    /// hugetlb slab, which needs a reserved pool this machine may lack.
+    #[derive(Debug)]
+    struct ClaimsHuge<'s>(SlabSlice<'s>);
+
+    // SAFETY: address, capacity and access are the inner slice's, which
+    // upholds the contract; `page_size` is not part of it.
+    unsafe impl MemorySource for ClaimsHuge<'_> {
+        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+            self.0.as_ptr()
+        }
+
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+
+        fn page_size(&self) -> crate::slab::PageSize {
+            crate::slab::PageSize::Huge
+        }
+    }
+
+    /// On huge pages the kernel fails `DontNeed` from an unaligned start
+    /// and rounds the end down to a whole huge page (`mm/madvise.c`), so a
+    /// 4 KiB granule would complete having advised nothing: it is rejected
+    /// like part of a base page.
+    #[test]
+    fn mem_advise_rejects_parts_of_huge_pages() {
+        use crate::slab::{GranuleOrder, PageSize};
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<ClaimsHuge<'_>>::scope(&config(backends), |engine| {
+                for advice in [Advice::DontNeed, Advice::WillNeed] {
+                    let buf = IoBuf::new(ClaimsHuge(slab.take().expect("granule")));
+                    let rejected = engine
+                        .submit(SyscallOp::MemAdvise { buf, advice })
+                        .expect_err("a 4 KiB part of a huge page");
+                    assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput, "{advice:?}");
+                }
+                assert_eq!(engine.in_flight(), 0);
+            })
+            .expect("engine");
+        }
+        // Slices report their slab's pages (huge ones only where a pool is
+        // reserved; none is needed for the base case).
+        let base = slab();
+        assert_eq!(base.take().expect("granule").page_size(), PageSize::Base);
+        let order = GranuleOrder::new(21).expect("order");
+        if let Ok(huge) = Slab::new(order, 1, PageSize::Huge) {
+            assert_eq!(huge.take().expect("granule").page_size(), PageSize::Huge);
+        }
+    }
+
+    /// A fresh anonymous mapping of `len` bytes, never touched.
+    #[derive(Debug)]
+    struct Mapping {
+        base: core::ptr::NonNull<u8>,
+        len: usize,
+    }
+
+    impl Mapping {
+        fn new(len: usize) -> Self {
+            let pages = crate::slab::PageSize::Base;
+            Self { base: crate::sys::os::map_anonymous(len, pages).expect("map"), len }
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this value mapped the range and is its only user.
+            unsafe { crate::sys::os::unmap(self.base, self.len) }.expect("unmap");
+        }
+    }
+
+    // SAFETY: the private anonymous mapping is readable, writable and
+    // zeroed for `len` bytes, used only through this value, and stays put
+    // until `drop` unmaps it.
+    unsafe impl MemorySource for Mapping {
+        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+            self.base
+        }
+
+        fn capacity(&self) -> usize {
+            self.len
+        }
+    }
+
+    /// io_uring takes a 32-bit length, so advice for more is rejected
+    /// rather than cut short (4 GiB and a page would become one page).
+    #[test]
+    fn mem_advise_rejects_more_than_u32_bytes() {
+        let len = usize::try_from(1_u64 << 32_u32)
+            .ok()
+            .and_then(|len| len.checked_add(rustix::param::page_size()))
+            .expect("64-bit");
+        for &backends in &ALL {
+            Engine::<Mapping>::scope(&config(backends), |engine| {
+                let buf = IoBuf::new(Mapping::new(len));
+                let rejected = engine
+                    .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                    .expect_err("past u32::MAX");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(engine.in_flight(), 0);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A cancelled `DontNeed` never ran and leaves the bytes; one that
+    /// completed first emptied them. Either way the buffer comes back.
+    #[test]
+    fn mem_advise_cancel_returns_the_buffer() {
+        for &backends in &ALL {
+            let slab = slab();
+            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                for _ in 0..50 {
+                    let mut buf = IoBuf::new(slab.take().expect("granule"));
+                    buf.fill_from(b"obol");
+                    let advice = Advice::DontNeed;
+                    let ticket =
+                        engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
+                    let _canceling = engine.cancel(ticket);
+                    let done = only(engine);
+                    let Done::MemAdvise(buf) = done.done else { panic!("not the operation") };
+                    if done.outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect) {
+                        assert_eq!(buf.as_slice(), b"obol", "a cancelled advice never ran");
+                    } else {
+                        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+                        assert_eq!(buf.as_slice(), [0; 4]);
+                    }
+                    assert_eq!(engine.in_flight(), 0);
+                }
+            })
+            .expect("engine");
+        }
+    }
+
     #[test]
     fn kernel_errors_are_normalised() {
         each(&ALL, |engine| {
@@ -3072,6 +3575,7 @@ mod tests {
                     other @ (Done::Read(_)
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
+                    | Done::MemAdvise(_)
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -3153,6 +3657,7 @@ mod tests {
         let fd = match completion.done {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
+            | Done::MemAdvise(_)
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)

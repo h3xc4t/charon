@@ -494,6 +494,18 @@ pub(crate) enum Request<'a> {
         )]
         len: u32,
     },
+    MemAdvise {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        buf: RawBuf,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux backends run it")
+        )]
+        advice: crate::op::Advice,
+    },
     Timeout {
         duration: Duration,
     },
@@ -532,6 +544,7 @@ impl<'a> Request<'a> {
             | Self::Splice { .. }
             | Self::Tee { .. }
             | Self::CopyFileRange { .. }
+            | Self::MemAdvise { .. }
             | Self::Timeout { .. } => return None,
         };
         Some((target, attempt))
@@ -563,6 +576,7 @@ impl<'a> Request<'a> {
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }
@@ -1011,6 +1025,15 @@ impl<'env> Primary<'env> {
                 let _: (NonNull<u8>, usize) = (base, len);
                 Ok(crate::slab::Pinning::Unpinned)
             }
+        }
+    }
+
+    /// Whether any byte of `buf` lies in a slab [`pin`](Self::pin) pinned.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pins(&self, buf: RawBuf) -> bool {
+        match self {
+            Self::Uring(driver) => driver.pins(buf),
+            Self::None | Self::Epoll(_) | Self::_Phantom(..) => false,
         }
     }
 

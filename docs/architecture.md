@@ -359,6 +359,50 @@ the system call reports a short count where it can, but a server-side copy
 on a network file system may have written part of the range before failing.
 Linux only; FreeBSD has the call too but is not routed yet.
 
+**Memory advice.** `MemAdvise` hands the kernel an `Advice` about a
+buffer's whole capacity (`madvise(2)`) and returns the buffer, `len`
+unchanged, completing with zero: through `IORING_OP_MADVISE` on io_uring,
+or a pool worker (the work touches only the buffer's pages, so it ends).
+`Advice` is a closed set that never changes bytes after the completion
+(`WillNeed`, `DontNeed`, `Cold`, `PageOut`, `PopulateRead`,
+`PopulateWrite`, `HugePage`, `NoHugePage`); `MADV_FREE`, which lets the
+kernel empty memory later under a reader, and advice that reaches beyond
+the buffer (`MADV_REMOVE`, fork and dump flags) are left out, as is
+`MADV_COLLAPSE`, which rustix does not name yet. The kernel rounds a range
+out to whole pages, so a buffer that does not start on a page and span
+whole pages is rejected with `InvalidInput` before any backend sees it
+(`mem_advise_rejects_buffers_that_are_not_whole_pages`, with half-page
+slab granules and heap memory). The page is the one mapping the buffer,
+`MemorySource::page_size` (base pages unless a source says otherwise; a
+`SlabSlice` reports its slab's `PageSize`): on hugetlb the kernel fails
+`DontNeed` from an unaligned start and rounds the end down to a whole huge
+page (`mm/madvise.c`), so a 4 KiB granule of a `Huge` slab would complete
+having advised nothing and is rejected too
+(`mem_advise_rejects_parts_of_huge_pages`, with a source claiming huge
+pages; no real hugetlb slab is tested without a reserved pool). A
+`SlabSlice` of at least its slab's page qualifies, in line with the
+`GranuleOrder` rule. `DontNeed` empties
+private anonymous memory (`mem_advise_dont_need_empties_the_buffer`;
+other advice keeps the bytes, `mem_advise_keeps_the_bytes_for_other_advice`;
+populating maps the pages, `mem_advise_populates_pages`, read from
+`/proc/self/pagemap`). On a slab pinned with io_uring it is rejected
+(`InvalidInput`): the process would map fresh pages while the buffer
+table keeps the old ones, so fixed transfers would send bytes the buffer
+no longer holds (`dont_need_splits_a_pinned_page_from_its_mapping` pins
+the kernel side, `mem_advise_refuses_dont_need_on_pinned_slabs` the
+refusal; `docs/quirks.md`, Limits). That check runs when the advice is
+described, so `register_slab` closes the other order: while a `DontNeed`
+on the slab is in flight (staged or running) it reports `Busy`
+(`register_slab_refuses_while_dont_need_is_in_flight`; registering first
+was seen to send the old bytes). A failed `DontNeed` is `Uncertain`
+(it may have emptied some pages), any other failure `NoEffect`
+(`only_dont_need_fails_uncertainly`); a cancelled advice never ran and is
+`NoEffect`, its bytes intact (`mem_advise_cancel_returns_the_buffer`, which
+sees both a cancel in time and a completion first on every primary).
+Linux only; capacities above `u32::MAX` are rejected rather than cut short
+to io_uring's 32-bit length (`mem_advise_rejects_more_than_u32_bytes`, on
+a 4 GiB-and-a-page mapping).
+
 The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
 `SolarisEventPorts`, `SolarisDevPoll`, `PosixAio`, `PosixPoll`,
@@ -427,14 +471,14 @@ flight. `Heap` is the only implementation so far.
 
 ### Operations (`src/op.rs`)
 
-- `SyscallOpKind`: flat `#[repr(u8)]` enum of all 34 operations the router
+- `SyscallOpKind`: flat `#[repr(u8)]` enum of all 35 operations the router
   knows. `COUNT`, `ALL`, `index` and `pick` (table lookup) come from one
   macro, the only place discriminants are cast.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
   `SendZeroCopy`, `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`,
   `RenameAt`, `FsSync`, `Fallocate`, `Splice`, `Tee`, `CopyFileRange`,
-  `Timeout`.
+  `MemAdvise`, `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -753,7 +797,7 @@ or socket setup and paired with a deterministic software fallback:
 | kTLS + NIC TLS offload | `TCP_ULP`/`TLS_TX`/`TLS_RX`, `ethtool` HW offload | `[Aead <-> Send/Recv]` DAG on `CpuBound` / `Inline` (per direction) |
 | `io_uring` multishot + `PBUF_RING` | `ACCEPT_MULTISHOT`, `RECV_MULTISHOT`, `POLL_MULTISHOT` | Re-arming single-shot stream slot + userspace buffer ring |
 | Fixed files & pinned buffers | `IORING_REGISTER_FILES`/`BUFFERS`, `RIO`, `IoRing` | Engine `Arc<OwnedDescriptor>` (`FileId`) + `Heap` `IoBuf` |
-| Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | Regular `Send`/`Recv`/`SendMsg`/`RecvMsg` or chunked DAG |
+| Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | None for `SendZeroCopy`/`RecvZeroCopy`, which name the mechanism (`Unsupported`; a copying path only as a `Quirks` opt-in); GSO/GRO: regular `SendMsg`/`RecvMsg` or chunked DAG |
 | In-kernel `fd -> fd` copy | `sendfile`, `splice`, `tee`, `copy_file_range`, `TransmitFile` | `CpuBound` -> `BlockingPool` bounded copy / `[Read -> Write]` DAG |
 | Async prefault & timers | `IORING_OP_MADVISE`, `IORING_OP_TIMEOUT`/`LINK_TIMEOUT` | `BlockingPool` `madvise`, `timers.rs` deadline queue |
 | Virtual/device memory & sparse bind | `mmap`/`mprotect`, `dma-buf`, Vulkan sparse bind, `VirtualAlloc` | `BlockingPool` commit/map/flush, `Inline` metadata sub-alloc |
@@ -883,9 +927,8 @@ allocator metadata from backing memory:
   one operation registry with separate registration identities.
 - **Executor integrations:** primary readiness handle and feature-gated
   adapters for common runtimes (`tokio`, `async-io`/`smol`).
-- **Asynchronous prefault & virtual/device memory ops:** `MemAdvise`
-  (`IORING_OP_MADVISE` with `MADV_POPULATE_READ`/`WRITE`, `MADV_DONTNEED`,
-  `MADV_PAGEOUT`), plus Vulkan-style decoupled allocator state (`RegionId`),
+- **Asynchronous virtual/device memory ops** (`MemAdvise` is done):
+  Vulkan-style decoupled allocator state (`RegionId`),
   `CpuAccessible` capability split, `VmReserve`/`VmCommit`/`VmDecommit`/
   `VmBindSparse`, and `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`.
 
@@ -939,9 +982,9 @@ Each phase unlocks the next without breaking earlier invariants:
       io_uring, absorbing `IORING_CQE_F_NOTIF` in the driver, *open
       there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`;
       `CopyFileRange` on the Linux pool, with `ErrorKind::CrossesDevices`,
-      *open there:* FreeBSD):
-      `RecvZeroCopy`, `ResolveDns`, `LinkTimeout`,
-      `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
+      *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
+      *open there:* `MADV_COLLAPSE`, other systems):
+      `RecvZeroCopy`, `ResolveDns`, `LinkTimeout`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
@@ -1143,7 +1186,13 @@ None. The questions previously open here are settled by Design decisions 6,
     what `Engine::scope` promises everywhere else, and
     `LEAK_UNRELEASED_ZERO_COPY` with `release_grace` trades it for a leak.
     Falling down the backend chain (a backend absent, refused by its probe
-    or failing to start) is routing, not a quirk, and happens silently.
+    or failing to start because of the environment) is routing, not a
+    quirk, and happens silently, but only to a tier that keeps every
+    guarantee the operation names: an operation naming a mechanism
+    (`SendZeroCopy`) is `Unsupported` where the mechanism is missing, one
+    naming a result runs on any tier that delivers it, and an invalid
+    `Config` is rejected rather than routed around (`AGENTS.md` §8).
+    `Engine::active_backends` and `Engine::supports` show where it landed.
     Limits with one sound answer (the ring size) are reported as errors or
     capacities and listed there as well. Ruled by the user: "document the
     behaviour and give the users the choice"; "the policy should always be

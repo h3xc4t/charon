@@ -546,6 +546,12 @@ impl FixedBuffers {
         let position = self.ranges.iter().position(|&(low, high)| low <= start && end <= high)?;
         u16::try_from(position).ok()
     }
+
+    /// Whether any byte of `[start, start + len)` is pinned.
+    fn overlaps(&self, start: usize, len: u32) -> bool {
+        let end = start.saturating_add(usize_from(len));
+        self.ranges.iter().any(|&(low, high)| start < high && low < end)
+    }
 }
 
 /// `POLLIN`.
@@ -786,6 +792,7 @@ impl<'env> Driver<'env> {
             | Request::CopyFileRange { .. } => {
                 dirs = set_kernel_copy(&mut sqe, request)?;
             }
+            Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::Timeout { duration } => self.set_timeout(&mut sqe, cookie, duration)?,
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
@@ -879,6 +886,13 @@ impl<'env> Driver<'env> {
     /// Empties a fixed-file entry before its descriptor is given back.
     pub(crate) fn detach(&self, index: i32) -> Result<(), Error> {
         Ok(self.ring.update_file(index, -1)?)
+    }
+
+    /// Whether any byte of `buf` lies in a pinned slab.
+    pub(crate) fn pins(&self, buf: RawBuf) -> bool {
+        self.fixed_buffers
+            .as_ref()
+            .is_some_and(|fixed| fixed.overlaps(buf.ptr.as_ptr().addr(), buf.len))
     }
 
     /// `fixed`, with the buffer index set, if all of `buf` lies in a pinned
@@ -1202,6 +1216,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Splice => Some(IoringOp::Splice),
         K::Tee => Some(IoringOp::Tee),
         K::Timeout => Some(IoringOp::Timeout),
+        K::MemAdvise => Some(IoringOp::Madvise),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
         | K::WriteFixed
@@ -1288,6 +1303,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemAdvise { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
@@ -1346,9 +1362,22 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemAdvise { .. }
         | Request::Timeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
+}
+
+/// Fills a `madvise` entry (`io_madvise_prep`): the range in `addr` and
+/// `len`, the advice in the `fadvise_advice` field. rustix types that
+/// field as `posix_fadvise` advice, so the `MADV_*` value goes through its
+/// plain 32-bit view. Never a fixed buffer: `buf_index` must stay zero.
+const fn set_advice(sqe: &mut io_uring_sqe, buf: RawBuf, advice: crate::op::Advice) {
+    sqe.opcode = IoringOp::Madvise;
+    sqe.fd = -1;
+    sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(buf.ptr.as_ptr().cast());
+    sqe.len.len = buf.len;
+    sqe.op_flags.poll32_events = crate::num::madvise_code(super::unix::advice(advice));
 }
 
 /// The number a splice or tee reads from. The kernel looks the input up

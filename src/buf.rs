@@ -72,6 +72,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
+use crate::slab::PageSize;
 use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
@@ -100,6 +101,17 @@ pub unsafe trait MemorySource {
 
     /// Size of the memory region in bytes.
     fn capacity(&self) -> usize;
+
+    /// The pages mapping the memory. `madvise` acts on whole pages of
+    /// this size, so [`SyscallOp::MemAdvise`](crate::op::SyscallOp::MemAdvise)
+    /// requires the buffer to span whole ones. The system's base pages
+    /// unless a source says otherwise. Not part of the safety contract: an
+    /// answer too small for huge pages lets the kernel advise less than
+    /// the buffer (it never reaches past it), one too large refuses advice
+    /// that would have been sound.
+    fn page_size(&self) -> PageSize {
+        PageSize::Base
+    }
 }
 
 /// Backing memory the CPU may read and write directly, which unlocks the
@@ -181,6 +193,13 @@ impl<S: MemorySource, St: BufState> IoBuf<S, St> {
     /// backend. Reading them never touches the bytes.
     pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
         (self.source.as_ptr(), self.source.capacity(), self.len)
+    }
+
+    /// The pages mapping the memory ([`MemorySource::page_size`]); only
+    /// Linux advises memory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn page_size(&self) -> PageSize {
+        self.source.page_size()
     }
 
     fn retag<To: BufState>(self) -> IoBuf<S, To> {

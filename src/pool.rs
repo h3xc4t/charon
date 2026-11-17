@@ -107,6 +107,14 @@ enum Work {
         to_offset: Option<u64>,
         len: u32,
     },
+    /// `madvise(2)` on the operation's buffer. It touches only that memory:
+    /// populating faults in the same pages a `Read` into the buffer would,
+    /// and the other advice only marks or drops pages, so it ends.
+    #[cfg(target_os = "linux")]
+    MemAdvise {
+        buf: RawBuf,
+        advice: crate::op::Advice,
+    },
     /// `socket(2)` returns at once.
     #[cfg(unix)]
     Socket {
@@ -213,6 +221,13 @@ impl Work {
                     len,
                 );
             }
+            #[cfg(target_os = "linux")]
+            Self::MemAdvise { buf, advice } => {
+                // SAFETY: the operation is in flight, so the engine keeps
+                // the buffer alive and to itself; it spans whole pages
+                // (checked when the engine described it).
+                return unsafe { sys::os::madvise(buf, advice) };
+            }
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
                 // SAFETY: as for `MkdirAt`.
@@ -302,6 +317,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemAdvise { .. }
         | Request::Timeout { .. } => return None,
     };
     Some(work)
@@ -451,7 +467,10 @@ impl Driver for Pool<'_> {
         ) || (cfg!(target_os = "linux")
             && matches!(
                 kind,
-                SyscallOpKind::Statx | SyscallOpKind::Fallocate | SyscallOpKind::CopyFileRange
+                SyscallOpKind::Statx
+                    | SyscallOpKind::Fallocate
+                    | SyscallOpKind::CopyFileRange
+                    | SyscallOpKind::MemAdvise
             ))
             || (cfg!(unix)
                 && matches!(
@@ -489,6 +508,12 @@ impl Driver for Pool<'_> {
             }
             #[cfg(not(target_os = "linux"))]
             Request::CopyFileRange { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::MemAdvise { buf, advice } => {
+                return self.enqueue(cookie, Work::MemAdvise { buf, advice });
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::MemAdvise { .. } => return Start::Declined,
             Request::Socket { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -536,7 +561,10 @@ impl Driver for Pool<'_> {
             }
             #[cfg(not(target_os = "linux"))]
             Request::Fallocate { .. } => return Start::Declined,
-            Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
+            Request::Splice { .. }
+            | Request::Tee { .. }
+            | Request::CopyFileRange { .. }
+            | Request::MemAdvise { .. } => {
                 return Start::Declined;
             }
             Request::Timeout { .. }

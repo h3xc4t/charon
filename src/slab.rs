@@ -54,7 +54,7 @@ pub enum PageSize {
 
 impl PageSize {
     /// Granularity the mapping's length is rounded up to.
-    const fn bytes(self) -> usize {
+    pub(crate) const fn bytes(self) -> usize {
         match self {
             Self::Base => 4096,
             Self::Huge => 2 << 20,
@@ -123,6 +123,8 @@ pub struct Slab {
     /// Bytes mapped: the granules, rounded up to whole pages.
     mapped: usize,
     granule: GranuleOrder,
+    /// Pages mapping it.
+    pages: PageSize,
     /// Granules in the slab.
     count: u32,
     /// One entry per granule, occupied while a slice holds it.
@@ -144,7 +146,14 @@ impl Slab {
         }
         let mapped = mapped_len(order, count, pages).ok_or_else(invalid)?;
         let base = sys::os::map_anonymous(mapped, pages)?;
-        Ok(Self { base, mapped, granule: order, count, regions: RefCell::new(Slots::new(count)) })
+        Ok(Self {
+            base,
+            mapped,
+            granule: order,
+            pages,
+            count,
+            regions: RefCell::new(Slots::new(count)),
+        })
     }
 
     /// Takes a free granule, or `None` if every granule is in use.
@@ -174,6 +183,12 @@ impl Slab {
     #[must_use]
     pub fn granule(&self) -> usize {
         self.granule.bytes()
+    }
+
+    /// Pages mapping the slab.
+    #[must_use]
+    pub const fn page_size(&self) -> PageSize {
+        self.pages
     }
 
     /// Granules in the slab.
@@ -280,6 +295,10 @@ unsafe impl MemorySource for SlabSlice<'_> {
 
     fn capacity(&self) -> usize {
         self.slab.granule()
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.slab.page_size()
     }
 }
 

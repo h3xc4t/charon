@@ -352,11 +352,22 @@ states why it cannot lose information.
   operation or graph intact. No unbounded queues, no silent truncation, and
   a full backend never spills into a slower one.
 - **Falling down the backend chain is routing, not a fallback to report.**
-  A backend that is missing, fails its probe or fails to start (io_uring
-  setup refused, so epoll is primary) leaves the next tier to take the
-  operation, silently; that is the design of the chain. What stays
-  forbidden is degrading an operation within its backend (a copying send
-  for a zero-copy one) without the user's choice (§10).
+  A backend that is missing, fails its probe or fails to start because of
+  the environment (no kernel support, a seccomp or sysctl refusal, a
+  resource limit; io_uring refused, so epoll is primary) leaves the next
+  tier to take the operation, silently; that is the design of the chain.
+  A `Config` that no backend could honour as given is rejected by
+  `Engine::scope` with `InvalidInput`, never routed around.
+- **A tier takes an operation only if it keeps every guarantee the
+  operation names.** An operation that names a mechanism (`SendZeroCopy`)
+  runs only where that mechanism exists and is `Unsupported` elsewhere;
+  one that names a result (`MemAdvise`, a future `TlsSend`) may run on any
+  tier that delivers it. Degrading an
+  operation (a copying send for a zero-copy one) needs the user's choice
+  (§10), on any tier. Silent is not hidden: `Engine::active_backends` and
+  `Engine::supports` report where the chain landed, and
+  `Config::with_backends` keeps a caller that must not fall off the tiers
+  it forbids.
 - **Reserve room for terminal results.** Any change to how many completion
   entries an operation (including zero-copy `NOTIF` or multishot nodes) can
   produce must keep the in-flight cap consistent with the completion queue

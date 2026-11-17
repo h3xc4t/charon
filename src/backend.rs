@@ -269,6 +269,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::BSD_KQUEUE) // EVFILT_TIMER
             .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_TIMER
         K::LinkTimeout => B::LINUX_IO_URING,
+        // Memory: IORING_OP_MADVISE, or madvise(2) on a worker.
+        K::MemAdvise => URING_OR_POOL,
         K::SignalWait => B::LINUX_IO_URING // read on a signalfd
             .union(B::LINUX_EPOLL) // signalfd
             .union(B::WIN_IOCP) // console handler posting to the port

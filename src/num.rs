@@ -13,6 +13,16 @@ pub(crate) const fn usize_from(value: u32) -> usize {
     value as usize
 }
 
+/// The `MADV_*` number of `advice`, for io_uring's 32-bit advice field.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::as_conversions,
+    reason = "lossless: rustix's `Advice` is a fieldless `repr(u32)` enum of the `MADV_*` values"
+)]
+pub(crate) const fn madvise_code(advice: rustix::mm::Advice) -> u32 {
+    advice as u32
+}
+
 /// Splits a 64-bit value into its low and high 32-bit halves (the two
 /// offset fields of an `OVERLAPPED`).
 #[cfg_attr(

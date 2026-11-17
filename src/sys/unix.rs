@@ -140,6 +140,8 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
             return Err(Errno::INVAL.into());
         }
+        // Advice names memory, not a descriptor (`madvise`).
+        Request::MemAdvise { .. } => return Err(Errno::INVAL.into()),
         Request::Shutdown { how, .. } => {
             shutdown(fd, how)?;
             0
@@ -187,6 +189,43 @@ pub(crate) fn copy_file_range(
     )?;
     // At most `len`, which is a `u32`.
     Ok(u32::try_from(copied).unwrap_or(u32::MAX))
+}
+
+/// `madvise(2)`'s advice for `advice`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn advice(advice: crate::op::Advice) -> rustix::mm::Advice {
+    use crate::op::Advice as A;
+    use rustix::mm::Advice as M;
+    match advice {
+        A::WillNeed => M::WillNeed,
+        A::DontNeed => M::LinuxDontNeed,
+        A::Cold => M::LinuxCold,
+        A::PageOut => M::LinuxPageOut,
+        A::PopulateRead => M::LinuxPopulateRead,
+        A::PopulateWrite => M::LinuxPopulateWrite,
+        A::HugePage => M::LinuxHugepage,
+        A::NoHugePage => M::LinuxNoHugepage,
+    }
+}
+
+/// Gives the kernel `advice` about `buf` (`madvise(2)`).
+///
+/// # Safety
+///
+/// The operation must be in flight (the engine keeps the memory alive),
+/// `buf` must span whole pages, and its memory must belong to the
+/// operation alone: [`Advice::DontNeed`](crate::op::Advice) empties it.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn madvise(buf: RawBuf, advice: crate::op::Advice) -> Result<u32, Error> {
+    // SAFETY: the caller's contract; the range is exactly the buffer's.
+    unsafe {
+        rustix::mm::madvise(
+            buf.ptr.as_ptr().cast(),
+            crate::num::usize_from(buf.len),
+            self::advice(advice),
+        )
+    }?;
+    Ok(0)
 }
 
 /// `fallocate(2)`'s mode for `mode`.
@@ -631,6 +670,7 @@ pub(crate) fn perform_ready(
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemAdvise { .. }
         | Request::Timeout { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }

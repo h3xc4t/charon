@@ -12,10 +12,11 @@ memory, copying, falling back to a slower path, or refusing an operation.
 Charon never pays such a cost on the user's behalf without saying so.
 
 Routing down the backend chain is not a quirk: when a backend is missing,
-fails its probe or fails to start, the next tier takes the operation
-without notice (`AGENTS.md` §8). A "slower path" here means degrading an
-operation on the backend that took it, such as a copying send in place of a
-zero-copy one.
+fails its probe or fails to start because of the environment, the next tier
+takes the operation without notice, provided it keeps every guarantee the
+operation names (`AGENTS.md` §8). A "slower path" here means degrading an
+operation on any tier, such as a copying send in place of a zero-copy one;
+an operation that names a mechanism is `Unsupported` where it is missing.
 
 - **The user decides.** Each quirk with more than one acceptable answer has
   a flag in `charon::quirks::Quirks` (a `bitflags` set in
@@ -126,3 +127,32 @@ and on some virtual file systems reported success without copying; charon
 cannot detect that and does not try. Pinned by
 `copy_file_range_reports_crossing_file_systems` (a memfd to `/dev/shm`;
 control: without the `EXDEV` mapping the kind is `Other`).
+
+### Memory advice on part of a page, or on pinned pages
+
+`madvise(2)` acts on whole pages and rounds a range out to them, so advice
+for a buffer that does not start on a page boundary and span whole pages
+would reach the memory beside it; `MADV_DONTNEED` would empty it. On
+hugetlb pages it rounds the other way, down to whole huge pages, so advice
+for part of one would quietly do nothing. The page is the one mapping the
+buffer (`MemorySource::page_size`; 2 MiB for a `PageSize::Huge` slab).
+`MemAdvise` rejects such a buffer with `InvalidInput` instead of advising
+less or more than it. And after `MADV_DONTNEED` on a slab pinned in
+io_uring's buffer table, the process maps fresh pages while the table keeps
+the old ones, so fixed reads and writes would use bytes the buffer no
+longer shows; `DontNeed` on pinned memory is rejected with `InvalidInput`
+too (other advice keeps the pages and is allowed), and registering a slab
+while a `DontNeed` on it is in flight reports `Busy` until it completes.
+Pinned by
+`mem_advise_rejects_buffers_that_are_not_whole_pages` (control: without the
+check the half-page buffer is accepted),
+`mem_advise_rejects_parts_of_huge_pages` (a source claiming huge pages; no
+real hugetlb slab without a reserved pool; control: with the base page
+size the 4 KiB granule is accepted),
+`mem_advise_refuses_dont_need_on_pinned_slabs` (control: without the check
+it is accepted) and `dont_need_splits_a_pinned_page_from_its_mapping`, the
+kernel's side (control: with `Cold` in place of `DontNeed` the page keeps
+its bytes and the test fails), and
+`register_slab_refuses_while_dont_need_is_in_flight` (control: without the
+check the slab is pinned, and a fixed write was seen to send the old
+bytes).

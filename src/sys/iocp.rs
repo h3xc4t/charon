@@ -271,6 +271,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Splice { .. }
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
+            | Request::MemAdvise { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }

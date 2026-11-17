@@ -88,6 +88,8 @@ flat_enum! {
         Tee,
         /// Copy a range of one file into another inside the kernel.
         CopyFileRange,
+        /// Advise the kernel how a buffer's memory will be used.
+        MemAdvise,
         /// Post a completion to another ring or thread.
         MsgRing,
         /// Complete after a duration.
@@ -126,6 +128,41 @@ pub enum SocketType {
     Stream,
     /// Datagrams (`SOCK_DGRAM`; UDP for the IP families).
     Datagram,
+}
+
+/// What [`SyscallOp::MemAdvise`] tells the kernel about a buffer's memory.
+///
+/// Only advice that never changes the bytes after the operation completes:
+/// `MADV_FREE` (the kernel may empty the memory at any later time, under a
+/// reader) and advice that changes more than this buffer (`MADV_REMOVE`,
+/// `MADV_HWPOISON`, the fork and dump flags) are left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Advice {
+    /// The memory will be used soon; start reading it in
+    /// (`MADV_WILLNEED`).
+    WillNeed,
+    /// The contents are no longer needed: the kernel frees the pages, and
+    /// private anonymous memory reads as zero afterwards (`MADV_DONTNEED`).
+    DontNeed,
+    /// Make the pages the first to reclaim, keeping their contents
+    /// (`MADV_COLD`, Linux 5.4).
+    Cold,
+    /// Reclaim the pages now, keeping their contents (`MADV_PAGEOUT`,
+    /// Linux 5.4).
+    PageOut,
+    /// Map every page for reading now, so that later reads do not fault
+    /// (`MADV_POPULATE_READ`, Linux 5.14).
+    PopulateRead,
+    /// Map every page writable now, so that later writes do not fault
+    /// (`MADV_POPULATE_WRITE`, Linux 5.14).
+    PopulateWrite,
+    /// Back the memory with transparent huge pages where possible
+    /// (`MADV_HUGEPAGE`).
+    HugePage,
+    /// Never back the memory with transparent huge pages
+    /// (`MADV_NOHUGEPAGE`).
+    NoHugePage,
 }
 
 /// What [`SyscallOp::OpenAt`] opens a file for.
@@ -545,6 +582,32 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The most bytes to copy.
         len: u32,
     },
+    /// Tell the kernel how `buf`'s memory will be used (`madvise(2)`),
+    /// for its whole capacity. The memory must start on a page boundary
+    /// and span whole pages of the size mapping it
+    /// ([`MemorySource::page_size`]),
+    /// at most `u32::MAX` bytes, or the operation is rejected with
+    /// [`ErrorKind::InvalidInput`]: the kernel would otherwise round the
+    /// range out to memory the buffer does not own (base pages) or down to
+    /// less than the buffer (huge pages). A
+    /// [`SlabSlice`](crate::slab::SlabSlice) qualifies when its granule is
+    /// at least its slab's page (2 MiB for
+    /// [`PageSize::Huge`](crate::slab::PageSize::Huge)). Completes with zero, the buffer's `len` unchanged.
+    /// [`Advice::DontNeed`] on a slab that
+    /// [`Engine::register_slab`](crate::engine::Engine::register_slab)
+    /// pinned is rejected with [`ErrorKind::InvalidInput`]: the kernel would
+    /// keep the pinned pages for fixed transfers and give the buffer new
+    /// ones; for the same reason `register_slab` reports
+    /// [`ErrorKind::Busy`] while a `DontNeed` on the slab is in flight. A
+    /// failed `DontNeed` may have emptied part of the buffer, so its
+    /// effect is `Uncertain`; every other advice changes no byte. Linux
+    /// only so far, on io_uring (`IORING_OP_MADVISE`) or the blocking pool.
+    MemAdvise {
+        /// The memory; it comes back in [`Done::MemAdvise`].
+        buf: IoBuf<S, Unsubmitted>,
+        /// What to tell the kernel.
+        advice: Advice,
+    },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
         /// How long to wait.
@@ -578,7 +641,10 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::UnlinkAt { dir, .. } => *dir,
             Self::RenameAt { from_dir, .. } => *from_dir,
             // A descriptor being closed is owned, not targeted.
-            Self::Socket { .. } | Self::Close { .. } | Self::Timeout { .. } => None,
+            Self::Socket { .. }
+            | Self::Close { .. }
+            | Self::MemAdvise { .. }
+            | Self::Timeout { .. } => None,
         }
     }
 
@@ -606,6 +672,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
     }
@@ -677,6 +744,9 @@ pub enum Done<S: MemorySource> {
     Tee,
     /// Nothing to return; the outcome counts the bytes copied.
     CopyFileRange,
+    /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
+    /// bytes may read as zero.
+    MemAdvise(IoBuf<S, Completed>),
     /// Nothing to return.
     Timeout,
 }
