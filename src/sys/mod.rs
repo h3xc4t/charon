@@ -297,6 +297,11 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         buf: RawBuf,
     },
+    SendZeroCopy {
+        target: Target<'a>,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
+        buf: RawBuf,
+    },
     Socket {
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
         domain: SocketDomain,
@@ -498,6 +503,7 @@ impl<'a> Request<'a> {
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
+            | Self::SendZeroCopy { .. }
             | Self::FsSync { .. }
             | Self::Fallocate { .. }
             | Self::Splice { .. }
@@ -517,6 +523,7 @@ impl<'a> Request<'a> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
@@ -804,12 +811,37 @@ impl<'env> Primary<'env> {
         Self::None
     }
 
+    /// Operations whose result has arrived but whose memory the kernel
+    /// still reads (zero-copy sends waiting for their notification).
+    pub(crate) const fn unreleased(&self) -> u32 {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.unreleased(),
+            _ => 0,
+        }
+    }
+
+    /// Waits like `poll(.., Wait::Yes)`, but at most `timeout` where the
+    /// driver can bound the wait (io_uring); elsewhere `unreleased` is zero
+    /// and the engine does not ask.
+    pub(crate) fn poll_for(
+        &mut self,
+        out: &mut VecDeque<Event>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_variables, reason = "only io_uring bounds a wait")
+        )]
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.poll_for(out, timeout),
+            _ => self.poll(out, Wait::Yes),
+        }
+    }
+
     /// Most operations this driver can have in flight at once, if bounded.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::missing_const_for_fn, reason = "not const on Linux")
-    )]
-    pub(crate) fn capacity(&self) -> Option<u32> {
+    pub(crate) const fn capacity(&self) -> Option<u32> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Uring(driver) => Some(driver.capacity()),

@@ -77,6 +77,7 @@ mod num;
 pub mod op;
 pub mod path;
 mod pool;
+pub mod quirks;
 pub mod slab;
 mod slots;
 pub mod state;

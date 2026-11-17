@@ -342,6 +342,18 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
     },
+    /// [`Send`](Self::Send), with the kernel reading `buf` in place
+    /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
+    /// until the kernel reports it has let go of the pages, which may be
+    /// after the bytes were sent; only then does the operation complete.
+    /// A socket that cannot send zero-copy (a Unix-domain one) fails with
+    /// [`ErrorKind::Unsupported`]. Linux io_uring only.
+    SendZeroCopy {
+        /// The socket.
+        target: TargetDescriptor<'fd>,
+        /// The bytes to send.
+        buf: IoBuf<S, Unsubmitted>,
+    },
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
@@ -524,6 +536,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Write { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
+            | Self::SendZeroCopy { target, .. }
             | Self::Accept { target }
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
@@ -549,6 +562,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
@@ -580,6 +594,8 @@ pub enum Done<S: MemorySource> {
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
     Send(IoBuf<S, Completed>),
+    /// The send buffer, unchanged, once the kernel no longer reads it.
+    SendZeroCopy(IoBuf<S, Completed>),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

@@ -140,6 +140,7 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         Request::Timeout { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
@@ -592,6 +593,7 @@ pub(crate) fn perform_ready(
             send_nowait(fd, prefix(slice, limit))?
         }
         Request::FsSync { .. }
+        | Request::SendZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

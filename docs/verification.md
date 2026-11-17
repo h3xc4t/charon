@@ -81,9 +81,8 @@ Its limits decide where proofs go:
   kernel's behaviour stay with tests, Miri and loom.
 
 **Lean 4** is kept for one job Kani cannot do: proving a property of the
-design for unbounded state, such as the slot lifecycle once multishot
-streams, zero-copy notifications and DAG edges arrive (build order 8 and
-later). If a model is written then, it goes in `verification/lean/`,
+design for unbounded state, such as the slot lifecycle with multishot
+streams, zero-copy notifications and DAG edges (build order 8 and later). If a model is written then, it goes in `verification/lean/`,
 names the code it models, and is updated in the same change as that code
 and `docs/architecture.md`. TLA+ is the alternative if counterexample
 traces matter more than unbounded proofs; the decision is taken when the
@@ -92,7 +91,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 21 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 22 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -113,6 +112,7 @@ operation proofs at 15–25 seconds each.
 | | `next_keys_predict_inserts` | The predicted keys are the keys inserts get |
 | | `by_slot_answers_only_its_cookie` | Driver state answers only to the exact cookie stored |
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
+| `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
 
@@ -129,7 +129,8 @@ Every harness has a negative control: the code it covers was broken on
 purpose, the harness failed, and the code was restored. For example, a
 cookie that drops the top generation bit, a removal that does not bump
 the generation or free the slot, an update that frees a live slot, a
-`next_keys` without the reversal, an `element_index` that accepts the
+`next_keys` without the reversal, an io_uring cap of half the queue
+instead of a third, an `element_index` that accepts the
 index one past the end, a mapping one granule short, and a metadata read
 one element past the buffer (reported as a dereference outside the
 allocation).

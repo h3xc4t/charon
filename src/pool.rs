@@ -275,6 +275,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Write { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
         | Request::FsSync { .. }
@@ -456,6 +457,7 @@ impl Driver for Pool<'_> {
             Request::Timeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
             | Request::Connect { .. } => {
                 return Start::Declined;
@@ -487,6 +489,7 @@ impl Driver for Pool<'_> {
             Request::Timeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }

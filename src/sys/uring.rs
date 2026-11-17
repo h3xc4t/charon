@@ -24,13 +24,15 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::io_uring::{
-    IoringAsyncCancelFlags, IoringEnterFlags, IoringFsyncFlags, IoringOp, IoringOpFlags,
-    IoringRegisterOp, IoringRsrcFlags, IoringSqFlags, IoringSqeFlags, io_uring_cqe, io_uring_enter,
-    io_uring_files_update, io_uring_params, io_uring_ptr, io_uring_register,
+    IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags, IoringFeatureFlags, IoringFsyncFlags,
+    IoringOp, IoringOpFlags, IoringRegisterOp, IoringRsrcFlags, IoringSetupFlags, IoringSqFlags,
+    IoringSqeFlags, io_uring_cqe, io_uring_enter, io_uring_enter_arg, io_uring_files_update,
+    io_uring_getevents_arg, io_uring_params, io_uring_ptr, io_uring_register,
     io_uring_rsrc_register, io_uring_rsrc_update2, io_uring_setup, io_uring_sqe,
     io_uring_user_data, iovec,
 };
@@ -137,6 +139,9 @@ struct Ring {
     sq_mask: u32,
     sq_entries: u32,
     cq_entries: u32,
+    /// Whether `io_uring_enter` takes a timeout (`IORING_FEAT_EXT_ARG`,
+    /// Linux 5.11).
+    ext_arg: bool,
     sqes: *mut io_uring_sqe,
     cq_head: *const AtomicU32,
     cq_tail: *const AtomicU32,
@@ -151,8 +156,14 @@ struct Ring {
 impl Ring {
     fn new(entries: u32) -> Result<Self, Errno> {
         let mut params = io_uring_params::default();
-        // SAFETY: `params` is a valid, zeroed parameter block; no flags are
-        // set, so the call has no effect beyond creating the ring.
+        // A completion queue four times the submission queue, so that
+        // `capacity` (three entries per operation) does not fall below it,
+        // up to the kernel's limit. No `CLAMP`: an oversized ring fails
+        // instead of quietly shrinking (the engine rejects one first).
+        params.flags = IoringSetupFlags::CQSIZE;
+        params.cq_entries = entries.saturating_mul(4).min(MAX_CQ_ENTRIES);
+        // SAFETY: `params` is a valid parameter block asking only for the
+        // queue sizes, so the call has no effect beyond creating the ring.
         let fd = unsafe { io_uring_setup(entries, &mut params) }?;
 
         let sq_len = region::<u32>(params.sq_off.array, params.sq_entries)?;
@@ -176,6 +187,7 @@ impl Ring {
             sq_mask,
             sq_entries: params.sq_entries,
             cq_entries: params.cq_entries,
+            ext_arg: params.features.contains(IoringFeatureFlags::EXT_ARG),
             sqes: entries_map.at(0),
             cq_head: cq_map.at(params.cq_off.head),
             cq_tail: cq_map.at(params.cq_off.tail),
@@ -371,6 +383,27 @@ impl Ring {
         }
     }
 
+    /// Waits for one completion, `timeout` at the longest. Needs `ext_arg`.
+    fn enter_for(&self, to_submit: u32, timeout: Duration) -> Result<(), Errno> {
+        let timespec = KernelTimespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        let arg = io_uring_getevents_arg {
+            ts: io_uring_ptr::new(ptr::from_ref(&timespec).cast_mut().cast()),
+            ..io_uring_getevents_arg::default()
+        };
+        let flags = IoringEnterFlags::GETEVENTS | IoringEnterFlags::EXT_ARG;
+        // SAFETY: the ring fd is valid, every queued SQE points at memory
+        // its caller keeps alive (see `Engine::submit`), and the kernel
+        // reads `arg` and `timespec` only during the call; no signal mask.
+        match unsafe { io_uring_enter_arg(&self.fd, to_submit, 1, flags, Some(&arg)) } {
+            // Timed out or interrupted: the caller checks its deadline.
+            Ok(_) | Err(Errno::TIME | Errno::INTR) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn cq_overflowed(&self) -> bool {
         let flags = self.sq_flags().load(Ordering::Relaxed);
         flags & IoringSqFlags::CQ_OVERFLOW.bits() != 0
@@ -471,7 +504,7 @@ impl Ring {
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<(u64, i32)> {
+    fn pop(&mut self) -> Option<(u64, i32, IoringCqeFlags)> {
         let at = self.cq_head().load(Ordering::Relaxed);
         // Acquire pairs with the kernel's release of the entry.
         if at == self.cq_tail().load(Ordering::Acquire) {
@@ -483,7 +516,7 @@ impl Ring {
         let cqe = unsafe { entry.read() };
         // Release hands the entry back to the kernel.
         self.cq_head().store(at.wrapping_add(1), Ordering::Release);
-        Some((cqe.user_data.u64_(), cqe.res))
+        Some((cqe.user_data.u64_(), cqe.res, cqe.flags))
     }
 }
 
@@ -536,6 +569,11 @@ pub(crate) struct Driver<'env> {
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
     /// Directories held for in-flight path operations, by engine slot.
     dirs: BySlot<Dirs>,
+    /// Zero-copy sends whose result has arrived but whose release
+    /// notification has not: the kernel may still read the buffer.
+    sent: BySlot<i32>,
+    /// Entries in `sent`.
+    unreleased: u32,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
@@ -546,6 +584,9 @@ pub(crate) struct Driver<'env> {
     /// Fixed reads and writes issued, to show the lowering happens.
     #[cfg(test)]
     pub(crate) fixed_transfers: core::cell::Cell<u32>,
+    /// Zero-copy send results held back for their release notification.
+    #[cfg(test)]
+    pub(crate) held_back: u32,
     #[cfg(test)]
     pub(crate) declined: Option<SyscallOpKind>,
 }
@@ -567,7 +608,7 @@ impl<'env> Driver<'env> {
         // costs the per-operation file lookup; it is not an error.
         let fixed_files = ring.register_sparse_files(files).ok().map(|()| files);
 
-        let capacity = (ring.cq_entries.saturating_sub(2) >> 1_u32).max(1);
+        let capacity = capacity_for(ring.cq_entries);
         let mut driver = Self {
             ring,
             opcodes,
@@ -576,10 +617,14 @@ impl<'env> Driver<'env> {
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
             dirs: BySlot::new(usize_from(capacity)),
+            sent: BySlot::new(usize_from(capacity)),
+            unreleased: 0,
             fixed_files,
             fixed_buffers: None,
             #[cfg(test)]
             fixed_transfers: core::cell::Cell::new(0),
+            #[cfg(test)]
+            held_back: 0,
             #[cfg(test)]
             declined: None,
         };
@@ -605,12 +650,9 @@ impl<'env> Driver<'env> {
         Ok(driver)
     }
 
-    /// Operations that may be in flight at once. Each produces one
-    /// completion entry, plus one if it is cancelled; two entries are kept
-    /// for the wakeup poll. Capping in-flight operations this way means the
-    /// kernel never has to hold a completion back.
-    pub(crate) fn capacity(&self) -> u32 {
-        (self.ring.cq_entries.saturating_sub(2) >> 1_u32).max(1)
+    /// Operations that may be in flight at once (see [`capacity_for`]).
+    pub(crate) const fn capacity(&self) -> u32 {
+        capacity_for(self.ring.cq_entries)
     }
 
     fn arm_wake(&mut self) {
@@ -669,8 +711,11 @@ impl<'env> Driver<'env> {
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, Some(0));
             }
-            Request::Send { target, buf } => {
-                sqe.opcode = IoringOp::Send;
+            Request::Send { target, buf } | Request::SendZeroCopy { target, buf } => {
+                // A zero-copy send's result is held back in `poll` until
+                // the kernel's release notification.
+                let zero_copy = matches!(request, Request::SendZeroCopy { .. });
+                sqe.opcode = if zero_copy { IoringOp::SendZc } else { IoringOp::Send };
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, Some(0));
                 // A vanished peer is an `EPIPE` result, never a signal.
@@ -942,6 +987,12 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        // A zero-copy send also needs a timed wait (`EXT_ARG`), so that
+        // `Quirks::LEAK_UNRELEASED_ZERO_COPY` can bound teardown; every
+        // kernel with `SEND_ZC` has it, and one without is refused here.
+        if kind == SyscallOpKind::SendZeroCopy && !self.ring.ext_arg {
+            return false;
+        }
         opcode(kind).is_some_and(|op| self.opcode_supported(op))
     }
 
@@ -987,20 +1038,107 @@ impl DriverTrait for Driver<'_> {
             // the ring on entry.
             self.ring.enter(pending, 0)?;
         }
-        while let Some((user_data, res)) = self.ring.pop() {
+        self.collect(out);
+        Ok(())
+    }
+}
+
+impl Driver<'_> {
+    /// Operations whose result has arrived but whose buffer the kernel
+    /// still reads: zero-copy sends waiting for their notification.
+    pub(crate) const fn unreleased(&self) -> u32 {
+        self.unreleased
+    }
+
+    /// Like `poll` with `Wait::Yes`, but returns after `timeout` at the
+    /// latest. Without `EXT_ARG` it waits as `poll` does; `supports` then
+    /// refuses zero-copy sends, the only operations bounded this way, so
+    /// nothing is ever held back on such a ring.
+    pub(crate) fn poll_for(
+        &mut self,
+        out: &mut VecDeque<Event>,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        if !self.ring.ext_arg {
+            return self.poll(out, Wait::Yes);
+        }
+        self.arm_wake();
+        let pending = self.ring.pending();
+        if self.ring.is_cq_empty() {
+            self.ring.enter_for(pending, timeout)?;
+        } else if pending > 0 || self.ring.cq_overflowed() {
+            self.ring.enter(pending, 0)?;
+        }
+        self.collect(out);
+        Ok(())
+    }
+
+    /// Moves every completion entry into `out` and re-arms the wakeup.
+    fn collect(&mut self, out: &mut VecDeque<Event>) {
+        while let Some((user_data, res, flags)) = self.ring.pop() {
             let cookie = CompletionCookie::new_with_raw_value(user_data);
             if !cookie.is_internal() {
-                // The kernel is done with the entry's directories.
-                self.dirs.remove(cookie);
-                out.push_back(Event::new(cookie, result_of(cookie, res)));
+                out.extend(self.terminal(cookie, res, flags));
             } else if cookie.kind_index() == WAKE {
                 self.wake_armed = false;
                 self.drain_wake();
             }
         }
         self.arm_wake();
-        Ok(())
     }
+
+    /// The event for an operation's completion entry, if it is the last
+    /// one. A zero-copy send posts its result flagged `F_MORE` and, once
+    /// the kernel no longer reads the buffer, a notification flagged
+    /// `F_NOTIF`: the result is kept until then, so the engine hands the
+    /// buffer back only after the last access.
+    fn terminal(
+        &mut self,
+        cookie: CompletionCookie,
+        res: i32,
+        flags: IoringCqeFlags,
+    ) -> Option<Event> {
+        if flags.contains(IoringCqeFlags::MORE) {
+            // The slot holds nothing else while the send is in flight;
+            // should it, the first result is kept and still nothing is
+            // reported before the notification.
+            if self.sent.insert(cookie, res).is_ok() {
+                self.unreleased = self.unreleased.saturating_add(1);
+            }
+            #[cfg(test)]
+            {
+                self.held_back = self.held_back.saturating_add(1);
+            }
+            return None;
+        }
+        let res = if flags.contains(IoringCqeFlags::NOTIF) {
+            // A notification carries no result of its own.
+            if let Some(sent) = self.sent.remove(cookie) {
+                self.unreleased = self.unreleased.saturating_sub(1);
+                sent
+            } else {
+                res
+            }
+        } else {
+            res
+        };
+        // The kernel is done with the entry's descriptors.
+        self.dirs.remove(cookie);
+        Some(Event::new(cookie, result_of(cookie, res)))
+    }
+}
+
+/// The largest completion queue the kernel creates (`IORING_MAX_CQ_ENTRIES`).
+const MAX_CQ_ENTRIES: u32 = 65536;
+
+/// Operations that may be in flight at once on a completion queue of
+/// `cq_entries`. Each produces at most three entries: its own, a zero-copy
+/// send's release notification, and one for a cancel request; two entries
+/// are kept for the wakeup poll. Capping in-flight operations this way
+/// means the kernel never has to hold a completion back.
+const fn capacity_for(cq_entries: u32) -> u32 {
+    let capacity = cq_entries.saturating_sub(2) / 3;
+    if capacity == 0 { 1 } else { capacity }
 }
 
 /// A completion entry's `res` as a result: bytes transferred, or the
@@ -1036,6 +1174,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::FsSync => Some(IoringOp::Fsync),
         K::Recv => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
+        K::SendZeroCopy => Some(IoringOp::SendZc),
         K::Socket => Some(IoringOp::Socket),
         K::Accept => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
@@ -1056,7 +1195,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::ReadDirect
         | K::WriteDirect
         | K::WatchVnode
-        | K::SendZeroCopy
         | K::RecvZeroCopy
         | K::MsgRing
         | K::LinkTimeout
@@ -1124,6 +1262,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Write { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
@@ -1178,6 +1317,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Write { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
@@ -1234,4 +1374,24 @@ fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: 
     sqe.len.len = len;
     // An offset of -1 means "use and advance the file position".
     sqe.off_or_addr2.off = offset.unwrap_or(u64::MAX);
+}
+
+/// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every operation in flight has room for its three completion
+    /// entries, beside the two kept for the wakeup poll, for every queue
+    /// size the kernel can report; and the cap is never zero.
+    #[kani::proof]
+    fn capacity_leaves_room_for_every_entry() {
+        let cq_entries: u32 = kani::any();
+        let capacity = capacity_for(cq_entries);
+        assert!(capacity >= 1);
+        if cq_entries >= 5 {
+            let needed = u64::from(capacity) * 3 + 2;
+            assert!(needed <= u64::from(cq_entries));
+        }
+    }
 }

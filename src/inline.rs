@@ -59,6 +59,7 @@ impl Driver for Inline {
             | Request::Tee { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }

@@ -142,12 +142,20 @@ What the engine promises, whatever the backend:
   ticket, dropping a future nor dropping the engine frees one early. Pool
   workers are scoped threads, so the engine's scope cannot end while one
   still runs. If teardown cannot reach quiescence, buffers are leaked, never
-  freed.
+  freed. Where the kernel alone decides when quiescence comes (a zero-copy
+  send's release, `docs/quirks.md` Q1), teardown waits for it unless the
+  user opts into a bounded wait followed by a leak (`Quirks`).
 - **Every accepted operation has room for its terminal result.** Under
-  io_uring a single-shot operation produces at most two completion entries
-  (its own, and one for a cancel request), or an additional `IORING_CQE_F_NOTIF`
-  entry for zero-copy sends; in-flight operations are capped at half the
-  completion queue, minus room for the wakeup poll. Multishot streams reserve
+  io_uring a single-shot operation produces at most three completion
+  entries: its own, a zero-copy send's `IORING_CQE_F_NOTIF`, and one for a
+  cancel request. In-flight operations are capped at a third of the
+  completion queue, less two entries for the wakeup poll (`capacity_for`,
+  proven for every queue size by `capacity_leaves_room_for_every_entry`),
+  and the ring asks for a completion queue four times its submission queue
+  (`IORING_SETUP_CQSIZE`), so the cap does not fall below it up to 16384
+  entries; above that the kernel's 65536-entry limit lowers the cap, which
+  `Engine::capacity` reports. More than 32768 entries is rejected, not
+  clamped (`docs/quirks.md`, "Limits"). Multishot streams reserve
   explicit CQ headroom and bounded provided buffer rings so bursty events
   cannot starve other slots. `Busy` is also the backpressure signal.
 - **The engine thread does not block on I/O.** Readiness drivers only attempt
@@ -179,7 +187,7 @@ What the engine promises, whatever the backend:
 
 | Backend | Cancel request | Outcome |
 |---|---|---|
-| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)`, or the real result if it finished first. *Unverified:* this assumes `-ECANCELED` comes only before any transfer; no test pins it, and an interrupted io-wq transfer may break it (it would then be `Uncertain`) |
+| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)`, or the real result if it finished first. An operation blocked in an io-wq worker is interrupted and ends with `-EINTR`, which the engine reports as `Canceled(NoEffect)` for an operation it asked to cancel whose failure means no effect (`cancelled_splice_moves_nothing`, cancelling at once and after 50 ms); one whose failure is uncertain (`FsSync`, `Fallocate`, modifying path operations) stays `Failed { Interrupted, Uncertain }`. A zero-copy send whose result has arrived cannot be cancelled (`docs/quirks.md` Q1). *Unverified:* that `-ECANCELED` comes only before any transfer for every opcode |
 | epoll, kqueue | Deregister the readiness wait | `Canceled(NoEffect)` at once if no transfer happened yet |
 | IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
 | Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
@@ -294,6 +302,28 @@ since both backends hand the kernel signed offsets. A failure may have
 allocated part of the range, so it is `Uncertain`. io_uring and the pool
 (storage descriptors only, like `FsSync`) run it; Linux only.
 
+**Zero-copy sends.** `SendZeroCopy` is `Send` with the kernel reading the
+buffer in place (`IORING_OP_SEND_ZC`, `MSG_NOSIGNAL`). The kernel posts
+the result flagged `IORING_CQE_F_MORE`, and a second entry flagged
+`IORING_CQE_F_NOTIF` once it no longer reads the pages. The io_uring
+driver keeps the result per slot and reports one event at the
+notification, so the engine hands the buffer back only after the last
+access (`zero_copy_sends_complete_after_the_release_notification`, which
+also counts the held-back result; without the hold-back the engine sees a
+second event for a finished slot). The kernel posts both entries even
+when the send fails, as on a Unix-domain socket, which cannot send
+zero-copy (`Unsupported`). Only io_uring runs it; other backends reject
+it rather than fall back to a copying send.
+
+For TCP the notification comes when the peer has acknowledged the data, so
+a peer that stops reading keeps the send in flight: it counts against the
+capacity, a cancel after the result changes nothing, and it completes with
+the bytes sent once the peer reads
+(`zero_copy_holds_the_buffer_until_a_stalled_peer_reads`). Teardown waits
+for it by default; `Quirks::LEAK_UNRELEASED_ZERO_COPY` bounds that wait by
+`Config::release_grace` and leaks the buffers instead (`docs/quirks.md`
+Q1).
+
 **Splice and tee.** `Splice` moves bytes between two descriptors, at least
 one a pipe, inside the kernel; `Tee` copies between two pipes without
 consuming. Both complete with the byte count, and a failure moved nothing
@@ -385,8 +415,8 @@ flight. `Heap` is the only implementation so far.
   macro, the only place discriminants are cast.
 - `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
-  `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`, `RenameAt`, `FsSync`,
-  `Fallocate`, `Splice`, `Tee`, `Timeout`.
+  `SendZeroCopy`, `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`,
+  `RenameAt`, `FsSync`, `Fallocate`, `Splice`, `Tee`, `Timeout`.
 - `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
   Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
 - `FileId`: index plus generation into the engine's registered-file table; a
@@ -443,7 +473,8 @@ cannot fail, so an accepted buffer is never handed back by mistake.
 allowed primary driver that passes its probe, starts the pool's scoped
 threads, runs the closure, and tears everything down: cancel all, wait for
 every terminal result, disconnect and join the workers. Teardown also runs
-when the closure panics.
+when the closure panics. If waiting fails, or a quirk's bounded wait runs
+out (`Config::quirks`), the remaining buffers are leaked.
 
 **Cross-thread wakeup.** `Engine::remote()` hands out a `Remote`
 (`Send + Sync + Clone + 'static`). `Remote::wake` sets a flag (Release),
@@ -566,10 +597,6 @@ buffers.
 
 ### Planned execution extensions
 
-- **Zero-copy release notifications:** operations with delayed release
-  notifications (`IORING_CQE_F_NOTIF`) absorb the intermediate event inside
-  the driver and surface one terminal completion, with its
-  `TerminalOutcome`, only after the last native access ends.
 - **`Inline` and `CpuBound` backends:** `Inline` sits at bit 0 of `Backend`
   for operations proven never to block and to finish in bounded O(1) time
   (verified memory/character devices such as `/dev/null`, `/dev/zero` and
@@ -891,9 +918,10 @@ Each phase unlocks the next without breaking earlier invariants:
       `IsADirectory` and `DirectoryNotEmpty` error kinds; `OpenAt` and
       `Close` on Unix; `Statx` on Linux; *open there:* Windows, `Statx`
       elsewhere; `Fallocate` on Linux; `Splice`/`Tee` on io_uring, *open
-      there:* an epoll driver that waits on both ends): `SendZeroCopy`
-      (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`,
-      `CopyFileRange`, `ResolveDns`, `LinkTimeout`,
+      there:* an epoll driver that waits on both ends; `SendZeroCopy` on
+      io_uring, absorbing `IORING_CQE_F_NOTIF` in the driver, *open
+      there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`):
+      `RecvZeroCopy`, `CopyFileRange`, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
 3. **Compute backend & hardware probing:**
@@ -1082,4 +1110,21 @@ None. The questions previously open here are settled by Design decisions 6,
     tools (Verus, Creusot, Prusti) and translations to Lean (Aeneas) were
     rejected: they cannot reach the unsafe modules or cost a manual proof
     per property. A model of the slot lifecycle, in Lean 4 or TLA+, is
-    decided when multishot streams and zero-copy notifications land.
+    decided when multishot streams and DAG edges land.
+26. **Operating-system quirks are the user's choice, with
+    guarantee-keeping defaults.** Where a kernel forces a cost onto one of
+    charon's promises (an unbounded wait, a leak, a copy, a fallback, a
+    refusal), the engine does not pick the cost silently: each such quirk
+    is catalogued in `docs/quirks.md` and, where more than one answer is
+    sound, gets a flag in `Quirks` (`bitflags`, `Config::quirks`) plus a
+    typed `Config` value if the choice needs one. The empty set keeps every
+    documented guarantee; flags opt into the alternative, so new quirks
+    leave existing configurations unchanged. The first is a zero-copy
+    send's release at teardown (Q1): waiting is the default because it is
+    what `Engine::scope` promises everywhere else, and
+    `LEAK_UNRELEASED_ZERO_COPY` with `release_grace` trades it for a leak.
+    Limits with one sound answer (the ring size) are reported as errors or
+    capacities and listed there as well. Ruled by the user: "document the
+    behaviour and give the users the choice"; "the policy should always be
+    to let the end user decide via bitbybit/bitflags config values how to
+    handle quirks and provide sensible defaults".

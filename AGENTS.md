@@ -13,6 +13,9 @@ completions, with buffer ownership tracked in the type system.
   same change.
 - **`docs/verification.md`** holds the formal verification: why Kani, what
   is proven, and how to write and read a proof.
+- **`docs/quirks.md`** holds the operating-system quirks: kernel behaviour
+  that conflicts with a promise charon makes, the choices the user has, and
+  the defaults.
 
 ## Layout
 
@@ -21,6 +24,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/state.rs` | Typestate markers and the sealing pattern |
 | `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
+| `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath` and `MetadataBuf`: a path the kernel reads, and metadata it writes, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
@@ -421,6 +425,18 @@ states why it cannot lose information.
   them. No hand-written shifts and masks outside those definitions.
 - Feature availability is probed at runtime (`IORING_REGISTER_PROBE`), never
   inferred from a kernel version.
+- **Quirks are the user's choice.** Kernel behaviour that charon can only
+  absorb at a cost (waiting without bound, leaking, copying, falling back,
+  refusing) is a quirk. It gets an entry in `docs/quirks.md` (behaviour,
+  threatened promise, options, default and why, pinning tests) and, where
+  more than one answer is acceptable, a flag in `quirks::Quirks`
+  (`bitflags`, in `Config::quirks`), with a typed `Config` field beside it
+  if the choice needs a value (a `Duration`, or a `bitbybit` field for
+  several small ones). The empty set is the default, and each default keeps
+  the documented guarantees exactly; a flag opts into the alternative, so a
+  new quirk never changes an existing configuration. Both sides are tested
+  against the real kernel. A limit with one sound answer is handled
+  explicitly (an error, a reported capacity) and listed there too.
 - Platform-specific code is behind `cfg` at module level, not sprinkled
   through shared modules. Do not weaken a guarantee to make a backend fit: if
   a backend cannot meet the contract, the operation is `Unsupported` there or
@@ -625,6 +641,8 @@ When a lint's setting changes, update this section and the override table
 - [ ] `unsafe` has one operation per block and a `SAFETY` comment; kernel
       claims are pinned by tests (§9).
 - [ ] Kernel data is read through integer layouts, never as Rust enums (§10).
+- [ ] A new quirk has a `docs/quirks.md` entry, a `Quirks` flag where users
+      have a choice, a guarantee-keeping default and tests on both sides (§10).
 - [ ] Atomics name their ordering; post-then-notify holds for both
       `BlockingPool` and `CpuBound` (Rayon); neither pool outlives
       `Engine::scope` or blocks forever; new behaviour lands in the engine
@@ -634,4 +652,5 @@ When a lint's setting changes, update this section and the override table
 - [ ] Every engine behaviour is tested on each Linux primary, in both
       profiles; kqueue and IOCP changes are type-checked for their targets
       (§15).
-- [ ] `docs/architecture.md` and the lint section (§14) are up to date.
+- [ ] `docs/architecture.md`, `docs/quirks.md` and the lint section (§14)
+      are up to date.

@@ -38,7 +38,9 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::thread::{self, Scope};
+use std::time::Instant;
 
 use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
@@ -55,6 +57,7 @@ use crate::op::{
 };
 use crate::path::{KernelPath, MetadataBuf, RawPath};
 use crate::pool::{self, Pool};
+use crate::quirks::Quirks;
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
@@ -74,7 +77,11 @@ pub struct Config {
     /// many operations up front, even if a backend lowers the effective
     /// limit.
     pub capacity: u32,
-    /// Submission-queue entries for io_uring.
+    /// Submission-queue entries for io_uring, at most 32768; more makes
+    /// [`Engine::scope`] fail with [`ErrorKind::InvalidInput`] while io_uring
+    /// is allowed. The completion queue gets four times as many, capped at
+    /// the kernel's 65536, so above 16384 entries the in-flight limit
+    /// ([`Engine::capacity`]) is below this number.
     pub ring_entries: u32,
     /// Blocking-pool threads. Zero disables the pool.
     pub workers: usize,
@@ -85,6 +92,12 @@ pub struct Config {
     pub registered_files: u32,
     /// Most slabs pinned at once (io_uring's buffer table; at most 16384).
     pub registered_buffers: u32,
+    /// How the engine handles operating-system quirks; empty takes every
+    /// default. See [`Quirks`] and `docs/quirks.md`.
+    pub quirks: Quirks,
+    /// The longest teardown waits for buffers the kernel still holds, under
+    /// [`Quirks::LEAK_UNRELEASED_ZERO_COPY`]. Unused without it.
+    pub release_grace: Duration,
 }
 
 impl Default for Config {
@@ -96,6 +109,8 @@ impl Default for Config {
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
+            quirks: Quirks::empty(),
+            release_grace: Duration::from_secs(5),
         }
     }
 }
@@ -142,6 +157,20 @@ impl Config {
         self.registered_buffers = buffers;
         self
     }
+
+    /// Sets [`quirks`](Self::quirks).
+    #[must_use]
+    pub const fn with_quirks(mut self, quirks: Quirks) -> Self {
+        self.quirks = quirks;
+        self
+    }
+
+    /// Sets [`release_grace`](Self::release_grace).
+    #[must_use]
+    pub const fn with_release_grace(mut self, grace: Duration) -> Self {
+        self.release_grace = grace;
+        self
+    }
 }
 
 /// An operation parked in the slot table while a backend owns it.
@@ -151,6 +180,7 @@ enum Held<S: MemorySource, P: Phase> {
     Write(IoBuf<S, InFlight<P>>),
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
+    SendZeroCopy(IoBuf<S, InFlight<P>>),
     Socket,
     Accept,
     Connect,
@@ -188,6 +218,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
+            SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { .. } => Self::Accept,
             SyscallOp::Connect { .. } => Self::Connect,
@@ -212,6 +243,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Write(buf) => Held::Write(buf.cancel()),
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
+            Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
             Self::Socket => Held::Socket,
             Self::Accept => Held::Accept,
             Self::Connect => Held::Connect,
@@ -238,6 +270,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Write(_) => SyscallOpKind::Write,
             Self::Recv(_) => SyscallOpKind::Recv,
             Self::Send(_) => SyscallOpKind::Send,
+            Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
@@ -265,6 +298,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendZeroCopy(_)
             | Self::Connect
             | Self::Shutdown
             | Self::Close(_)
@@ -291,6 +325,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
@@ -320,6 +355,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept
             | Self::Shutdown
@@ -366,6 +402,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
+            // SAFETY: forwarded from the caller; the driver reports a
+            // zero-copy send only after the kernel's release notification.
+            Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
             Self::Socket => Done::Socket(adopt()),
             Self::Accept => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
@@ -522,6 +561,10 @@ pub struct Engine<'env, S: MemorySource> {
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
     wake: Receiver<()>,
+    /// From [`Config::quirks`].
+    quirks: Quirks,
+    /// From [`Config::release_grace`].
+    release_grace: Duration,
     _thread: PhantomData<*const ()>,
 }
 
@@ -598,6 +641,9 @@ impl<S: MemorySource> Engine<'_, S> {
     /// [`active_backends`](Self::active_backends)).
     pub fn scope<R>(config: &Config, f: impl FnOnce(&mut Engine<'_, S>) -> R) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
+        if allowed.contains(BackendMask::LINUX_IO_URING) && config.ring_entries > MAX_RING_ENTRIES {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier());
@@ -606,11 +652,17 @@ impl<S: MemorySource> Engine<'_, S> {
             inline: allowed.contains(BackendMask::INLINE),
             files: config.registered_files,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            quirks: config.quirks,
+            release_grace: config.release_grace,
             shared: &shared,
         };
         thread::scope(move |scope| parts.run(scope, primary, f))
     }
 }
+
+/// The most submission-queue entries io_uring accepts (`IORING_MAX_ENTRIES`).
+/// The engine rejects more instead of letting the kernel shrink the ring.
+const MAX_RING_ENTRIES: u32 = 32768;
 
 /// What [`Engine::scope`] hands into the thread scope.
 struct Parts<'env> {
@@ -618,6 +670,8 @@ struct Parts<'env> {
     inline: bool,
     files: u32,
     workers: usize,
+    quirks: Quirks,
+    release_grace: Duration,
     shared: &'env pool::Shared,
 }
 
@@ -657,6 +711,8 @@ impl<'env> Parts<'env> {
             ready: VecDeque::with_capacity(usize_from(self.capacity)),
             remote,
             wake,
+            quirks: self.quirks,
+            release_grace: self.release_grace,
             _thread: PhantomData,
         };
         // Dropping the engine drains it and disconnects the workers, also
@@ -1103,6 +1159,19 @@ impl<S: MemorySource> Engine<'_, S> {
             }
             Ok(_) | Err(_) => None,
         };
+        // io_uring cancels an operation blocked in one of its worker threads
+        // by interrupting it, so it ends with `EINTR`: the cancellation took
+        // effect (`cancelled_splice_moves_nothing`). Only where a failure
+        // means no effect; otherwise the interruption stays an uncertain
+        // failure.
+        if flight.backend == Backend::LinuxIoUring
+            && matches!(flight.phase, FlightPhase::Canceling(_))
+            && matches!(flight.phase.quiet_failure(), FailureEffect::NoEffect)
+            && let Err(error) = event.result
+            && error.kind() == ErrorKind::Interrupted
+        {
+            event.result = Err(Error::new(ErrorKind::Canceled));
+        }
         let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
@@ -1114,6 +1183,13 @@ impl<S: MemorySource> Engine<'_, S> {
 
     /// Cancels everything and waits until every backend has released every
     /// buffer.
+    ///
+    /// # Errors
+    ///
+    /// If waiting fails, or with [`ErrorKind::TimedOut`] once
+    /// [`Config::release_grace`] has passed while every operation left is
+    /// one the kernel holds no matter what ([`Quirks::LEAK_UNRELEASED_ZERO_COPY`]).
+    /// Either way the caller leaks what is left.
     fn drain(&mut self) -> Result<(), Error> {
         let running: Vec<CompletionCookie> = self
             .slots
@@ -1130,8 +1206,41 @@ impl<S: MemorySource> Engine<'_, S> {
         for cookie in running {
             self.request_cancel(cookie);
         }
-        while self.wait()?.is_some() {}
-        Ok(())
+        let deadline = self
+            .quirks
+            .contains(Quirks::LEAK_UNRELEASED_ZERO_COPY)
+            .then(|| Instant::now().checked_add(self.release_grace))
+            .flatten();
+        loop {
+            while self.reap().is_some() {}
+            if self.slots.is_empty() {
+                return Ok(());
+            }
+            // Only operations no cancel can end are left: wait for them no
+            // longer than the user allowed.
+            let held = usize_from(self.primary.unreleased()) == self.slots.len();
+            match deadline.filter(|_| held) {
+                Some(deadline) => self.wait_held(deadline)?,
+                // A completion drained is dropped; `None` means the table is
+                // empty, which the next round reports.
+                None => drop(self.wait()?),
+            }
+        }
+    }
+
+    /// Waits for an operation the kernel holds whatever the engine does,
+    /// until `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::TimedOut`] once `deadline` has passed, or if waiting
+    /// fails.
+    fn wait_held(&mut self, deadline: Instant) -> Result<(), Error> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut));
+        }
+        self.primary.poll_for(&mut self.ready, left)
     }
 
     #[cfg(all(test, target_os = "linux", not(miri)))]
@@ -1294,7 +1403,7 @@ fn describe_all<'a, S: MemorySource, const N: usize>(
     files: &'a Slots<Registered>,
 ) -> Result<[Request<'a>; N], Error> {
     // Placeholder entries, each overwritten below.
-    let mut requests = [Request::Timeout { duration: core::time::Duration::ZERO }; N];
+    let mut requests = [Request::Timeout { duration: Duration::ZERO }; N];
     for (request, op) in requests.iter_mut().zip(ops) {
         *request = describe(op, files)?;
     }
@@ -1308,6 +1417,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Write { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
+        | Request::SendZeroCopy { target, .. }
         | Request::Accept { target }
         | Request::Connect { target, .. }
         | Request::Shutdown { target, .. }
@@ -1358,6 +1468,9 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Send { target, ref buf } => {
             Request::Send { target: resolve(files, target)?, buf: raw(buf, false) }
+        }
+        SyscallOp::SendZeroCopy { target, ref buf } => {
+            Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, false) }
         }
         SyscallOp::Socket { domain, kind } => Request::Socket { domain, kind },
         SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
@@ -1446,6 +1559,12 @@ impl<S: MemorySource> Engine<'_, S> {
         } else {
             None
         }
+    }
+
+    /// Zero-copy send results io_uring held back for their release
+    /// notification, if it is the primary.
+    const fn held_back(&self) -> Option<u32> {
+        if let Primary::Uring(driver) = &self.primary { Some(driver.held_back) } else { None }
     }
 
     /// How the primary holds a registered file.
@@ -1810,6 +1929,7 @@ mod tests {
                     K::Connect,
                     K::Send,
                     K::Recv,
+                    K::SendZeroCopy,
                     K::Shutdown,
                     K::Splice,
                     K::Tee,
@@ -2273,17 +2393,23 @@ mod tests {
 
     #[test]
     fn cancelled_splice_moves_nothing() {
-        each(&[URING], |engine| {
-            let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
-            let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
-            let ticket = engine
-                .submit(splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None))
-                .expect("submit");
-            let _canceling = engine.cancel(ticket);
-            let done = only(engine);
-            assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-            assert!(matches!(done.done, Done::Splice));
-        });
+        // Cancelled at once, and after a worker thread has blocked in it,
+        // which the kernel ends with `EINTR`.
+        for wait in [Duration::ZERO, Duration::from_millis(50)] {
+            each(&[URING], |engine| {
+                let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
+                let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
+                let ticket = engine
+                    .submit(splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None))
+                    .expect("submit");
+                thread::sleep(wait);
+                assert!(engine.reap().is_none());
+                let _canceling = engine.cancel(ticket);
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                assert!(matches!(done.done, Done::Splice));
+            });
+        }
     }
 
     #[test]
@@ -2330,6 +2456,27 @@ mod tests {
             assert_eq!(error.os_code(), rustix::io::Errno::BADF.raw_os_error());
             assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x"));
         });
+    }
+
+    #[test]
+    fn oversized_rings_are_rejected_not_shrunk() {
+        let rejected =
+            Engine::<Heap>::scope(&config(URING).with_ring_entries(MAX_RING_ENTRIES + 1), |_| ())
+                .expect_err("io_uring takes at most 32768 entries");
+        assert_eq!(rejected.kind(), ErrorKind::InvalidInput);
+        // Without io_uring the setting is unused.
+        Engine::<Heap>::scope(&config(EPOLL).with_ring_entries(MAX_RING_ENTRIES + 1), |engine| {
+            assert_eq!(engine.active_backends(), EPOLL);
+        })
+        .expect("engine");
+        // The largest ring is created as asked, its completion queue capped
+        // at 65536 entries: (65536 - 2) / 3 operations.
+        let largest = config(URING).with_ring_entries(MAX_RING_ENTRIES).with_capacity(1 << 16);
+        Engine::<Heap>::scope(&largest, |engine| {
+            assert_eq!(engine.active_backends(), URING);
+            assert_eq!(engine.capacity(), 21844);
+        })
+        .expect("engine");
     }
 
     #[test]
@@ -2755,6 +2902,7 @@ mod tests {
                     Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
                     other @ (Done::Read(_)
                     | Done::Write(_)
+                    | Done::SendZeroCopy(_)
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -2838,6 +2986,7 @@ mod tests {
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)
+            | Done::SendZeroCopy(_)
             | Done::Connect
             | Done::Shutdown
             | Done::Close(_)
@@ -2868,6 +3017,210 @@ mod tests {
         listener.set_nonblocking(true).expect("non-blocking");
         let address = listener.local_addr().expect("address");
         (listener, address)
+    }
+
+    /// A connected loopback TCP pair: the client and the server's end.
+    fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let (listener, address) = listener();
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        listener.set_nonblocking(false).expect("blocking");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    #[test]
+    fn zero_copy_sends_complete_after_the_release_notification() {
+        each(&[URING], |engine| {
+            let (client, server) = tcp_pair();
+            let ticket = engine
+                .submit(SyscallOp::SendZeroCopy {
+                    target: client.as_fd().into(),
+                    buf: filled(b"obol"),
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"obol"));
+            // The kernel posted the result flagged `F_MORE`, then the
+            // notification; the engine saw one completion.
+            assert_eq!(engine.held_back(), Some(1));
+            assert_eq!(engine.in_flight(), 0);
+            assert!(engine.wait().expect("wait").is_none());
+            assert_eq!(take(&server), b"obol");
+        });
+    }
+
+    /// A loopback pair whose server end holds little and reads nothing yet.
+    fn stalled_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let (listener, address) = listener();
+        // Inherited by the accepted socket, so the window starts small.
+        // At 4 KiB, a reader that started late took over a minute under a
+        // parallel test run, likely waiting on TCP's backed-off zero-window
+        // probes (the loopback MSS is about 64 KiB); 256 KiB did not.
+        rustix::net::sockopt::set_socket_recv_buffer_size(&listener, 256 << 10).expect("SO_RCVBUF");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        listener.set_nonblocking(false).expect("blocking");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    /// Reads everything `server` receives until the client shuts down.
+    fn drain_peer(server: &std::net::TcpStream) -> usize {
+        let read = std::io::copy(&mut &*server, &mut std::io::sink()).expect("read");
+        usize::try_from(read).expect("fits")
+    }
+
+    const STALLED_LEN: usize = 4 << 20;
+
+    fn send_zero_copy(
+        engine: &mut Engine<'_, Heap>,
+        client: &std::net::TcpStream,
+    ) -> Ticket<Running> {
+        engine
+            .submit(SyscallOp::SendZeroCopy {
+                target: client.as_fd().into(),
+                buf: filled(&vec![7; STALLED_LEN]),
+            })
+            .expect("submit")
+    }
+
+    /// Waits until the send's result is in and only the release is owed.
+    fn until_held(engine: &mut Engine<'_, Heap>) {
+        let start = Instant::now();
+        while engine.held_back() != Some(1) {
+            assert!(engine.reap().is_none(), "completed while the peer reads nothing");
+            assert!(start.elapsed() < Duration::from_secs(5), "the result never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn zero_copy_holds_the_buffer_until_a_stalled_peer_reads() {
+        each(&[URING], |engine| {
+            let (client, server) = stalled_pair();
+            let ticket = send_zero_copy(engine, &client);
+            until_held(engine);
+            // Cancelling after the result changes nothing: the kernel still
+            // reads the buffer, so the engine still owns it.
+            let canceling = engine.cancel(ticket);
+            thread::sleep(Duration::from_millis(100));
+            assert!(engine.reap().is_none());
+            assert_eq!(engine.in_flight(), 1);
+            thread::scope(|s| {
+                let reader = s.spawn(|| drain_peer(&server));
+                let done = only(engine);
+                assert_eq!(done.cookie, canceling.cookie());
+                // A short send that went through, not a cancellation.
+                let TerminalOutcome::Completed(sent) = done.outcome else {
+                    panic!("released, yet {:?}", done.outcome)
+                };
+                assert!(sent > 0 && usize_from(sent) <= STALLED_LEN);
+                assert!(matches!(done.done, Done::SendZeroCopy(_)));
+                client.shutdown(std::net::Shutdown::Write).expect("shutdown");
+                assert_eq!(reader.join().expect("reader"), usize_from(sent));
+            });
+        });
+    }
+
+    #[test]
+    fn teardown_waits_for_zero_copy_release_by_default() {
+        const DELAY: Duration = Duration::from_millis(300);
+        // The sockets outlive the engine, so closing one cannot release
+        // the buffer.
+        let (client, server) = stalled_pair();
+        thread::scope(|s| {
+            let start = Instant::now();
+            let reader = s.spawn(|| {
+                thread::sleep(DELAY);
+                drain_peer(&server)
+            });
+            Engine::scope(&config(URING), |engine| {
+                assert_eq!(engine.active_backends(), URING);
+                let _ticket = send_zero_copy(engine, &client);
+                until_held(engine);
+            })
+            .expect("engine");
+            let took = start.elapsed();
+            client.shutdown(std::net::Shutdown::Write).expect("shutdown");
+            assert!(reader.join().expect("reader") > 0);
+            assert!(took >= DELAY, "returned before the kernel let go: {took:?}");
+        });
+    }
+
+    #[test]
+    fn teardown_can_leak_unreleased_zero_copy_buffers() {
+        const GRACE: Duration = Duration::from_millis(200);
+        let (client, server) = stalled_pair();
+        let leaky =
+            config(URING).with_quirks(Quirks::LEAK_UNRELEASED_ZERO_COPY).with_release_grace(GRACE);
+        let start = Instant::now();
+        Engine::scope(&leaky, |engine| {
+            assert_eq!(engine.active_backends(), URING);
+            let _ticket = send_zero_copy(engine, &client);
+            until_held(engine);
+        })
+        .expect("engine");
+        let took = start.elapsed();
+        assert!(took >= GRACE, "gave up after {took:?}");
+        assert!(took < Duration::from_secs(5), "waited for the peer: {took:?}");
+        // The kernel still finishes the send from the leaked buffer.
+        thread::scope(|s| {
+            let reader = s.spawn(|| drain_peer(&server));
+            thread::sleep(Duration::from_millis(100));
+            client.shutdown(std::net::Shutdown::Write).expect("shutdown");
+            assert!(reader.join().expect("reader") > 0);
+        });
+    }
+
+    #[test]
+    fn teardown_does_not_wait_out_the_grace_needlessly() {
+        let (client, server) = tcp_pair();
+        let leaky = config(URING)
+            .with_quirks(Quirks::LEAK_UNRELEASED_ZERO_COPY)
+            .with_release_grace(Duration::from_secs(30));
+        let start = Instant::now();
+        Engine::scope(&leaky, |engine| {
+            let _ticket = engine
+                .submit(SyscallOp::SendZeroCopy {
+                    target: client.as_fd().into(),
+                    buf: filled(b"obol"),
+                })
+                .expect("submit");
+        })
+        .expect("engine");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(take(&server), b"obol");
+    }
+
+    #[test]
+    fn zero_copy_needs_a_capable_socket() {
+        each(&[URING], |engine| {
+            // Unix-domain sockets cannot send zero-copy.
+            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let _ticket = engine
+                .submit(SyscallOp::SendZeroCopy { target: left.as_fd().into(), buf: filled(b"x") })
+                .expect("submit");
+            let done = only(engine);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("not zero-copy capable, yet {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(effect, FailureEffect::NoEffect);
+            assert!(matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"x"));
+            assert!(engine.wait().expect("wait").is_none());
+        });
+        each(&[EPOLL, POOL], |engine| {
+            let (client, _server) = tcp_pair();
+            let rejected = engine
+                .submit(SyscallOp::SendZeroCopy {
+                    target: client.as_fd().into(),
+                    buf: filled(b"x"),
+                })
+                .expect_err("only io_uring sends zero-copy");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::SendZeroCopy { .. }), "comes back intact");
+        });
     }
 
     #[test]
