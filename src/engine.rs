@@ -231,8 +231,9 @@ struct Flight<S: MemorySource> {
     backend: Backend,
     phase: FlightPhase<S>,
     /// The registered descriptor a linked operation acts on, held until its
-    /// completion so `unregister` reports `Busy` meanwhile: the kernel
-    /// looks a link's file up only when the link starts.
+    /// completion so `unregister` reports `Busy` meanwhile: the kernel may
+    /// look a link's file up only when the link starts (assumed, not
+    /// pinned; holding is safe either way).
     hold: Option<Arc<OwnedDescriptor>>,
 }
 
@@ -349,8 +350,11 @@ impl Remote {
     pub fn wake(&self) {
         // Release pairs with the Acquire swap in `Engine::wait_or_wake`;
         // post the request, then notify, so a waiter woken by the notifier
-        // sees it.
-        self.shared.requested.store(true, Ordering::Release);
+        // sees it. A request already pending was posted by a `wake` that
+        // notifies after it, and the engine reports both at once.
+        if self.shared.requested.swap(true, Ordering::Release) {
+            return;
+        }
         self.shared.notifier.notify();
         // Full means a wakeup is already pending; disconnected means the
         // engine is gone. Neither needs another.
@@ -510,6 +514,7 @@ impl<S: MemorySource> Engine<'_, S> {
             Err(error) => return Err((error, descriptor)),
         };
         let (index, generation) = vacant.insert(Registered {
+            inline: Registered::classify(&descriptor),
             descriptor: Arc::new(descriptor),
             #[cfg(windows)]
             associated,
@@ -624,9 +629,10 @@ impl<S: MemorySource> Engine<'_, S> {
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
     /// Operation graphs will link on every backend.
     ///
-    /// The kernel looks a linked operation's target up when the operation
-    /// starts, after its predecessor finished, so targets must be `'static`
-    /// borrows or registered files, as for [`queue`](Self::queue):
+    /// The kernel may look a linked operation's target up only when the
+    /// operation starts, after its predecessor finished, so targets must be
+    /// `'static` borrows or registered files, as for [`queue`](Self::queue).
+    /// A registered file cannot be unregistered until its link completes:
     ///
     /// ```compile_fail,E0597
     /// # use std::os::fd::AsFd;
@@ -1209,13 +1215,18 @@ mod tests {
         std::fs::File::options().read(true).write(true).open(path).expect(path)
     }
 
+    /// `path`, registered: only registered devices are classified inline.
+    fn registered_device<S: MemorySource>(engine: &mut Engine<'_, S>, path: &str) -> FileId {
+        engine.register(device(path).into()).expect("register")
+    }
+
     #[test]
     fn proven_devices_run_inline() {
         each(&WITH_INLINE, |engine| {
-            let null = device("/dev/null");
+            let null = registered_device(engine, "/dev/null");
             let ticket = engine
                 .submit(SyscallOp::Write {
-                    target: null.as_fd().into(),
+                    target: null.into(),
                     buf: filled(b"lethe"),
                     offset: None,
                 })
@@ -1226,8 +1237,8 @@ mod tests {
             let done = engine.reap().expect("finished during submit");
             assert_eq!(done.outcome, TerminalOutcome::Completed(5));
 
-            let zero = device("/dev/zero");
-            let ticket = engine.submit(read_op(zero.as_fd().into(), 16)).expect("submit");
+            let zero = registered_device(engine, "/dev/zero");
+            let ticket = engine.submit(read_op(zero.into(), 16)).expect("submit");
             assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
             let done = engine.reap().expect("finished during submit");
             assert_eq!(done.outcome, TerminalOutcome::Completed(16));
@@ -1244,13 +1255,9 @@ mod tests {
     #[test]
     fn inline_failures_are_completions() {
         each(&WITH_INLINE, |engine| {
-            let full = device("/dev/full");
+            let full = registered_device(engine, "/dev/full");
             let ticket = engine
-                .submit(SyscallOp::Write {
-                    target: full.as_fd().into(),
-                    buf: filled(b"x"),
-                    offset: None,
-                })
+                .submit(SyscallOp::Write { target: full.into(), buf: filled(b"x"), offset: None })
                 .expect("accepted: the failure is the operation's result");
             assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
             let done = engine.reap().expect("finished during submit");
@@ -1281,7 +1288,17 @@ mod tests {
             }
             // An unknown character device declines, even a harmless one.
             let urandom = std::fs::File::open("/dev/urandom").expect("/dev/urandom");
-            if let Ok(ticket) = engine.submit(read_op(urandom.as_fd().into(), 8)) {
+            let urandom = engine.register(urandom.into()).expect("register");
+            if let Ok(ticket) = engine.submit(read_op(urandom.into(), 8)) {
+                not_inline(engine, &ticket);
+            }
+            // A proven device, but borrowed: never probed, so not proven.
+            let null = device("/dev/null");
+            if let Ok(ticket) = engine.submit(SyscallOp::Write {
+                target: null.as_fd().into(),
+                buf: filled(b"x"),
+                offset: None,
+            }) {
                 not_inline(engine, &ticket);
             }
             // A regular file is storage, not a proven device.
@@ -1289,9 +1306,9 @@ mod tests {
             let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("pool or ring");
             not_inline(engine, &ticket);
             // Too large to copy on the engine's thread.
-            let zero = device("/dev/zero");
+            let zero = registered_device(engine, "/dev/zero");
             let big = usize_from(crate::inline::MAX_BYTES) + 1;
-            if let Ok(ticket) = engine.submit(read_op(zero.as_fd().into(), big)) {
+            if let Ok(ticket) = engine.submit(read_op(zero.into(), big)) {
                 not_inline(engine, &ticket);
             }
             // A timeout that has to wait.
@@ -1307,13 +1324,9 @@ mod tests {
     #[test]
     fn inline_is_used_only_when_allowed() {
         each(&[URING], |engine| {
-            let null = device("/dev/null");
+            let null = registered_device(engine, "/dev/null");
             let ticket = engine
-                .submit(SyscallOp::Write {
-                    target: null.as_fd().into(),
-                    buf: filled(b"x"),
-                    offset: None,
-                })
+                .submit(SyscallOp::Write { target: null.into(), buf: filled(b"x"), offset: None })
                 .expect("submit");
             assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));

@@ -51,7 +51,10 @@ optional layer over it, not the foundation.
       |                          |
       v                          v
  engine::Engine   submit / submit_graph -> Ticket   cancel -> Ticket<Canceling>
+                  queue + flush (staged batch), submit_chain (linked) -> Tickets
                   reap / wait -> Completion (with TerminalOutcome + buffers)
+                  wait_or_wake -> Completion | Remote | Idle
+                  remote() -> Remote: wake from any thread
                   (planned: DAG scheduler, KTLS/protocol lowering, HardwareCaps)
       |
       v
@@ -64,7 +67,9 @@ optional layer over it, not the foundation.
 
 **The state machine.** The engine is plain data plus methods. Every call does
 a bounded amount of work and returns; nothing runs unless the caller calls
-`submit`, `cancel`, `reap` or `wait`. Two state machines nest:
+`submit`, `queue`, `flush`, `submit_chain`, `cancel`, `reap`, `wait` or
+`wait_or_wake`. A `Remote` only interrupts a waiting engine; it runs
+nothing. Two state machines nest:
 
 - Per operation, in the type system:
   `Unsubmitted -> InFlight<Running> -> InFlight<Canceling> -> Completed`,
@@ -152,7 +157,8 @@ What the engine promises, whatever the backend:
   read, the read blocks; give such descriptors `O_NONBLOCK`. `Inline`
   execution only accepts operations and targets proven to never block and to
   finish in bounded O(1) time (for example `/dev/null`, `/dev/zero`,
-  `/dev/full`); unknown character devices still decline.
+  `/dev/full`, classified once when registered); unknown character devices
+  and borrowed descriptors decline.
 - **A transfer the descriptor cannot perform fails at once.** Readiness
   drivers check the access mode before waiting, so writing to a read-only
   descriptor reports `EBADF` as io_uring does, instead of waiting forever.
@@ -173,7 +179,7 @@ What the engine promises, whatever the backend:
 
 | Backend | Cancel request | Outcome |
 |---|---|---|
-| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)` (`-ECANCELED` comes only before any transfer), or the real result if it finished first |
+| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)`, or the real result if it finished first. *Unverified:* this assumes `-ECANCELED` comes only before any transfer; no test pins it, and an interrupted io-wq transfer may break it (it would then be `Uncertain`) |
 | epoll, kqueue | Deregister the readiness wait | `Canceled(NoEffect)` at once if no transfer happened yet |
 | IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
 | Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
@@ -208,7 +214,7 @@ position is priority. Drivers exist today for these:
 
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
-| `Inline` | `inline.rs` | read/write on Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB; zero-length timeouts | Runs during `submit`; identifies devices by number (1:3, 1:5, 1:7), not path; declines everything else, including other character devices |
+| `Inline` | `inline.rs` | read/write on registered Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB (an unmeasured limit); zero-length timeouts | Runs during `submit`; `register` identifies devices by number (1:3, 1:5, 1:7), not path, so submission makes no probe syscall; declines borrowed descriptors and everything else, including other character devices |
 | `LinuxIoUring` | `sys/uring.rs` | read, write, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE` |
 | `LinuxEpoll` | `sys/epoll.rs` | read/write on pollable descriptors, timeout, cancel | Used when io_uring is unavailable; declines regular files |
 | `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write on pollable descriptors, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage |
@@ -391,9 +397,12 @@ reserved up front but can grow while cancelled timers wait to surface.
   entry. `unregister` flushes first, so the kernel holds its own file
   reference before the engine closes the descriptor
   (`unregistering_hands_staged_operations_over_first`). A link after the
-  first looks its file up only when it starts, so each chained operation's
-  slot holds the registered descriptor until it completes and `unregister`
-  reports `Busy` meanwhile (`linked_targets_stay_registered_until_they_run`).
+  first may look its file up only when it starts (*unverified*: assumed
+  from the kernel's deferred file assignment, not pinned by a test), so
+  each chained operation's slot holds the registered descriptor until it
+  completes and `unregister` reports `Busy` meanwhile
+  (`linked_targets_stay_registered_until_they_run`); the hold is safe
+  whichever way the kernel does it.
   An expiring timeout counts as a failure to the kernel and ends its chain
   (`an_expired_timeout_ends_the_chain`).
   Pool wakeups come through an eventfd watched by a single-shot

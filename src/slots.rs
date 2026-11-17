@@ -258,6 +258,23 @@ mod tests {
     }
 
     #[test]
+    fn next_keys_predict_inserts_after_out_of_order_frees() {
+        let mut slots = Slots::new(6);
+        let keys: Vec<_> = (0..6).map(|value| slots.insert(value).unwrap()).collect();
+        // Free in a permuted order, so the free list is no longer sorted.
+        for &at in &[4, 1, 5, 0] {
+            let (index, generation) = keys[at];
+            slots.remove(index, generation).unwrap();
+        }
+        assert_eq!(slots.next_keys::<5>(), None, "only four are free");
+        let predicted = slots.next_keys::<3>().unwrap();
+        let inserted = [10, 11, 12].map(|value| slots.insert(value).unwrap());
+        assert_eq!(predicted, inserted);
+        assert!(predicted.iter().all(|&(index, generation)| generation == 1 && index != 2));
+        assert_eq!(slots.next_keys::<1>(), Some([slots.vacant().unwrap().key()]));
+    }
+
+    #[test]
     fn full_table_returns_the_value() {
         let mut slots = Slots::new(1);
         slots.insert(1).unwrap();

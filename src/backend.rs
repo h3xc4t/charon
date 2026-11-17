@@ -20,8 +20,9 @@ flat_enum! {
     /// [`BackendMask`] and its priority (lower wins).
     pub enum Backend {
         /// Runs during `submit`: only operations proven never to block and
-        /// to finish in bounded time (`/dev/null`, `/dev/zero`, `/dev/full`
-        /// on Linux, small transfers, zero-length timeouts).
+        /// to finish in bounded time (small transfers on registered
+        /// `/dev/null`, `/dev/zero`, `/dev/full` on Linux, zero-length
+        /// timeouts).
         Inline,
         /// Linux `io_uring`: shared submission/completion rings.
         LinuxIoUring,

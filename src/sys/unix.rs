@@ -25,17 +25,19 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 /// at once without waiting: Linux `/dev/null` (1:3), `/dev/zero` (1:5) and
 /// `/dev/full` (1:7). Device numbers are fixed by the kernel's device list;
 /// other systems assign them differently, so nothing qualifies there.
+#[cfg(target_os = "linux")]
 pub(crate) fn is_inline_device(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     let stat = rustix::fs::fstat(fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
-        return Ok(false);
-    }
-    #[cfg(target_os = "linux")]
-    let proven = rustix::fs::major(stat.st_rdev) == 1
-        && matches!(rustix::fs::minor(stat.st_rdev), 3 | 5 | 7);
-    #[cfg(not(target_os = "linux"))]
-    let proven = false;
-    Ok(proven)
+    Ok(FileType::from_raw_mode(stat.st_mode) == FileType::CharacterDevice
+        && rustix::fs::major(stat.st_rdev) == 1
+        && matches!(rustix::fs::minor(stat.st_rdev), 3 | 5 | 7))
+}
+
+/// See the Linux version: no device is proven here, so nothing is probed.
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Linux version")]
+pub(crate) const fn is_inline_device(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(false)
 }
 
 /// Whether `fd` was opened for transfers in `direction`.

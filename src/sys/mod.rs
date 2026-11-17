@@ -98,9 +98,24 @@ pub(crate) enum Direction {
 #[derive(Debug)]
 pub(crate) struct Registered {
     pub(crate) descriptor: Arc<OwnedDescriptor>,
+    /// A device the `Inline` backend may run transfers on, classified once
+    /// at registration so submission needs no probe.
+    pub(crate) inline: bool,
     /// Associated with this engine's completion port.
     #[cfg(windows)]
     pub(crate) associated: bool,
+}
+
+impl Registered {
+    /// Whether `descriptor` is a device the `Inline` backend may run
+    /// transfers on. A failed probe proves nothing, so it says no.
+    pub(crate) fn classify(descriptor: &OwnedDescriptor) -> bool {
+        #[cfg(unix)]
+        let borrowed = std::os::fd::AsFd::as_fd(descriptor);
+        #[cfg(windows)]
+        let borrowed = std::os::windows::io::AsHandle::as_handle(descriptor);
+        os::is_inline_device(borrowed).unwrap_or(false)
+    }
 }
 
 /// The descriptor an operation acts on, resolved by the engine.

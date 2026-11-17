@@ -2,9 +2,10 @@
 //! `submit` with no queue, thread or kernel ring.
 //!
 //! "Proven" is deliberately narrow. A transfer runs inline only on a
-//! character device whose behaviour the kernel fixes (Linux `/dev/null`,
-//! `/dev/zero`, `/dev/full`, recognised by device number, not by path), and
-//! only up to [`MAX_BYTES`], so the copy is bounded. A timeout runs inline
+//! registered character device whose behaviour the kernel fixes (Linux
+//! `/dev/null`, `/dev/zero`, `/dev/full`, recognised by device number when
+//! registered, not by path), and only up to [`MAX_BYTES`], so the copy is
+//! bounded. Borrowed descriptors are never probed and never run inline. A timeout runs inline
 //! only if its duration is zero. Everything else is declined, untouched, and
 //! the next backend is offered it.
 
@@ -52,8 +53,9 @@ impl Driver for Inline {
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             Request::Timeout { .. } | Request::FsSync { .. } => return Start::Declined,
         };
-        // A failed probe proves nothing; decline rather than guess.
-        if buf.len > MAX_BYTES || !sys::os::is_inline_device(target.descriptor).unwrap_or(false) {
+        // Only registered descriptors were classified; probing a borrowed
+        // one would cost a syscall on every small transfer.
+        if buf.len > MAX_BYTES || !target.registered.is_some_and(|registered| registered.inline) {
             return Start::Declined;
         }
         let result = sys::os::perform_blocking(request, target.descriptor);

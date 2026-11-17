@@ -244,3 +244,30 @@ impl Driver for Pool<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn wait_returns_when_woken_from_another_thread() {
+        let shared = Shared::new(1, sys::Notifier::None);
+        let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+        thread::scope(|scope| {
+            // An idle worker and no jobs: only the wakeup can arrive. (The
+            // engine never starts a pool without workers.)
+            let mut pool = Pool::start(scope, 1, &shared).expect("pool");
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                wake.send(()).expect("waiter alive");
+            });
+            let mut out = VecDeque::new();
+            pool.wait(&mut out, &woken).expect("wait");
+            assert!(out.is_empty(), "woken, not completed");
+            // Dropping the pool disconnects the worker, so the scope joins.
+            drop(pool);
+        });
+    }
+}
