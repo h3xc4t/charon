@@ -118,7 +118,7 @@ strip = "none"
 windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory"] }
 
 # Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
-# eventfd, mmap. `std` feature: descriptors are the standard library's
+# eventfd, mmap, send/recv. `std` feature: descriptors are the standard library's
 # `OwnedFd`/`BorrowedFd`.
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "pipe"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "event", "io_uring", "mm", "pipe", "net"] }

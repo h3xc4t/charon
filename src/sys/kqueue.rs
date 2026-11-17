@@ -30,7 +30,8 @@ use rustix::event::kqueue::{
 use rustix::io::Errno;
 
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait,
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target,
+    Transfer, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -94,15 +95,14 @@ const fn timer_ident(cookie: CompletionCookie) -> isize {
 #[derive(Debug)]
 struct Pending {
     descriptor: HeldDescriptor,
-    direction: Direction,
+    transfer: Transfer,
     buf: RawBuf,
-    offset: Option<u64>,
 }
 
 impl Pending {
     fn filter(&self) -> EventFilter {
         let fd = self.descriptor.borrow().as_raw_fd();
-        match self.direction {
+        match self.transfer.direction() {
             Direction::Read => EventFilter::Read(fd),
             Direction::Write => EventFilter::Write(fd),
         }
@@ -110,10 +110,7 @@ impl Pending {
 
     fn attempt(&self, available: usize) -> Result<u32, Errno> {
         let target = Target { descriptor: self.descriptor.borrow(), registered: None };
-        let request = match self.direction {
-            Direction::Read => Request::Read { target, buf: self.buf, offset: self.offset },
-            Direction::Write => Request::Write { target, buf: self.buf, offset: self.offset },
-        };
+        let request = self.transfer.request(target, self.buf);
         // A read with nothing available but end-of-file still has to run
         // once to report it, so never limit below one byte.
         super::unix::perform_ready(&request, self.descriptor.borrow(), Some(available.max(1)))
@@ -220,18 +217,24 @@ impl DriverTrait for Driver<'_> {
             kind,
             SyscallOpKind::Read
                 | SyscallOpKind::Write
+                | SyscallOpKind::Recv
                 | SyscallOpKind::Timeout
                 | SyscallOpKind::AsyncCancel
-        )
+        ) || (kind == SyscallOpKind::Send && !cfg!(target_vendor = "apple"))
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let (target, direction, buf, offset) = match *request {
-            Request::Read { target, buf, offset } => (target, Direction::Read, buf, offset),
-            Request::Write { target, buf, offset } => (target, Direction::Write, buf, offset),
-            Request::Timeout { duration } => return self.start_timer(cookie, duration),
-            Request::FsSync { .. } => return Start::Declined,
+        if let Request::Timeout { duration } = *request {
+            return self.start_timer(cookie, duration);
+        }
+        // `supports` keeps `Send` away where it could raise `SIGPIPE`.
+        if !self.supports(request.kind()) {
+            return Start::Declined;
+        }
+        let Some((target, transfer, buf)) = request.transfer() else {
+            return Start::Declined;
         };
+        let direction = transfer.direction();
         // Storage always reports ready; it belongs to the blocking pool.
         match super::unix::is_disk(target.descriptor) {
             Ok(false) => {}
@@ -252,7 +255,7 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, direction, buf, offset };
+        let pending = Pending { descriptor, transfer, buf };
         let filter = pending.filter();
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));

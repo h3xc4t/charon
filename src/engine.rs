@@ -147,6 +147,8 @@ impl Config {
 enum Held<S: MemorySource, P: Phase> {
     Read(IoBuf<S, InFlight<P>>),
     Write(IoBuf<S, InFlight<P>>),
+    Recv(IoBuf<S, InFlight<P>>),
+    Send(IoBuf<S, InFlight<P>>),
     FsSync,
     Timeout,
 }
@@ -157,6 +159,8 @@ impl<S: MemorySource> Held<S, Running> {
         match op {
             SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
+            SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
+            SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::Timeout { .. } => Self::Timeout,
         }
@@ -166,6 +170,8 @@ impl<S: MemorySource> Held<S, Running> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
             Self::Write(buf) => Held::Write(buf.cancel()),
+            Self::Recv(buf) => Held::Recv(buf.cancel()),
+            Self::Send(buf) => Held::Send(buf.cancel()),
             Self::FsSync => Held::FsSync,
             Self::Timeout => Held::Timeout,
         }
@@ -177,6 +183,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
         match self {
             Self::Read(_) => SyscallOpKind::Read,
             Self::Write(_) => SyscallOpKind::Write,
+            Self::Recv(_) => SyscallOpKind::Recv,
+            Self::Send(_) => SyscallOpKind::Send,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::Timeout => SyscallOpKind::Timeout,
         }
@@ -187,7 +195,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
     /// of an error); a failed `fsync` may have flushed part of the data.
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
-            Self::Read(_) | Self::Write(_) | Self::Timeout => FailureEffect::NoEffect,
+            Self::Read(_) | Self::Write(_) | Self::Recv(_) | Self::Send(_) | Self::Timeout => {
+                FailureEffect::NoEffect
+            }
             Self::FsSync => FailureEffect::Uncertain,
         }
     }
@@ -205,8 +215,15 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
                 // SAFETY: forwarded from the caller.
                 Done::Read(unsafe { buf.complete_with_len(len) })
             }
+            Self::Recv(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller.
+                Done::Recv(unsafe { buf.complete_with_len(len) })
+            }
             // SAFETY: forwarded from the caller.
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
+            // SAFETY: forwarded from the caller.
+            Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
             Self::FsSync => Done::FsSync,
             Self::Timeout => Done::Timeout,
         }
@@ -1077,6 +1094,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
         Request::Read { target, .. }
         | Request::Write { target, .. }
+        | Request::Recv { target, .. }
+        | Request::Send { target, .. }
         | Request::FsSync { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
@@ -1106,6 +1125,12 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Write { target, ref buf, offset } => {
             Request::Write { target: resolve(files, target)?, buf: raw(buf, false), offset }
+        }
+        SyscallOp::Recv { target, ref buf } => {
+            Request::Recv { target: resolve(files, target)?, buf: raw(buf, true) }
+        }
+        SyscallOp::Send { target, ref buf } => {
+            Request::Send { target: resolve(files, target)?, buf: raw(buf, false) }
         }
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
@@ -1448,6 +1473,8 @@ mod tests {
                 SyscallOpKind::FsSync,
                 SyscallOpKind::Timeout,
                 SyscallOpKind::AsyncCancel,
+                SyscallOpKind::Send,
+                SyscallOpKind::Recv,
             ] {
                 assert!(engine.supports(kind), "{kind:?}");
             }
@@ -2060,6 +2087,79 @@ mod tests {
             assert_eq!(refused.kind(), ErrorKind::InvalidInput);
         })
         .expect("engine");
+    }
+
+    #[test]
+    fn sockets_send_and_receive() {
+        each(&POLLERS, |engine| {
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            // Waiting for data first exercises readiness, not just a
+            // transfer that can happen at once.
+            let recv = engine
+                .submit(SyscallOp::Recv {
+                    target: right.as_fd().into(),
+                    buf: IoBuf::new(Heap::new(8)),
+                })
+                .expect("submit");
+            let send = engine
+                .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"styx") })
+                .expect("submit");
+            let mut received = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                match done.done {
+                    Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
+                    Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
+                    other @ (Done::Read(_) | Done::Write(_) | Done::FsSync | Done::Timeout) => {
+                        panic!("unexpected {other:?}")
+                    }
+                }
+            }
+            assert_eq!(received.as_deref(), Some(&b"styx"[..]));
+            drop((recv, send));
+            // A closed peer ends a stream with zero bytes.
+            drop(left);
+            let _ticket = engine
+                .submit(SyscallOp::Recv {
+                    target: right.as_fd().into(),
+                    buf: IoBuf::new(Heap::new(8)),
+                })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        });
+    }
+
+    /// `MSG_NOSIGNAL`: the result is an error, not a signal. (The test
+    /// harness ignores `SIGPIPE`, so this checks the result only.)
+    #[test]
+    fn sending_to_a_closed_peer_is_a_broken_pipe() {
+        each(&POLLERS, |engine| {
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            drop(right);
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"x") })
+                .expect("submit");
+            let done = only(engine);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("sent to nobody: {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            assert_eq!(effect, FailureEffect::NoEffect);
+        });
+    }
+
+    /// Negative control: the pool takes no sockets, since they can block
+    /// forever.
+    #[test]
+    fn the_pool_takes_no_sockets() {
+        each(&[POOL], |engine| {
+            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let rejected = engine
+                .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"x") })
+                .expect_err("no backend");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Send { .. }), "comes back intact");
+        });
     }
 
     #[test]

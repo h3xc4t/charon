@@ -20,7 +20,8 @@ use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
 
 use super::{
-    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target, Wait,
+    Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Target,
+    Transfer, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -39,14 +40,13 @@ const EVENTS: usize = 64;
 #[derive(Debug)]
 struct Pending {
     descriptor: HeldDescriptor,
-    direction: Direction,
+    transfer: Transfer,
     buf: RawBuf,
-    offset: Option<u64>,
 }
 
 impl Pending {
     fn flags(&self) -> EventFlags {
-        let interest = match self.direction {
+        let interest = match self.transfer.direction() {
             Direction::Read => EventFlags::IN,
             Direction::Write => EventFlags::OUT,
         };
@@ -55,10 +55,7 @@ impl Pending {
 
     fn attempt(&self) -> Result<u32, Errno> {
         let target = Target { descriptor: self.descriptor.borrow(), registered: None };
-        let request = match self.direction {
-            Direction::Read => Request::Read { target, buf: self.buf, offset: self.offset },
-            Direction::Write => Request::Write { target, buf: self.buf, offset: self.offset },
-        };
+        let request = self.transfer.request(target, self.buf);
         super::unix::perform_ready(&request, self.descriptor.borrow(), None)
     }
 }
@@ -153,24 +150,25 @@ impl DriverTrait for Driver<'_> {
             kind,
             SyscallOpKind::Read
                 | SyscallOpKind::Write
+                | SyscallOpKind::Recv
+                | SyscallOpKind::Send
                 | SyscallOpKind::Timeout
                 | SyscallOpKind::AsyncCancel
         )
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let (target, direction, buf, offset) = match *request {
-            Request::Read { target, buf, offset } => (target, Direction::Read, buf, offset),
-            Request::Write { target, buf, offset } => (target, Direction::Write, buf, offset),
-            Request::Timeout { duration } => {
-                return if self.timers.add(cookie, duration) {
-                    Start::Accepted
-                } else {
-                    Start::Rejected(Error::new(ErrorKind::Busy))
-                };
-            }
-            Request::FsSync { .. } => return Start::Declined,
+        if let Request::Timeout { duration } = *request {
+            return if self.timers.add(cookie, duration) {
+                Start::Accepted
+            } else {
+                Start::Rejected(Error::new(ErrorKind::Busy))
+            };
+        }
+        let Some((target, transfer, buf)) = request.transfer() else {
+            return Start::Declined;
         };
+        let direction = transfer.direction();
         // A transfer the descriptor's access mode forbids would never become
         // ready; fail it the way the kernel would.
         match super::unix::allows(target.descriptor, direction) {
@@ -185,7 +183,7 @@ impl DriverTrait for Driver<'_> {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, direction, buf, offset };
+        let pending = Pending { descriptor, transfer, buf };
         let registered = epoll::add(
             &self.epoll,
             pending.descriptor.borrow(),

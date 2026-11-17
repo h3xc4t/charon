@@ -173,6 +173,24 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// File offset, or `None` for the current position.
         offset: Option<u64>,
     },
+    /// Receive up to `buf.capacity()` bytes from a socket. A stream whose
+    /// peer has shut down completes with zero bytes.
+    Recv {
+        /// The socket.
+        target: TargetDescriptor<'fd>,
+        /// Where the bytes go.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Send the first `buf.len()` bytes on a socket. Sending to a peer that
+    /// has gone away fails with [`ErrorKind::BrokenPipe`](crate::error::ErrorKind)
+    /// and never raises `SIGPIPE` (`MSG_NOSIGNAL`); where the system cannot
+    /// promise that (macOS), the operation is not supported.
+    Send {
+        /// The socket.
+        target: TargetDescriptor<'fd>,
+        /// The bytes to send.
+        buf: IoBuf<S, Unsubmitted>,
+    },
     /// Flush to stable storage.
     FsSync {
         /// The file to flush.
@@ -194,6 +212,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
         match self {
             Self::Read { target, .. }
             | Self::Write { target, .. }
+            | Self::Recv { target, .. }
+            | Self::Send { target, .. }
             | Self::FsSync { target, .. } => Some(*target),
             Self::Timeout { .. } => None,
         }
@@ -205,6 +225,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::Recv { .. } => SyscallOpKind::Recv,
+            Self::Send { .. } => SyscallOpKind::Send,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
@@ -219,6 +241,10 @@ pub enum Done<S: MemorySource> {
     Read(IoBuf<S, Completed>),
     /// The write buffer, unchanged.
     Write(IoBuf<S, Completed>),
+    /// The receive buffer; its `len` is the number of bytes received.
+    Recv(IoBuf<S, Completed>),
+    /// The send buffer, unchanged.
+    Send(IoBuf<S, Completed>),
     /// Nothing to return.
     FsSync,
     /// Nothing to return.

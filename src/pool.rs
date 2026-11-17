@@ -198,7 +198,10 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
-            Request::Timeout { .. } => return Start::Declined,
+            // Sockets can block forever; the pool takes none.
+            Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+                return Start::Declined;
+            }
         };
         match sys::os::is_disk(target.descriptor) {
             Ok(true) => {}
@@ -216,7 +219,9 @@ impl Driver for Pool<'_> {
             Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
             Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            Request::Timeout { .. } => return Start::Declined,
+            Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+                return Start::Declined;
+            }
         };
         let Some(state) = self.shared.state(cookie) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));

@@ -115,7 +115,10 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
             fsync(fd, data_only)?;
             0
         }
-        Request::Timeout { .. } => return Err(Errno::INVAL.into()),
+        // The pool takes no sockets, and timeouts never reach it.
+        Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+            return Err(Errno::INVAL.into());
+        }
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
 }
@@ -188,9 +191,53 @@ pub(crate) fn perform_ready(
             let slice = unsafe { buf.as_slice() };
             write_nowait(fd, prefix(slice, limit), offset)?
         }
+        Request::Recv { buf, .. } => {
+            // SAFETY: as in `read`.
+            let slice = unsafe { buf.as_mut_slice() };
+            recv_nowait(fd, prefix_mut(slice, limit))?
+        }
+        Request::Send { buf, .. } => {
+            // SAFETY: as in `write`.
+            let slice = unsafe { buf.as_slice() };
+            send_nowait(fd, prefix(slice, limit))?
+        }
         Request::FsSync { .. } | Request::Timeout { .. } => return Err(Errno::INVAL),
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// Receives without waiting (`MSG_DONTWAIT`).
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+fn recv_nowait(fd: BorrowedFd<'_>, slice: &mut [u8]) -> Result<usize, Errno> {
+    use rustix::net::RecvFlags;
+    loop {
+        match rustix::net::recv(fd, &mut *slice, RecvFlags::DONTWAIT) {
+            Err(Errno::INTR) => {}
+            other => return other.map(|(received, _)| received),
+        }
+    }
+}
+
+/// Sends without waiting and without `SIGPIPE` (`MSG_NOSIGNAL`).
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+fn send_nowait(fd: BorrowedFd<'_>, slice: &[u8]) -> Result<usize, Errno> {
+    use rustix::net::SendFlags;
+    loop {
+        match rustix::net::send(fd, slice, SendFlags::DONTWAIT | SendFlags::NOSIGNAL) {
+            Err(Errno::INTR) => {}
+            other => return other,
+        }
+    }
+}
+
+/// No `MSG_NOSIGNAL` here, so no send: the drivers decline `Send` before
+/// this could run.
+#[cfg(not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")))))]
+const fn send_nowait(_fd: BorrowedFd<'_>, _slice: &[u8]) -> Result<usize, Errno> {
+    Err(Errno::NOTSUP)
 }
 
 /// At most `limit` bytes from the front of `slice`.

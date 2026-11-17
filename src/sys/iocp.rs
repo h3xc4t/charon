@@ -247,6 +247,8 @@ impl DriverTrait for Driver<'_> {
             kind,
             SyscallOpKind::Read
                 | SyscallOpKind::Write
+                | SyscallOpKind::Recv
+                | SyscallOpKind::Send
                 | SyscallOpKind::Timeout
                 | SyscallOpKind::AsyncCancel
         )
@@ -256,6 +258,10 @@ impl DriverTrait for Driver<'_> {
         let (target, buf, offset, read) = match *request {
             Request::Read { target, buf, offset } => (target, buf, offset, true),
             Request::Write { target, buf, offset } => (target, buf, offset, false),
+            // A registered socket handle reads and writes like a pipe, and
+            // Windows raises no signal for a vanished peer.
+            Request::Recv { target, buf } => (target, buf, None, true),
+            Request::Send { target, buf } => (target, buf, None, false),
             Request::Timeout { duration } => return self.start_timer(cookie, duration),
             Request::FsSync { .. } => return Start::Declined,
         };

@@ -26,6 +26,8 @@ pub enum ErrorKind {
     Busy,
     /// No active backend can run the operation.
     Unsupported,
+    /// The other end went away: a send to a closed socket or pipe.
+    BrokenPipe,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -94,6 +96,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::INVAL => ErrorKind::InvalidInput,
             Errno::BUSY => ErrorKind::Busy,
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
+            Errno::PIPE => ErrorKind::BrokenPipe,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -115,6 +118,7 @@ impl Error {
             F::ERROR_INVALID_PARAMETER => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
+            F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             _ => ErrorKind::Other,
         };
         Self {
@@ -148,6 +152,7 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
             std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
             std::io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+            std::io::ErrorKind::BrokenPipe => ErrorKind::BrokenPipe,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

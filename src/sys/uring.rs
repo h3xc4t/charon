@@ -625,6 +625,18 @@ impl<'env> Driver<'env> {
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
             }
+            Request::Recv { target, buf } => {
+                sqe.opcode = IoringOp::Recv;
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(0));
+            }
+            Request::Send { target, buf } => {
+                sqe.opcode = IoringOp::Send;
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(0));
+                // A vanished peer is an `EPIPE` result, never a signal.
+                sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
+            }
             Request::FsSync { target, data_only } => {
                 sqe.opcode = IoringOp::Fsync;
                 set_target(&mut sqe, target);
@@ -889,6 +901,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Read => Some(IoringOp::Read),
         K::Write => Some(IoringOp::Write),
         K::FsSync => Some(IoringOp::Fsync),
+        K::Recv => Some(IoringOp::Recv),
+        K::Send => Some(IoringOp::Send),
         K::Timeout => Some(IoringOp::Timeout),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
@@ -906,8 +920,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::Socket
         | K::Accept
         | K::Connect
-        | K::Send
-        | K::Recv
         | K::SendZeroCopy
         | K::RecvZeroCopy
         | K::Shutdown

@@ -173,7 +173,10 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
-        Request::Timeout { .. } => Err(Error::new(ErrorKind::InvalidInput)),
+        // The pool takes no sockets, and timeouts never reach it.
+        Request::Timeout { .. } | Request::Recv { .. } | Request::Send { .. } => {
+            Err(Error::new(ErrorKind::InvalidInput))
+        }
     }
 }
 

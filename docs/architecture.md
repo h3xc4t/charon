@@ -215,11 +215,11 @@ position is priority. Drivers exist today for these:
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
 | `Inline` | `inline.rs` | read/write on registered Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB (an unmeasured limit); zero-length timeouts | Runs during `submit`; `register` identifies devices by number (1:3, 1:5, 1:7), not path, so submission makes no probe syscall; declines borrowed descriptors and everything else, including other character devices |
-| `LinuxIoUring` | `sys/uring.rs` | read, write, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE` |
-| `LinuxEpoll` | `sys/epoll.rs` | read/write on pollable descriptors, timeout, cancel | Used when io_uring is unavailable; declines regular files |
-| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write on pollable descriptors, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage |
-| `WinIocp` | `sys/iocp.rs` | read/write on registered overlapped handles, timeout, cancel | Declines unregistered handles |
-| `BlockingPool` | `pool.rs` | read, write, fsync on storage | Every platform |
+| `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL` |
+| `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, timeout, cancel | Used when io_uring is unavailable; declines regular files |
+| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
+| `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle |
+| `BlockingPool` | `pool.rs` | read, write, fsync on storage | Every platform; never sockets |
 
 The other 14 bits (`LinuxLibaio`, `WinIoRing`, `WinRio`, `WinApc`,
 `WinEventWait`, `DarwinDispatchIo`, `DarwinPosixAio`, `BsdKernelAio`,
@@ -775,7 +775,9 @@ Each phase unlocks the next without breaking earlier invariants:
         sub-allocation within a slab.
       - *Moved to item 15:* `RIORegisterBuffer` and
         `BuildIoRingRegisterBuffers`, which need the RIO and IoRing drivers.
-   7. Implement remaining `SyscallOpKind` operations: sockets, `SendZeroCopy`
+   7. Implement remaining `SyscallOpKind` operations (*done:* `Send`/`Recv`
+      on connected sockets, with `ErrorKind::BrokenPipe`): sockets
+      (`Socket`/`Accept`/`Connect`/`Shutdown`), `SendZeroCopy`
       (absorbing `IORING_CQE_F_NOTIF` in the driver)/`RecvZeroCopy`, `Splice`/
       `Tee`/`CopyFileRange`, path ops, `ResolveDns`, `LinkTimeout`,
       `MemAdvise` (`IORING_OP_MADVISE` + pool fallback), `VmReserve`/`VmCommit`/

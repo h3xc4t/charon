@@ -51,7 +51,11 @@ impl Driver for Inline {
                 return Start::Accepted;
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
-            Request::Timeout { .. } | Request::FsSync { .. } => return Start::Declined,
+            // Sockets can always block.
+            Request::Timeout { .. }
+            | Request::FsSync { .. }
+            | Request::Recv { .. }
+            | Request::Send { .. } => return Start::Declined,
         };
         // Only registered descriptors were classified; probing a borrowed
         // one would cost a syscall on every small transfer.

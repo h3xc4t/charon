@@ -94,6 +94,44 @@ pub(crate) enum Direction {
     Write,
 }
 
+/// A byte transfer a readiness driver waits to perform, without its
+/// descriptor and buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) enum Transfer {
+    Read { offset: Option<u64> },
+    Write { offset: Option<u64> },
+    Recv,
+    Send,
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+impl Transfer {
+    /// The readiness the transfer waits for.
+    pub(crate) const fn direction(self) -> Direction {
+        match self {
+            Self::Read { .. } | Self::Recv => Direction::Read,
+            Self::Write { .. } | Self::Send => Direction::Write,
+        }
+    }
+
+    /// The request again, for a target and buffer.
+    pub(crate) const fn request(self, target: Target<'_>, buf: RawBuf) -> Request<'_> {
+        match self {
+            Self::Read { offset } => Request::Read { target, buf, offset },
+            Self::Write { offset } => Request::Write { target, buf, offset },
+            Self::Recv => Request::Recv { target, buf },
+            Self::Send => Request::Send { target, buf },
+        }
+    }
+}
+
 /// A descriptor registered with the engine.
 #[derive(Debug)]
 pub(crate) struct Registered {
@@ -201,19 +239,38 @@ impl HeldDescriptor {
 pub(crate) enum Request<'a> {
     Read { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
     Write { target: Target<'a>, buf: RawBuf, offset: Option<u64> },
+    Recv { target: Target<'a>, buf: RawBuf },
+    Send { target: Target<'a>, buf: RawBuf },
     FsSync { target: Target<'a>, data_only: bool },
     Timeout { duration: Duration },
 }
 
-impl Request<'_> {
+impl<'a> Request<'a> {
+    /// Its parts, if it transfers bytes.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the io_uring driver inspects it")
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "no readiness driver on this target")
+    )]
+    pub(crate) const fn transfer(&self) -> Option<(Target<'a>, Transfer, RawBuf)> {
+        match *self {
+            Self::Read { target, buf, offset } => Some((target, Transfer::Read { offset }, buf)),
+            Self::Write { target, buf, offset } => Some((target, Transfer::Write { offset }, buf)),
+            Self::Recv { target, buf } => Some((target, Transfer::Recv, buf)),
+            Self::Send { target, buf } => Some((target, Transfer::Send, buf)),
+            Self::FsSync { .. } | Self::Timeout { .. } => None,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "only io_uring and kqueue inspect it")
     )]
     pub(crate) const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::Recv { .. } => SyscallOpKind::Recv,
+            Self::Send { .. } => SyscallOpKind::Send,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
         }
