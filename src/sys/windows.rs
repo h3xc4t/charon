@@ -119,6 +119,14 @@ fn new_event() -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
+/// Whether `handle` is a device whose transfers finish at once. None is
+/// proven on Windows yet (`NUL` would need its device object checked, not
+/// its name), so nothing runs inline here.
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]
+pub(crate) const fn is_inline_device(_handle: BorrowedHandle<'_>) -> Result<bool, Error> {
+    Ok(false)
+}
+
 /// Performs `request` on `handle`, blocking until it is done. Used by pool
 /// workers, which only receive disk handles.
 pub(crate) fn perform_blocking(

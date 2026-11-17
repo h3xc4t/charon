@@ -1,0 +1,72 @@
+//! The `Inline` backend: operations proven to finish at once, run during
+//! `submit` with no queue, thread or kernel ring.
+//!
+//! "Proven" is deliberately narrow. A transfer runs inline only on a
+//! character device whose behaviour the kernel fixes (Linux `/dev/null`,
+//! `/dev/zero`, `/dev/full`, recognised by device number, not by path), and
+//! only up to [`MAX_BYTES`], so the copy is bounded. A timeout runs inline
+//! only if its duration is zero. Everything else is declined, untouched, and
+//! the next backend is offered it.
+
+use alloc::collections::VecDeque;
+
+use crate::backend::Backend;
+use crate::cookie::CompletionCookie;
+use crate::op::SyscallOpKind;
+use crate::sys::{self, Driver, Event, Request, Start, Wait};
+
+/// Largest transfer run inline. Reading `/dev/zero` is a `memset` of this
+/// size at most; anything larger goes to a backend that does not stall the
+/// engine's thread.
+pub(crate) const MAX_BYTES: u32 = 64 * 1024;
+
+/// Finished operations, waiting to be collected by the engine.
+#[derive(Debug)]
+pub(crate) struct Inline {
+    ready: VecDeque<Event>,
+}
+
+impl Inline {
+    /// Room for one finished operation per engine slot, so an accepted
+    /// operation always has room for its result.
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { ready: VecDeque::with_capacity(capacity) }
+    }
+}
+
+impl Driver for Inline {
+    fn backend(&self) -> Backend {
+        Backend::Inline
+    }
+
+    fn supports(&self, kind: SyscallOpKind) -> bool {
+        matches!(kind, SyscallOpKind::Read | SyscallOpKind::Write | SyscallOpKind::Timeout)
+    }
+
+    fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        let (target, buf) = match *request {
+            Request::Timeout { duration } if duration.is_zero() => {
+                self.ready.push_back(Event::new(cookie, Ok(0)));
+                return Start::Accepted;
+            }
+            Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
+            Request::Timeout { .. } | Request::FsSync { .. } => return Start::Declined,
+        };
+        // A failed probe proves nothing; decline rather than guess.
+        if buf.len > MAX_BYTES || !sys::os::is_inline_device(target.descriptor).unwrap_or(false) {
+            return Start::Declined;
+        }
+        let result = sys::os::perform_blocking(request, target.descriptor);
+        self.ready.push_back(Event::new(cookie, result));
+        Start::Accepted
+    }
+
+    /// Nothing to stop: an accepted operation has already finished, and its
+    /// result is reported as it is.
+    fn cancel(&mut self, _cookie: CompletionCookie) {}
+
+    fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), crate::error::Error> {
+        out.append(&mut self.ready);
+        Ok(())
+    }
+}

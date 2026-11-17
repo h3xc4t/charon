@@ -72,6 +72,7 @@ pub mod buf;
 pub mod cookie;
 pub mod engine;
 pub mod error;
+mod inline;
 mod num;
 pub mod op;
 mod pool;

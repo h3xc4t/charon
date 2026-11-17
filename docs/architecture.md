@@ -149,7 +149,7 @@ What the engine promises, whatever the backend:
   transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
   the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
   if another process drains a blocking descriptor between the event and the
-  read, the read blocks; give such descriptors `O_NONBLOCK`. Planned `Inline`
+  read, the read blocks; give such descriptors `O_NONBLOCK`. `Inline`
   execution only accepts operations and targets proven to never block and to
   finish in bounded O(1) time (for example `/dev/null`, `/dev/zero`,
   `/dev/full`); unknown character devices still decline.
@@ -202,12 +202,13 @@ submission); *RIO* is sockets only with pre-pinned buffers; *IoRing* is the
 
 ## Backends
 
-`Backend` currently has 20 variants, one bit each in `BackendMask` (`u32`,
-leaving room for planned backends such as `Inline`, `CpuBound` and
-`RdmaVerbs`); bit position is priority. Drivers exist today for these:
+`Backend` currently has 21 variants, one bit each in `BackendMask` (`u32`,
+leaving room for planned backends such as `CpuBound` and `RdmaVerbs`); bit
+position is priority. Drivers exist today for these:
 
 | Backend | Driver | Serves | Notes |
 |---|---|---|---|
+| `Inline` | `inline.rs` | read/write on Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB; zero-length timeouts | Runs during `submit`; identifies devices by number (1:3, 1:5, 1:7), not path; declines everything else, including other character devices |
 | `LinuxIoUring` | `sys/uring.rs` | read, write, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE` |
 | `LinuxEpoll` | `sys/epoll.rs` | read/write on pollable descriptors, timeout, cancel | Used when io_uring is unavailable; declines regular files |
 | `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write on pollable descriptors, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage |
@@ -222,7 +223,7 @@ complete, but no driver exists, so they never become active.
 
 Planned backend tiers fit into this priority order (lowest bit wins):
 
-1. **`Inline` (top of `Backend`):** non-blocking, bounded-runtime operations
+1. **`Inline` (bit 0, built):** non-blocking, bounded-runtime operations
    (proven memory/character devices such as `/dev/null`, `/dev/zero`,
    `/dev/full`, zero-duration no-ops, small `buf -> buf` copies/SIMD under a
    size threshold). Executes immediately and posts into the engine's ready
@@ -239,7 +240,10 @@ Planned backend tiers fit into this priority order (lowest bit wins):
    unparallelizable blocking calls.
 
 An engine has at most one primary driver, which owns the thread's wait,
-plus the auxiliary pools (`CpuBound`, `BlockingPool`).
+plus the auxiliaries (`BackendMask::AUXILIARY`: `Inline` and
+`BlockingPool` today, `CpuBound` later). The engine maps a backend to its
+driver through one function (`Lane::of`), so a new auxiliary is a new
+lane, not a new `if` in every call.
 
 ## Design
 
@@ -651,9 +655,8 @@ allocator metadata from backing memory:
 
 - **Batched submission and kernel chaining:** queue/flush separation,
   `submit_batch`, and `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK`.
-- **`Inline` backend:** bit-0 fast path for bounded, never-blocking ops
-  (known non-blocking char devices, zero-duration no-ops, small `buf -> buf`
-  copies/SIMD).
+- **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
+  threshold, once those operations exist.
 - **`CpuBound` backend:** scoped Rayon execution for parallelizable
   unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
   userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
@@ -706,8 +709,8 @@ Each phase unlocks the next without breaking earlier invariants:
       runtime hooks). Registration was already enforced: IOCP declines
       unregistered handles and the pool takes disk handles only. The wakeup
       is `Remote` / `Engine::wait_or_wake`.
-   3. Implement `Backend::Inline` (bit 0) with conservative boundedness
-      checks and immediate ready-queue completion.
+   3. *(Done.)* Implement `Backend::Inline` (bit 0) with conservative
+      boundedness checks and immediate ready-queue completion.
    4. Separate staging from flushing (`queue`/`flush`/`submit_batch`) using
       `Registered(FileId)` or eager descriptor persistence, plus
       `io_uring` `IOSQE_IO_LINK`.

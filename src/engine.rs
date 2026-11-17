@@ -46,6 +46,7 @@ use crate::backend::{Backend, BackendMask, candidates};
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
     CancelEffect, Completion, Done, FailureEffect, FileId, OwnedDescriptor, SyscallOp,
@@ -278,6 +279,8 @@ pub struct Engine<'env, S: MemorySource> {
     slots: Slots<Flight<S>>,
     files: Slots<Registered>,
     active: BackendMask,
+    /// Present if `Inline` is allowed.
+    inline: Option<Inline>,
     primary: Primary<'env>,
     pool: Option<Pool<'env>>,
     /// Terminal events taken from backends, not yet turned into
@@ -365,6 +368,7 @@ impl<S: MemorySource> Engine<'_, S> {
         let primary = Primary::open(config, usize_from(limit), shared.notifier());
         let parts = Parts {
             capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
+            inline: allowed.contains(BackendMask::INLINE),
             files: config.registered_files,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             shared: &shared,
@@ -376,6 +380,7 @@ impl<S: MemorySource> Engine<'_, S> {
 /// What [`Engine::scope`] hands into the thread scope.
 struct Parts<'env> {
     capacity: u32,
+    inline: bool,
     files: u32,
     workers: usize,
     shared: &'env pool::Shared,
@@ -397,6 +402,10 @@ impl<'env> Parts<'env> {
         if pool.is_some() {
             active |= BackendMask::BLOCKING_POOL;
         }
+        let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
+        if inline.is_some() {
+            active |= BackendMask::INLINE;
+        }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared {
             requested: AtomicBool::new(false),
@@ -407,6 +416,7 @@ impl<'env> Parts<'env> {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
             active,
+            inline,
             primary,
             pool,
             ready: VecDeque::with_capacity(usize_from(self.capacity)),
@@ -455,12 +465,10 @@ impl<S: MemorySource> Engine<'_, S> {
     /// targets.
     #[must_use]
     pub fn supports(&self, kind: SyscallOpKind) -> bool {
-        candidates(kind, self.active).any(|backend| {
-            if backend == Backend::BlockingPool {
-                self.pool.as_ref().is_some_and(|pool| pool.supports(kind))
-            } else {
-                self.primary.supports(kind)
-            }
+        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
+            Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
+            Lane::Primary => self.primary.supports(kind),
+            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
         })
     }
 
@@ -557,7 +565,12 @@ impl<S: MemorySource> Engine<'_, S> {
 
         let mut error = Error::new(ErrorKind::Unsupported);
         for backend in candidates(kind, self.active) {
-            match offer(&mut self.primary, self.pool.as_mut(), backend, cookie, &request) {
+            let lanes = Lanes {
+                inline: self.inline.as_mut(),
+                primary: &mut self.primary,
+                pool: self.pool.as_mut(),
+            };
+            match lanes.offer(backend, cookie, &request) {
                 Start::Accepted => {
                     let phase = FlightPhase::Running(Held::submit(op));
                     vacant.insert(Flight { backend, phase });
@@ -594,12 +607,15 @@ impl<S: MemorySource> Engine<'_, S> {
         else {
             return;
         };
-        if *backend == Backend::BlockingPool {
-            if let Some(pool) = &mut self.pool {
-                pool.cancel(cookie);
+        match Lane::of(*backend) {
+            // An inline operation has finished already.
+            Lane::Inline => {}
+            Lane::Primary => self.primary.cancel(cookie),
+            Lane::Pool => {
+                if let Some(pool) = &mut self.pool {
+                    pool.cancel(cookie);
+                }
             }
-        } else {
-            self.primary.cancel(cookie);
         }
         self.slots.update(index, generation, |flight| Flight {
             backend: flight.backend,
@@ -632,6 +648,9 @@ impl<S: MemorySource> Engine<'_, S> {
         // then is the pool's channel read. A worker that posts after that
         // read notifies again, so its result is never left behind while the
         // engine sleeps. A failing primary is reported by `wait`.
+        if let Some(inline) = &mut self.inline {
+            inline.poll(&mut self.ready, Wait::No).ok();
+        }
         self.primary.poll(&mut self.ready, Wait::No).ok();
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.ready, Wait::No).ok();
@@ -749,20 +768,44 @@ impl<S: MemorySource> Drop for Engine<'_, S> {
     }
 }
 
-/// Offers an operation to one backend.
-fn offer(
-    primary: &mut Primary<'_>,
-    pool: Option<&mut Pool<'_>>,
-    backend: Backend,
-    cookie: CompletionCookie,
-    request: &Request<'_>,
-) -> Start {
-    if backend != Backend::BlockingPool {
-        return primary.start(cookie, request);
+/// The engine's drivers, borrowed for one offer.
+struct Lanes<'a, 'env> {
+    inline: Option<&'a mut Inline>,
+    primary: &'a mut Primary<'env>,
+    pool: Option<&'a mut Pool<'env>>,
+}
+
+impl Lanes<'_, '_> {
+    /// Offers `request` to the driver that runs `backend`.
+    fn offer(self, backend: Backend, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        match Lane::of(backend) {
+            Lane::Inline => {
+                self.inline.map_or(Start::Declined, |inline| inline.start(cookie, request))
+            }
+            Lane::Primary => self.primary.start(cookie, request),
+            Lane::Pool => self.pool.map_or(Start::Declined, |pool| pool.start(cookie, request)),
+        }
     }
-    match pool {
-        Some(pool) => pool.start(cookie, request),
-        None => Start::Declined,
+}
+
+/// Which of the engine's drivers runs a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Inline,
+    Primary,
+    Pool,
+}
+
+impl Lane {
+    const fn of(backend: Backend) -> Self {
+        let bit = backend.mask();
+        if bit.contains(BackendMask::INLINE) {
+            Self::Inline
+        } else if bit.contains(BackendMask::BLOCKING_POOL) {
+            Self::Pool
+        } else {
+            Self::Primary
+        }
     }
 }
 
@@ -949,6 +992,128 @@ mod tests {
 
     fn read_op(target: TargetDescriptor<'_>, len: usize) -> SyscallOp<'_, Heap> {
         SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
+    }
+
+    /// Every Linux primary, with `Inline` beside it.
+    const WITH_INLINE: [BackendMask; 3] = [
+        URING.union(BackendMask::INLINE),
+        EPOLL.union(BackendMask::INLINE),
+        POOL.union(BackendMask::INLINE),
+    ];
+
+    fn device(path: &str) -> std::fs::File {
+        std::fs::File::options().read(true).write(true).open(path).expect(path)
+    }
+
+    #[test]
+    fn proven_devices_run_inline() {
+        each(&WITH_INLINE, |engine| {
+            let null = device("/dev/null");
+            let ticket = engine
+                .submit(SyscallOp::Write {
+                    target: null.as_fd().into(),
+                    buf: filled(b"lethe"),
+                    offset: None,
+                })
+                .expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
+            // Finished already; cancelling reports the real result.
+            let _canceling = engine.cancel(ticket);
+            let done = engine.reap().expect("finished during submit");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+
+            let zero = device("/dev/zero");
+            let ticket = engine.submit(read_op(zero.as_fd().into(), 16)).expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
+            let done = engine.reap().expect("finished during submit");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(16));
+            let Done::Read(buf) = done.done else { panic!("not a read") };
+            assert_eq!(buf.as_slice(), [0; 16]);
+
+            let timeout =
+                engine.submit(SyscallOp::Timeout { duration: Duration::ZERO }).expect("submit");
+            assert_eq!(engine.backend_of(timeout.cookie()), Some(Backend::Inline));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        });
+    }
+
+    #[test]
+    fn inline_failures_are_completions() {
+        each(&WITH_INLINE, |engine| {
+            let full = device("/dev/full");
+            let ticket = engine
+                .submit(SyscallOp::Write {
+                    target: full.as_fd().into(),
+                    buf: filled(b"x"),
+                    offset: None,
+                })
+                .expect("accepted: the failure is the operation's result");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
+            let done = engine.reap().expect("finished during submit");
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("/dev/full accepted a write: {:?}", done.outcome)
+            };
+            assert_eq!(error.os_code(), rustix::io::Errno::NOSPC.raw_os_error());
+            assert_eq!(effect, FailureEffect::NoEffect);
+            assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x"));
+        });
+    }
+
+    /// Negative controls: what is not proven bounded is offered onwards.
+    #[test]
+    fn unproven_work_is_not_inline() {
+        each(&WITH_INLINE, |engine| {
+            let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<Running>| {
+                assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
+            };
+            // A pipe can block.
+            let (_reader, writer) = std::io::pipe().expect("pipe");
+            if let Ok(ticket) = engine.submit(SyscallOp::Write {
+                target: writer.as_fd().into(),
+                buf: filled(b"x"),
+                offset: None,
+            }) {
+                not_inline(engine, &ticket);
+            }
+            // An unknown character device declines, even a harmless one.
+            let urandom = std::fs::File::open("/dev/urandom").expect("/dev/urandom");
+            if let Ok(ticket) = engine.submit(read_op(urandom.as_fd().into(), 8)) {
+                not_inline(engine, &ticket);
+            }
+            // A regular file is storage, not a proven device.
+            let file = memfd();
+            let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("pool or ring");
+            not_inline(engine, &ticket);
+            // Too large to copy on the engine's thread.
+            let zero = device("/dev/zero");
+            let big = usize_from(crate::inline::MAX_BYTES) + 1;
+            if let Ok(ticket) = engine.submit(read_op(zero.as_fd().into(), big)) {
+                not_inline(engine, &ticket);
+            }
+            // A timeout that has to wait.
+            if let Ok(ticket) =
+                engine.submit(SyscallOp::Timeout { duration: Duration::from_millis(1) })
+            {
+                not_inline(engine, &ticket);
+            }
+            while engine.wait().expect("wait").is_some() {}
+        });
+    }
+
+    #[test]
+    fn inline_is_used_only_when_allowed() {
+        each(&[URING], |engine| {
+            let null = device("/dev/null");
+            let ticket = engine
+                .submit(SyscallOp::Write {
+                    target: null.as_fd().into(),
+                    buf: filled(b"x"),
+                    offset: None,
+                })
+                .expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        });
     }
 
     #[test]

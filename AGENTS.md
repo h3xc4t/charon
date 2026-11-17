@@ -31,6 +31,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
 | `src/sys/iocp.rs` | Windows completion-port driver |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
+| `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
 | `src/timers.rs` | Deadline queue for drivers without kernel timers |
 | `src/task.rs` | Optional `Future` layer over the engine |

@@ -19,6 +19,10 @@ flat_enum! {
     /// One execution backend. The discriminant is its bit position in
     /// [`BackendMask`] and its priority (lower wins).
     pub enum Backend {
+        /// Runs during `submit`: only operations proven never to block and
+        /// to finish in bounded time (`/dev/null`, `/dev/zero`, `/dev/full`
+        /// on Linux, small transfers, zero-length timeouts).
+        Inline,
         /// Linux `io_uring`: shared submission/completion rings.
         LinuxIoUring,
         /// Linux `epoll`: readiness for sockets, pipes and the special fds.
@@ -85,6 +89,8 @@ bitflags! {
     /// A set of [`Backend`]s.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct BackendMask: u32 {
+        /// See [`Backend::Inline`].
+        const INLINE = Backend::Inline.mask().bits();
         /// See [`Backend::LinuxIoUring`].
         const LINUX_IO_URING = Backend::LinuxIoUring.mask().bits();
         /// See [`Backend::LinuxEpoll`].
@@ -169,12 +175,15 @@ impl BackendMask {
         } else {
             Self::empty()
         };
-        primary.union(Self::BLOCKING_POOL)
+        primary.union(Self::INLINE).union(Self::BLOCKING_POOL)
     };
 
+    /// Backends that run beside the primary: `Inline` and the blocking
+    /// pool. Neither owns the engine's wait.
+    pub const AUXILIARY: Self = Self::INLINE.union(Self::BLOCKING_POOL);
+
     /// Backends that own the engine's wait: at most one of them is active.
-    /// The blocking pool is the only backend that runs beside one.
-    pub const PRIMARY: Self = Self::all().difference(Self::BLOCKING_POOL);
+    pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
 }
 
 /// The backends structurally able to execute `kind`.
@@ -204,7 +213,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // File and storage data.
         // Readiness pollers serve pollable descriptors (pipes, sockets,
         // terminals) by attempting the transfer without waiting once ready.
-        K::Read | K::Write => B::FILE_DATA.union(B::ALL_READINESS),
+        // `Inline` takes the proven never-blocking devices.
+        K::Read | K::Write => B::FILE_DATA.union(B::ALL_READINESS).union(B::INLINE),
         K::ReadFixed | K::WriteFixed => URING_OR_POOL.union(B::WIN_IORING),
         // libaio only works for O_DIRECT, so it appears only here.
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
@@ -247,7 +257,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::SOLARIS_EVENT_PORTS), // port_send
 
         // Timers, signals and synchronisation.
-        K::Timeout => B::LINUX_IO_URING // IORING_OP_TIMEOUT, no fd
+        K::Timeout => B::INLINE // zero duration only
+            .union(B::LINUX_IO_URING) // IORING_OP_TIMEOUT, no fd
             .union(B::LINUX_EPOLL) // timer queue driving the wait timeout, no fd
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
@@ -390,10 +401,11 @@ mod tests {
     }
 
     #[test]
-    fn implemented_backends_are_one_kind_of_primary_plus_the_pool() {
+    fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
         let primaries = BackendMask::IMPLEMENTED & BackendMask::PRIMARY;
-        assert!(BackendMask::IMPLEMENTED.contains(BackendMask::BLOCKING_POOL));
-        assert!(!BackendMask::PRIMARY.contains(BackendMask::BLOCKING_POOL));
+        assert!(BackendMask::IMPLEMENTED.contains(BackendMask::AUXILIARY));
+        assert!(!BackendMask::PRIMARY.intersects(BackendMask::AUXILIARY));
+        assert_eq!(BackendMask::PRIMARY | BackendMask::AUXILIARY, BackendMask::all());
         if cfg!(target_os = "linux") {
             assert_eq!(primaries, BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL);
         } else {
@@ -456,12 +468,29 @@ mod tests {
             unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
             [K::LinkTimeout]
         );
+        // `Inline` gives the pool zero-length timeouts, nothing else new.
+        assert_eq!(
+            unroutable(B::INLINE | B::BLOCKING_POOL),
+            [
+                K::WatchVnode,
+                K::Accept,
+                K::Connect,
+                K::Send,
+                K::Recv,
+                K::MsgRing,
+                K::LinkTimeout,
+                K::SignalWait,
+            ]
+        );
     }
 
     /// Priority follows bit order: lower bit wins.
     #[test]
     fn lower_bit_wins() {
         use BackendMask as B;
+        let linux = B::INLINE | B::LINUX_IO_URING | B::BLOCKING_POOL;
+        assert_eq!(select(SyscallOpKind::Read, linux), Some(Backend::Inline));
+        assert_eq!(select(SyscallOpKind::FsSync, linux), Some(Backend::LinuxIoUring));
         assert_eq!(select(SyscallOpKind::Send, B::WIN_RIO | B::WIN_IOCP), Some(Backend::WinRio));
         assert_eq!(
             select(SyscallOpKind::Read, B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
