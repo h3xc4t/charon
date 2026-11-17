@@ -390,7 +390,12 @@ reserved up front but can grow while cancelled timers wait to surface.
   per-slot array, because a staged entry is prepared at a later kernel
   entry. `unregister` flushes first, so the kernel holds its own file
   reference before the engine closes the descriptor
-  (`unregistering_hands_staged_operations_over_first`).
+  (`unregistering_hands_staged_operations_over_first`). A link after the
+  first looks its file up only when it starts, so each chained operation's
+  slot holds the registered descriptor until it completes and `unregister`
+  reports `Busy` meanwhile (`linked_targets_stay_registered_until_they_run`).
+  An expiring timeout counts as a failure to the kernel and ends its chain
+  (`an_expired_timeout_ends_the_chain`).
   Pool wakeups come through an eventfd watched by a single-shot
   `IORING_OP_POLL_ADD`, re-armed after each wakeup; it references no user
   memory, so tearing down the ring with it pending is harmless.

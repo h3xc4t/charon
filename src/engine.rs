@@ -230,6 +230,10 @@ const fn outcome(event: Event, quiet_failure: FailureEffect) -> TerminalOutcome 
 struct Flight<S: MemorySource> {
     backend: Backend,
     phase: FlightPhase<S>,
+    /// The registered descriptor a linked operation acts on, held until its
+    /// completion so `unregister` reports `Busy` meanwhile: the kernel
+    /// looks a link's file up only when the link starts.
+    hold: Option<Arc<OwnedDescriptor>>,
 }
 
 #[derive(Debug)]
@@ -612,6 +616,10 @@ impl<S: MemorySource> Engine<'_, S> {
     /// transfer ends the chain, and every later operation completes with
     /// [`TerminalOutcome::Canceled`]. All are accepted, or none is.
     ///
+    /// An expiring [`SyscallOp::Timeout`] also ends the chain: it reports
+    /// [`TerminalOutcome::Completed`], but the kernel counts its `-ETIME`
+    /// as a failure, so it cannot delay the operations after it.
+    ///
     /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
     /// Operation graphs will link on every backend.
@@ -660,7 +668,8 @@ impl<S: MemorySource> Engine<'_, S> {
             }
             Start::Rejected(error) => return Err(RejectedChain { error, ops }),
         }
-        for (op, cookie) in ops.into_iter().zip(cookies) {
+        let holds = requests.each_ref().map(registration);
+        for ((op, cookie), hold) in ops.into_iter().zip(cookies).zip(holds) {
             let phase = FlightPhase::Running(Held::submit(op));
             let Some(vacant) = self.slots.vacant() else {
                 // `next_keys` found room and nothing was inserted since.
@@ -670,7 +679,7 @@ impl<S: MemorySource> Engine<'_, S> {
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
-            vacant.insert(Flight { backend, phase });
+            vacant.insert(Flight { backend, phase, hold });
         }
         Ok(cookies.map(Ticket::new))
     }
@@ -709,7 +718,10 @@ impl<S: MemorySource> Engine<'_, S> {
             match lanes.offer(backend, cookie, &request, entry) {
                 Start::Accepted => {
                     let phase = FlightPhase::Running(Held::submit(op));
-                    vacant.insert(Flight { backend, phase });
+                    // Backends that act after `submit` returns hold their own
+                    // reference (the kernel's, or `Target::persist`), and
+                    // `unregister` hands staged entries over first.
+                    vacant.insert(Flight { backend, phase, hold: None });
                     return Ok(Ticket::new(cookie));
                 }
                 Start::Declined => {}
@@ -738,7 +750,7 @@ impl<S: MemorySource> Engine<'_, S> {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         // Only a running operation gets a cancel request; this keeps
         // io_uring's completion-queue budget of two entries per operation.
-        let Some(Flight { backend, phase: FlightPhase::Running(_) }) =
+        let Some(Flight { backend, phase: FlightPhase::Running(_), .. }) =
             self.slots.get(index, generation)
         else {
             return;
@@ -759,6 +771,7 @@ impl<S: MemorySource> Engine<'_, S> {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
                 limbo @ FlightPhase::Canceling(_) => limbo,
             },
+            hold: flight.hold,
         });
     }
 
@@ -1010,6 +1023,18 @@ fn describe_all<'a, S: MemorySource, const N: usize>(
         *request = describe(op, files)?;
     }
     Ok(requests)
+}
+
+/// The registration a request's target belongs to, if any.
+fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
+    match *request {
+        Request::Read { target, .. }
+        | Request::Write { target, .. }
+        | Request::FsSync { target, .. } => {
+            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+        }
+        Request::Timeout { .. } => None,
+    }
 }
 
 /// The cookies a chain's operations get in the slots `keys`.
@@ -1774,6 +1799,60 @@ mod tests {
                 outcomes[0]
             );
             assert_eq!(outcomes[1], Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)));
+        });
+    }
+
+    #[test]
+    fn an_expired_timeout_ends_the_chain() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let _tickets = engine
+                .submit_chain([
+                    SyscallOp::Timeout { duration: Duration::from_millis(1) },
+                    SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
+                ])
+                .expect("chain");
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push(done.outcome);
+            }
+            assert_eq!(
+                outcomes,
+                [TerminalOutcome::Completed(0), TerminalOutcome::Canceled(CancelEffect::NoEffect)]
+            );
+            assert!(file_contents(&file, 4).is_empty(), "the write never ran");
+        });
+    }
+
+    #[test]
+    fn linked_targets_stay_registered_until_they_run() {
+        each(&[URING], |engine| {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            let gate = engine.register(reader.into()).expect("register gate");
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let _tickets = engine
+                .submit_chain([
+                    // Exactly one byte, so the read is not short.
+                    SyscallOp::Read {
+                        target: gate.into(),
+                        buf: IoBuf::new(Heap::new(1)),
+                        offset: None,
+                    },
+                    SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
+                ])
+                .expect("chain");
+            // The write has not started; its file must not be closed yet.
+            assert_eq!(engine.unregister(id).expect_err("in use").kind(), ErrorKind::Busy);
+            std::io::Write::write_all(&mut writer, b"!").expect("open the gate");
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push(done.outcome);
+            }
+            assert_eq!(outcomes, [TerminalOutcome::Completed(1), TerminalOutcome::Completed(4)]);
+            assert_eq!(file_contents(&file, 4), b"obol");
+            engine.unregister(id).expect("released once the chain finished");
         });
     }
 
