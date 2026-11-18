@@ -5,7 +5,7 @@
 use std::os::fd::{FromRawFd as _, OwnedFd};
 
 use crate::error::{Error, ErrorKind};
-use crate::op::{Signal, SignalInfo, SignalSet};
+use crate::op::{AnySignal, RealtimeSignal, Signal, SignalInfo, SignalSet, SignalValue};
 
 /// `struct signalfd_siginfo` (`include/uapi/linux/signalfd.h`): what a
 /// read from a signalfd returns, one record per signal. Only the fields
@@ -19,16 +19,26 @@ pub(crate) struct Record {
     code: i32,
     pid: u32,
     uid: u32,
-    /// `ssi_fd` to the end of the padding.
-    rest: [u8; 108],
+    /// `ssi_fd`, `ssi_tid`, `ssi_band`, `ssi_overrun`, `ssi_trapno` and
+    /// `ssi_status`.
+    middle: [u32; 6],
+    /// `ssi_int`: the `int` half of the `sigval`.
+    int: i32,
+    /// `ssi_ptr`: the whole `sigval`, as an address.
+    ptr: u64,
+    /// `ssi_utime` to the end of the padding.
+    rest: [u8; 72],
 }
 
 /// The size the kernel writes, and the least a read must ask for.
 pub(crate) const RECORD_LEN: usize = 128;
 const _: () = assert!(size_of::<Record>() == RECORD_LEN);
+// The payload's offsets in the kernel's header.
+const _: () = assert!(core::mem::offset_of!(Record, int) == 44);
+const _: () = assert!(core::mem::offset_of!(Record, ptr) == 48);
 
-/// The C library's number for `signal`.
-const fn number(signal: Signal) -> libc::c_int {
+/// The C library's number for a standard signal.
+const fn standard_number(signal: Signal) -> libc::c_int {
     match signal {
         Signal::Hangup => libc::SIGHUP,
         Signal::Interrupt => libc::SIGINT,
@@ -52,10 +62,49 @@ const fn number(signal: Signal) -> libc::c_int {
     }
 }
 
-/// The [`Signal`] the kernel numbers `signo`, if charon offers it.
-fn from_number(signo: u32) -> Option<Signal> {
-    let signo = libc::c_int::try_from(signo).ok()?;
-    Signal::ALL.into_iter().find(|&signal| number(signal) == signo)
+/// The real-time signals this process may use: `SIGRTMIN()` to
+/// `SIGRTMAX()`, both included. The C library fixes them at start-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Realtime {
+    pub(crate) min: libc::c_int,
+    pub(crate) max: libc::c_int,
+}
+
+impl Realtime {
+    /// This process's range.
+    pub(crate) fn current() -> Self {
+        Self { min: libc::SIGRTMIN(), max: libc::SIGRTMAX() }
+    }
+
+    /// The number for `signal`, if it is in the range.
+    pub(crate) fn number(self, signal: AnySignal) -> Option<libc::c_int> {
+        match signal {
+            AnySignal::Standard(signal) => Some(standard_number(signal)),
+            AnySignal::Realtime(signal) => {
+                let signo = self.min.checked_add(libc::c_int::from(signal.offset()))?;
+                (signo <= self.max).then_some(signo)
+            }
+        }
+    }
+
+    /// The signal numbered `signo`: the inverse of [`number`](Self::number)
+    /// over the signals it numbers.
+    pub(crate) fn signal(self, signo: libc::c_int) -> Option<AnySignal> {
+        if (self.min..=self.max).contains(&signo) {
+            let offset = u8::try_from(signo.checked_sub(self.min)?).ok()?;
+            return RealtimeSignal::new(offset).map(AnySignal::Realtime);
+        }
+        Signal::ALL
+            .into_iter()
+            .find(|&signal| standard_number(signal) == signo)
+            .map(AnySignal::Standard)
+    }
+}
+
+/// The number for `signal` in this process, or `InvalidInput` for a
+/// real-time signal past `SIGRTMAX`.
+fn number(signal: AnySignal) -> Result<libc::c_int, Error> {
+    Realtime::current().number(signal).ok_or(Error::new(ErrorKind::InvalidInput))
 }
 
 /// `set` as the C library's `sigset_t`.
@@ -68,8 +117,9 @@ fn sigset(set: SignalSet) -> Result<libc::sigset_t, Error> {
     // SAFETY: `sigemptyset` initialised it.
     let mut raw = unsafe { raw.assume_init() };
     for signal in set.iter() {
+        let signo = number(signal)?;
         // SAFETY: `raw` is an initialised `sigset_t`.
-        if unsafe { libc::sigaddset(&raw mut raw, number(signal)) } != 0 {
+        if unsafe { libc::sigaddset(&raw mut raw, signo) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }
@@ -108,10 +158,14 @@ fn mask() -> Result<libc::sigset_t, Error> {
 /// Whether every signal in `set` is blocked on the calling thread.
 pub(crate) fn blocked(set: SignalSet) -> Result<bool, Error> {
     let current = mask()?;
-    // SAFETY: `current` is an initialised `sigset_t`.
-    Ok(set
-        .iter()
-        .all(|signal| unsafe { libc::sigismember(&raw const current, number(signal)) } == 1))
+    for signal in set.iter() {
+        let signo = number(signal)?;
+        // SAFETY: `current` is an initialised `sigset_t`.
+        if unsafe { libc::sigismember(&raw const current, signo) } != 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Blocks every signal in `set` on the calling thread.
@@ -127,14 +181,17 @@ pub(crate) fn block(set: SignalSet) -> Result<(), Error> {
     Ok(())
 }
 
-/// What `record` says, if it names a signal charon offers. The kernel only
-/// writes signals of the descriptor's set, but the bytes are not trusted.
+/// What `record` says. The kernel only writes signals of the descriptor's
+/// set, each of which [`Realtime::signal`] names (the round trip is
+/// proven), but the bytes are not trusted.
 pub(crate) fn decode(record: &Record) -> Option<SignalInfo> {
+    let signo = libc::c_int::try_from(record.signo).ok()?;
     Some(SignalInfo {
-        signal: from_number(record.signo)?,
+        signal: Realtime::current().signal(signo)?,
         code: record.code,
         sender_pid: record.pid,
         sender_uid: record.uid,
+        value: SignalValue { int: record.int, ptr: record.ptr },
     })
 }
 
@@ -146,7 +203,7 @@ pub(crate) mod testing {
         clippy::expect_used,
         reason = "test helpers, outside a #[test] function: failing is panicking"
     )]
-    use super::{Signal, SignalSet, number, sigset};
+    use super::{AnySignal, RealtimeSignal, SignalSet, number, sigset};
 
     /// The calling thread, to send signals to.
     #[derive(Debug, Clone, Copy)]
@@ -160,11 +217,26 @@ pub(crate) mod testing {
 
         /// Sends `signal` to this thread alone (`pthread_kill`). The thread
         /// must still be running.
-        pub(crate) fn send(self, signal: Signal) {
+        pub(crate) fn send(self, signal: impl Into<AnySignal>) {
+            let signo = number(signal.into()).expect("in range");
             // SAFETY: the caller keeps the thread alive; the tests join
             // senders before the target returns.
-            let failed = unsafe { libc::pthread_kill(self.0, number(signal)) };
+            let failed = unsafe { libc::pthread_kill(self.0, signo) };
             assert_eq!(failed, 0, "pthread_kill");
+        }
+
+        /// Queues the real-time `signal` to this thread with `value`
+        /// (`pthread_sigqueue`, glibc only). The thread must still be
+        /// running.
+        #[cfg(target_env = "gnu")]
+        pub(crate) fn queue(self, signal: RealtimeSignal, value: u64) {
+            let signo = number(signal.into()).expect("in range");
+            let address = usize::try_from(value).expect("an address");
+            let value = libc::sigval { sival_ptr: core::ptr::without_provenance_mut(address) };
+            // SAFETY: as in `send`; `value` is plain data, never read
+            // through.
+            let failed = unsafe { libc::pthread_sigqueue(self.0, signo, value) };
+            assert_eq!(failed, 0, "pthread_sigqueue");
         }
     }
 
@@ -217,23 +289,87 @@ pub(crate) mod testing {
     }
 
     /// Whether `signal` is pending for the calling thread or the process.
-    pub(crate) fn pending(signal: Signal) -> bool {
+    pub(crate) fn pending(signal: impl Into<AnySignal>) -> bool {
+        let signo = number(signal.into()).expect("in range");
         let mut set = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: writes one `sigset_t`.
         assert_eq!(unsafe { libc::sigpending(set.as_mut_ptr()) }, 0, "sigpending");
         // SAFETY: `sigpending` succeeded and wrote it.
         let set = unsafe { set.assume_init() };
         // SAFETY: `set` is initialised.
-        unsafe { libc::sigismember(&raw const set, number(signal)) == 1 }
+        unsafe { libc::sigismember(&raw const set, signo) == 1 }
     }
 
     /// Takes every pending instance of `signal`, without waiting.
-    pub(crate) fn take(signal: Signal) {
-        let set = sigset(SignalSet::of(signal)).expect("sigset");
+    pub(crate) fn take(signal: impl Into<AnySignal>) {
+        let signal = signal.into();
+        let signo = number(signal).expect("in range");
+        let set = sigset(match signal {
+            AnySignal::Standard(signal) => SignalSet::of(signal),
+            AnySignal::Realtime(signal) => SignalSet::of_realtime(signal),
+        })
+        .expect("sigset");
         let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: `set` and `now` are initialised; no info is asked for.
         while unsafe { libc::sigtimedwait(&raw const set, core::ptr::null_mut(), &raw const now) }
-            == number(signal)
+            == signo
         {}
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::{AnySignal, Realtime, RealtimeSignal, Signal};
+
+    /// Every signal this process can number decodes back to itself, so a
+    /// record of a signal a wait took is never dropped as unknown.
+    #[test]
+    fn every_signal_round_trips_in_this_process() {
+        let range = Realtime::current();
+        let realtime = (0..RealtimeSignal::LIMIT).filter_map(RealtimeSignal::new);
+        let all = Signal::ALL.into_iter().map(AnySignal::from).chain(realtime.map(AnySignal::from));
+        let mut numbered = 0_usize;
+        for signal in all {
+            let Some(signo) = range.number(signal) else { continue };
+            assert_eq!(range.signal(signo), Some(signal), "{signal:?} as {signo}");
+            numbered = numbered.checked_add(1).expect("count");
+        }
+        let realtime = usize::try_from(range.max.checked_sub(range.min).expect("range"))
+            .expect("non-negative")
+            .checked_add(1)
+            .expect("count");
+        assert_eq!(numbered, Signal::COUNT.checked_add(realtime).expect("count"));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{AnySignal, Realtime, RealtimeSignal, Signal};
+
+    fn any_signal() -> AnySignal {
+        if kani::any() {
+            let index: usize = kani::any();
+            kani::assume(index < Signal::COUNT);
+            AnySignal::Standard(Signal::from_index(index).unwrap_or(Signal::Hangup))
+        } else {
+            let offset: u8 = kani::any();
+            kani::assume(offset < RealtimeSignal::LIMIT);
+            RealtimeSignal::new(offset)
+                .map_or(AnySignal::Standard(Signal::Hangup), AnySignal::Realtime)
+        }
+    }
+
+    /// For any real-time range above the standard signals (32 and up on
+    /// Linux, 65 on FreeBSD), every signal the range numbers decodes back
+    /// to itself.
+    #[kani::proof]
+    fn numbers_round_trip() {
+        let (min, max): (libc::c_int, libc::c_int) = (kani::any(), kani::any());
+        kani::assume(min >= 32 && min <= max);
+        let range = Realtime { min, max };
+        let signal = any_signal();
+        if let Some(signo) = range.number(signal) {
+            assert_eq!(range.signal(signo), Some(signal));
+        }
     }
 }

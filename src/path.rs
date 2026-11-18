@@ -278,7 +278,8 @@ impl SignalBuf {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
-    /// for an empty set, the kernel's error if it cannot make the signalfd
+    /// for an empty set or a real-time signal past this system's
+    /// `SIGRTMAX`, the kernel's error if it cannot make the signalfd
     /// (out of descriptors), and
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
     /// outside Linux, so far.

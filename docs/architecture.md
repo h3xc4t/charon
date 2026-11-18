@@ -960,10 +960,12 @@ allocator metadata from backing memory:
   128-byte record, read through charon's own integer layout. The caller
   blocks the signals on the main thread before any other thread starts
   (`SignalSet::block_on_this_thread`); charon checks the submitting thread
-  and offers no fault, uncatchable or real-time signal (`docs/quirks.md`).
-  *Open:* `EVFILT_SIGNAL` on BSD/macOS, which observes a signal without
-  taking it (a different contract), console events on Windows, real-time
-  signals.
+  and offers no fault or uncatchable signal (`docs/quirks.md`). Real-time
+  signals are offsets from `SIGRTMIN()` (`RealtimeSignal`, up to 64, the
+  set a `u32` and a `u64` bit set), checked against `SIGRTMAX()` where they
+  are used; they queue, and `SignalInfo::value` reports the `sigqueue`
+  value. *Open:* `EVFILT_SIGNAL` on BSD/macOS, which observes a signal
+  without taking it (a different contract), console events on Windows.
 - **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
   `SyscallOpKind` (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
@@ -1030,7 +1032,7 @@ Each phase unlocks the next without breaking earlier invariants:
       *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
       io_uring, *open there:* a deadline for worker-only operations, timers
       on the other primaries; `SignalWait` on io_uring and epoll, *open
-      there:* kqueue, Windows, real-time signals):
+      there:* kqueue, Windows):
       `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**

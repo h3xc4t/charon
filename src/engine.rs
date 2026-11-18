@@ -5138,7 +5138,7 @@ mod tests {
 
     mod signals {
         use super::*;
-        use crate::op::{Signal, SignalSet};
+        use crate::op::{RealtimeSignal, Signal, SignalSet};
         use crate::sys::signal::testing::{self, Thread};
 
         /// Sends `signal` to the calling thread from another thread, after
@@ -5174,7 +5174,7 @@ mod tests {
                 assert_eq!(done.outcome, TerminalOutcome::Completed(128));
                 let (info, buf) = signal_of(done.done);
                 let info = info.expect("a signal");
-                assert_eq!(info.signal, Signal::User1);
+                assert_eq!(info.signal, Signal::User1.into());
                 assert_eq!(info.code, -6, "SI_TKILL: sent to one thread");
                 assert_eq!(info.sender_pid, std::process::id());
                 assert!(!testing::pending(Signal::User1), "taken");
@@ -5185,7 +5185,10 @@ mod tests {
                 let sender = send_later(Signal::User1, Duration::from_millis(20));
                 let done = only(engine);
                 sender.join().expect("sender");
-                assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1));
+                assert_eq!(
+                    signal_of(done.done).0.map(|info| info.signal),
+                    Some(Signal::User1.into())
+                );
             });
         }
 
@@ -5311,13 +5314,106 @@ mod tests {
                 sender.join().expect("sender");
                 assert_eq!(done.cookie, ticket.cookie(), "the wait ended first");
                 assert_eq!(done.outcome, TerminalOutcome::Completed(128));
-                assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1));
+                assert_eq!(
+                    signal_of(done.done).0.map(|info| info.signal),
+                    Some(Signal::User1.into())
+                );
                 if let Some(retried) = engine.retried() {
                     assert!(retried > 0, "the kernel gave up at least once");
                 }
                 let _cancel = engine.cancel(Ticket::new(watchdog.expect("watchdog").cookie()));
                 while engine.wait().expect("wait").is_some() {}
                 testing::take_realtime();
+            });
+        }
+
+        /// `SI_QUEUE`: sent with `sigqueue(3)`.
+        const SI_QUEUE: i32 = -1;
+
+        /// Real-time signals queue: each one sent ends its own wait, in
+        /// the order sent, with the value it was sent with. The values
+        /// reach past 32 bits, so the whole `sigval` is pinned.
+        #[cfg(target_env = "gnu")]
+        #[test]
+        fn realtime_signals_queue_with_their_values() {
+            // Not the noise signal (offset 5).
+            let signal = RealtimeSignal::new(1).expect("offset");
+            let values = [0x7_u64, 0x1_0000_0008, 0x9, 0x7fff_ffff_0000_000a];
+            each(&POLLERS, |engine| {
+                SignalSet::of_realtime(signal).block_on_this_thread().expect("block");
+                for value in values {
+                    Thread::current().queue(signal, value);
+                }
+                for (sent, value) in values.into_iter().enumerate() {
+                    let buf = SignalBuf::new(signal.into()).expect("signalfd");
+                    let _ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("submit");
+                    let done = only(engine);
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+                    let info = signal_of(done.done).0.expect("a signal");
+                    assert_eq!(info.signal, signal.into());
+                    assert_eq!(info.code, SI_QUEUE);
+                    assert_eq!(info.sender_pid, std::process::id());
+                    assert_eq!(info.value.ptr, value, "the whole sigval, signal {sent}");
+                    #[cfg(target_endian = "little")]
+                    assert_eq!(
+                        i64::from(info.value.int),
+                        i64::try_from(value & 0xffff_ffff).expect("small"),
+                        "the int half"
+                    );
+                }
+                assert!(!testing::pending(signal), "each one taken once");
+            });
+        }
+
+        /// Negative control for the queueing: a standard signal sent three
+        /// times while blocked is pending once, and ends one wait.
+        #[test]
+        fn standard_signals_do_not_queue() {
+            each(&POLLERS, |engine| {
+                SignalSet::of(Signal::User2).block_on_this_thread().expect("block");
+                for _ in 0..3 {
+                    Thread::current().send(Signal::User2);
+                }
+                let _first = engine.submit(wait_op(Signal::User2)).expect("first");
+                let done = only(engine);
+                assert_eq!(
+                    signal_of(done.done).0.map(|info| info.signal),
+                    Some(Signal::User2.into())
+                );
+                assert!(!testing::pending(Signal::User2), "one instance only");
+                let second = engine.submit(wait_op(Signal::User2)).expect("second");
+                let timeout = engine
+                    .submit(SyscallOp::Timeout { duration: Duration::from_millis(50) })
+                    .expect("timeout");
+                let done = only(engine);
+                assert_eq!(done.cookie, timeout.cookie(), "no second signal");
+                let _canceling = engine.cancel(second);
+                let done = only(engine);
+                assert!(matches!(done.done, Done::SignalWait { info: None, .. }));
+            });
+        }
+
+        /// A real-time signal past `SIGRTMAX` is refused by the buffer and
+        /// by blocking, and one that is not blocked is refused by the
+        /// engine, as a standard one is.
+        #[test]
+        fn the_realtime_range_and_mask_are_checked() {
+            let range = crate::sys::signal::Realtime::current();
+            let last = u8::try_from(range.max.checked_sub(range.min).expect("range")).expect("u8");
+            let last = RealtimeSignal::new(last).expect("below the limit");
+            drop(SignalBuf::new(last.into()).expect("SIGRTMAX is in range"));
+            if let Some(past) = last.offset().checked_add(1).and_then(RealtimeSignal::new) {
+                let set = SignalSet::of_realtime(past);
+                assert_eq!(SignalBuf::new(set).expect_err("past").kind(), ErrorKind::InvalidInput);
+                let refused = set.block_on_this_thread().expect_err("past");
+                assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+            }
+            // Not blocked by any test.
+            let unblocked = RealtimeSignal::new(2).expect("offset");
+            each(&POLLERS, |engine| {
+                let buf = SignalBuf::new(unblocked.into()).expect("signalfd");
+                let rejected = engine.submit(SyscallOp::SignalWait { buf }).expect_err("unblocked");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             });
         }
 

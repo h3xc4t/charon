@@ -173,8 +173,8 @@ flat_enum! {
     /// fault signals (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`,
     /// `SIGSYS`) and `SIGXFSZ` are raised by the faulting thread's own
     /// instruction or call and cannot wait for a completion; `SIGABRT` is
-    /// how a process stops itself; and the C library keeps real-time
-    /// signals for itself, so they are not offered yet.
+    /// how a process stops itself. Real-time signals are
+    /// [`RealtimeSignal`]s.
     #[derive(PartialOrd, Ord)]
     pub enum Signal {
         /// `SIGHUP`: the controlling terminal hung up, or a daemon is asked
@@ -219,16 +219,76 @@ flat_enum! {
     }
 }
 
-/// A set of [`Signal`]s, for [`SignalBuf::new`].
+/// A real-time signal: `SIGRTMIN + offset`.
+///
+/// Real-time signals queue: each one sent is taken by its own wait, in the
+/// order sent, where a standard [`Signal`] sent again while pending is
+/// lost. The C library keeps the numbers below `SIGRTMIN` for itself, so an
+/// offset from it is the only portable name. How many there are depends on
+/// the system (31 with glibc, 62 on FreeBSD); an offset past `SIGRTMAX` is
+/// refused when it is used ([`SignalBuf::new`],
+/// [`SignalSet::block_on_this_thread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RealtimeSignal(u8);
+
+impl RealtimeSignal {
+    /// Offsets below this fit a [`SignalSet`]; no system has more
+    /// real-time signals.
+    pub const LIMIT: u8 = 64;
+
+    /// `SIGRTMIN + offset`, if `offset` is below [`LIMIT`](Self::LIMIT).
+    #[must_use]
+    pub const fn new(offset: u8) -> Option<Self> {
+        if offset < Self::LIMIT { Some(Self(offset)) } else { None }
+    }
+
+    /// The offset from `SIGRTMIN`.
+    #[must_use]
+    pub const fn offset(self) -> u8 {
+        self.0
+    }
+}
+
+// One bit per offset.
+const _: () = assert!(RealtimeSignal::LIMIT <= 64);
+
+/// A signal [`SignalSet`] holds and [`SignalInfo`] reports: a standard one
+/// or a real-time one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnySignal {
+    /// A standard signal.
+    Standard(Signal),
+    /// A real-time signal.
+    Realtime(RealtimeSignal),
+}
+
+impl From<Signal> for AnySignal {
+    fn from(signal: Signal) -> Self {
+        Self::Standard(signal)
+    }
+}
+
+impl From<RealtimeSignal> for AnySignal {
+    fn from(signal: RealtimeSignal) -> Self {
+        Self::Realtime(signal)
+    }
+}
+
+/// A set of signals, standard and real-time, for [`SignalBuf::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct SignalSet(u32);
+pub struct SignalSet {
+    /// Bit `Signal::index`.
+    standard: u32,
+    /// Bit `RealtimeSignal::offset`.
+    realtime: u64,
+}
 
 // One bit per signal.
 const _: () = assert!(Signal::COUNT <= 32);
 
 impl SignalSet {
     /// No signal.
-    pub const EMPTY: Self = Self(0);
+    pub const EMPTY: Self = Self { standard: 0, realtime: 0 };
 
     /// The set holding only `signal`.
     #[must_use]
@@ -236,27 +296,46 @@ impl SignalSet {
         Self::EMPTY.with(signal)
     }
 
+    /// The set holding only the real-time `signal`.
+    #[must_use]
+    pub const fn of_realtime(signal: RealtimeSignal) -> Self {
+        Self::EMPTY.with_realtime(signal)
+    }
+
     /// This set with `signal` added.
     #[must_use]
     pub const fn with(self, signal: Signal) -> Self {
-        Self(self.0 | Self::bit(signal))
+        Self { standard: self.standard | Self::bit(signal), realtime: self.realtime }
+    }
+
+    /// This set with the real-time `signal` added.
+    #[must_use]
+    pub const fn with_realtime(self, signal: RealtimeSignal) -> Self {
+        Self { standard: self.standard, realtime: self.realtime | Self::realtime_bit(signal) }
     }
 
     /// Whether `signal` is in the set.
     #[must_use]
-    pub const fn contains(self, signal: Signal) -> bool {
-        self.0 & Self::bit(signal) != 0
+    pub const fn contains(self, signal: AnySignal) -> bool {
+        match signal {
+            AnySignal::Standard(signal) => self.standard & Self::bit(signal) != 0,
+            AnySignal::Realtime(signal) => self.realtime & Self::realtime_bit(signal) != 0,
+        }
     }
 
     /// Whether the set holds no signal.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.standard == 0 && self.realtime == 0
     }
 
-    /// The signals in the set, in [`Signal`] order.
-    pub fn iter(self) -> impl Iterator<Item = Signal> {
-        Signal::ALL.into_iter().filter(move |&signal| self.contains(signal))
+    /// The signals in the set: the standard ones in [`Signal`] order, then
+    /// the real-time ones by offset.
+    pub fn iter(self) -> impl Iterator<Item = AnySignal> {
+        let standard = Signal::ALL.into_iter().map(AnySignal::Standard);
+        let realtime =
+            (0..RealtimeSignal::LIMIT).filter_map(RealtimeSignal::new).map(AnySignal::Realtime);
+        standard.chain(realtime).filter(move |&signal| self.contains(signal))
     }
 
     /// Blocks every signal in the set on the calling thread
@@ -267,8 +346,10 @@ impl SignalSet {
     ///
     /// # Errors
     ///
-    /// The C library's error if it refuses, and
-    /// [`ErrorKind::Unsupported`] outside Linux, so far.
+    /// [`ErrorKind::InvalidInput`] for a real-time signal past this
+    /// system's `SIGRTMAX`, the C library's error if it refuses, and
+    /// [`ErrorKind::Unsupported`] outside Linux, so far. Nothing is
+    /// blocked on an error.
     #[cfg_attr(
         not(target_os = "linux"),
         expect(clippy::missing_const_for_fn, reason = "calls the C library on Linux")
@@ -284,13 +365,18 @@ impl SignalSet {
     const fn bit(signal: Signal) -> u32 {
         1_u32.wrapping_shl(crate::num::u32_from_u8(signal.discriminant()))
     }
+
+    /// `1 << offset`, which [`RealtimeSignal::LIMIT`] keeps in range.
+    const fn realtime_bit(signal: RealtimeSignal) -> u64 {
+        1_u64.wrapping_shl(crate::num::u32_from_u8(signal.offset()))
+    }
 }
 
 impl core::ops::BitOr for SignalSet {
     type Output = Self;
 
     fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self { standard: self.standard | other.standard, realtime: self.realtime | other.realtime }
     }
 }
 
@@ -300,21 +386,41 @@ impl From<Signal> for SignalSet {
     }
 }
 
+impl From<RealtimeSignal> for SignalSet {
+    fn from(signal: RealtimeSignal) -> Self {
+        Self::of_realtime(signal)
+    }
+}
+
+/// The value sent with a signal by `sigqueue(3)`, or by a timer or message
+/// queue that signals: a C `union sigval`, so the sender chose which half
+/// it meant. Zero when the signal carries none (`kill(2)`, `tgkill(2)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SignalValue {
+    /// `sival_int`.
+    pub int: i32,
+    /// `sival_ptr`, as an address: the whole union.
+    pub ptr: u64,
+}
+
 /// The signal [`SyscallOp::SignalWait`] took, from the kernel's record of
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignalInfo {
     /// The signal.
-    pub signal: Signal,
+    pub signal: AnySignal,
     /// How it was sent: `si_code`, such as `SI_USER` (0) for `kill(2)`,
-    /// `SI_TKILL` (-6) for `tgkill(2)`, `SI_KERNEL` (0x80), or a
-    /// signal-specific code (`CLD_EXITED` for [`Signal::Child`]).
+    /// `SI_QUEUE` (-1) for `sigqueue(3)`, `SI_TKILL` (-6) for `tgkill(2)`,
+    /// `SI_KERNEL` (0x80), or a signal-specific code (`CLD_EXITED` for
+    /// [`Signal::Child`]).
     pub code: i32,
     /// The sending process, where `code` says a process sent it; zero
     /// otherwise.
     pub sender_pid: u32,
     /// The sending process's real user, as for `sender_pid`.
     pub sender_uid: u32,
+    /// The value sent with it, where `code` says one was.
+    pub value: SignalValue,
 }
 
 /// What [`SyscallOp::OpenAt`] opens a file for.

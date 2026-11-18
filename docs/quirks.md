@@ -224,9 +224,18 @@ the signals on the main thread before any other thread starts
 (`SignalSet::block_on_this_thread`; threads inherit the mask, the engine's
 pool workers included). Charon offers only signals sent from outside the
 running code (`Signal`): `SIGKILL` and `SIGSTOP` cannot be blocked, the
-fault signals belong to the faulting instruction, and the C library keeps
-real-time signals for itself. Standard signals do not queue, so a wait
-promises one signal taken, not a count. No opt-in: a wait for a signal
+fault signals belong to the faulting instruction. Real-time signals are
+named by their offset from `SIGRTMIN()` (`RealtimeSignal`), since the C
+library keeps the numbers below it; an offset past `SIGRTMAX()` is
+refused with `InvalidInput` by `SignalBuf::new` and
+`block_on_this_thread`. Standard signals do not queue, so for them a wait
+promises one signal taken, not a count; real-time signals queue, and each
+one sent ends its own wait, in order, with its `sigqueue` value
+(`realtime_signals_queue_with_their_values`, control
+`standard_signals_do_not_queue`). Every number the process can wait for
+decodes back to its signal, so a record taken is never dropped as unknown
+(Kani `numbers_round_trip`, and `every_signal_round_trips_in_this_process`
+against this C library's range). No opt-in: a wait for a signal
 delivered elsewhere has no route. Pinned by
 `a_signal_not_blocked_here_is_rejected` (control: without the check the
 wait is accepted), and by the `sigterm` test binary (`tests/sigterm.rs`,
