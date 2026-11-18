@@ -9,7 +9,8 @@ use crate::op::SignalSet;
 ///
 /// Today that is Windows' console handler: the signals it takes, the ones
 /// that came and no wait has taken, the waits that arm it and the engines'
-/// ports it wakes (`docs/quirks.md`, Q3 and Q4). On other systems the block
+/// ports it wakes (`docs/quirks.md`, Q3 and Q4); and whether Winsock is
+/// started, for name lookups. On other systems the block
 /// holds nothing yet; pass it all the same, so code stays portable.
 ///
 /// Create it with [`new`](Self::new), which is `const`, where you like: a
@@ -43,6 +44,9 @@ pub struct ProcessControlBlock {
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
+    /// Whether Winsock is started, for name lookups (`sys::lookup`).
+    #[cfg(windows)]
+    winsock: crate::sys::lookup::Winsock,
     /// Keeps the fields private on every system.
     _private: (),
 }
@@ -66,6 +70,8 @@ impl ProcessControlBlock {
         Self {
             #[cfg(windows)]
             console: crate::sys::console::Block::new(),
+            #[cfg(windows)]
+            winsock: crate::sys::lookup::Winsock::new(),
             _private: (),
         }
     }
@@ -143,5 +149,11 @@ impl ProcessControlBlock {
     #[cfg(windows)]
     pub(crate) const fn console(&self) -> &crate::sys::console::Block {
         &self.console
+    }
+
+    /// Winsock's start-up, for the IOCP driver's name lookups.
+    #[cfg(windows)]
+    pub(crate) const fn winsock(&self) -> &crate::sys::lookup::Winsock {
+        &self.winsock
     }
 }

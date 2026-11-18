@@ -204,6 +204,7 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
         (Backend::DarwinKqueue, Os::Apple) => READINESS,
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
+        // `ResolveDns` through `GetAddrInfoExW`, which pends and cancels.
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
             K::Read,
             K::Write,
@@ -211,6 +212,7 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             K::Send,
             K::Timeout,
             K::SignalWait,
+            K::ResolveDns,
             K::AsyncCancel,
         ]),
         (Backend::BlockingPool, _) => {
@@ -304,8 +306,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (P6). Q3: report console close, log-off and shutdown, which end
         // the process anyway (P10). Q4: wait for Ctrl-C, which may be
         // disabled unseen (P10). Q5: resolve names on the Unix pool, where
-        // the resolver may wait without bound (P8); Windows' pool needs
-        // Winsock set up first, which is planned with the IOCP route.
+        // the resolver may wait without bound (P8). Windows resolves
+        // natively on IOCP; its pool does not resolve (planned below).
         (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
             Some(built(OptInTier::T1))
         }
@@ -565,6 +567,10 @@ mod tests {
             Cell { route: Route::Native, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
+        assert_eq!(
+            cell(K::ResolveDns, B::WinIocp, Os::Windows),
+            Cell { route: Route::Native, opt_in: None }
+        );
         assert_eq!(
             at(K::ResolveDns, B::BlockingPool),
             Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }

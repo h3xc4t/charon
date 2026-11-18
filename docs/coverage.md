@@ -74,7 +74,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `FutexWait` | – | P | – | P | – | – | P | – | P |
 | `FutexWake` | – | P | – | P | – | – | P | – | P |
 | `AsyncCancel` | – | N | N | N | N | N | N | N | N |
-| `ResolveDns` | – | – | – | R T1 | – | – | R T1 | – | R T1? |
+| `ResolveDns` | – | – | – | R T1 | – | – | R T1 | N | R T1? |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -230,7 +230,7 @@ not operations.
 | `ReadDirectoryChangesW` | `WatchVnode` |
 | `PostQueuedCompletionStatus` | `MsgRing` |
 | `CancelIoEx` | `AsyncCancel` |
-| `GetAddrInfoExW` | `ResolveDns` (routing sends it to the pool only) |
+| `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port) |
 | `ReadDirectoryChangesExW` | no kind yet |
 | `ReadFileScatter`, `WriteFileGather` | no kind yet |
 | `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |

@@ -994,8 +994,25 @@ allocator metadata from backing memory:
   bound and cannot be stopped once running. Results go to an `AddrBuf`
   the caller builds and reuses: a `heapless` list of up to 16 addresses
   behind a stable pointer (the slot's `Held` moves), with the count
-  found, so truncation is reported. *Open:* `GetAddrInfoExW` on IOCP,
-  which needs Winsock set up (state for the `ProcessControlBlock`).
+  found, so truncation is reported. On IOCP, `ResolveDns` is native,
+  through `GetAddrInfoExW`'s own asynchronous lookups (Windows 8 and
+  later). Windows cannot complete one through a port, only by an event or
+  a completion routine with no context argument, so each slot has a
+  lookup record (allocated on an engine's first lookup) that begins with
+  the `OVERLAPPED`; the routine, on a Winsock thread, posts the record's
+  packet with Winsock's error as the byte count, through its own
+  duplicate of the port, so a routine that outlives a leaking teardown
+  posts to an open handle. A lookup that ends at once runs no routine
+  and is reported directly. Cancel is `GetAddrInfoExCancel`, called at
+  most once and only before the routine ran (an atomic flag both set);
+  Windows then runs the routine at once with `WSA_E_CANCELLED`, even
+  where a provider keeps working underneath. Winsock is started on the
+  first lookup and never cleaned up, a flag in the `ProcessControlBlock`.
+  Hosts go to Windows as UTF-16 of at most 255 units (a DNS name has 253
+  characters); longer, or not UTF-8, is `InvalidInput`. `NS_ALL` asks
+  every namespace provider, as `getaddrinfo` does on Windows, so the
+  same address can come back more than once, and is counted each time.
+  Type-checked only.
 - **More operations:** `RecvZeroCopy`, and the rest of `SyscallOpKind`
   (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,

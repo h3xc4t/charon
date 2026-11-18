@@ -41,6 +41,8 @@ pub(crate) mod epoll;
 pub(crate) mod iocp;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
+#[cfg(any(windows, test))]
+pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -545,10 +547,10 @@ pub(crate) enum Request<'a> {
     },
     /// A lookup of `host`, writing to `out`, room the engine owns (in the
     /// operation's [`AddrBuf`](crate::path::AddrBuf)) until the terminal
-    /// event. Only the Unix pool runs it.
+    /// event. The Unix pool and IOCP run it.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
-        expect(dead_code, reason = "only the Unix pool resolves names")
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(dead_code, reason = "only the Unix pool and IOCP resolve names")
     )]
     ResolveDns {
         host: RawPath,
@@ -886,6 +888,7 @@ impl<'env> Primary<'env> {
                     capacity,
                     config.quirks,
                     pcb.console(),
+                    pcb.winsock(),
                 ))
             }
         }

@@ -116,13 +116,12 @@ impl RawPath {
         self.0.as_ptr()
     }
 
-    /// The path, for a pool worker.
+    /// The path, for a pool worker or a lookup on IOCP.
     ///
     /// # Safety
     ///
     /// The operation must be in flight: the engine keeps the path alive and
     /// unchanged until its terminal event.
-    #[cfg(unix)]
     pub(crate) const unsafe fn as_c_str<'a>(self) -> &'a CStr {
         // SAFETY: a `KernelPath`'s address, NUL-terminated and alive for as
         // long as the caller's contract says.
@@ -420,8 +419,8 @@ impl Addrs {
     /// The first [`AddrBuf::CAPACITY`] of `addresses`, in order, and how
     /// many there were in all: the rest are counted, never dropped silently.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, test)),
-        expect(dead_code, reason = "only the Unix pool resolves names")
+        not(any(target_os = "linux", kqueue, windows, test)),
+        expect(dead_code, reason = "only the Unix pool and IOCP resolve names")
     )]
     pub(crate) fn collect(addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
         let mut this = Self::default();
@@ -435,8 +434,8 @@ impl Addrs {
 
     /// How many the lookup found.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, test)),
-        expect(dead_code, reason = "only the Unix pool resolves names")
+        not(any(target_os = "linux", kqueue, windows, test)),
+        expect(dead_code, reason = "only the Unix pool and IOCP resolve names")
     )]
     pub(crate) const fn found(&self) -> usize {
         self.found
@@ -539,13 +538,13 @@ impl core::fmt::Debug for AddrBuf {
     }
 }
 
-/// An address buffer's address, as a worker sees it. The engine keeps the
+/// An address buffer's address, as a worker (or the IOCP driver) sees it. The engine keeps the
 /// [`AddrBuf`] alive and untouched until the operation's terminal event.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawAddrs(
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue, test)),
-        expect(dead_code, reason = "only the Unix pool resolves names")
+        not(any(target_os = "linux", kqueue, windows, test)),
+        expect(dead_code, reason = "only the Unix pool and IOCP resolve names")
     )]
     NonNull<Addrs>,
 );
@@ -557,7 +556,7 @@ impl RawAddrs {
     ///
     /// The operation must be in flight, and nothing else may access the
     /// buffer meanwhile.
-    #[cfg(any(target_os = "linux", kqueue, test))]
+    #[cfg(any(target_os = "linux", kqueue, windows, test))]
     pub(crate) unsafe fn write(self, value: Addrs) {
         // SAFETY: the buffer is allocated, aligned, initialised and
         // exclusively the operation's while it is in flight; assigning

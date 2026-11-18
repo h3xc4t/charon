@@ -290,8 +290,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::ALL_READINESS)
             .union(B::BLOCKING_POOL),
 
-        // No kernel has an async resolver interface worth routing to.
-        K::ResolveDns => B::BLOCKING_POOL,
+        // Windows has an asynchronous, cancellable resolver
+        // (`GetAddrInfoExW`); elsewhere only the pool resolves (Q5).
+        K::ResolveDns => B::WIN_IOCP.union(B::BLOCKING_POOL),
     }
 }
 

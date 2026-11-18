@@ -41,9 +41,10 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/uring.rs` | Linux io_uring driver |
 | `src/sys/epoll.rs` | Linux epoll driver (fallback) |
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
-| `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events |
+| `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events; name lookups through `GetAddrInfoExW`, whose completion routine posts to the port |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
+| `src/sys/lookup.rs` | The pure halves of `ResolveDns` on IOCP: hosts as UTF-16, Windows' socket addresses read at their offsets (tested on every target); `Winsock`, the `ProcessControlBlock`'s start-up flag (Windows) |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
@@ -498,7 +499,8 @@ message or wakeup mechanism, not shared mutable state.
   party, not because user threads share them.
 - **No implicit global state** (guide §10). What belongs to the whole
   process, not to one engine (today: the Windows console handler's
-  blocked and pending signals, armed waits and ports), lives in a
+  blocked and pending signals, armed waits and ports, and whether
+  Winsock is started), lives in a
   `ProcessControlBlock`: private interior-mutable fields, `const fn
   new()`, allocated by the user (a `static`, or the stack) and passed to
   every engine by shared reference (`Engine::scope`). Its documentation

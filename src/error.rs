@@ -140,14 +140,29 @@ impl Error {
     /// Classifies a Win32 error code.
     pub(crate) fn from_win32(code: u32) -> Self {
         use windows_sys::Win32::Foundation as F;
+        use windows_sys::Win32::Networking::WinSock as W;
+
+        // Winsock's codes are `i32`s; as Win32 codes they are the same
+        // numbers, unsigned.
+        const WSAHOST_NOT_FOUND: u32 = W::WSAHOST_NOT_FOUND.cast_unsigned();
+        const WSANO_DATA: u32 = W::WSANO_DATA.cast_unsigned();
+        const WSATRY_AGAIN: u32 = W::WSATRY_AGAIN.cast_unsigned();
+        const WSA_E_CANCELLED: u32 = W::WSA_E_CANCELLED.cast_unsigned();
+        const WSAECANCELLED: u32 = W::WSAECANCELLED.cast_unsigned();
+        const WSAEAFNOSUPPORT: u32 = W::WSAEAFNOSUPPORT.cast_unsigned();
+        const WSAEINVAL: u32 = W::WSAEINVAL.cast_unsigned();
 
         let kind = match code {
-            F::ERROR_OPERATION_ABORTED => ErrorKind::Canceled,
+            // Winsock's two for a cancelled name lookup (`GetAddrInfoExW`).
+            F::ERROR_OPERATION_ABORTED | WSA_E_CANCELLED | WSAECANCELLED => ErrorKind::Canceled,
             F::ERROR_TIMEOUT | F::WAIT_TIMEOUT => ErrorKind::TimedOut,
-            F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND => ErrorKind::NotFound,
+            // Winsock's: no such name, or a name with no address.
+            F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND | WSAHOST_NOT_FOUND | WSANO_DATA => {
+                ErrorKind::NotFound
+            }
             F::ERROR_ACCESS_DENIED => ErrorKind::PermissionDenied,
             F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
-            F::ERROR_INVALID_PARAMETER => ErrorKind::InvalidInput,
+            F::ERROR_INVALID_PARAMETER | WSAEAFNOSUPPORT | WSAEINVAL => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
@@ -159,6 +174,8 @@ impl Error {
             F::ERROR_DIRECTORY => ErrorKind::NotADirectory,
             F::ERROR_DIR_NOT_EMPTY => ErrorKind::DirectoryNotEmpty,
             F::ERROR_NOT_SAME_DEVICE => ErrorKind::CrossesDevices,
+            // A name server failed for now.
+            WSATRY_AGAIN => ErrorKind::TryAgain,
             _ => ErrorKind::Other,
         };
         Self {

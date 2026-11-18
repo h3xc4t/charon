@@ -23,18 +23,33 @@
 //! wait take a pending signal of its set, on its own thread, and writes
 //! the wait's record there.
 //!
+//! Name lookups are `GetAddrInfoExW`'s own asynchronous lookups: Windows
+//! ends one by calling a routine on a thread of its own, which posts a
+//! packet here (`Lookup`, `resolved`).
+//!
 //! Type-checked for Windows; not executed by the test suite, which runs on
 //! Linux.
-#![allow(unsafe_code, reason = "completion-port system calls and the OVERLAPPED array")]
+#![allow(
+    unsafe_code,
+    reason = "completion-port system calls, the OVERLAPPED array and name lookups' records"
+)]
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::mem::offset_of;
+use core::net::SocketAddr;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
+
+use portable_atomic::{AtomicBool, Ordering};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExCancel, GetAddrInfoExW, NS_ALL, SOCK_STREAM,
+    WSA_IO_PENDING,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{
@@ -43,15 +58,16 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
-use super::console;
 use super::windows::{check, eof_as_zero, last_error, split_offset};
 use super::{Attachment, Driver as DriverTrait, Event, Moved, RawBuf, Request, Start, Wait};
+use super::{console, lookup};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{SignalInfo, SignalSet, SocketDomain, SyscallOpKind};
+use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
 use crate::timers::Timers;
@@ -64,6 +80,9 @@ const WAKE_KEY: usize = 2;
 /// driver needs no packet to find a signal (it checks the pending set on
 /// every poll while it has waits); the packet only ends a blocking wait.
 pub(crate) const SIGNAL_KEY: usize = 3;
+/// Completion key of the packets a name lookup's routine posts
+/// ([`resolved`]).
+const RESOLVE_KEY: usize = 4;
 
 /// Most packets taken from the port per wait: the length of the array on
 /// `poll`'s stack the system fills, so no buffer is allocated or kept.
@@ -90,39 +109,37 @@ pub(crate) fn notify(port: &OwnedHandle) {
     check(posted).ok();
 }
 
-/// One `OVERLAPPED` per engine slot, allocated once.
+/// One `T` per engine slot, allocated once: an `OVERLAPPED`, or a name
+/// lookup's [`Lookup`].
 ///
-/// The kernel writes into an entry while its operation is in flight, so the
+/// The system writes into an entry while its operation is in flight, so the
 /// array is never reached through a Rust reference, only through raw
 /// pointers into the allocation.
 #[derive(Debug)]
-struct OverlappedArray {
-    base: NonNull<OVERLAPPED>,
+struct RawArray<T> {
+    base: NonNull<T>,
     len: usize,
 }
 
-impl OverlappedArray {
+impl<T: Default> RawArray<T> {
     fn new(len: usize) -> Self {
-        let boxed: Box<[OVERLAPPED]> = (0..len).map(|_| OVERLAPPED::default()).collect();
-        let raw: *mut [OVERLAPPED] = Box::into_raw(boxed);
+        let boxed: Box<[T]> = (0..len).map(|_| T::default()).collect();
+        let raw: *mut [T] = Box::into_raw(boxed);
         // `Box::into_raw` never returns null.
-        let base = NonNull::new(raw.cast::<OVERLAPPED>()).unwrap_or(NonNull::dangling());
+        let base = NonNull::new(raw.cast::<T>()).unwrap_or(NonNull::dangling());
         Self { base, len }
     }
+}
 
+impl<T> RawArray<T> {
     /// The entry for slot `index`.
-    fn get(&self, index: usize) -> Option<*mut OVERLAPPED> {
+    fn get(&self, index: usize) -> Option<*mut T> {
         (index < self.len).then(|| self.base.as_ptr().wrapping_add(index))
     }
 
     /// The slot whose entry `entry` points at, if it points into the array.
-    fn index_of(&self, entry: *mut OVERLAPPED) -> Option<usize> {
-        crate::num::element_index(
-            self.base.as_ptr().addr(),
-            entry.addr(),
-            size_of::<OVERLAPPED>(),
-            self.len,
-        )
+    fn index_of(&self, entry: *mut T) -> Option<usize> {
+        crate::num::element_index(self.base.as_ptr().addr(), entry.addr(), size_of::<T>(), self.len)
     }
 
     /// Frees the array.
@@ -158,10 +175,130 @@ fn write_record(out: RawBuf, info: SignalInfo) -> u32 {
     u32::try_from(console::RECORD_LEN).unwrap_or(0)
 }
 
+/// A name lookup's record, one per slot: everything `GetAddrInfoExW` and
+/// its completion routine reach while the lookup is in flight. Windows
+/// cannot complete a lookup through a port, only by an event or a routine
+/// (its documentation); the routine, [`resolved`], posts the lookup's
+/// packet here. It has no context argument, so it finds the record from the
+/// `OVERLAPPED` it is given, which comes first.
+///
+/// Reached only through raw pointers to its fields ([`field`]): Windows and
+/// the routine write them on other threads while the lookup is in flight.
+#[repr(C)]
+struct Lookup {
+    overlapped: OVERLAPPED,
+    /// From `Arc::into_raw`: the routine's own reference to the port, so a
+    /// routine that runs after the engine is gone (a teardown that leaked)
+    /// posts to an open port. Taken back by the routine, or by the driver
+    /// for a lookup that ended at once (no routine).
+    port: *const OwnedHandle,
+    /// Where Windows puts the list of results.
+    result: *mut ADDRINFOEXW,
+    /// The handle `GetAddrInfoExCancel` takes, valid until the routine
+    /// runs or a cancel is asked for.
+    cancel: HANDLE,
+    /// Whether `cancel` is spent: the routine ran, or a cancel was asked
+    /// for. A cancel only calls `GetAddrInfoExCancel` while it is not, so
+    /// never twice, and not after the routine (which Windows reports as
+    /// `WSA_INVALID_HANDLE`).
+    spent: AtomicBool,
+    /// The hints and the host, kept until the lookup ends: the
+    /// documentation does not say Windows copies them.
+    hints: ADDRINFOEXW,
+    host: [u16; lookup::HOST_UNITS],
+}
+
+impl Default for Lookup {
+    fn default() -> Self {
+        Self {
+            overlapped: OVERLAPPED::default(),
+            port: ptr::null(),
+            result: ptr::null_mut(),
+            cancel: ptr::null_mut(),
+            spent: AtomicBool::new(false),
+            hints: ADDRINFOEXW::default(),
+            host: [0; lookup::HOST_UNITS],
+        }
+    }
+}
+
+/// A raw pointer to the field of `record` at `offset` (`offset_of!`).
+/// Computing it reads nothing; the caller states why using it is sound.
+const fn field<T>(record: *mut Lookup, offset: usize) -> *mut T {
+    record.wrapping_byte_add(offset).cast::<T>()
+}
+
+/// Called by Winsock on a thread of its own when a lookup that pended ends
+/// (completed, failed or cancelled): posts the lookup's packet to the port,
+/// with Winsock's error as the byte count. Touches the record only before
+/// the post, after which the driver may reuse it, and cannot unwind.
+unsafe extern "system" fn resolved(error: u32, _bytes: u32, overlapped: *const OVERLAPPED) {
+    let record = overlapped.cast_mut().cast::<Lookup>();
+    {
+        // SAFETY: the record is live until the driver takes the packet
+        // posted below, and the flag is only ever shared.
+        let spent = unsafe { &*field::<AtomicBool>(record, offset_of!(Lookup, spent)) };
+        // Release: pairs with the Acquire in `Driver::cancel`.
+        spent.store(true, Ordering::Release);
+    }
+    // SAFETY: written by `start_lookup` before the lookup began, and not
+    // written again until the packet below is taken.
+    let port = unsafe { field::<*const OwnedHandle>(record, offset_of!(Lookup, port)).read() };
+    // SAFETY: from `Arc::into_raw` in `start_lookup`, taken back only here
+    // for a lookup that pended.
+    let port = unsafe { Arc::from_raw(port) };
+    // SAFETY: `port` keeps the port open; the packet's `OVERLAPPED` is the
+    // record's, which the driver maps back to the slot.
+    let posted =
+        unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), error, RESOLVE_KEY, overlapped) };
+    // A port that refuses a packet is broken; its engine's own wait reports
+    // that, and nothing more can be done from this thread.
+    check(posted).ok();
+}
+
+/// A list `GetAddrInfoExW` returned, freed once, by `drop`.
+struct List(NonNull<ADDRINFOEXW>);
+
+impl List {
+    fn iter(&self) -> impl Iterator<Item = &ADDRINFOEXW> {
+        // SAFETY: the head is a live entry of the list, which lives as long
+        // as `self`.
+        let head = unsafe { self.0.as_ref() };
+        core::iter::successors(Some(head), |entry| {
+            // SAFETY: `ai_next` is null or the next live entry of the list.
+            unsafe { entry.ai_next.as_ref() }
+        })
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        // SAFETY: the list came from `GetAddrInfoExW` and is freed only here.
+        unsafe { FreeAddrInfoExW(self.0.as_ptr()) };
+    }
+}
+
+/// The address of one entry, with `port`, if it is IPv4 or IPv6.
+fn address(entry: &ADDRINFOEXW, port: u16) -> Option<SocketAddr> {
+    let addr = NonNull::new(entry.ai_addr)?;
+    // SAFETY: Windows wrote `ai_addrlen` bytes of socket address there,
+    // which live as long as the list `entry` belongs to.
+    let raw = unsafe { core::slice::from_raw_parts(addr.as_ptr().cast::<u8>(), entry.ai_addrlen) };
+    lookup::address(entry.ai_family, raw, port)
+}
+
+/// A lookup in flight, by engine slot: where its addresses go, and the
+/// port number they get.
+#[derive(Debug)]
+struct Resolving {
+    out: RawAddrs,
+    port: u16,
+}
+
 /// The completion-port driver.
 pub(crate) struct Driver<'env> {
     port: BorrowedHandle<'env>,
-    overlapped: OverlappedArray,
+    overlapped: RawArray<OVERLAPPED>,
     /// Handles kept open for operations in flight, by engine slot.
     pending: BySlot<Arc<OwnedHandle>>,
     timers: Timers,
@@ -174,6 +311,16 @@ pub(crate) struct Driver<'env> {
     quirks: Quirks,
     /// The console handler's state, in the engine's control block.
     console: &'env console::Block,
+    /// Name lookups in flight, by engine slot.
+    resolving: BySlot<Resolving>,
+    /// Their records, allocated on the first lookup: most engines resolve
+    /// no name, and a record holds a host of 256 units.
+    lookups: Option<RawArray<Lookup>>,
+    /// The port's duplicate the lookups' routines post to (`Lookup::port`),
+    /// made on the first lookup.
+    routine_port: Option<Arc<OwnedHandle>>,
+    /// Winsock's start-up, in the engine's control block.
+    winsock: &'env lookup::Winsock,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
 }
@@ -194,16 +341,21 @@ impl<'env> Driver<'env> {
         capacity: usize,
         quirks: Quirks,
         console: &'env console::Block,
+        winsock: &'env lookup::Winsock,
     ) -> Self {
         Self {
             port,
-            overlapped: OverlappedArray::new(capacity),
+            overlapped: RawArray::new(capacity),
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
             waiters: BySlot::new(capacity),
             waits: 0,
             quirks,
             console,
+            resolving: BySlot::new(capacity),
+            lookups: None,
+            routine_port: None,
+            winsock,
             ready: VecDeque::with_capacity(capacity),
         }
     }
@@ -317,8 +469,158 @@ impl<'env> Driver<'env> {
         })
     }
 
+    /// Starts a name lookup through `GetAddrInfoExW`. One that ends at
+    /// once is reported through `ready`, as no routine runs for it.
+    fn start_lookup(
+        &mut self,
+        cookie: CompletionCookie,
+        host: RawPath,
+        port: u16,
+        family: Option<SocketDomain>,
+        out: RawAddrs,
+    ) -> Start {
+        // SAFETY: the engine keeps the host alive and unchanged while the
+        // operation it is starting is in flight.
+        let host = unsafe { host.as_c_str() };
+        let host = match lookup::wide_host(host) {
+            Ok(host) => host,
+            Err(error) => return Start::Rejected(error),
+        };
+        if let Err(error) = self.winsock.start() {
+            return Start::Rejected(error);
+        }
+        let routine_port = match self.routine_port() {
+            Ok(port) => port,
+            Err(error) => return Start::Rejected(error),
+        };
+        let index = usize_from(cookie.slot().value());
+        let capacity = self.overlapped.len;
+        let Some(record) = self.lookups.get_or_insert_with(|| RawArray::new(capacity)).get(index)
+        else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        if self.resolving.insert(cookie, Resolving { out, port }).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+
+        let mut lookup = Lookup::default();
+        lookup.hints.ai_family = match family {
+            None => 0,
+            Some(SocketDomain::Ipv4) => lookup::AF_INET,
+            Some(SocketDomain::Ipv6) => lookup::AF_INET6,
+        };
+        // One socket type, so each address comes back once rather than once
+        // per type, as on Unix (`sys::resolve`).
+        lookup.hints.ai_socktype = SOCK_STREAM;
+        for (to, from) in lookup.host.iter_mut().zip(&host) {
+            *to = *from;
+        }
+        let routine_port = Arc::into_raw(routine_port);
+        lookup.port = routine_port;
+        // SAFETY: the slot's record is not in use (its slot had no lookup
+        // in flight) and lies inside the array.
+        unsafe { record.write(lookup) };
+
+        // SAFETY: every pointer is into the record, which stays allocated
+        // and untouched by the driver until the lookup's packet is taken
+        // (or, leaked, for good); the host is NUL-terminated.
+        let code = unsafe {
+            GetAddrInfoExW(
+                field::<u16>(record, offset_of!(Lookup, host)),
+                ptr::null(),
+                NS_ALL,
+                ptr::null(),
+                field::<ADDRINFOEXW>(record, offset_of!(Lookup, hints)),
+                field::<*mut ADDRINFOEXW>(record, offset_of!(Lookup, result)),
+                ptr::null(),
+                record.cast::<OVERLAPPED>(),
+                Some(resolved),
+                field::<HANDLE>(record, offset_of!(Lookup, cancel)),
+            )
+        };
+        if code == WSA_IO_PENDING {
+            return Start::Accepted;
+        }
+        // Ended at once: no routine runs (the documentation's example ends
+        // such a lookup by hand), so take back its port and report here.
+        // SAFETY: from `Arc::into_raw` above; no routine will take it.
+        drop(unsafe { Arc::from_raw(routine_port) });
+        if let Some(event) = self.finish_lookup(index, code.cast_unsigned()) {
+            self.ready.push_back(event);
+        }
+        Start::Accepted
+    }
+
+    /// The port's duplicate for the lookups' routines, made once.
+    fn routine_port(&mut self) -> Result<Arc<OwnedHandle>, Error> {
+        if let Some(port) = &self.routine_port {
+            return Ok(Arc::clone(port));
+        }
+        let port = Arc::new(self.port.try_clone_to_owned()?);
+        self.routine_port = Some(Arc::clone(&port));
+        Ok(port)
+    }
+
+    /// Ends the lookup in slot `index` with Winsock's `error` (0 for
+    /// success): stores its addresses and frees Windows' list.
+    fn finish_lookup(&mut self, index: usize, error: u32) -> Option<Event> {
+        let record = self.lookups.as_ref()?.get(index)?;
+        let (cookie, Resolving { out, port }) = self.resolving.remove_slot(index)?;
+        // SAFETY: the lookup has ended, so Windows and the routine are done
+        // with the record; Windows set the field or left it null.
+        let list = unsafe { field::<*mut ADDRINFOEXW>(record, offset_of!(Lookup, result)).read() };
+        // Freed whatever the outcome (the routine's documentation).
+        let list = NonNull::new(list).map(List);
+        if error != 0 {
+            return Some(Event::new(cookie, Err(Error::from_win32(error))));
+        }
+        // A success with no list is no address, as on Unix.
+        let Some(list) = list else {
+            return Some(Event::new(cookie, Err(Error::new(ErrorKind::NotFound))));
+        };
+        let addrs = Addrs::collect(list.iter().filter_map(|entry| address(entry, port)));
+        let found = u32::try_from(addrs.found()).unwrap_or(u32::MAX);
+        // SAFETY: the engine keeps the buffer, untouched, until this event
+        // has been reported.
+        unsafe { out.write(addrs) };
+        Some(Event::new(cookie, Ok(found)))
+    }
+
+    /// Asks Windows to end the lookup `cookie` early, once; it then runs
+    /// the routine with `WSA_E_CANCELLED`.
+    fn cancel_lookup(&self, cookie: CompletionCookie) {
+        let index = usize_from(cookie.slot().value());
+        let Some(record) = self.lookups.as_ref().and_then(|lookups| lookups.get(index)) else {
+            return;
+        };
+        // SAFETY: the record is live while the lookup is in flight, and the
+        // flag is only ever shared.
+        let spent = unsafe { &*field::<AtomicBool>(record, offset_of!(Lookup, spent)) };
+        // Acquire: pairs with the routine's Release.
+        if spent.swap(true, Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: the handle is the lookup's, and its routine had not run
+        // when the flag was checked. Should it have run since, Windows
+        // reports `WSA_INVALID_HANDLE`, ignored: its packet is on the way.
+        unsafe { GetAddrInfoExCancel(field::<HANDLE>(record, offset_of!(Lookup, cancel))) };
+    }
+
     /// Turns one dequeued packet into an event, if it is one of ours.
     fn on_packet(&mut self, entry: OVERLAPPED_ENTRY, out: &mut VecDeque<Event>) {
+        if entry.lpCompletionKey == RESOLVE_KEY {
+            // The routine passes Winsock's error as the byte count.
+            let index = self
+                .lookups
+                .as_ref()
+                .and_then(|lookups| lookups.index_of(entry.lpOverlapped.cast::<Lookup>()));
+            if let Some(event) =
+                index.and_then(|index| self.finish_lookup(index, entry.dwNumberOfBytesTransferred))
+            {
+                out.push_back(event);
+            }
+            return;
+        }
         if entry.lpCompletionKey != IO_KEY {
             return;
         }
@@ -361,6 +663,14 @@ impl Drop for Driver<'_> {
             // SAFETY: no operation is in flight.
             unsafe { self.overlapped.free() };
         }
+        // Likewise for the lookups' records, which their routines may yet
+        // reach; each routine holds its own reference to the port.
+        if let Some(lookups) = &mut self.lookups
+            && (0..lookups.len).all(|index| self.resolving.get_slot(index).is_none())
+        {
+            // SAFETY: no lookup is in flight.
+            unsafe { lookups.free() };
+        }
     }
 }
 
@@ -401,9 +711,11 @@ impl DriverTrait for Driver<'_> {
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
-            // Only io_uring links operations; lookups go to the pool.
-            | Request::LinkTimeout { .. }
-            | Request::ResolveDns { .. } => return Start::Declined,
+            // Only io_uring links operations.
+            | Request::LinkTimeout { .. } => return Start::Declined,
+            Request::ResolveDns { host, port, family, out } => {
+                return self.start_lookup(cookie, host, port, family, out);
+            }
             Request::SignalWait { signals, out } => {
                 return self.start_signal_wait(cookie, signals, out);
             }
@@ -471,6 +783,8 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(waiter) = self.waiters.remove(cookie) {
             self.release(waiter.signals);
             self.ready.push_back(Event::canceled(cookie));
+        } else if self.resolving.get(cookie).is_some() {
+            self.cancel_lookup(cookie);
         }
     }
 

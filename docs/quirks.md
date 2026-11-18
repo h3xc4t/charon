@@ -285,9 +285,11 @@ Ctrl-Break's exemption are read in the documentation, not measured.
 ## Q5: name lookups may wait without bound
 
 **Backend:** the blocking pool (`ResolveDns`), on Linux, macOS, FreeBSD
-and DragonFly. No kernel has an asynchronous resolver: io_uring, epoll
-and kqueue have nothing to submit, and Windows' `GetAddrInfoExW` with a
-completion is the planned IOCP route.
+and DragonFly. No Unix kernel has an asynchronous resolver: io_uring,
+epoll and kqueue have nothing to submit. Windows has one,
+`GetAddrInfoExW` with a completion routine, which can be cancelled at
+any time, so IOCP resolves natively, with no flag; this quirk does not
+apply there.
 
 **What the system does.** `getaddrinfo(3)` runs the C library's
 resolver on the calling thread. It asks every source the system is
