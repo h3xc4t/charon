@@ -202,8 +202,8 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
         }
         (Backend::DarwinKqueue, Os::Apple) => READINESS,
-        // `SignalWait` for the console events that can be taken (Ctrl-C,
-        // Ctrl-Break); the ending ones need Q3.
+        // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
+        // which can be disabled unseen, needs Q4, and the ending events Q3.
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
             K::Read,
             K::Write,
@@ -297,7 +297,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
         // Q1: leak zero-copy buffers a stalled peer never releases. Q2:
         // take a signal with `sigpending` and `sigwait`, which can block
         // (P6). Q3: report console close, log-off and shutdown, which end
-        // the process anyway (P10).
+        // the process anyway (P10). Q4: wait for Ctrl-C, which may be
+        // disabled unseen (P10).
         (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
             Some(built(OptInTier::T1))
         }

@@ -14,20 +14,31 @@
 //!
 //! Ctrl-C and Ctrl-Break are taken: once blocked, the handler reports them
 //! handled, so they no longer end the process, and one stays pending until
-//! a wait takes it. Closing and shutting down end the process whatever a
-//! handler does, and log-off reaches only services, which outlive it;
-//! their signals are only notified, behind
+//! a wait takes it. Ctrl-C can be disabled for the process in ways charon
+//! cannot see, so a wait for it may never end; it needs
+//! [`Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`](crate::quirks::Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME)
+//! (Q4). Closing and shutting down end the process whatever a handler
+//! does, and log-off reaches only services, which outlive it; their
+//! signals are only notified, behind
 //! [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY)
 //! (Q3, `docs/quirks.md`).
 //!
-//! The mapping and the pending set are plain functions, tested and proven
-//! on every target; the handler and its state are Windows-only,
-//! type-checked for Windows and not executed by the test suite, which runs
-//! on Linux.
+//! The mapping, the predicates, the pending set and the process-wide
+//! blocked set are plain code, tested and proven on every target; the
+//! handler and its state are Windows-only, type-checked for Windows and
+//! not executed by the test suite, which runs on Linux.
 #![cfg_attr(windows, allow(unsafe_code, reason = "the console handler and its port wakeups"))]
-#![cfg_attr(kani, expect(dead_code, reason = "the proofs use only the predicate and `take`"))]
+#![cfg_attr(
+    kani,
+    expect(dead_code, reason = "the proofs use only the predicates, the conversions and `take`")
+)]
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use bitflags::bitflags;
 
 use crate::op::{AnySignal, Signal, SignalSet};
+use crate::quirks::Quirks;
 
 /// `CTRL_C_EVENT` (`wincon.h`).
 const CTRL_C: u32 = 0;
@@ -70,21 +81,115 @@ pub(crate) const CONSOLE: SignalSet = SignalSet::of(Signal::Interrupt)
 /// waiting for one needs `Quirks::CONSOLE_END_NOTIFY_ONLY` (Q3).
 pub(crate) const ENDING: SignalSet = SignalSet::of(Signal::Hangup).with(Signal::Terminate);
 
+/// The signal whose event the process can have disabled unseen: waiting
+/// for it needs `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME` (Q4).
+/// Ctrl-Break is always delivered (Microsoft's `SetConsoleCtrlHandler`
+/// documentation), so `Quit` is not here.
+pub(crate) const UNSEEN: SignalSet = SignalSet::of(Signal::Interrupt);
+
 /// Whether a wait for `set` can be served here: it is not empty and has
 /// only signals a console event stands for.
 pub(crate) const fn supported(set: SignalSet) -> bool {
     !set.is_empty() && set.is_subset(CONSOLE)
 }
 
-/// Whether a wait for `set` needs `Quirks::CONSOLE_END_NOTIFY_ONLY`: it has
-/// a signal whose event ends the process anyway.
-pub(crate) const fn needs_opt_in(set: SignalSet) -> bool {
+/// Whether `set` has a signal whose event ends the process anyway: a wait
+/// for it arms the handler for those events.
+pub(crate) const fn ending(set: SignalSet) -> bool {
     set.intersects(ENDING)
 }
 
+/// The opt-ins a wait for `set` needs, all of them: a set is accepted or
+/// refused as a whole, never served with a signal dropped.
+pub(crate) const fn required(set: SignalSet) -> Quirks {
+    let end = if ending(set) { Quirks::CONSOLE_END_NOTIFY_ONLY } else { Quirks::empty() };
+    let unseen = if set.intersects(UNSEEN) {
+        Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME
+    } else {
+        Quirks::empty()
+    };
+    end.union(unseen)
+}
+
+bitflags! {
+    /// The console signals as bits of one word, for [`Shared`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub(crate) struct Events: u32 {
+        /// Ctrl-C, `Interrupt`.
+        const INTERRUPT = 1 << 0;
+        /// Ctrl-Break, `Quit`.
+        const QUIT = 1 << 1;
+        /// Console closed, `Hangup`.
+        const HANGUP = 1 << 2;
+        /// Log-off or shutdown, `Terminate`.
+        const TERMINATE = 1 << 3;
+    }
+}
+
+/// `event` if `set` has `signal`, else nothing.
+const fn event_if(set: SignalSet, signal: Signal, event: Events) -> Events {
+    if set.contains(AnySignal::Standard(signal)) { event } else { Events::empty() }
+}
+
+/// `signal` alone if `events` has `event`, else nothing.
+const fn signal_if(events: Events, event: Events, signal: Signal) -> SignalSet {
+    if events.contains(event) { SignalSet::of(signal) } else { SignalSet::EMPTY }
+}
+
+/// The console signals of `set` as bits; the others are dropped.
+pub(crate) const fn events_of(set: SignalSet) -> Events {
+    event_if(set, Signal::Interrupt, Events::INTERRUPT)
+        .union(event_if(set, Signal::Quit, Events::QUIT))
+        .union(event_if(set, Signal::Hangup, Events::HANGUP))
+        .union(event_if(set, Signal::Terminate, Events::TERMINATE))
+}
+
+/// The signals `events` stand for.
+pub(crate) const fn set_of(events: Events) -> SignalSet {
+    let set = signal_if(events, Events::INTERRUPT, Signal::Interrupt);
+    let set = set.union(signal_if(events, Events::QUIT, Signal::Quit));
+    let set = set.union(signal_if(events, Events::HANGUP, Signal::Hangup));
+    set.union(signal_if(events, Events::TERMINATE, Signal::Terminate))
+}
+
+/// A set of console signals that only grows, shared by every thread of the
+/// process without a lock: a `static` holds the state that is the
+/// process's, not an engine's (ruled by the user).
+///
+/// One atomic word, only ever `fetch_or`ed and loaded: no value is
+/// computed from it and written back, and nothing else must change with
+/// it, so no interleaving can lose or reorder an update and there is
+/// nothing for `loom` to explore (AGENTS §11). What it publishes besides
+/// itself is named at each access.
+#[derive(Debug)]
+pub(crate) struct Shared(AtomicU32);
+
+impl Shared {
+    /// The empty set.
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Adds the console signals of `set`. `Release`, the partner of the
+    /// `Acquire` in [`Self::get`]: whatever the caller did before (for the
+    /// blocked set, installing the handler) happens before a thread that
+    /// sees the signals.
+    pub(crate) fn insert(&self, set: SignalSet) {
+        self.0.fetch_or(events_of(set).bits(), Ordering::Release);
+    }
+
+    /// The signals added so far. `Acquire`, the partner of the `Release`
+    /// in [`Self::insert`].
+    pub(crate) fn get(&self) -> SignalSet {
+        set_of(Events::from_bits_truncate(self.0.load(Ordering::Acquire)))
+    }
+}
+
 /// Takes the first signal of `set` (in `SignalSet::iter` order) that is
-/// in `pending`, removing it. Standard signals do not queue, so a signal
-/// is pending or not, never counted.
+/// in `pending`, removing it. A signal is pending or not, never counted:
+/// the handler could count Ctrl-C presses, but standard signals do not
+/// queue on Unix, and a wait means the same everywhere (ruled by the user:
+/// the lowest common denominator).
 pub(crate) fn take(pending: &mut SignalSet, set: SignalSet) -> Option<AnySignal> {
     let signal = set.iter().find(|&signal| pending.contains(signal))?;
     *pending = pending.difference(SignalSet::EMPTY.with_any(signal));
@@ -122,19 +227,21 @@ mod process {
     use windows_sys::Win32::System::Threading::{INFINITE, Sleep};
     use windows_sys::core::BOOL;
 
-    use super::{CONSOLE, CTRL_LOGOFF, ENDING, signal_of, supported};
+    use super::{CONSOLE, CTRL_LOGOFF, ENDING, Shared, signal_of, supported};
     use crate::error::{Error, ErrorKind};
     use crate::op::{AnySignal, Signal, SignalSet};
     use crate::sys::iocp::SIGNAL_KEY;
 
-    /// Everything the handler and the engines share, behind one lock: no
-    /// lock-free code to model-check (AGENTS §11), and the handler is
-    /// rare.
+    /// The signals whose events the handler takes: those
+    /// `block_on_this_thread` was asked for, in any thread. Only grows, so
+    /// it needs no lock (`Shared`).
+    static BLOCKED: Shared = Shared::new();
+
+    /// What the handler and the engines share that changes both ways,
+    /// behind one lock: the counts and the port list are updated together
+    /// with what the handler does with them, and the handler is rare.
     #[derive(Debug)]
     struct State {
-        /// The signals whose events the handler takes: those
-        /// `block_on_this_thread` was asked for.
-        blocked: SignalSet,
         /// Signals that came and no wait has taken yet.
         pending: SignalSet,
         /// Waits in flight for `Hangup` and for `Terminate`, by drivers
@@ -151,7 +258,6 @@ mod process {
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
-        blocked: SignalSet::EMPTY,
         pending: SignalSet::EMPTY,
         armed_hangup: 0,
         armed_terminate: 0,
@@ -169,7 +275,7 @@ mod process {
     }
 
     /// Whether the handler should act on `signal`, given `state`.
-    const fn wanted(state: &State, signal: Signal) -> bool {
+    fn wanted(state: &State, signal: Signal) -> bool {
         match signal {
             Signal::Hangup => state.armed_hangup > 0,
             Signal::Terminate => state.armed_terminate > 0,
@@ -189,7 +295,7 @@ mod process {
             | Signal::WindowChange
             | Signal::Urgent
             | Signal::Io
-            | Signal::CpuLimit => state.blocked.contains(AnySignal::Standard(signal)),
+            | Signal::CpuLimit => BLOCKED.get().contains(AnySignal::Standard(signal)),
         }
     }
 
@@ -274,15 +380,16 @@ mod process {
             crate::sys::windows::check(added).map_err(Error::from_win32)
         });
         (*installed)?;
-        let mut state = state();
-        state.blocked = state.blocked | set;
+        // After the install: a thread that sees `set` blocked sees the
+        // handler installed (`Shared::insert`).
+        BLOCKED.insert(set);
         Ok(())
     }
 
     /// Whether the handler takes the events of every signal of `set`.
     /// Process-wide: Windows has no per-thread mask.
     pub(crate) fn blocked(set: SignalSet) -> bool {
-        set.is_subset(state().blocked)
+        set.is_subset(BLOCKED.get())
     }
 
     /// Takes a pending signal of `set`, if there is one.
@@ -361,11 +468,51 @@ mod tests {
     }
 
     #[test]
-    fn only_ending_signals_need_the_opt_in() {
-        assert!(needs_opt_in(SignalSet::of(Signal::Hangup)));
-        assert!(needs_opt_in(SignalSet::of(Signal::Interrupt).with(Signal::Terminate)));
-        assert!(!needs_opt_in(SignalSet::of(Signal::Interrupt).with(Signal::Quit)), "control");
-        assert!(!needs_opt_in(SignalSet::EMPTY), "control: empty");
+    fn each_opt_in_is_required_by_its_signals() {
+        let (end, unseen) =
+            (Quirks::CONSOLE_END_NOTIFY_ONLY, Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME);
+        assert_eq!(required(SignalSet::of(Signal::Hangup)), end);
+        assert_eq!(required(SignalSet::of(Signal::Quit).with(Signal::Terminate)), end);
+        assert_eq!(required(SignalSet::of(Signal::Interrupt)), unseen);
+        assert_eq!(required(SignalSet::of(Signal::Interrupt).with(Signal::Hangup)), end | unseen);
+        assert_eq!(required(SignalSet::of(Signal::Quit)), Quirks::empty(), "control: Ctrl-Break");
+        assert_eq!(required(SignalSet::EMPTY), Quirks::empty(), "control: empty");
+        assert!(ending(SignalSet::of(Signal::Terminate)));
+        assert!(!ending(SignalSet::of(Signal::Interrupt).with(Signal::Quit)), "control");
+    }
+
+    #[test]
+    fn events_round_trip() {
+        for signal in CONSOLE.iter() {
+            let set = SignalSet::EMPTY.with_any(signal);
+            assert_eq!(events_of(set).bits().count_ones(), 1);
+            assert_eq!(set_of(events_of(set)), set);
+        }
+        assert_eq!(set_of(events_of(CONSOLE)), CONSOLE);
+        assert_eq!(events_of(SignalSet::of(Signal::User1)), Events::empty(), "control: dropped");
+    }
+
+    #[test]
+    fn the_shared_set_only_grows() {
+        let shared = Shared::new();
+        assert_eq!(shared.get(), SignalSet::EMPTY);
+        shared.insert(SignalSet::of(Signal::Quit));
+        shared.insert(SignalSet::of(Signal::Interrupt).with(Signal::User1));
+        assert_eq!(shared.get(), SignalSet::of(Signal::Quit).with(Signal::Interrupt));
+        shared.insert(SignalSet::EMPTY);
+        assert_eq!(shared.get(), SignalSet::of(Signal::Quit).with(Signal::Interrupt), "control");
+    }
+
+    #[test]
+    fn the_shared_set_keeps_every_thread_s_insert() {
+        let shared = Shared::new();
+        std::thread::scope(|scope| {
+            for signal in [Signal::Interrupt, Signal::Quit, Signal::Hangup, Signal::Terminate] {
+                let shared = &shared;
+                scope.spawn(move || shared.insert(SignalSet::of(signal)));
+            }
+        });
+        assert_eq!(shared.get(), CONSOLE);
     }
 
     #[test]
@@ -382,8 +529,9 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{needs_opt_in, take};
+    use super::{Events, ending, events_of, required, set_of, take};
     use crate::op::{AnySignal, RealtimeSignal, Signal, SignalSet};
+    use crate::quirks::Quirks;
 
     fn any_standard() -> Signal {
         let index: usize = kani::any();
@@ -406,15 +554,40 @@ mod proofs {
         set
     }
 
-    /// The predicate at submit, against its specification written out: a
-    /// set needs the opt-in exactly when it holds `Hangup` or `Terminate`,
-    /// whatever else it holds.
+    fn has(set: SignalSet, signal: Signal) -> bool {
+        set.contains(AnySignal::Standard(signal))
+    }
+
+    /// The predicate at submit, against its specification written out per
+    /// flag: Q3's flag exactly when the set holds `Hangup` or `Terminate`,
+    /// Q4's exactly when it holds `Interrupt`, and no other flag ever,
+    /// whatever else the set holds.
     #[kani::proof]
-    fn the_opt_in_is_needed_exactly_for_ending_signals() {
+    fn each_opt_in_is_required_exactly_for_its_signals() {
         let set = any_set();
-        let ending = set.contains(AnySignal::Standard(Signal::Hangup))
-            || set.contains(AnySignal::Standard(Signal::Terminate));
-        assert_eq!(needs_opt_in(set), ending);
+        let quirks = required(set);
+        let end = has(set, Signal::Hangup) || has(set, Signal::Terminate);
+        assert_eq!(quirks.contains(Quirks::CONSOLE_END_NOTIFY_ONLY), end);
+        assert_eq!(ending(set), end);
+        let unseen = has(set, Signal::Interrupt);
+        assert_eq!(quirks.contains(Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME), unseen);
+        let others = Quirks::CONSOLE_END_NOTIFY_ONLY | Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME;
+        assert!(others.contains(quirks));
+    }
+
+    /// The bits of the shared set stand for exactly the console signals:
+    /// any word of known bits comes back unchanged, and a set keeps
+    /// exactly its console signals.
+    #[kani::proof]
+    fn events_stand_for_exactly_the_console_signals() {
+        let events = Events::from_bits_truncate(kani::any());
+        assert_eq!(events_of(set_of(events)), events);
+        let set = any_set();
+        let kept = set_of(events_of(set));
+        for signal in [Signal::Interrupt, Signal::Quit, Signal::Hangup, Signal::Terminate] {
+            assert_eq!(has(kept, signal), has(set, signal));
+        }
+        assert!(kept.is_subset(set));
     }
 
     /// A take returns a signal of both sets and removes only it; a miss

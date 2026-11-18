@@ -97,7 +97,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 25 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 26 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -120,7 +120,8 @@ operation proofs at 15–25 seconds each.
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
-| `sys/console.rs` | `the_opt_in_is_needed_exactly_for_ending_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate` (the predicate checked at submit, §18) |
+| `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |
+| | `events_stand_for_exactly_the_console_signals` | The bits of the process-wide blocked set round-trip, and a set keeps exactly its console signals through them |
 | | `take_removes_exactly_what_it_returns` | Taking a pending console signal returns one of both sets and removes only it; a miss changes nothing |
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |

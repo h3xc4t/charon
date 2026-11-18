@@ -981,7 +981,10 @@ allocator metadata from backing memory:
   port before it closes; the IOCP driver takes the signal on the engine
   thread. Close and shutdown end the process anyway (log-off, which only
   services get, is reported and left to the default), so a wait for them
-  needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10). kqueue and IOCP
+  needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10); Ctrl-C can be disabled
+  in ways the process cannot see, so a wait for it needs
+  `CONSOLE_INTERRUPT_MAY_NEVER_COME` (Q4, T1, P10). The blocked set is a
+  process-wide atomic word that only grows. kqueue and IOCP
   are type-checked only.
 - **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
   `SyscallOpKind` (build order item 7).
@@ -1050,7 +1053,7 @@ Each phase unlocks the next without breaking earlier invariants:
       io_uring, *open there:* a deadline for worker-only operations, timers
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue
       (Apple behind Q2) and IOCP (console close, log-off and shutdown
-      behind Q3)):
+      behind Q3, Ctrl-C behind Q4)):
       `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**

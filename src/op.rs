@@ -353,6 +353,12 @@ impl SignalSet {
         }
     }
 
+    /// The signals of either set; `|` in `const` code.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self { standard: self.standard | other.standard, realtime: self.realtime | other.realtime }
+    }
+
     /// Whether every signal of this set is in `other`.
     #[must_use]
     pub const fn is_subset(self, other: Self) -> bool {
@@ -383,6 +389,9 @@ impl SignalSet {
     /// accepted, but their events end the process anyway: they are only
     /// reported, to a wait under
     /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY).
+    /// Ctrl-C is taken once blocked, with or without
+    /// [`Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`](crate::quirks::Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME),
+    /// which a wait for it needs: block it only where such a wait follows.
     ///
     /// # Errors
     ///
@@ -418,7 +427,7 @@ impl core::ops::BitOr for SignalSet {
     type Output = Self;
 
     fn bitor(self, other: Self) -> Self {
-        Self { standard: self.standard | other.standard, realtime: self.realtime | other.realtime }
+        self.union(other)
     }
 }
 
@@ -982,7 +991,9 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// [`SignalSet::block_on_this_thread`]; a set with [`Signal::Hangup`]
     /// or [`Signal::Terminate`] needs
     /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY),
-    /// and is [`ErrorKind::Unsupported`] without it). The blocking pool
+    /// one with [`Signal::Interrupt`]
+    /// [`Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`](crate::quirks::Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME),
+    /// and either is [`ErrorKind::Unsupported`] without it). The blocking pool
     /// cannot wait for a signal.
     SignalWait {
         /// The signals, and where the kernel's record of the one taken

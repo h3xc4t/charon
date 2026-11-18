@@ -43,7 +43,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
-| `src/sys/console.rs` | Windows console control events as signals: the mapping and pending set (tested and proven on every target), the process-wide console handler and its port wakeups (Windows) |
+| `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the pending set and the process-wide atomic blocked set (tested and proven on every target), the console handler and its port wakeups (Windows) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |

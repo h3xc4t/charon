@@ -49,6 +49,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
+| `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
@@ -206,7 +207,7 @@ reported and then left to the default handler (ruled by the user,
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Refuse (default) | A wait whose set has `Hangup` or `Terminate` is `Unsupported` on Windows (the coverage matrix shows `N T1`: the other console signals are native), and charon's handler leaves these events to the default | No notice of close, log-off or shutdown |
+| Refuse (default) | A wait whose set has `Hangup` or `Terminate` is `Unsupported` on Windows (the coverage matrix shows `N T1`: `Quit` is native; `Interrupt` needs Q4), and charon's handler leaves these events to the default | No notice of close, log-off or shutdown |
 | `Quirks::CONSOLE_END_NOTIFY_ONLY` | The wait is accepted. While one is in flight, charon's handler marks the signal pending and wakes the engines. For close and shutdown it then parks its thread, so the process has until the grace runs out, or until it exits by itself, to act on it; for log-off it returns `FALSE` to the default handler | Close and shutdown are reported, not taken: the process ends regardless, and the handler's thread never returns. One engine's armed wait arms the handler for the whole process |
 
 **Why refusing is the default.** A wait that completes reads as "the
@@ -224,6 +225,61 @@ needs the flag as a whole; no signal is dropped from it silently.
 that a handler returning `TRUE` for Ctrl-C keeps the process alive, that
 the system ends the process once a close handler returns, and its grace
 periods (read in the documentation, not measured).
+
+## Q4: Ctrl-C waits on Windows
+
+**Backend:** the I/O completion port on Windows (`SignalWait` whose set
+has `Signal::Interrupt`).
+
+**What the system does.** Ctrl-C reaches a console process's handlers
+only if nothing disabled it, and Microsoft's documentation
+(`SetConsoleCtrlHandler`, "CTRL+C and CTRL+BREAK Signals", "Process
+Creation Flags") lists three ways it can be:
+
+- the console's input buffer without `ENABLE_PROCESSED_INPUT`
+  (`SetConsoleMode`): Ctrl-C is then keyboard input, not a signal. The
+  mode belongs to the console, so any process attached to it can change
+  it at any time;
+- the process's ignore attribute, set by `SetConsoleCtrlHandler(NULL,
+  TRUE)` and inherited by child processes, which a parent also sets by
+  starting the process with `CREATE_NEW_PROCESS_GROUP` ("CTRL+C signals
+  will be disabled for all processes within the new process group");
+- a debugger that handles the `DBG_CONTROL_C` exception the system raises
+  for a debugged process.
+
+No documented call reads the attribute, and the input mode can change
+after any check, so charon cannot tell at submit whether Ctrl-C can
+come. It is the counterpart of an ignored signal, which kqueue refuses
+at submit because it can read it. "CTRL+BREAK is always treated as a
+signal" (same pages): Ctrl-Break (`Quit`) has none of this and stays
+native.
+
+**What it threatens.** P10: an accepted operation does what it names.
+A wait for Ctrl-C in a process where it is disabled is accepted for an
+event that never comes; it ends only when cancelled. Nothing blocks, so
+P6 and P8 hold, and a cancel completes it, so P2 holds.
+
+**Options.**
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | A wait whose set has `Interrupt` is `Unsupported` on Windows; a set mixing it with `Quit` is refused as a whole | No Ctrl-C waits; `Quit` (Ctrl-Break) waits work |
+| `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME` | The wait is accepted and takes Ctrl-C when it comes | The wait may never end, without notice; bound it with a `Timeout` beside it and cancel the one that loses |
+
+**Why refusing is the default.** A wait that may silently never end
+looks like one that just has not been woken yet; the caller who knows
+how the process was started and that nothing turns processed input off
+(a terminal program run from a shell) says so with the flag.
+
+Blocking is not part of the choice: `block_on_this_thread` with
+`Interrupt` still has charon's handler take Ctrl-C, flag or not, as a
+blocked signal no one waits for stays pending on Unix. A process that
+blocks it without the flag can no longer be interrupted by Ctrl-C, and
+cannot wait for it either; block it only where a wait will follow.
+
+**Not pinned:** no test runs on Windows. The code is type-checked for
+`x86_64-pc-windows-msvc`; neither side has run, and the three ways and
+Ctrl-Break's exemption are read in the documentation, not measured.
 
 ## Limits
 
@@ -376,16 +432,21 @@ packet to the completion port of every engine with a wait in flight,
 under one lock that each engine also takes to remove its port before
 the port closes; the engine's thread takes the signal and writes the
 record. Standard signals do not queue here either: Ctrl-C pressed twice
-before a wait takes it is pending once. `SignalInfo::origin` is `None`.
-Limits charon cannot see, so a wait can go on until cancelled: a process
-with no console (a GUI program) gets no events, and a service gets only
-log-off and shutdown; a process
-started with Ctrl-C disabled (`CREATE_NEW_PROCESS_GROUP`, or
-`SetConsoleCtrlHandler(NULL, TRUE)`) gets no Ctrl-C, the Windows
-counterpart of an ignored signal, which kqueue refuses at submit but
-which Windows offers no way to read; and a handler other code registers
-later is called before charon's and can end the event there. Not
-pinned, since no Windows test runs here.
+before a wait takes it is pending once. Windows could count the presses,
+but Unix cannot count a standard signal, and a wait promises the same on
+every system, so the pending state is one bit per signal (ruled by the
+user: "pick the lowest common denominator to give consistent
+semantics"). `SignalInfo::origin` is `None`. The blocked set is the
+process's, so it is one atomic word that only grows (bits added with
+`fetch_or`, read with `load`), shared by every engine without a lock;
+the pending bits, the counts of armed waits and the port list stay under
+the lock, since they change both ways and together with what the
+handler does. Ctrl-C, which can be disabled unseen, is Q4. Limits
+charon cannot see, so a wait can go on until cancelled: a process with
+no console (a GUI program) gets no events, and a service gets only
+log-off and shutdown; and a handler other code registers later is
+called before charon's and can end the event there. Not pinned, since
+no Windows test runs here.
 
 ### Signal waits in chains
 

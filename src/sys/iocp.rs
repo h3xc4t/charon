@@ -227,8 +227,9 @@ impl<'env> Driver<'env> {
         }
     }
 
-    /// Starts a signal wait: has the console handler wake this port (and
-    /// act on the ending events, under Q3), then takes a signal already
+    /// Starts a signal wait, if `Config::quirks` has the opt-ins its set
+    /// needs (Q3, Q4): has the console handler wake this port (and act on
+    /// the ending events, under Q3), then takes a signal already
     /// pending, which no packet would report.
     fn start_signal_wait(
         &mut self,
@@ -236,10 +237,11 @@ impl<'env> Driver<'env> {
         signals: SignalSet,
         out: RawBuf,
     ) -> Start {
-        let ending = console::needs_opt_in(signals);
-        if ending && !self.quirks.contains(Quirks::CONSOLE_END_NOTIFY_ONLY) {
+        // Q3 and Q4: the opt-ins the set needs, all of them.
+        if !self.quirks.contains(console::required(signals)) {
             return Start::Declined;
         }
+        let ending = console::ending(signals);
         if self.waiters.insert(cookie, Waiter { signals, out }).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
@@ -261,7 +263,7 @@ impl<'env> Driver<'env> {
 
     /// Ends a wait's hold on the console handler, for its `signals`.
     fn release(&mut self, signals: SignalSet) {
-        if console::needs_opt_in(signals) {
+        if console::ending(signals) {
             console::disarm(signals);
         }
         self.waits = self.waits.saturating_sub(1);

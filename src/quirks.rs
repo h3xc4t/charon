@@ -69,6 +69,24 @@ bitflags! {
         /// the default handler afterwards, which keeps a service running.
         /// No effect on other systems.
         const CONSOLE_END_NOTIFY_ONLY = 1 << 2;
+
+        /// **Q4, Ctrl-C waits (Windows).** A process can have Ctrl-C
+        /// disabled without being able to tell: the console's input mode
+        /// without `ENABLE_PROCESSED_INPUT` (any process sharing the
+        /// console can set it, at any time), the ignore attribute
+        /// inherited from its parent (`SetConsoleCtrlHandler(NULL, TRUE)`,
+        /// or a parent that started it with `CREATE_NEW_PROCESS_GROUP`),
+        /// or a debugger that handles `DBG_CONTROL_C`. A wait for Ctrl-C
+        /// then never ends, unless cancelled. By default a
+        /// [`SyscallOp::SignalWait`](crate::op::SyscallOp::SignalWait)
+        /// whose set has [`Signal::Interrupt`](crate::op::Signal::Interrupt)
+        /// is therefore refused there; Ctrl-Break
+        /// ([`Signal::Quit`](crate::op::Signal::Quit)) is always delivered
+        /// and needs nothing.
+        ///
+        /// With this flag such a wait is accepted, and takes Ctrl-C if it
+        /// comes (P10). No effect on other systems.
+        const CONSOLE_INTERRUPT_MAY_NEVER_COME = 1 << 3;
     }
 }
 
