@@ -585,7 +585,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
-| `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses |
+| `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
 | `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`) |
 
 Planned optional crates (architecture decisions 22–23), each behind its own

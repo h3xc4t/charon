@@ -492,7 +492,8 @@ impl AddrBuf {
 
     /// How many addresses the last successful lookup found: more than
     /// [`addresses`](Self::addresses) holds if it found more than
-    /// [`CAPACITY`](Self::CAPACITY).
+    /// [`CAPACITY`](Self::CAPACITY). On Windows an address several
+    /// namespace providers return is counted each time.
     #[must_use]
     pub const fn found(&self) -> usize {
         self.addrs().found

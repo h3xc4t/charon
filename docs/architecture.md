@@ -588,7 +588,8 @@ makes that setting a memory budget even when io_uring lowers the effective
 limit: the slot table and its free list, the registered-file table,
 the drivers' per-slot state (`BySlot`), the ready queue, the pool's job and
 result channels and its per-slot state array, and on Windows the `OVERLAPPED`
-array, io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
+array and the name lookups' records (about 650 bytes per slot, most of it
+the UTF-16 host), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
 notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
@@ -998,20 +999,24 @@ allocator metadata from backing memory:
   through `GetAddrInfoExW`'s own asynchronous lookups (Windows 8 and
   later). Windows cannot complete one through a port, only by an event or
   a completion routine with no context argument, so each slot has a
-  lookup record (allocated on an engine's first lookup) that begins with
+  lookup record (allocated with the driver, see "Memory") that begins with
   the `OVERLAPPED`; the routine, on a Winsock thread, posts the record's
   packet with Winsock's error as the byte count, through its own
   duplicate of the port, so a routine that outlives a leaking teardown
   posts to an open handle. A lookup that ends at once runs no routine
   and is reported directly. Cancel is `GetAddrInfoExCancel`, called at
-  most once and only before the routine ran (an atomic flag both set);
+  most once and never once an atomic flag the routine sets is seen set;
   Windows then runs the routine at once with `WSA_E_CANCELLED`, even
-  where a provider keeps working underneath. Winsock is started on the
+  where a provider keeps working underneath. *Unverified:* the routine
+  can run between the check and the call. Windows documents
+  `WSA_INVALID_HANDLE` for a completed lookup, but not whether the
+  handle's value can meanwhile be reused by another lookup, which the
+  late cancel would then end. Winsock is started on the
   first lookup and never cleaned up, a flag in the `ProcessControlBlock`.
   Hosts go to Windows as UTF-16 of at most 255 units (a DNS name has 253
   characters); longer, or not UTF-8, is `InvalidInput`. `NS_ALL` asks
-  every namespace provider, as `getaddrinfo` does on Windows, so the
-  same address can come back more than once, and is counted each time.
+  every namespace provider and merges their answers, so the same address
+  can come back more than once, and is counted each time.
   Type-checked only.
 - **More operations:** `RecvZeroCopy`, and the rest of `SyscallOpKind`
   (build order item 7).

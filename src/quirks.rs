@@ -103,7 +103,8 @@ bitflags! {
         /// With this flag the pool runs it. A lookup that hangs then holds
         /// one pool worker for as long as it hangs, cancelling it has an
         /// effect only before a worker starts it, and the engine's
-        /// teardown waits for it to return.
+        /// teardown waits for it to return. No effect on Windows, whose
+        /// completion port resolves names asynchronously, with no flag.
         const DNS_MAY_BLOCK = 1 << 4;
     }
 }

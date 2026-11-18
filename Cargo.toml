@@ -17,7 +17,7 @@ bitflags = { version = "2.13.2", default-features = false }
 crossbeam-channel = { version = "0.5.17", default-features = false, features = ["std"] }
 # Fixed-capacity collections with the bound in the type, for collections
 # whose bound is a constant (guide §10): the addresses `ResolveDns` fills
-# (`AddrBuf`), and the tests'. `std` has none.
+# (`AddrBuf`), a host in UTF-16 for Windows' lookups, and the tests'. `std` has none.
 heapless = { version = "0.9.4", default-features = false }
 # Atomics whose backend the user picks through this crate's features
 # (native, `std`, `critical-section`; guide §10); `core` fixes it. No

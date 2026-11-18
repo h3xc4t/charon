@@ -440,6 +440,17 @@ mod tests {
         }
     }
 
+    /// Windows resolves names on its port before the pool.
+    #[test]
+    fn name_lookups_prefer_the_completion_port() {
+        let both = BackendMask::WIN_IOCP.union(BackendMask::BLOCKING_POOL);
+        assert_eq!(select(SyscallOpKind::ResolveDns, both), Some(Backend::WinIocp));
+        assert_eq!(
+            select(SyscallOpKind::ResolveDns, BackendMask::BLOCKING_POOL),
+            Some(Backend::BlockingPool)
+        );
+    }
+
     /// Realistic fully-built active sets: every operation that has no route
     /// is listed here explicitly, so a table edit that strands one fails.
     #[test]

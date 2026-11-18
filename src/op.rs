@@ -969,20 +969,27 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// [`AddrBuf::CAPACITY`] of them, in the resolver's order, each with
     /// `port`, once per address (not once per socket type).
     ///
-    /// The resolver may wait without bound (a name server that never
-    /// answers, a lookup module that hangs), and a lookup cannot be
+    /// On Windows' completion port the lookup is the system's own
+    /// asynchronous one (`GetAddrInfoExW`), which cancelling ends at once:
+    /// it needs no flag. The host must be UTF-8 of at most 255 UTF-16
+    /// units, and the same address may come back more than once (every
+    /// namespace provider is asked), each counted.
+    ///
+    /// Elsewhere the resolver may wait without bound (a name server that
+    /// never answers, a lookup module that hangs), and a lookup cannot be
     /// stopped once it runs: it is taken only with
     /// [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
     /// (Q5 in `docs/quirks.md`), and [`ErrorKind::Unsupported`] without
     /// it. With it, the blocking pool runs the lookup, a cancellation
     /// stops it only before it starts, and the engine's teardown waits
     /// for every lookup running. On the pool of Linux, macOS, FreeBSD and
-    /// DragonFly so far.
+    /// DragonFly.
     ///
     /// Fails with [`ErrorKind::NotFound`] if the name has no address (of
     /// `family`), [`ErrorKind::TryAgain`] if a name server failed for
-    /// now, and [`ErrorKind::InvalidInput`] if the system rejects the
-    /// family.
+    /// now, [`ErrorKind::Canceled`] if cancelled on Windows, and
+    /// [`ErrorKind::InvalidInput`] if the system rejects the family or,
+    /// on Windows, the host is not UTF-8 or too long.
     ResolveDns {
         /// The host name or numeric address. Comes back in
         /// [`Done::ResolveDns`].

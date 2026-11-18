@@ -198,9 +198,11 @@ struct Lookup {
     /// runs or a cancel is asked for.
     cancel: HANDLE,
     /// Whether `cancel` is spent: the routine ran, or a cancel was asked
-    /// for. A cancel only calls `GetAddrInfoExCancel` while it is not, so
-    /// never twice, and not after the routine (which Windows reports as
-    /// `WSA_INVALID_HANDLE`).
+    /// for. A cancel calls `GetAddrInfoExCancel` at most once, and never
+    /// once the flag is seen set. The routine can still run between the
+    /// check and the call; Windows documents `WSA_INVALID_HANDLE` for a
+    /// lookup already completed, and says nothing of the handle's value
+    /// being reused meanwhile.
     spent: AtomicBool,
     /// The hints and the host, kept until the lookup ends: the
     /// documentation does not say Windows copies them.
@@ -251,8 +253,9 @@ unsafe extern "system" fn resolved(error: u32, _bytes: u32, overlapped: *const O
     // record's, which the driver maps back to the slot.
     let posted =
         unsafe { PostQueuedCompletionStatus(port.as_raw_handle(), error, RESOLVE_KEY, overlapped) };
-    // A port that refuses a packet is broken; its engine's own wait reports
-    // that, and nothing more can be done from this thread.
+    // Only a broken port refuses a packet, and the engine's own wait then
+    // fails too; should it not, this lookup never completes. Nothing more
+    // can be done from this thread.
     check(posted).ok();
 }
 
@@ -313,9 +316,9 @@ pub(crate) struct Driver<'env> {
     console: &'env console::Block,
     /// Name lookups in flight, by engine slot.
     resolving: BySlot<Resolving>,
-    /// Their records, allocated on the first lookup: most engines resolve
-    /// no name, and a record holds a host of 256 units.
-    lookups: Option<RawArray<Lookup>>,
+    /// Their records, one per slot, allocated with the driver (a record
+    /// holds a host of 256 units).
+    lookups: RawArray<Lookup>,
     /// The port's duplicate the lookups' routines post to (`Lookup::port`),
     /// made on the first lookup.
     routine_port: Option<Arc<OwnedHandle>>,
@@ -353,7 +356,7 @@ impl<'env> Driver<'env> {
             quirks,
             console,
             resolving: BySlot::new(capacity),
-            lookups: None,
+            lookups: RawArray::new(capacity),
             routine_port: None,
             winsock,
             ready: VecDeque::with_capacity(capacity),
@@ -494,9 +497,7 @@ impl<'env> Driver<'env> {
             Err(error) => return Start::Rejected(error),
         };
         let index = usize_from(cookie.slot().value());
-        let capacity = self.overlapped.len;
-        let Some(record) = self.lookups.get_or_insert_with(|| RawArray::new(capacity)).get(index)
-        else {
+        let Some(record) = self.lookups.get(index) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
         if self.resolving.insert(cookie, Resolving { out, port }).is_err() {
@@ -564,7 +565,7 @@ impl<'env> Driver<'env> {
     /// Ends the lookup in slot `index` with Winsock's `error` (0 for
     /// success): stores its addresses and frees Windows' list.
     fn finish_lookup(&mut self, index: usize, error: u32) -> Option<Event> {
-        let record = self.lookups.as_ref()?.get(index)?;
+        let record = self.lookups.get(index)?;
         let (cookie, Resolving { out, port }) = self.resolving.remove_slot(index)?;
         // SAFETY: the lookup has ended, so Windows and the routine are done
         // with the record; Windows set the field or left it null.
@@ -590,7 +591,7 @@ impl<'env> Driver<'env> {
     /// the routine with `WSA_E_CANCELLED`.
     fn cancel_lookup(&self, cookie: CompletionCookie) {
         let index = usize_from(cookie.slot().value());
-        let Some(record) = self.lookups.as_ref().and_then(|lookups| lookups.get(index)) else {
+        let Some(record) = self.lookups.get(index) else {
             return;
         };
         // SAFETY: the record is live while the lookup is in flight, and the
@@ -610,10 +611,7 @@ impl<'env> Driver<'env> {
     fn on_packet(&mut self, entry: OVERLAPPED_ENTRY, out: &mut VecDeque<Event>) {
         if entry.lpCompletionKey == RESOLVE_KEY {
             // The routine passes Winsock's error as the byte count.
-            let index = self
-                .lookups
-                .as_ref()
-                .and_then(|lookups| lookups.index_of(entry.lpOverlapped.cast::<Lookup>()));
+            let index = self.lookups.index_of(entry.lpOverlapped.cast::<Lookup>());
             if let Some(event) =
                 index.and_then(|index| self.finish_lookup(index, entry.dwNumberOfBytesTransferred))
             {
@@ -665,11 +663,9 @@ impl Drop for Driver<'_> {
         }
         // Likewise for the lookups' records, which their routines may yet
         // reach; each routine holds its own reference to the port.
-        if let Some(lookups) = &mut self.lookups
-            && (0..lookups.len).all(|index| self.resolving.get_slot(index).is_none())
-        {
+        if (0..self.lookups.len).all(|index| self.resolving.get_slot(index).is_none()) {
             // SAFETY: no lookup is in flight.
-            unsafe { lookups.free() };
+            unsafe { self.lookups.free() };
         }
     }
 }
