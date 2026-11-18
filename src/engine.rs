@@ -30,7 +30,7 @@
 //! freed.
 #![allow(
     unsafe_code,
-    reason = "hands buffers back from the in-flight typestate once a backend reports the terminal result"
+    reason = "hands buffers back from the in-flight typestate once a backend reports the terminal result, and registers reservations whose lifetime the buffer type carries"
 )]
 
 use alloc::collections::VecDeque;
@@ -64,8 +64,10 @@ use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Moved, Notifier, Primary, RawBuf, Registered, Request, Start, Target, Wait,
+    Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, Registered, Request, Start,
+    Target, Wait,
 };
+use crate::vm::{Change, Registration, Reservation, VmId, VmRange, VmSlice};
 
 /// How to set up an engine. Start from [`Config::default`].
 #[derive(Debug, Clone)]
@@ -94,6 +96,9 @@ pub struct Config {
     pub registered_files: u32,
     /// Most slabs pinned at once (io_uring's buffer table; at most 16384).
     pub registered_buffers: u32,
+    /// Most reservations registered at once
+    /// ([`Engine::register_reservation`]).
+    pub registered_reservations: u32,
     /// How the engine handles operating-system quirks; empty takes every
     /// default. See [`Quirks`] and `docs/quirks.md`.
     pub quirks: Quirks,
@@ -111,6 +116,7 @@ impl Default for Config {
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
+            registered_reservations: 16,
             quirks: Quirks::empty(),
             release_grace: Duration::from_secs(5),
         }
@@ -157,6 +163,13 @@ impl Config {
     #[must_use]
     pub const fn with_registered_buffers(mut self, buffers: u32) -> Self {
         self.registered_buffers = buffers;
+        self
+    }
+
+    /// Sets [`registered_reservations`](Self::registered_reservations).
+    #[must_use]
+    pub const fn with_registered_reservations(mut self, reservations: u32) -> Self {
+        self.registered_reservations = reservations;
         self
     }
 
@@ -214,6 +227,8 @@ enum Held<S: MemorySource, P: Phase> {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
     },
+    VmCommit(VmRange),
+    VmDecommit(VmRange),
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
@@ -248,6 +263,8 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
+            SyscallOp::VmCommit { range } => Self::VmCommit(range),
+            SyscallOp::VmDecommit { range } => Self::VmDecommit(range),
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
@@ -278,6 +295,8 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Tee => Held::Tee,
             Self::CopyFileRange => Held::CopyFileRange,
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
+            Self::VmCommit(range) => Held::VmCommit(range),
+            Self::VmDecommit(range) => Held::VmDecommit(range),
             Self::Timeout => Held::Timeout,
             Self::LinkTimeout => Held::LinkTimeout,
             Self::SignalWait(buf) => Held::SignalWait(buf),
@@ -310,6 +329,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Tee => SyscallOpKind::Tee,
             Self::CopyFileRange => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
+            Self::VmCommit(_) => SyscallOpKind::VmCommit,
+            Self::VmDecommit(_) => SyscallOpKind::VmDecommit,
             Self::Timeout => SyscallOpKind::Timeout,
             Self::LinkTimeout => SyscallOpKind::LinkTimeout,
             Self::SignalWait(_) => SyscallOpKind::SignalWait,
@@ -340,6 +361,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::CopyFileRange
             | Self::MemAdvise { .. }
+            | Self::VmCommit(_)
+            | Self::VmDecommit(_)
             | Self::Timeout
             | Self::LinkTimeout
             | Self::SignalWait(_)
@@ -370,6 +393,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::Timeout
             | Self::LinkTimeout
+            // A failed commit takes the access back and frees what it
+            // mapped (`sys::os::commit`).
+            | Self::VmCommit(_)
             // A failed read of a signalfd took no signal; a failed
             // lookup changed nothing.
             | Self::SignalWait(_)
@@ -380,7 +406,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::MemAdvise { advice, .. } if !matches!(advice, Advice::DontNeed) => {
                 FailureEffect::NoEffect
             }
+            // A decommit may fail after taking the access away, before the
+            // pages are freed.
             Self::MemAdvise { .. }
+            | Self::VmDecommit(_)
             | Self::FsSync
             | Self::Fallocate
             | Self::CopyFileRange
@@ -430,6 +459,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
+            // The pool cancels a commit or decommit only before it starts.
+            | Self::VmCommit(_)
+            | Self::VmDecommit(_)
             // A cancelled wait took no signal; it stays pending. A
             // lookup is cancelled only before it starts.
             | Self::SignalWait(_)
@@ -500,6 +532,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::CopyFileRange => Done::CopyFileRange,
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
+            Self::VmCommit(range) => Done::VmCommit(range),
+            Self::VmDecommit(range) => Done::VmDecommit(range),
             Self::Timeout => Done::Timeout,
             Self::LinkTimeout => Done::LinkTimeout,
             Self::SignalWait(buf) => {
@@ -642,6 +676,8 @@ pub struct RejectedChain<S: MemorySource, const N: usize> {
 pub struct Engine<'env, S: MemorySource> {
     slots: Slots<Flight<S>>,
     files: Slots<Registered>,
+    /// Reservations registered for the engine's life; never removed.
+    reservations: Slots<Registration>,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
@@ -755,6 +791,7 @@ impl<S: MemorySource> Engine<'_, S> {
             capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
             inline: allowed.contains(BackendMask::INLINE),
             files: config.registered_files,
+            reservations: config.registered_reservations,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             quirks: config.quirks,
             release_grace: config.release_grace,
@@ -774,6 +811,7 @@ struct Parts<'env> {
     capacity: u32,
     inline: bool,
     files: u32,
+    reservations: u32,
     workers: usize,
     quirks: Quirks,
     release_grace: Duration,
@@ -810,6 +848,7 @@ impl<'env> Parts<'env> {
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
+            reservations: Slots::new(self.reservations),
             active,
             inline,
             primary,
@@ -1048,10 +1087,11 @@ impl<S: MemorySource> Engine<'_, S> {
         let Some(deadlines) = deadlines(&ops) else {
             return Err(RejectedChain { error: Error::new(ErrorKind::InvalidInput), ops });
         };
-        let requests = match describe_all(&ops, &self.files, &self.primary, self.pcb) {
-            Ok(requests) => requests,
-            Err(error) => return Err(RejectedChain { error, ops }),
-        };
+        let requests =
+            match describe_all(&ops, &self.files, &self.reservations, &self.primary, self.pcb) {
+                Ok(requests) => requests,
+                Err(error) => return Err(RejectedChain { error, ops }),
+            };
         // A deadline the kernel would never arm is refused, not accepted
         // as a bound that does not hold.
         let mut bounded = deadlines.iter().zip(&requests);
@@ -1103,7 +1143,8 @@ impl<S: MemorySource> Engine<'_, S> {
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
-        let request = match describe(&op, &self.files, &self.primary, self.pcb) {
+        let request = match describe(&op, &self.files, &self.reservations, &self.primary, self.pcb)
+        {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
@@ -1125,6 +1166,7 @@ impl<S: MemorySource> Engine<'_, S> {
             };
             match lanes.offer(backend, cookie, &request, entry) {
                 Start::Accepted => {
+                    begin_change(&self.reservations, &op);
                     let phase = FlightPhase::Running(Held::submit(op));
                     // Backends that act after `submit` returns hold their own
                     // reference (the kernel's, or `Target::persist`), and
@@ -1305,6 +1347,7 @@ impl<S: MemorySource> Engine<'_, S> {
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let done = unsafe { flight.phase.complete(outcome, created) };
+        self.end_change(&done, outcome);
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1433,6 +1476,50 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     }
 }
 
+/// Reservations, for an engine whose buffers are their committed granules.
+impl<'r> Engine<'_, VmSlice<'r>> {
+    /// Registers `reservation`, so that [`SyscallOp::VmCommit`] and
+    /// [`SyscallOp::VmDecommit`] can change its granules through the
+    /// returned id.
+    ///
+    /// The reservation is borrowed for as long as the engine's slices are,
+    /// so it outlives the registration, which lasts as long as the engine.
+    /// Registering it again takes another entry.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Busy`] if the table is full
+    /// ([`Config::registered_reservations`]).
+    pub fn register_reservation(&mut self, reservation: &'r Reservation) -> Result<VmId, Error> {
+        let vacant = self.reservations.vacant().ok_or(Error::new(ErrorKind::Busy))?;
+        // SAFETY: the engine holds `VmSlice<'r>`s, so `'r` outlives it and
+        // its table, which never hands the registration out.
+        let registration = unsafe { Registration::new(reservation) };
+        let (index, generation) = vacant.insert(registration);
+        Ok(VmId { index, generation })
+    }
+}
+
+impl<S: MemorySource> Engine<'_, S> {
+    /// Marks the granules a finished commit or decommit changed: committed
+    /// after a commit that completed or a decommit cancelled before it
+    /// started, reserved otherwise.
+    fn end_change(&self, done: &Done<S>, outcome: TerminalOutcome) {
+        let (range, committed) = if let Done::VmCommit(range) = *done {
+            (range, matches!(outcome, TerminalOutcome::Completed(_)))
+        } else if let Done::VmDecommit(range) = *done {
+            (range, matches!(outcome, TerminalOutcome::Canceled(_)))
+        } else {
+            return;
+        };
+        if let Some(registration) =
+            self.reservations.get(range.region.index, range.region.generation)
+        {
+            registration.get().end(range.first, range.count, committed);
+        }
+    }
+}
+
 impl<S: MemorySource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
         if self.drain().is_err() {
@@ -1551,13 +1638,14 @@ fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
 fn describe_all<'a, S: MemorySource, const N: usize>(
     ops: &[SyscallOp<'a, S>; N],
     files: &'a Slots<Registered>,
+    reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
 ) -> Result<[Request<'a>; N], Error> {
     // Placeholder entries, each overwritten below.
     let mut requests = [Request::Timeout { duration: Duration::ZERO }; N];
     for (request, op) in requests.iter_mut().zip(ops) {
-        *request = describe(op, files, primary, pcb)?;
+        *request = describe(op, files, reservations, primary, pcb)?;
     }
     Ok(requests)
 }
@@ -1591,6 +1679,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
@@ -1632,6 +1721,7 @@ fn chain_cookies<S: MemorySource, const N: usize>(
 fn describe<'a, S: MemorySource>(
     op: &SyscallOp<'a, S>,
     files: &'a Slots<Registered>,
+    reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
 ) -> Result<Request<'a>, Error> {
@@ -1727,6 +1817,8 @@ fn describe<'a, S: MemorySource>(
         SyscallOp::MemAdvise { ref buf, advice } => {
             Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
         }
+        SyscallOp::VmCommit { range } => vm_request(reservations, range, Change::Commit)?,
+        SyscallOp::VmDecommit { range } => vm_request(reservations, range, Change::Decommit)?,
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
@@ -1734,6 +1826,34 @@ fn describe<'a, S: MemorySource>(
             Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
         }
     })
+}
+
+/// Marks the granules an accepted commit or decommit changes.
+fn begin_change<S: MemorySource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, S>) {
+    let (SyscallOp::VmCommit { range } | SyscallOp::VmDecommit { range }) = *op else {
+        return;
+    };
+    if let Some(registration) = reservations.get(range.region.index, range.region.generation) {
+        registration.get().begin(range.first, range.count);
+    }
+}
+
+/// The request to `change` `range`, if it can start.
+///
+/// # Errors
+///
+/// [`ErrorKind::BadDescriptor`] if `range` names no reservation of this
+/// engine; otherwise as [`Reservation::check`].
+fn vm_request<'a>(
+    reservations: &Slots<Registration>,
+    range: VmRange,
+    change: Change,
+) -> Result<Request<'a>, Error> {
+    let VmId { index, generation } = range.region;
+    let registration =
+        reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+    let (ptr, len) = registration.get().check(range.first, range.count, change)?;
+    Ok(Request::Vm { range: RawRange { ptr, len }, change })
 }
 
 /// An open's request. `O_TRUNC` without write access is unspecified
@@ -2299,6 +2419,8 @@ mod tests {
                     K::Tee,
                     K::CopyFileRange,
                     K::MemAdvise,
+                    K::VmCommit,
+                    K::VmDecommit,
                     K::Timeout,
                     K::LinkTimeout,
                     K::SignalWait,
@@ -2329,6 +2451,8 @@ mod tests {
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemAdvise,
+                    K::VmCommit,
+                    K::VmDecommit,
                     K::Timeout,
                     K::SignalWait,
                     K::AsyncCancel,
@@ -2351,6 +2475,8 @@ mod tests {
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemAdvise,
+                    K::VmCommit,
+                    K::VmDecommit,
                     K::AsyncCancel,
                 ],
             ),
@@ -3387,6 +3513,198 @@ mod tests {
         }
     }
 
+    use core::num::NonZeroU32;
+
+    /// A reservation of four 64 KiB granules.
+    fn reservation() -> Reservation {
+        Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4).expect("reserve")
+    }
+
+    const fn granules(region: VmId, first: u32, count: u32) -> VmRange {
+        VmRange { region, first, count: NonZeroU32::new(count).expect("count") }
+    }
+
+    /// Submits a commit or decommit of `range` and returns its outcome.
+    fn change(
+        engine: &mut Engine<'_, VmSlice<'_>>,
+        range: VmRange,
+        change: Change,
+    ) -> TerminalOutcome {
+        let op = match change {
+            Change::Commit => SyscallOp::VmCommit { range },
+            Change::Decommit => SyscallOp::VmDecommit { range },
+        };
+        let _ticket = engine.submit(op).expect("submit");
+        let done = only(engine);
+        let back =
+            matches!(done.done, Done::VmCommit(back) | Done::VmDecommit(back) if back == range);
+        assert!(back, "the range comes back");
+        done.outcome
+    }
+
+    #[test]
+    fn reservations_commit_and_decommit_granules() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                assert!(reservation.take(0).is_none(), "reserved only");
+                let commit = granules(id, 0, 2);
+                assert_eq!(change(engine, commit, Change::Commit), TerminalOutcome::Completed(0));
+                assert!(reservation.is_committed(1) && !reservation.is_committed(2));
+
+                let mut slice = IoBuf::new(reservation.take(0).expect("committed"));
+                assert!(slice.as_slice().is_empty() && slice.capacity() == 1 << 16);
+                slice.fill_from(&vec![7; 1 << 16]);
+                assert!(reservation.take(0).is_none(), "taken");
+                // A held granule cannot lose its memory.
+                let held = SyscallOp::VmDecommit { range: granules(id, 0, 2) };
+                let refused = engine.submit(held).expect_err("held by a slice");
+                assert_eq!(refused.error.kind(), ErrorKind::Busy);
+                drop(slice);
+
+                let decommit = granules(id, 0, 2);
+                assert_eq!(
+                    change(engine, decommit, Change::Decommit),
+                    TerminalOutcome::Completed(0)
+                );
+                assert!(reservation.take(0).is_none(), "decommitted");
+                let commit = granules(id, 0, 1);
+                assert_eq!(change(engine, commit, Change::Commit), TerminalOutcome::Completed(0));
+                let mut slice = IoBuf::new(reservation.take(0).expect("committed again"));
+                slice.fill_from(&[]);
+                let address = slice.raw_parts().0.as_ptr().cast_const();
+                // SAFETY: the granule is committed and held by `slice`.
+                let first = unsafe { address.read() };
+                assert_eq!(first, 0, "the old bytes are gone");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn reservations_refuse_changes_that_cannot_start() {
+        let reservation = reservation();
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+            let id = engine.register_reservation(&reservation).expect("register");
+            let cases = [
+                (SyscallOp::VmDecommit { range: granules(id, 0, 1) }, ErrorKind::InvalidInput),
+                (SyscallOp::VmCommit { range: granules(id, 3, 2) }, ErrorKind::InvalidInput),
+                (SyscallOp::VmCommit { range: granules(id, u32::MAX, 1) }, ErrorKind::InvalidInput),
+                (
+                    SyscallOp::VmCommit { range: granules(VmId { index: 1, generation: 0 }, 0, 1) },
+                    ErrorKind::BadDescriptor,
+                ),
+            ];
+            for (op, kind) in cases {
+                let refused = engine.submit(op).expect_err("refused");
+                assert_eq!(refused.error.kind(), kind);
+            }
+            // While one commit is in flight, an overlapping one waits.
+            let _ticket =
+                engine.submit(SyscallOp::VmCommit { range: granules(id, 0, 2) }).expect("submit");
+            let overlapping = SyscallOp::VmCommit { range: granules(id, 1, 1) };
+            assert_eq!(
+                engine.submit(overlapping).expect_err("changing").error.kind(),
+                ErrorKind::Busy
+            );
+            assert!(reservation.take(0).is_none(), "changing");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            let again = SyscallOp::VmCommit { range: granules(id, 0, 1) };
+            assert_eq!(
+                engine.submit(again).expect_err("committed").error.kind(),
+                ErrorKind::InvalidInput
+            );
+            // Without workers nothing commits.
+        })
+        .expect("engine");
+        let idle = self::reservation();
+        let config = config(URING).with_workers(0);
+        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+            let id = engine.register_reservation(&idle).expect("register");
+            let op = SyscallOp::VmCommit { range: granules(id, 0, 1) };
+            assert_eq!(
+                engine.submit(op).expect_err("no pool").error.kind(),
+                ErrorKind::Unsupported
+            );
+            assert!(!idle.is_committed(0), "a rejected commit changes nothing");
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn reservation_tables_fill_up() {
+        let (first, second) = (reservation(), reservation());
+        let config = config(POOL).with_registered_reservations(1);
+        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+            engine.register_reservation(&first).expect("room for one");
+            let full = engine.register_reservation(&second).expect_err("full");
+            assert_eq!(full.kind(), ErrorKind::Busy);
+        })
+        .expect("engine");
+    }
+
+    /// Q6, both sides against the kernel: by default a commit maps every
+    /// page before it completes; with `LAZY_COMMIT` it only allows access.
+    #[test]
+    fn commits_populate_unless_lazy() {
+        for (quirks, populated) in [(Quirks::empty(), true), (Quirks::LAZY_COMMIT, false)] {
+            for &backends in &ALL {
+                let reservation = reservation();
+                let config = config(backends).with_quirks(quirks);
+                Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+                    let id = engine.register_reservation(&reservation).expect("register");
+                    let commit = granules(id, 2, 2);
+                    assert_eq!(
+                        change(engine, commit, Change::Commit),
+                        TerminalOutcome::Completed(0)
+                    );
+                    for index in [2, 3] {
+                        let slice = IoBuf::new(reservation.take(index).expect("committed"));
+                        let address = slice.raw_parts().0.as_ptr().cast_const();
+                        assert_eq!(resident(address), populated, "{quirks:?}");
+                    }
+                })
+                .expect("engine");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_changes_leave_granules_as_they_were() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                for _ in 0..50 {
+                    let range = granules(id, 0, 4);
+                    let ticket = engine.submit(SyscallOp::VmCommit { range }).expect("submit");
+                    let _canceling = engine.cancel(ticket);
+                    let outcome = only(engine).outcome;
+                    let committed = outcome == TerminalOutcome::Completed(0);
+                    let stopped = outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect);
+                    assert!(committed || stopped, "{outcome:?}");
+                    assert_eq!(reservation.is_committed(3), committed);
+                    if !committed {
+                        continue;
+                    }
+                    let ticket = engine.submit(SyscallOp::VmDecommit { range }).expect("submit");
+                    let _canceling = engine.cancel(ticket);
+                    let outcome = only(engine).outcome;
+                    let decommitted = outcome == TerminalOutcome::Completed(0);
+                    let stopped = outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect);
+                    assert!(decommitted || stopped, "{outcome:?}");
+                    assert_eq!(reservation.is_committed(3), !decommitted);
+                    if !decommitted {
+                        let outcome = change(engine, range, Change::Decommit);
+                        assert_eq!(outcome, TerminalOutcome::Completed(0));
+                    }
+                }
+            })
+            .expect("engine");
+        }
+    }
+
     #[test]
     fn kernel_errors_are_normalised() {
         each(&ALL, |engine| {
@@ -3732,8 +4050,14 @@ mod tests {
                 splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None),
                 SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
             ];
-            let requests =
-                describe_all(&ops, &engine.files, &engine.primary, engine.pcb).expect("describe");
+            let requests = describe_all(
+                &ops,
+                &engine.files,
+                &engine.reservations,
+                &engine.primary,
+                engine.pcb,
+            )
+            .expect("describe");
             let keys = engine.slots.next_keys::<2>().expect("room");
             let [splicing, deadline] = chain_cookies(&ops, keys).expect("cookies");
             let started =
@@ -4166,6 +4490,8 @@ mod tests {
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
                     | Done::MemAdvise(_)
+                    | Done::VmCommit(_)
+                    | Done::VmDecommit(_)
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -4251,6 +4577,8 @@ mod tests {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
             | Done::MemAdvise(_)
+            | Done::VmCommit(_)
+            | Done::VmDecommit(_)
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)

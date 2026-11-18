@@ -217,6 +217,11 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
         ]),
         (Backend::BlockingPool, _) => {
             let mut set = KindSet::of(&[K::Read, K::Write, K::FsSync, K::AsyncCancel]);
+            // Commits that fail up front: populated on Linux, charged on
+            // Windows. Decommits that free the pages.
+            if matches!(os, Os::Linux | Os::Windows) {
+                set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
+            }
             if matches!(os, Os::Linux) {
                 set = set.union(KindSet::of(&[
                     K::Statx,
@@ -279,13 +284,16 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend) -> bool {
 /// route through it gives up a promise: refused unless the caller takes
 /// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
-/// can resolve a name, but the resolver may wait without bound (Q5).
-const fn refused_by_default(kind: SyscallOpKind, backend: Backend) -> bool {
+/// can resolve a name, but the resolver may wait without bound (Q5); the
+/// pool of the kqueue systems can allow access to a reservation, but not
+/// map its pages so that a shortage fails the commit (Q6).
+const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
     matches!(
         (kind, backend),
         (SyscallOpKind::SignalWait, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns, Backend::BlockingPool)
-    )
+    ) || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
+        && matches!(os, Os::Apple | Os::Bsd))
 }
 
 const fn built(tier: OptInTier) -> OptIn {
@@ -311,7 +319,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
             Some(built(OptInTier::T1))
         }
-        (K::ResolveDns, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
+        // Q6: a commit that only allows access, its pages coming on first
+        // touch (P10); built on the Unix pool (Linux's default populates).
+        (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
+            Some(built(OptInTier::T1))
+        }
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8), and lookups on Windows'
         // pool (Q5); copying across file systems through user space (P10).
@@ -345,7 +357,7 @@ pub const fn cell(kind: SyscallOpKind, backend: Backend, os: Os) -> Cell {
     let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend);
     let route = if routed && native(backend, os).contains(kind) {
         Route::Native
-    } else if routed && !refused_by_default(kind, backend) {
+    } else if routed && !refused_by_default(kind, backend, os) {
         Route::Planned
     } else if opt_in.is_some() {
         Route::Refused
@@ -388,7 +400,7 @@ const fn check_native(os: Os) {
             assert!(!set.contains(*kind) || DRIVERS.contains(mask), "no driver");
             assert!(!set.contains(*kind) || capable(*kind).contains(mask), "not routed");
             assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend), "no mechanism");
-            assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend), "refused");
+            assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend, os), "refused");
             kinds = rest;
         }
         backends = rest;

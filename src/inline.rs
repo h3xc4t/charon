@@ -65,6 +65,7 @@ impl Driver for Inline {
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }
+            | Request::Vm { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }

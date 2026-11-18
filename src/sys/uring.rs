@@ -819,8 +819,9 @@ impl<'env> Driver<'env> {
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
-            // No opcode: the system resolver runs in user space.
-            Request::ResolveDns { .. } => return Err(Start::Declined),
+            // No opcode: the system resolver runs in user space, and no
+            // opcode changes protection.
+            Request::ResolveDns { .. } | Request::Vm { .. } => return Err(Start::Declined),
             Request::Timeout { duration } => {
                 self.set_timeout(&mut sqe, cookie, duration)?;
                 sqe.opcode = IoringOp::Timeout;
@@ -1348,6 +1349,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         // Not io_uring work, or nothing to bound.
         | Request::CopyFileRange { .. }
         | Request::LinkTimeout { .. }
@@ -1397,6 +1399,9 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::FutexWait
         | K::FutexWake
         | K::ResolveDns
+        // No opcode for changing protection; the pool does it.
+        | K::VmCommit
+        | K::VmDecommit
         // No opcode; the pool copies.
         | K::CopyFileRange => None,
     }
@@ -1479,6 +1484,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -1541,6 +1547,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::FsSync { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }

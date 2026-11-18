@@ -50,7 +50,8 @@ pinning tests yet; until it lands, its route is refused as described.
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
-| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively); its pool does not resolve |
+| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively, a tier that is an open decision until charon runs on Windows: `docs/architecture.md`, "Open decisions"); its pool does not resolve |
+| `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
@@ -338,6 +339,56 @@ under Miri and the Kani proof `addresses_are_kept_in_order_and_all_counted`
 (control: counting only what fits fails it). No test asks the network. **Not pinned:** a lookup that
 hangs (no test can make the resolver hang without root), and the kqueue
 targets (type-checked only).
+
+## Q6: a commit may give access without memory
+
+**Backend:** the blocking pool (`VmCommit`), on Linux, macOS, FreeBSD
+and DragonFly. Windows commits with `MEM_COMMIT`, which charges the
+memory against the commit limit and fails at once if it cannot; this
+quirk does not apply there.
+
+**What the system does.** A reservation is private anonymous address
+space with no access (`mmap(2)` with `PROT_NONE`). Making granules of
+it readable and writable (`mprotect(2)`) succeeds whenever the system's
+overcommit policy allows it, which on Linux by default (heuristic
+overcommit) is almost always, and no page exists until it is touched.
+If memory is short at that touch, the fault cannot fail: Linux's OOM
+killer ends a process, possibly this one. Under strict overcommit
+(`vm.overcommit_memory = 2`), `mprotect` itself charges the memory and
+fails with `ENOMEM` instead; the reservation is not `MAP_NORESERVE`, so
+that this charge happens.
+
+**What it threatens.** P10: an operation does what it names. A commit
+names memory the caller can use; access alone is not that.
+
+**Options.**
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped. Before 5.14 the advice is unknown (`EINVAL`) and the commit is `Unsupported`. macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
+
+**Why populating is the default.** It is the commit Windows gives, and
+the only one that keeps the promise: once it completes, the memory is
+there. The cost is time on a worker, not on the engine thread. Pages
+the commit mapped can later be swapped out like any others, but not
+taken away.
+
+Decommitting takes the access away (`mprotect` with `PROT_NONE`) and
+then frees the pages (`MADV_DONTNEED`), so recommitted memory reads as
+zero. Linux keeps the commit charge of a once-writable private mapping
+until it is unmapped, so under strict overcommit a decommit frees pages
+but not charge, until the reservation is dropped. Each commit or
+decommit of part of a reservation splits its mapping, which counts
+towards `vm.max_map_count`. On the kqueue systems `MADV_DONTNEED` is a
+hint that may keep the pages, so `VmDecommit` is planned there.
+
+**Pinned by** `commits_populate_unless_lazy` (pages resident after a
+default commit and not after a lazy one, on every Linux primary,
+through `/proc/self/pagemap`; controls: a pool that ignores the flag,
+and a commit that skips populating, each fail it). **Not pinned:** a
+commit that runs out of memory (no test can exhaust memory safely), and
+the kqueue targets (type-checked only).
 
 ## Limits
 

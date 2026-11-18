@@ -20,7 +20,7 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::core::BOOL;
 
-use super::{RawBuf, Request};
+use super::{RawBuf, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 use crate::slab::PageSize;
 
@@ -41,11 +41,72 @@ pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, 
     NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
 }
 
-/// Releases what [`map_anonymous`] committed.
+/// The system's page size.
+pub(crate) fn page_size() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    let mut info = SYSTEM_INFO::default();
+    // SAFETY: `info` is writable.
+    unsafe { GetSystemInfo(&raw mut info) };
+    usize::try_from(info.dwPageSize).unwrap_or(usize::MAX)
+}
+
+/// Reserves `len` bytes of address space with no access, for a
+/// [`Reservation`](crate::vm::Reservation).
+pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    // SAFETY: a new reservation at an address the system chooses replaces
+    // nothing that exists.
+    let address = unsafe { VirtualAlloc(ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
+    NonNull::new(address.cast()).ok_or_else(|| Error::from_win32(last_error()))
+}
+
+/// Commits `range` of a reservation, readable and writable
+/// (`MEM_COMMIT`): the system charges the memory now, so a shortage fails
+/// here. Either kind of commit does the same.
+///
+/// # Errors
+///
+/// The system's error.
 ///
 /// # Safety
 ///
-/// `address` came from one `map_anonymous` call, is not released yet, and
+/// `range` lies inside one reservation, whose granules in it are changing
+/// (no reference into them exists, and nothing else changes them).
+pub(crate) unsafe fn commit(range: RawRange, _commit: crate::vm::Commit) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: the caller's contract: the range is the reservation's own.
+    let address =
+        unsafe { VirtualAlloc(range.ptr.as_ptr().cast(), range.len, MEM_COMMIT, PAGE_READWRITE) };
+    if address.is_null() {
+        return Err(Error::from_win32(last_error()));
+    }
+    Ok(0)
+}
+
+/// Decommits `range` of a reservation (`MEM_DECOMMIT`): its pages are
+/// freed, and it reads as zero when committed again.
+///
+/// # Errors
+///
+/// The system's error.
+///
+/// # Safety
+///
+/// As for [`commit`].
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    // SAFETY: the caller's contract.
+    check(unsafe { VirtualFree(range.ptr.as_ptr().cast(), range.len, MEM_DECOMMIT) })
+        .map_err(Error::from_win32)?;
+    Ok(0)
+}
+
+/// Releases what [`map_anonymous`] committed or [`reserve`] reserved.
+///
+/// # Safety
+///
+/// `address` came from one `map_anonymous` or `reserve` call, is not
+/// released yet, and
 /// nothing (no reference, no in-flight operation) uses it any more.
 pub(crate) unsafe fn unmap(address: NonNull<u8>, _len: usize) -> Result<(), Error> {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -201,6 +262,7 @@ pub(crate) fn perform_blocking(
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }

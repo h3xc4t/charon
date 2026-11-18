@@ -106,6 +106,23 @@ bitflags! {
         /// teardown waits for it to return. No effect on Windows, whose
         /// completion port resolves names asynchronously, with no flag.
         const DNS_MAY_BLOCK = 1 << 4;
+        /// Q6: a commit may give access without memory behind it
+        /// (`docs/quirks.md`).
+        ///
+        /// [`SyscallOp::VmCommit`](crate::op::SyscallOp::VmCommit)
+        /// promises memory: by default it maps every page before it
+        /// completes, so a shortage fails the commit. Linux does so with
+        /// `MADV_POPULATE_WRITE`, Windows by charging the memory
+        /// (`MEM_COMMIT`); macOS, FreeBSD and DragonFly have no call that
+        /// reports the failure, so there a commit is refused with
+        /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
+        ///
+        /// With this flag a commit only allows access (`mprotect(2)`),
+        /// as it is accepted on those systems and done on Linux too:
+        /// pages come on first touch, and if memory is short then, the
+        /// system handles it (on Linux, the OOM killer may end the
+        /// process), not the commit (P10). No effect on Windows.
+        const LAZY_COMMIT = 1 << 5;
     }
 }
 

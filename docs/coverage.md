@@ -67,6 +67,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Tee` | – | N | P | P | – | – | P | – | P |
 | `CopyFileRange` | – | – | – | N T1? | – | – | P T1? | – | P T1? |
 | `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
+| `VmCommit` | – | – | – | N T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | N | – | – | P | – | N |
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
 | `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
 | `LinkTimeout` | – | N | – | – | – | – | – | – | – |
@@ -112,9 +114,11 @@ Every opcode below `IORING_OP_LAST` in the kernel headers `linux-raw-sys`
 until it is classified here. Kinds that use no opcode of their own:
 `ReadDirect` and `WriteDirect` (a read or write on an `O_DIRECT`
 descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
-(a read on a signalfd); `CopyFileRange` and `ResolveDns` have no opcode
-and run on the pool (`copy_file_range(2)`, the resolver; the latter only
-with `Quirks::DNS_MAY_BLOCK`, Q5).
+(a read on a signalfd); `CopyFileRange`, `ResolveDns`, `VmCommit` and
+`VmDecommit` have no opcode and run on the pool (`copy_file_range(2)`,
+the resolver, only with `Quirks::DNS_MAY_BLOCK`, Q5; `mprotect(2)` with
+`madvise(2)`, a commit on the kqueue systems only with
+`Quirks::LAZY_COMMIT`, Q6).
 
 <!-- uring:begin -->
 29 of 63 opcodes have a kind.

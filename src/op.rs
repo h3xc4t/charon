@@ -9,6 +9,7 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
+use crate::vm::VmRange;
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
 /// `BorrowedHandle` on Windows.
@@ -90,6 +91,10 @@ flat_enum! {
         CopyFileRange,
         /// Advise the kernel how a buffer's memory will be used.
         MemAdvise,
+        /// Back granules of a reservation with memory.
+        VmCommit,
+        /// Return the memory behind granules of a reservation.
+        VmDecommit,
         /// Post a completion to another ring or thread.
         MsgRing,
         /// Complete after a duration.
@@ -889,6 +894,49 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// What to tell the kernel.
         advice: Advice,
     },
+    /// Back granules of a [`Reservation`](crate::vm::Reservation)
+    /// registered with this engine with memory, readable and writable; it
+    /// reads as zero. Afterwards [`Reservation::take`](crate::vm::Reservation::take)
+    /// hands each granule out as a buffer.
+    ///
+    /// By default the commit maps every page before it completes, so a
+    /// shortage of memory fails it ([`ErrorKind::OutOfMemory`]) instead of
+    /// a later touch: `MADV_POPULATE_WRITE` on Linux (5.14; before, it is
+    /// [`ErrorKind::Unsupported`]), and `MEM_COMMIT`, which charges the
+    /// memory, on Windows. Elsewhere it needs
+    /// [`Quirks::LAZY_COMMIT`](crate::quirks::Quirks::LAZY_COMMIT) (Q6),
+    /// which only allows access: pages come on first touch, and a
+    /// shortage then is the system's to handle (on Linux, the OOM killer).
+    ///
+    /// The granules must all be reserved, not committed
+    /// ([`ErrorKind::InvalidInput`] otherwise), and none may be changing
+    /// ([`ErrorKind::Busy`]). A failed or cancelled commit leaves them
+    /// reserved; the system may hold part of the memory until the
+    /// reservation is dropped. On the blocking pool, which runs the
+    /// system calls; cancelling has an effect only before a worker starts
+    /// it.
+    VmCommit {
+        /// The granules.
+        range: VmRange,
+    },
+    /// Return the memory behind committed granules of a
+    /// [`Reservation`](crate::vm::Reservation) registered with this
+    /// engine: access is taken away, the pages are freed, and they read
+    /// as zero when committed again. The address space stays reserved.
+    ///
+    /// The granules must all be committed ([`ErrorKind::InvalidInput`]
+    /// otherwise), and none may be changing or held by a
+    /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failed
+    /// decommit leaves them reserved, its effect uncertain; a cancelled
+    /// one, which never started, leaves them committed. Linux keeps the
+    /// commit charge until the reservation is dropped, though the pages
+    /// are freed. On the blocking pool of Linux and Windows; elsewhere
+    /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
+    /// may keep the pages.
+    VmDecommit {
+        /// The granules.
+        range: VmRange,
+    },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
         /// How long to wait.
@@ -1032,6 +1080,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Socket { .. }
             | Self::Close { .. }
             | Self::MemAdvise { .. }
+            | Self::VmCommit { .. }
+            | Self::VmDecommit { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::SignalWait { .. }
@@ -1064,6 +1114,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
+            Self::VmCommit { .. } => SyscallOpKind::VmCommit,
+            Self::VmDecommit { .. } => SyscallOpKind::VmDecommit,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
@@ -1141,6 +1193,10 @@ pub enum Done<S: MemorySource> {
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),
+    /// The granules committed, or reserved again if the commit failed.
+    VmCommit(VmRange),
+    /// The granules decommitted.
+    VmDecommit(VmRange),
     /// Nothing to return.
     Timeout,
     /// Nothing to return. `Completed(0)`: the time ran out, and the

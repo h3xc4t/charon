@@ -97,7 +97,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 27 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 28 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -126,6 +126,7 @@ operation proofs at 15–25 seconds each.
 | | `take_removes_exactly_what_it_returns` | Taking a pending console signal returns one of both sets and removes only it; a miss changes nothing |
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
+| `vm.rs` | `spans_are_exactly_the_ranges_inside` | For any granule order, reservation size and range, `span` returns the range's offset and length exactly when the range lies inside the reservation (and the reservation's length fits a `usize`), and what it returns ends inside it |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index
@@ -142,7 +143,8 @@ cookie that drops the top generation bit, a removal that does not bump
 the generation or free the slot, an update that frees a live slot, a
 `next_keys` without the reversal, an io_uring cap of half the queue
 instead of a third, an `element_index` that accepts the
-index one past the end, a mapping one granule short, and a metadata read
+index one past the end, a mapping one granule short, a reservation range allowed one granule
+past the end, and a metadata read
 one element past the buffer (reported as a dereference outside the
 allocation).
 

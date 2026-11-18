@@ -33,6 +33,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
+| `src/vm.rs` | `Reservation` (address space reserved before the scope, its granules' states in host memory), `VmSlice`, `VmId`, `VmRange`: what `VmCommit` and `VmDecommit` change |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
@@ -417,8 +418,10 @@ states why it cannot lose information.
 ## 9. `unsafe`
 
 - Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
-  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `sys/` and `pool.rs`, plus the engine's calls
-  into the in-flight typestate transitions (`engine.rs`).
+  for slices, unmapping), `vm.rs` (`MemorySource` for committed granules,
+  releasing the reservation, the engine's borrow of it), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `sys/` and `pool.rs`, plus the engine's calls
+  into the in-flight typestate transitions and its registration of
+  reservations (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
   to that list needs the same justification. The planned opt-in modules
   `hazmat.rs` (T3, `cfg(charon_hazmat)`) and `unsound.rs` (T4,

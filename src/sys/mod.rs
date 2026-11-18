@@ -64,6 +64,14 @@ pub(crate) use windows as os;
 #[cfg(windows)]
 pub(crate) use console as signal;
 
+/// Granules of a [`Reservation`](crate::vm::Reservation) a commit or
+/// decommit changes: an address range of any length, not a buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawRange {
+    pub(crate) ptr: NonNull<u8>,
+    pub(crate) len: usize,
+}
+
 /// Memory an operation reads from or writes into. Owned by the engine's
 /// slot table for as long as the operation is in flight.
 #[derive(Debug, Clone, Copy)]
@@ -519,6 +527,12 @@ pub(crate) enum Request<'a> {
         )]
         advice: crate::op::Advice,
     },
+    /// Granules of a reservation to commit or decommit, changing, so
+    /// nothing else refers to them; the reservation outlives the engine.
+    Vm {
+        range: RawRange,
+        change: crate::vm::Change,
+    },
     Timeout {
         duration: Duration,
     },
@@ -602,6 +616,7 @@ impl<'a> Request<'a> {
             | Self::Tee { .. }
             | Self::CopyFileRange { .. }
             | Self::MemAdvise { .. }
+            | Self::Vm { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::ResolveDns { .. } => return None,
@@ -636,6 +651,8 @@ impl<'a> Request<'a> {
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
+            Self::Vm { change: crate::vm::Change::Commit, .. } => SyscallOpKind::VmCommit,
+            Self::Vm { change: crate::vm::Change::Decommit, .. } => SyscallOpKind::VmDecommit,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,

@@ -589,11 +589,14 @@ limit: the slot table and its free list, the registered-file table,
 the drivers' per-slot state (`BySlot`), the ready queue, the pool's job and
 result channels and its per-slot state array, and on Windows the `OVERLAPPED`
 array and the name lookups' records (about 650 bytes per slot, most of it
-the UTF-16 host), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
+the UTF-16 host), the reservation table (`Config::registered_reservations`
+entries of one pointer each), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
 notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
 reserved up front but can grow while cancelled timers wait to surface.
+A `Reservation`'s granule table (one byte per granule) is allocated when
+the caller creates it, before the scope, as a slab's free list is.
 
 ### Drivers (`src/sys/`)
 
@@ -876,10 +879,17 @@ allocator metadata from backing memory:
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
 - **Complementary async memory ops:**
-  - *Virtual & sparse lifecycle:* `VmReserve` / `VmRelease` (virtual range or
-    sparse handle registration yielding a generation-checked `RegionId`),
-    `VmCommit` / `VmDecommit` (`mprotect` + populate, `VirtualAlloc`
-    `MEM_COMMIT`/`MEM_DECOMMIT`), and `VmBindSparse` / `VmUnbindSparse`
+  - *Virtual & sparse lifecycle:* *(commit and decommit done, decision
+    30.)* A `Reservation` (`src/vm.rs`) is reserved before the scope
+    (`mmap` with `PROT_NONE`, `VirtualAlloc` `MEM_RESERVE`) and released
+    by dropping it, like a slab; `Engine::register_reservation` borrows
+    it and returns a generation-checked `VmId`. `VmCommit` / `VmDecommit`
+    change its granules on the pool (`mprotect` + `MADV_POPULATE_WRITE`,
+    Q6; `mprotect` + `MADV_DONTNEED`; `VirtualAlloc` `MEM_COMMIT` /
+    `VirtualFree` `MEM_DECOMMIT`), with each granule's state (reserved,
+    changing, committed, taken) in host memory, and `Reservation::take`
+    lends a committed granule as a `VmSlice` buffer. *Open:* sparse
+    handles, and `VmBindSparse` / `VmUnbindSparse`
     (binding physical/DMA-heap/Vulkan backing chunks onto sparse sub-ranges).
   - *Residency & paging (`MemAdvise`):* `IORING_OP_MADVISE`
     (`MADV_POPULATE_READ`/`WRITE` prefault, `MADV_HUGEPAGE`, `MADV_COLLAPSE`,
@@ -1027,10 +1037,11 @@ allocator metadata from backing memory:
   one operation registry with separate registration identities.
 - **Executor integrations:** primary readiness handle and feature-gated
   adapters for common runtimes (`tokio`, `async-io`/`smol`).
-- **Asynchronous virtual/device memory ops** (`MemAdvise` is done):
-  Vulkan-style decoupled allocator state (`RegionId`),
-  `CpuAccessible` capability split, `VmReserve`/`VmCommit`/`VmDecommit`/
-  `VmBindSparse`, and `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`.
+- **Asynchronous virtual/device memory ops** (`MemAdvise`, `VmCommit`
+  and `VmDecommit` are done): Vulkan-style decoupled allocator state
+  (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue systems, and
+  `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`, which need a contract
+  below `MemorySource` for memory that is not mapped.
 
 ## Build order
 
@@ -1088,9 +1099,11 @@ Each phase unlocks the next without breaking earlier invariants:
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue
       (Apple behind Q2) and IOCP (console close, log-off and shutdown
       behind Q3, Ctrl-C behind Q4); `ResolveDns` on the Unix pool (behind
-      Q5) and IOCP (type-checked only; its tier is an open decision)):
-      `RecvZeroCopy`, `VmReserve`/`VmCommit`/
-      `VmDecommit`/`MemMap`/`MemUnmap`.
+      Q5) and IOCP (type-checked only; its tier is an open decision);
+      `VmCommit`/`VmDecommit` on the Linux and Windows pools (commits
+      populate by default; lazy behind Q6, the only commit on the kqueue
+      pools), with `ErrorKind::OutOfMemory`, *open there:* decommit on
+      the kqueue systems): `RecvZeroCopy`, `MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
       RDMA).
@@ -1395,3 +1408,18 @@ The questions previously open here are settled by Design decisions 6,
     hand over whole buffers. Either adds `bbqueue` behind its feature,
     with `default-features = false` and `portable-atomic`, after a RustSec
     check. Asked by the user; verdict from a review of the crate's source.
+30. **Reservations are owned like slabs; commits populate.** A
+    `Reservation` is created before `Engine::scope` and borrowed by the
+    engine for its whole life, so its committed granules can be the
+    engine's buffers (`VmSlice<'r>`); memory an operation produced
+    inside the scope could not be, since the buffer type is fixed when
+    the scope is entered. Reserving and releasing are therefore one
+    quick call each and not operations; committing and decommitting are,
+    on the pool, since they take the address-space lock (not `Inline`)
+    and no ring has an opcode for changing protection. Each granule's
+    state lives in host memory, so a decommit is refused (`Busy`) while
+    a slice holds a granule or another change is in flight, and nothing
+    reaches memory without pages. A commit maps its pages before it
+    completes, failing with `OutOfMemory` as Windows' `MEM_COMMIT` does;
+    access alone is the T1 opt-in Q6. Ruled by the user: "Slab-shaped
+    owner" and "Populate by default".

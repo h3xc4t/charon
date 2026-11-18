@@ -51,6 +51,9 @@ pub enum ErrorKind {
     /// A temporary failure: the same call may succeed later (a name
     /// server that did not answer, `EAI_AGAIN`).
     TryAgain,
+    /// The system has not enough memory for the request (`ENOMEM`; a
+    /// commit past the commit limit on Windows).
+    OutOfMemory,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -67,6 +70,13 @@ impl Error {
     #[must_use]
     pub const fn new(kind: ErrorKind) -> Self {
         Self { kind, os_code: 0 }
+    }
+
+    /// An error of `kind`, keeping the operating system's `code` where
+    /// charon classifies it differently from the usual mapping.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn with_os_code(kind: ErrorKind, code: i32) -> Self {
+        Self { kind, os_code: code }
     }
 
     /// The platform-independent classification.
@@ -118,6 +128,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::BADF => ErrorKind::BadDescriptor,
             Errno::INVAL => ErrorKind::InvalidInput,
             Errno::BUSY => ErrorKind::Busy,
+            Errno::NOMEM => ErrorKind::OutOfMemory,
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
             Errno::PIPE => ErrorKind::BrokenPipe,
             Errno::CONNREFUSED => ErrorKind::ConnectionRefused,
@@ -164,6 +175,9 @@ impl Error {
             F::ERROR_INVALID_HANDLE => ErrorKind::BadDescriptor,
             F::ERROR_INVALID_PARAMETER | WSAEAFNOSUPPORT | WSAEINVAL => ErrorKind::InvalidInput,
             F::ERROR_BUSY => ErrorKind::Busy,
+            F::ERROR_NOT_ENOUGH_MEMORY | F::ERROR_OUTOFMEMORY | F::ERROR_COMMITMENT_LIMIT => {
+                ErrorKind::OutOfMemory
+            }
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             F::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,
@@ -219,6 +233,7 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,
             std::io::ErrorKind::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
             std::io::ErrorKind::CrossesDevices => ErrorKind::CrossesDevices,
+            std::io::ErrorKind::OutOfMemory => ErrorKind::OutOfMemory,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

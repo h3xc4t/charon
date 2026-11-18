@@ -117,6 +117,20 @@ enum Work {
         buf: RawBuf,
         advice: crate::op::Advice,
     },
+    /// `mprotect(2)` and, by default, `MADV_POPULATE_WRITE` on Linux, or
+    /// `VirtualAlloc`: they touch only the reservation's granules, which
+    /// are changing, so nothing else refers to them; populating maps a
+    /// bounded number of pages, so it ends.
+    #[cfg(any(unix, windows))]
+    VmCommit {
+        range: sys::RawRange,
+        commit: crate::vm::Commit,
+    },
+    /// `mprotect(2)` then `MADV_DONTNEED`, or `VirtualFree`: as bounded.
+    #[cfg(any(target_os = "linux", windows))]
+    VmDecommit {
+        range: sys::RawRange,
+    },
     /// `socket(2)` returns at once.
     #[cfg(unix)]
     Socket {
@@ -241,6 +255,18 @@ impl Work {
                 // (checked when the engine described it).
                 return unsafe { sys::os::madvise(buf, advice) };
             }
+            #[cfg(any(unix, windows))]
+            Self::VmCommit { range, commit } => {
+                // SAFETY: the engine marked the granules changing when it
+                // accepted the operation, and keeps them so (and the
+                // reservation alive) until this job's result is reported.
+                return unsafe { sys::os::commit(range, commit) };
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            Self::VmDecommit { range } => {
+                // SAFETY: as for `VmCommit`.
+                return unsafe { sys::os::decommit(range) };
+            }
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
                 // SAFETY: as for `MkdirAt`.
@@ -342,6 +368,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -433,6 +460,49 @@ impl<'env> Pool<'env> {
         cfg!(any(target_os = "linux", kqueue)) && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
     }
 
+    /// How the pool commits: populating where the system can (Linux, and
+    /// Windows, whose commit charges the memory); only allowing access
+    /// with [`Quirks::LAZY_COMMIT`] (Q6), on Linux too; `None` where it
+    /// cannot keep the promise and the flag is not set.
+    const fn commit(&self) -> Option<crate::vm::Commit> {
+        use crate::vm::Commit;
+        if cfg!(windows) {
+            Some(Commit::Populate)
+        } else if self.quirks.contains(Quirks::LAZY_COMMIT) {
+            Some(Commit::Lazy)
+        } else if cfg!(target_os = "linux") {
+            Some(Commit::Populate)
+        } else {
+            None
+        }
+    }
+
+    /// The job for a commit or decommit, or `None` where the pool cannot
+    /// keep its promise: a commit needs [`commit`](Self::commit), and a
+    /// decommit frees the pages only on Linux and Windows
+    /// (`MADV_DONTNEED` elsewhere may keep them; planned).
+    #[cfg_attr(
+        not(any(unix, windows)),
+        expect(clippy::unused_self, unused_variables, reason = "no system calls here")
+    )]
+    fn vm_work(
+        &self,
+        range: sys::RawRange,
+        change: crate::vm::Change,
+    ) -> Option<Result<Work, Error>> {
+        use crate::vm::Change;
+        match change {
+            #[cfg(any(unix, windows))]
+            Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
+            #[cfg(any(target_os = "linux", windows))]
+            Change::Decommit => Some(Ok(Work::VmDecommit { range })),
+            #[cfg(not(any(unix, windows)))]
+            Change::Commit => None,
+            #[cfg(not(any(target_os = "linux", windows)))]
+            Change::Decommit => None,
+        }
+    }
+
     /// Hands `work` to the workers if there is any: `None` declines, an
     /// error from preparing it rejects.
     fn offer(&self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
@@ -509,6 +579,7 @@ impl Driver for Pool<'_> {
     fn supports(&self, kind: SyscallOpKind) -> bool {
         coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
+            || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -537,6 +608,9 @@ impl Driver for Pool<'_> {
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,
+            Request::Vm { range, change } => {
+                return self.offer(cookie, self.vm_work(range, change));
+            }
             Request::Socket { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -588,7 +662,8 @@ impl Driver for Pool<'_> {
             Request::Splice { .. }
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
-            | Request::MemAdvise { .. } => {
+            | Request::MemAdvise { .. }
+            | Request::Vm { .. } => {
                 return Start::Declined;
             }
             Request::Timeout { .. }

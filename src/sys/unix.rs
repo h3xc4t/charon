@@ -12,7 +12,7 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{Attempt, Direction, RawBuf, Request, Target};
+use super::{Attempt, Direction, RawBuf, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(target_os = "linux")]
 use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
@@ -45,12 +45,102 @@ pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, 
     NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
 }
 
-/// Unmaps what [`map_anonymous`] mapped.
+/// The system's page size.
+pub(crate) fn page_size() -> usize {
+    rustix::param::page_size()
+}
+
+/// Reserves `len` bytes of private address space with no access, for a
+/// [`Reservation`](crate::vm::Reservation). Not `MAP_NORESERVE`: under
+/// strict overcommit, making it writable then charges the memory, so a
+/// commit fails up front.
+pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    // SAFETY: a new anonymous mapping at an address the kernel chooses
+    // replaces nothing that exists.
+    let address = unsafe {
+        rustix::mm::mmap_anonymous(
+            core::ptr::null_mut(),
+            len,
+            ProtFlags::empty(),
+            MapFlags::PRIVATE,
+        )
+    }?;
+    NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+}
+
+/// Makes `range` of a reservation readable and writable and, for
+/// [`Commit::Populate`](crate::vm::Commit::Populate), maps every page now
+/// (`MADV_POPULATE_WRITE`, Linux 5.14), so a shortage fails here rather
+/// than on first touch. A failed commit takes the access back and frees
+/// what it mapped, as far as it can.
+///
+/// # Errors
+///
+/// The system's error; [`ErrorKind::Unsupported`] where populating is
+/// not available (before Linux 5.14, and on other systems).
 ///
 /// # Safety
 ///
-/// `address` and `len` are exactly what one `map_anonymous` call returned
-/// and was given, the mapping is not unmapped yet, and nothing (no
+/// `range` lies inside one reservation, whose granules in it are changing
+/// (no reference into them exists, and nothing else changes them).
+pub(crate) unsafe fn commit(range: RawRange, commit: crate::vm::Commit) -> Result<u32, Error> {
+    use rustix::mm::MprotectFlags;
+    #[cfg(not(target_os = "linux"))]
+    if matches!(commit, crate::vm::Commit::Populate) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let (ptr, len) = (range.ptr.as_ptr().cast(), range.len);
+    // SAFETY: the caller's contract: the range is the reservation's own,
+    // and nothing refers to it.
+    unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::READ | MprotectFlags::WRITE) }?;
+    #[cfg(target_os = "linux")]
+    if matches!(commit, crate::vm::Commit::Populate) {
+        use rustix::mm::Advice;
+        // SAFETY: as above; populating writes no byte.
+        let populated = unsafe { rustix::mm::madvise(ptr, len, Advice::LinuxPopulateWrite) };
+        if let Err(errno) = populated {
+            // SAFETY: as above.
+            unsafe { decommit(range) }.ok();
+            // `EINVAL` for an advice the kernel does not know.
+            return Err(if errno == Errno::INVAL {
+                Error::with_os_code(ErrorKind::Unsupported, errno.raw_os_error())
+            } else {
+                errno.into()
+            });
+        }
+    }
+    Ok(0)
+}
+
+/// Takes `range` of a reservation's access away, then frees its pages
+/// (`MADV_DONTNEED`), so it reads as zero when committed again. Linux
+/// only: elsewhere `MADV_DONTNEED` is a hint that may keep the pages.
+///
+/// # Errors
+///
+/// The system's error.
+///
+/// # Safety
+///
+/// As for [`commit`].
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
+    use rustix::mm::{Advice, MprotectFlags};
+    let (ptr, len) = (range.ptr.as_ptr().cast(), range.len);
+    // SAFETY: the caller's contract.
+    unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::empty()) }?;
+    // SAFETY: the caller's contract; nothing can read the range now.
+    unsafe { rustix::mm::madvise(ptr, len, Advice::LinuxDontNeed) }?;
+    Ok(0)
+}
+
+/// Unmaps what [`map_anonymous`] mapped or [`reserve`] reserved.
+///
+/// # Safety
+///
+/// `address` and `len` are exactly what one `map_anonymous` or `reserve`
+/// call returned and was given, the mapping is not unmapped yet, and nothing (no
 /// reference, no in-flight operation) uses it any more.
 pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error> {
     // SAFETY: the caller's contract.
@@ -157,7 +247,7 @@ pub(crate) fn perform_blocking(
             return Err(Errno::INVAL.into());
         }
         // Advice names memory, not a descriptor (`madvise`).
-        Request::MemAdvise { .. } => return Err(Errno::INVAL.into()),
+        Request::MemAdvise { .. } | Request::Vm { .. } => return Err(Errno::INVAL.into()),
         Request::Shutdown { how, .. } => {
             shutdown(fd, how)?;
             0
@@ -690,6 +780,7 @@ pub(crate) fn perform_ready(
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
+        | Request::Vm { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }

@@ -91,3 +91,4 @@ mod sync;
 mod sys;
 pub mod task;
 mod timers;
+pub mod vm;

@@ -271,6 +271,10 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::LinkTimeout => B::LINUX_IO_URING,
         // Memory: IORING_OP_MADVISE, or madvise(2) on a worker.
         K::MemAdvise => URING_OR_POOL,
+        // mprotect(2) and madvise(2), or VirtualAlloc/VirtualFree, on a
+        // worker: no ring has an opcode for changing protection, and the
+        // calls take the address-space lock, so not `Inline`.
+        K::VmCommit | K::VmDecommit => B::BLOCKING_POOL,
         K::SignalWait => B::LINUX_IO_URING // read on a signalfd
             .union(B::LINUX_EPOLL) // signalfd
             .union(B::WIN_IOCP) // console handler posting to the port
@@ -428,13 +432,15 @@ mod tests {
         }
     }
 
-    /// With `io_uring` active, it serves everything except DNS and
-    /// file-range copies, which it has no opcode for.
+    /// With `io_uring` active, it serves everything except DNS, file-range
+    /// copies and changing a reservation's protection, which it has no
+    /// opcode for.
     #[test]
     fn io_uring_only() {
         use SyscallOpKind as K;
         for kind in SyscallOpKind::ALL {
-            let pool_only = matches!(kind, K::ResolveDns | K::CopyFileRange);
+            let pool_only =
+                matches!(kind, K::ResolveDns | K::CopyFileRange | K::VmCommit | K::VmDecommit);
             let expected = (!pool_only).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
         }
