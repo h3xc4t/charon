@@ -15,7 +15,6 @@
 use alloc::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use rustix::buffer::spare_capacity;
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
@@ -34,7 +33,8 @@ use crate::timers::Timers;
 /// Tag of the eventfd registration.
 const WAKE: u8 = 1;
 
-/// Most events taken from the kernel per wait.
+/// Most events taken from the kernel per wait: the length of the array on
+/// `poll`'s stack the kernel fills, so no buffer is allocated or kept.
 const EVENTS: usize = 64;
 
 /// An operation waiting for its descriptor to become ready.
@@ -67,7 +67,6 @@ pub(crate) struct Driver<'env> {
     timers: Timers,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
-    events: Vec<epoll::Event>,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -94,7 +93,6 @@ impl<'env> Driver<'env> {
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
             ready: VecDeque::with_capacity(capacity),
-            events: Vec::with_capacity(EVENTS),
         })
     }
 
@@ -233,15 +231,15 @@ impl DriverTrait for Driver<'_> {
             tv_nsec: i64::from(timeout.subsec_nanos()),
         });
 
-        self.events.clear();
-        match epoll::wait(self.epoll.as_fd(), spare_capacity(&mut self.events), timeout.as_ref()) {
-            Ok(_) | Err(Errno::INTR) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-        // Taken out so the handlers can borrow the driver mutably; the
-        // allocation is reused across waits.
-        let events = core::mem::take(&mut self.events);
-        for event in &events {
+        // On the stack, so the handlers can borrow the driver mutably.
+        let mut buffer = [const { core::mem::MaybeUninit::<epoll::Event>::uninit() }; EVENTS];
+        let events: &[epoll::Event] =
+            match epoll::wait(self.epoll.as_fd(), &mut buffer, timeout.as_ref()) {
+                Ok((events, _)) => events,
+                Err(Errno::INTR) => &[],
+                Err(errno) => return Err(errno.into()),
+            };
+        for event in events {
             let cookie = CompletionCookie::new_with_raw_value(event.data.u64());
             if cookie.is_internal() {
                 self.drain_wake();
@@ -249,7 +247,6 @@ impl DriverTrait for Driver<'_> {
                 self.on_ready(cookie, out);
             }
         }
-        self.events = events;
         self.timers.expire(out);
         Ok(())
     }

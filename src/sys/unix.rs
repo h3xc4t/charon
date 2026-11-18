@@ -118,9 +118,25 @@ pub(crate) const fn pool_position_ok(
     Ok(())
 }
 
+/// What one thread's blocking calls reuse: nothing on Unix, where every
+/// call stands alone (Windows keeps an event in its own).
+#[derive(Debug, Default)]
+pub(crate) struct Local;
+
+impl Local {
+    /// Nothing to make.
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+}
+
 /// Performs `request` on `fd`, blocking if it has to. Used by pool workers,
 /// which only receive storage descriptors.
-pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Result<u32, Error> {
+pub(crate) fn perform_blocking(
+    request: &Request<'_>,
+    fd: BorrowedFd<'_>,
+    _local: &Local,
+) -> Result<u32, Error> {
     let transferred = match *request {
         Request::Read { buf, offset, .. } => read(fd, buf, offset)?,
         Request::Write { buf, offset, .. } => write(fd, buf, offset)?,

@@ -22,7 +22,7 @@
 
 use alloc::collections::VecDeque;
 use core::panic::AssertUnwindSafe;
-use core::sync::atomic::{AtomicU8, Ordering};
+use portable_atomic::{AtomicU8, Ordering};
 use std::panic::catch_unwind;
 use std::thread::{self, Scope};
 
@@ -172,7 +172,8 @@ enum Work {
 }
 
 impl Work {
-    fn run(&self) -> Result<u32, Error> {
+    /// Runs the work on this worker's thread, reusing `local`.
+    fn run(&self, local: &sys::os::Local) -> Result<u32, Error> {
         let (descriptor, request) = match *self {
             #[cfg(unix)]
             Self::Socket { domain, kind } => return sys::os::create_socket(domain, kind),
@@ -261,7 +262,7 @@ impl Work {
                 (descriptor, Request::Shutdown { target, how })
             }
         };
-        sys::os::perform_blocking(&request, descriptor.borrow())
+        sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
 }
 
@@ -433,13 +434,15 @@ impl<'env> Pool<'env> {
 }
 
 fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
+    // This worker's own, for every job it runs.
+    let local = sys::os::Local::new();
     for Job { cookie, work } in queue {
         let started = shared.state(cookie).is_some_and(|state| {
             state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
         });
         let event = if !started {
             Event::canceled(cookie)
-        } else if let Ok(result) = catch_unwind(AssertUnwindSafe(|| work.run())) {
+        } else if let Ok(result) = catch_unwind(AssertUnwindSafe(|| work.run(&local))) {
             Event::new(cookie, result)
         } else {
             // The work panicked part-way: nobody knows what it did.

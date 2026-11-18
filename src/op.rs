@@ -227,7 +227,7 @@ flat_enum! {
 /// offset from it is the only portable name. How many there are depends on
 /// the system (31 with glibc, 62 on FreeBSD); an offset past `SIGRTMAX` is
 /// refused when it is used ([`SignalBuf::new`],
-/// [`SignalSet::block_on_this_thread`]).
+/// [`ProcessControlBlock::block_signals`](crate::process::ProcessControlBlock::block_signals)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealtimeSignal(u8);
 
@@ -372,44 +372,6 @@ impl SignalSet {
         let realtime =
             (0..RealtimeSignal::LIMIT).filter_map(RealtimeSignal::new).map(AnySignal::Realtime);
         standard.chain(realtime).filter(move |&signal| self.contains(signal))
-    }
-
-    /// Blocks every signal in the set on the calling thread
-    /// (`pthread_sigmask(SIG_BLOCK)`), adding to the signals already
-    /// blocked there. [`SyscallOp::SignalWait`] needs its signals blocked
-    /// on every thread of the process; threads started afterwards inherit
-    /// the mask, so block them on the main thread before starting any.
-    ///
-    /// On Windows, which has no signal mask, it installs charon's console
-    /// control handler (once per process) and has it take the console
-    /// events of the set, for the whole process: Ctrl-C ([`Signal::Interrupt`])
-    /// and Ctrl-Break ([`Signal::Quit`]) then no longer end the process,
-    /// but stay pending until a wait takes them. [`Signal::Hangup`] (the
-    /// console closed) and [`Signal::Terminate`] (log-off, shutdown) are
-    /// accepted, but their events end the process anyway: they are only
-    /// reported, to a wait under
-    /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY).
-    /// Ctrl-C is taken once blocked, with or without
-    /// [`Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`](crate::quirks::Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME),
-    /// which a wait for it needs: block it only where such a wait follows.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorKind::InvalidInput`] for a real-time signal past this
-    /// system's `SIGRTMAX` (Apple systems have none) or, on Windows, for a
-    /// signal no console event stands for; the C library's or the
-    /// system's error if it refuses; and [`ErrorKind::Unsupported`]
-    /// outside Linux, macOS, FreeBSD, DragonFly and Windows, so far.
-    /// Nothing is blocked on an error.
-    #[cfg_attr(
-        not(any(target_os = "linux", kqueue, windows)),
-        expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
-    )]
-    pub fn block_on_this_thread(self) -> Result<(), Error> {
-        #[cfg(any(target_os = "linux", kqueue, windows))]
-        return crate::sys::signal::block(self);
-        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
-        return Err(Error::new(ErrorKind::Unsupported));
     }
 
     /// `1 << index`, which [`Signal::COUNT`] keeps in range.
@@ -972,7 +934,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     ///
     /// The signals must be blocked on every thread of the process, or the
     /// kernel delivers them the usual way and this operation never sees
-    /// them: see [`SignalSet::block_on_this_thread`]. A signal not
+    /// them: see [`ProcessControlBlock::block_signals`](crate::process::ProcessControlBlock::block_signals). A signal not
     /// blocked on the submitting thread is rejected with
     /// [`ErrorKind::InvalidInput`]; charon cannot see other threads'
     /// masks, so the rest is the caller's to keep.
@@ -988,7 +950,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// (FreeBSD and DragonFly; Apple systems only with
     /// [`Quirks::SIGNAL_WAIT_MAY_BLOCK`](crate::quirks::Quirks::SIGNAL_WAIT_MAY_BLOCK))
     /// and Windows, where console control events stand for signals (see
-    /// [`SignalSet::block_on_this_thread`]; a set with [`Signal::Hangup`]
+    /// [`ProcessControlBlock::block_signals`](crate::process::ProcessControlBlock::block_signals); a set with [`Signal::Hangup`]
     /// or [`Signal::Terminate`] needs
     /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY),
     /// one with [`Signal::Interrupt`]

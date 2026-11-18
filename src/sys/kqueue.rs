@@ -26,7 +26,6 @@ use core::ptr;
 use core::time::Duration;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
-use rustix::buffer::spare_capacity;
 use rustix::event::kqueue::{
     Event as KEvent, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent, kqueue,
 };
@@ -48,7 +47,8 @@ use crate::slots::BySlot;
 /// Identifier of the wakeup `EVFILT_USER` registration.
 const WAKE: isize = 0;
 
-/// Most events taken from the kernel per wait.
+/// Most events taken from the kernel per wait: the length of the array on
+/// `poll`'s stack the kernel fills, so no buffer is allocated or kept.
 const EVENTS: usize = 64;
 
 /// Applies `changes` to `kq` without collecting events.
@@ -172,7 +172,6 @@ pub(crate) struct Driver<'env> {
     quirks: Quirks,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
-    events: Vec<KEvent>,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -196,7 +195,6 @@ impl<'env> Driver<'env> {
             watched: vec![0; SIGNALS].into_boxed_slice(),
             quirks,
             ready: VecDeque::with_capacity(capacity),
-            events: Vec::with_capacity(EVENTS),
         }
     }
 
@@ -468,18 +466,17 @@ impl DriverTrait for Driver<'_> {
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
         let timeout = if wait == Wait::Yes && out.is_empty() { None } else { Some(Duration::ZERO) };
-        self.events.clear();
+        // On the stack, so the handlers can borrow the driver mutably.
+        let mut buffer = [const { core::mem::MaybeUninit::<KEvent>::uninit() }; EVENTS];
         // SAFETY: as in `apply`.
-        match unsafe { kevent(self.kq, &[], spare_capacity(&mut self.events), timeout) } {
-            Ok(_) | Err(Errno::INTR) => {}
+        let events: &[KEvent] = match unsafe { kevent(self.kq, &[], &mut buffer, timeout) } {
+            Ok((events, _)) => events,
+            Err(Errno::INTR) => &[],
             Err(errno) => return Err(errno.into()),
-        }
-        // Taken out so the handlers can borrow the driver mutably; the
-        // allocation is reused across waits.
-        let events = core::mem::take(&mut self.events);
+        };
         let mut woken = SignalSet::EMPTY;
         let range = signal::Realtime::current();
-        for event in &events {
+        for event in events {
             let index = event.udata().addr();
             match event.filter() {
                 EventFilter::Timer { .. } => self.on_timer(index, out),
@@ -493,7 +490,6 @@ impl DriverTrait for Driver<'_> {
                 _ => {}
             }
         }
-        self.events = events;
         if !woken.is_empty() {
             self.on_signals(woken, out);
         }

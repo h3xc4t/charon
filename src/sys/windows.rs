@@ -135,9 +135,25 @@ pub(crate) fn eof_as_zero(code: u32) -> Result<u32, Error> {
     }
 }
 
-thread_local! {
-    /// A manual-reset event per worker, for positioned transfers.
-    static EVENT: Option<OwnedHandle> = new_event();
+/// What one thread's blocking calls reuse: a manual-reset event for
+/// positioned transfers, made the first time one needs it. Each pool worker
+/// (and the `Inline` backend) owns one and hands it to
+/// [`perform_blocking`], instead of a `thread_local!` (AGENTS.md §11).
+#[derive(Debug, Default)]
+pub(crate) struct Local {
+    event: core::cell::OnceCell<Option<OwnedHandle>>,
+}
+
+impl Local {
+    /// Nothing made yet.
+    pub(crate) const fn new() -> Self {
+        Self { event: core::cell::OnceCell::new() }
+    }
+
+    /// The event, made on first use; `None` if the system refused it.
+    fn event(&self) -> Option<&OwnedHandle> {
+        self.event.get_or_init(new_event).as_ref()
+    }
 }
 
 fn new_event() -> Option<OwnedHandle> {
@@ -163,11 +179,12 @@ pub(crate) const fn is_inline_device(_handle: BorrowedHandle<'_>) -> Result<bool
 pub(crate) fn perform_blocking(
     request: &Request<'_>,
     handle: BorrowedHandle<'_>,
+    local: &Local,
 ) -> Result<u32, Error> {
     let raw = handle.as_raw_handle();
     match *request {
-        Request::Read { buf, offset, .. } => transfer(raw, buf, offset, Direction::Read),
-        Request::Write { buf, offset, .. } => transfer(raw, buf, offset, Direction::Write),
+        Request::Read { buf, offset, .. } => transfer(raw, buf, offset, Direction::Read, local),
+        Request::Write { buf, offset, .. } => transfer(raw, buf, offset, Direction::Write, local),
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
@@ -262,14 +279,15 @@ fn transfer(
     buf: RawBuf,
     offset: Option<u64>,
     direction: Direction,
+    local: &Local,
 ) -> Result<u32, Error> {
     let Some(offset) = offset else {
         return transfer_at_position(handle, buf, direction);
     };
-    EVENT.with(|event| match event {
+    match local.event() {
         Some(event) => transfer_at(handle, buf, offset, direction, event),
         None => Err(Error::new(ErrorKind::Other)),
-    })
+    }
 }
 
 /// A transfer at the current file position. That position exists only for

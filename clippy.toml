@@ -17,6 +17,15 @@ allow-dbg-in-tests = true
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
     { path = "std::collections::HashSet", reason = "per-operation hashing: index by slot instead (slots::BySlot)" },
+    { path = "core::sync::atomic::AtomicBool", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
+    { path = "core::sync::atomic::AtomicU8", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
+    { path = "core::sync::atomic::AtomicU32", reason = "the user picks the atomics' backend: use portable_atomic; kernel-shared memory expects this (AGENTS.md §11)" },
+    { path = "core::sync::atomic::AtomicU64", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
+    { path = "core::sync::atomic::AtomicUsize", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
+    { path = "core::sync::atomic::AtomicPtr", reason = "the user picks the atomics' backend: use portable_atomic (AGENTS.md §11)" },
+]
+disallowed-macros = [
+    { path = "std::thread_local", reason = "implicit global state: pass it explicitly (ProcessControlBlock, a worker's own state; AGENTS.md §11)" },
 ]
 disallowed-methods = [
     { path = "std::process::exit", reason = "skips destructors; return an error from main" },

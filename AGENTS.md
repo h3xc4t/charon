@@ -35,6 +35,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
+| `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
 | `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
 | `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier` |
 | `src/sys/uring.rs` | Linux io_uring driver |
@@ -43,12 +44,13 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
-| `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the pending set and the process-wide atomic blocked set (tested and proven on every target), the console handler and its port wakeups (Windows) |
+| `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
 | `src/timers.rs` | Deadline queue for drivers without kernel timers |
 | `src/task.rs` | Optional `Future` layer over the engine |
+| `src/sync.rs` | The atomics and lock of loom-modelled code: `portable_atomic` and `std`'s `RwLock`, or `loom`'s under `--cfg loom` |
 | `src/macros.rs` | `flat_enum!`: `COUNT`, `ALL`, `index`, `pick` and the only discriminant casts |
 | `build.rs` | Emits `cfg(kqueue)` |
 | `clippy.toml` | Nesting threshold, test allowances, banned types and methods, doc identifiers |
@@ -69,6 +71,7 @@ cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
 cargo kani --lib                    # proofs; needs: cargo install --locked kani-verifier && cargo kani setup
+cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib console::model   # loom models
 ```
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
@@ -577,6 +580,8 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `crossbeam-channel` | Bounded MPMC channels for the pool |
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
+| `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
+| `heapless` (dev) | Collections whose bound is a constant, with no allocation (guide §10); only tests have one so far |
 | `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`) |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
@@ -585,12 +590,13 @@ feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
 Never write cryptographic primitives in this crate.
 
 Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
-`once_cell` (use `OnceLock`/`LazyLock`), and crates pulled in for a macro you
+`once_cell` (`std` has `OnceLock`/`LazyLock`, and §11 keeps state out of
+statics anyway), and crates pulled in for a macro you
 could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
 runtime crates for executor integrations, protocol/RDMA crates) must stay
 behind opt-in Cargo features (`default-features = false`, off by default) so
 the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
-`loom`) are dev-dependencies, as is `linux-raw-sys` (Linux only, already
+`loom`, the last only under `cfg(loom)`) are dev-dependencies, as is `linux-raw-sys` (Linux only, already
 in the tree through `rustix`): its io_uring opcode list is what the
 coverage inventory test checks itself against. Kani is a cargo subcommand with its own
 toolchain, not a dependency; its only trace in `Cargo.toml` is the

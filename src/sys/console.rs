@@ -6,11 +6,15 @@
 //! Windows calls a process's console control handlers on a thread of its
 //! own. Charon installs one handler for the process
 //! (`SetConsoleCtrlHandler`), the first time
-//! [`SignalSet::block_on_this_thread`](crate::op::SignalSet::block_on_this_thread)
-//! asks for it. The handler only records the signal as pending and posts a
-//! wakeup to the completion port of every engine with a signal wait in
-//! flight; the engine's own thread then takes the signal and writes the
-//! wait's record (`sys::iocp`). The handler never touches a wait's memory.
+//! [`ProcessControlBlock::block_signals`](crate::process::ProcessControlBlock::block_signals)
+//! asks for it. The state it shares with the engines is a [`Block`] inside
+//! the user's control block; the handler, which Windows calls with no
+//! context, reaches it through one `static` pointer set from that
+//! `&'static` block (the exception AGENTS.md §11 allows). The handler only
+//! records the signal as pending and posts a wakeup to the completion port
+//! of every engine with a signal wait in flight; the engine's own thread
+//! then takes the signal and writes the wait's record (`sys::iocp`). The
+//! handler never touches a wait's memory.
 //!
 //! Ctrl-C and Ctrl-Break are taken: once blocked, the handler reports them
 //! handled, so they no longer end the process, and one stays pending until
@@ -23,22 +27,27 @@
 //! [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY)
 //! (Q3, `docs/quirks.md`).
 //!
-//! The mapping, the predicates, the pending set and the process-wide
-//! blocked set are plain code, tested and proven on every target; the
-//! handler and its state are Windows-only, type-checked for Windows and
-//! not executed by the test suite, which runs on Linux.
+//! The mapping, the predicates and the [`Block`] are plain code, tested and
+//! proven on every target, and the `Block`'s wakeup race is model-checked
+//! with `loom` (`--cfg loom`); the handler itself is Windows-only,
+//! type-checked for Windows and not executed by the test suite, which runs
+//! on Linux.
 #![cfg_attr(windows, allow(unsafe_code, reason = "the console handler and its port wakeups"))]
 #![cfg_attr(
     kani,
     expect(dead_code, reason = "the proofs use only the predicates, the conversions and `take`")
 )]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(windows)]
+use std::sync::OnceLock;
+use std::sync::PoisonError;
 
 use bitflags::bitflags;
 
+use crate::error::{Error, ErrorKind};
 use crate::op::{AnySignal, Signal, SignalSet};
 use crate::quirks::Quirks;
+use crate::sync::{AtomicU32, AtomicUsize, Ordering, RwLock};
 
 /// `CTRL_C_EVENT` (`wincon.h`).
 const CTRL_C: u32 = 0;
@@ -91,6 +100,17 @@ pub(crate) const UNSEEN: SignalSet = SignalSet::of(Signal::Interrupt);
 /// only signals a console event stands for.
 pub(crate) const fn supported(set: SignalSet) -> bool {
     !set.is_empty() && set.is_subset(CONSOLE)
+}
+
+/// Checks that a buffer can wait for `set` here.
+///
+/// # Errors
+///
+/// `InvalidInput` for an empty set or a signal no console event stands
+/// for.
+#[cfg(windows)]
+pub(crate) const fn check(set: SignalSet) -> Result<(), Error> {
+    if supported(set) { Ok(()) } else { Err(Error::new(ErrorKind::InvalidInput)) }
 }
 
 /// Whether `set` has a signal whose event ends the process anyway: a wait
@@ -152,36 +172,198 @@ pub(crate) const fn set_of(events: Events) -> SignalSet {
     set.union(signal_if(events, Events::TERMINATE, Signal::Terminate))
 }
 
-/// A set of console signals that only grows, shared by every thread of the
-/// process without a lock: a `static` holds the state that is the
-/// process's, not an engine's (ruled by the user).
+/// What the console handler and the engines share: the part of the
+/// process's state that is the console's, held in the user's
+/// [`ProcessControlBlock`](crate::process::ProcessControlBlock).
 ///
-/// One atomic word, only ever `fetch_or`ed and loaded: no value is
-/// computed from it and written back, and nothing else must change with
-/// it, so no interleaving can lose or reorder an update and there is
-/// nothing for `loom` to explore (AGENTS §11). What it publishes besides
-/// itself is named at each access.
+/// Lock-free where it can be (AGENTS.md §11): the blocked and pending sets
+/// are one atomic word each and the armed waits two counters. The port
+/// list is behind a read-mostly lock: the handler reads it to post, and an
+/// engine writes it only when its first wait starts or its last one ends.
+/// The lock is what keeps the handler from posting to a port its engine
+/// has closed, and, with the pending word, what keeps a signal from being
+/// missed: an engine lists its port and then takes a pending signal; the
+/// handler marks the signal pending and then reads the list. Whichever
+/// takes the lock second sees the other's work (`loom` model
+/// `a_wait_never_misses_a_signal`).
 #[derive(Debug)]
-pub(crate) struct Shared(AtomicU32);
+pub(crate) struct Block {
+    /// The signals whose events the handler takes (`Events` bits): those
+    /// blocked through this block. Only grows.
+    blocked: AtomicU32,
+    /// Signals that came and no wait has taken yet (`Events` bits). One bit
+    /// per signal, never a count: the handler could count Ctrl-C presses,
+    /// but standard signals do not queue on Unix, and a wait means the same
+    /// everywhere (ruled by the user: the lowest common denominator).
+    pending: AtomicU32,
+    /// Waits in flight for `Hangup` and for `Terminate`, by drivers that
+    /// took `CONSOLE_END_NOTIFY_ONLY`. While none is, the handler leaves
+    /// their events to the default.
+    armed_hangup: AtomicUsize,
+    armed_terminate: AtomicUsize,
+    /// Completion ports to wake, one per engine with a signal wait in
+    /// flight, as addresses (a handle is an opaque value). Grows to the
+    /// number of engines at most, which is known only at run time.
+    ports: RwLock<Vec<usize>>,
+    /// The result of installing the handler for this block, once.
+    #[cfg(windows)]
+    installed: OnceLock<Result<(), Error>>,
+}
 
-impl Shared {
-    /// The empty set.
+/// A new, empty [`Block`]; `const` except under `loom`, whose types are not.
+macro_rules! empty_block {
+    () => {
+        Block {
+            blocked: AtomicU32::new(0),
+            pending: AtomicU32::new(0),
+            armed_hangup: AtomicUsize::new(0),
+            armed_terminate: AtomicUsize::new(0),
+            ports: RwLock::new(Vec::new()),
+            #[cfg(windows)]
+            installed: OnceLock::new(),
+        }
+    };
+}
+
+impl Block {
+    /// An empty block: nothing blocked, pending, armed or listening.
+    #[cfg(not(loom))]
     pub(crate) const fn new() -> Self {
-        Self(AtomicU32::new(0))
+        empty_block!()
     }
 
-    /// Adds the console signals of `set`. `Release`, the partner of the
-    /// `Acquire` in [`Self::get`]: whatever the caller did before (for the
-    /// blocked set, installing the handler) happens before a thread that
-    /// sees the signals.
-    pub(crate) fn insert(&self, set: SignalSet) {
-        self.0.fetch_or(events_of(set).bits(), Ordering::Release);
+    /// An empty block (`loom`'s types have no `const` constructor).
+    #[cfg(loom)]
+    pub(crate) fn new() -> Self {
+        empty_block!()
     }
 
-    /// The signals added so far. `Acquire`, the partner of the `Release`
-    /// in [`Self::insert`].
-    pub(crate) fn get(&self) -> SignalSet {
-        set_of(Events::from_bits_truncate(self.0.load(Ordering::Acquire)))
+    /// Has the handler take the events of `set` from now on. `Release`,
+    /// the partner of the `Acquire` in [`Self::blocked`] and
+    /// [`Self::wanted`]: the handler's installation, before this call,
+    /// happens before a thread that sees the signals blocked.
+    pub(crate) fn block(&self, set: SignalSet) {
+        self.blocked.fetch_or(events_of(set).bits(), Ordering::Release);
+    }
+
+    /// Whether the handler takes the events of every signal of `set`.
+    pub(crate) fn blocked(&self, set: SignalSet) -> bool {
+        set.is_subset(set_of(Events::from_bits_truncate(self.blocked.load(Ordering::Acquire))))
+    }
+
+    /// The outcome of installing the handler for this block, computed by
+    /// `install` the first time.
+    #[cfg(windows)]
+    pub(crate) fn installed(
+        &self,
+        install: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        *self.installed.get_or_init(install)
+    }
+
+    /// Whether the handler should act on `signal`. `Acquire`: the partner
+    /// of the `Release` in [`Self::block`] and [`Self::arm`].
+    pub(crate) fn wanted(&self, signal: Signal) -> bool {
+        match signal {
+            Signal::Hangup => self.armed_hangup.load(Ordering::Acquire) > 0,
+            Signal::Terminate => self.armed_terminate.load(Ordering::Acquire) > 0,
+            Signal::Interrupt
+            | Signal::Quit
+            | Signal::User1
+            | Signal::User2
+            | Signal::Pipe
+            | Signal::Alarm
+            | Signal::VirtualAlarm
+            | Signal::Profile
+            | Signal::Child
+            | Signal::Continue
+            | Signal::TerminalStop
+            | Signal::TerminalInput
+            | Signal::TerminalOutput
+            | Signal::WindowChange
+            | Signal::Urgent
+            | Signal::Io
+            | Signal::CpuLimit => self.blocked(SignalSet::of(signal)),
+        }
+    }
+
+    /// The handler's part: if `signal` is wanted, marks it pending and
+    /// calls `post` with every listed port, under the read lock, so no
+    /// port is closed meanwhile. Returns whether it acted.
+    ///
+    /// `AcqRel` on the pending word, the partner of [`Self::take`]'s; the
+    /// lock orders the rest (see [`Block`]).
+    pub(crate) fn deliver(&self, signal: Signal, mut post: impl FnMut(usize)) -> bool {
+        if !self.wanted(signal) {
+            return false;
+        }
+        self.pending.fetch_or(events_of(SignalSet::of(signal)).bits(), Ordering::AcqRel);
+        let ports = self.ports.read().unwrap_or_else(PoisonError::into_inner);
+        for &port in ports.iter() {
+            post(port);
+        }
+        true
+    }
+
+    /// Takes a pending signal of `set`, the first in `SignalSet::iter`
+    /// order, if there is one: [`take`] applied atomically to the pending
+    /// word. `AcqRel`, the partner of [`Self::deliver`]'s.
+    pub(crate) fn take(&self, set: SignalSet) -> Option<AnySignal> {
+        let before = self
+            .pending
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                let mut pending = set_of(Events::from_bits_truncate(bits));
+                take(&mut pending, set).map(|_| events_of(pending).bits())
+            })
+            .ok()?;
+        take(&mut set_of(Events::from_bits_truncate(before)), set)
+    }
+
+    /// Has the handler act on the ending events of `set`, for a wait in
+    /// flight under `CONSOLE_END_NOTIFY_ONLY`; undone by `disarm`.
+    /// `Release`, the partner of the `Acquire` in [`Self::wanted`].
+    pub(crate) fn arm(&self, set: SignalSet) {
+        for counter in self.counters(set) {
+            counter.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Undoes one `arm(set)`; a count already zero stays zero.
+    pub(crate) fn disarm(&self, set: SignalSet) {
+        for counter in self.counters(set) {
+            // Fails only at zero, which `arm` before it rules out.
+            counter
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_sub(1))
+                .ok();
+        }
+    }
+
+    /// The armed-wait counters of the ending signals in `set`.
+    fn counters(&self, set: SignalSet) -> impl Iterator<Item = &AtomicUsize> {
+        let hangup =
+            set.contains(AnySignal::Standard(Signal::Hangup)).then_some(&self.armed_hangup);
+        let terminate =
+            set.contains(AnySignal::Standard(Signal::Terminate)).then_some(&self.armed_terminate);
+        hangup.into_iter().chain(terminate)
+    }
+
+    /// Has the handler wake `port`, until `unlisten`.
+    ///
+    /// # Errors
+    ///
+    /// `Busy` if the list cannot grow.
+    pub(crate) fn listen(&self, port: usize) -> Result<(), Error> {
+        let mut ports = self.ports.write().unwrap_or_else(PoisonError::into_inner);
+        // One entry per engine with a wait in flight, not per operation.
+        ports.try_reserve(1).map_err(|_| Error::new(ErrorKind::Busy))?;
+        ports.push(port);
+        Ok(())
+    }
+
+    /// Stops waking `port`. Called before the port closes: once it
+    /// returns, the handler cannot be posting to it.
+    pub(crate) fn unlisten(&self, port: usize) {
+        self.ports.write().unwrap_or_else(PoisonError::into_inner).retain(|&listed| listed != port);
     }
 }
 
@@ -213,90 +395,37 @@ pub(crate) const fn decode(record: &Record) -> Option<crate::op::SignalInfo> {
 }
 
 #[cfg(windows)]
-pub(crate) use process::{arm, block, blocked, check, disarm, listen, take_pending, unlisten};
+pub(crate) use process::{block, port};
 
-/// The handler and the process-wide state it shares with the engines.
+/// The handler and its one pointer to the user's block.
 #[cfg(windows)]
 mod process {
     use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
-    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
+    use portable_atomic::{AtomicPtr, Ordering};
     use windows_sys::Win32::Foundation::{FALSE, TRUE};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
     use windows_sys::Win32::System::Threading::{INFINITE, Sleep};
     use windows_sys::core::BOOL;
 
-    use super::{CONSOLE, CTRL_LOGOFF, ENDING, Shared, signal_of, supported};
+    use super::{Block, CONSOLE, CTRL_LOGOFF, ENDING, signal_of};
     use crate::error::{Error, ErrorKind};
-    use crate::op::{AnySignal, Signal, SignalSet};
+    use crate::op::{AnySignal, SignalSet};
     use crate::sys::iocp::SIGNAL_KEY;
 
-    /// The signals whose events the handler takes: those
-    /// `block_on_this_thread` was asked for, in any thread. Only grows, so
-    /// it needs no lock (`Shared`).
-    static BLOCKED: Shared = Shared::new();
+    /// The block the handler serves. Windows calls the handler with the
+    /// event alone (`PHANDLER_ROUTINE` has no context argument) and cannot
+    /// unregister it while one of its threads may be running it, so the
+    /// handler reaches the user's block through this pointer: null until
+    /// the first [`block`], then a `&'static Block` for the rest of the
+    /// process. The one `static` holding state in the library (AGENTS.md
+    /// §11).
+    static HANDLED: AtomicPtr<Block> = AtomicPtr::new(core::ptr::null_mut());
 
-    /// What the handler and the engines share that changes both ways,
-    /// behind one lock: the counts and the port list are updated together
-    /// with what the handler does with them, and the handler is rare.
-    #[derive(Debug)]
-    struct State {
-        /// Signals that came and no wait has taken yet.
-        pending: SignalSet,
-        /// Waits in flight for `Hangup` and for `Terminate`, by drivers
-        /// that took `CONSOLE_END_NOTIFY_ONLY`. While none is, the handler
-        /// leaves their events to the default.
-        armed_hangup: usize,
-        armed_terminate: usize,
-        /// Completion ports to wake, one per engine with a signal wait in
-        /// flight, as addresses (a handle is an opaque value). A port is
-        /// removed under this lock before it closes, and the handler posts
-        /// under it, so it never posts to a closed port whose value was
-        /// reused. Grows to the number of engines at most.
-        ports: Vec<usize>,
-    }
-
-    static STATE: Mutex<State> = Mutex::new(State {
-        pending: SignalSet::EMPTY,
-        armed_hangup: 0,
-        armed_terminate: 0,
-        ports: Vec::new(),
-    });
-
-    /// Whether the handler is installed: the result of the one
-    /// `SetConsoleCtrlHandler` call.
-    static INSTALLED: OnceLock<Result<(), Error>> = OnceLock::new();
-
-    /// The state, also after a panic elsewhere: every update to it is a
-    /// single assignment, so a poisoned lock holds a consistent value.
-    fn state() -> MutexGuard<'static, State> {
-        STATE.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether the handler should act on `signal`, given `state`.
-    fn wanted(state: &State, signal: Signal) -> bool {
-        match signal {
-            Signal::Hangup => state.armed_hangup > 0,
-            Signal::Terminate => state.armed_terminate > 0,
-            Signal::Interrupt
-            | Signal::Quit
-            | Signal::User1
-            | Signal::User2
-            | Signal::Pipe
-            | Signal::Alarm
-            | Signal::VirtualAlarm
-            | Signal::Profile
-            | Signal::Child
-            | Signal::Continue
-            | Signal::TerminalStop
-            | Signal::TerminalInput
-            | Signal::TerminalOutput
-            | Signal::WindowChange
-            | Signal::Urgent
-            | Signal::Io
-            | Signal::CpuLimit => BLOCKED.get().contains(AnySignal::Standard(signal)),
-        }
+    /// A port's value, as the block lists it.
+    pub(crate) fn port(port: BorrowedHandle<'_>) -> usize {
+        port.as_raw_handle().addr()
     }
 
     /// The console control handler, called by Windows on a thread of its
@@ -313,23 +442,27 @@ mod process {
         let Some(signal) = signal_of(event) else {
             return FALSE;
         };
-        {
-            let mut state = state();
-            if !wanted(&state, signal) {
-                return FALSE;
-            }
-            state.pending = state.pending.with(signal);
-            for &port in &state.ports {
-                let port = core::ptr::without_provenance_mut(port);
-                // SAFETY: the port is open: it is in the list, and its
-                // driver removes it under this lock before it closes. The
-                // packet carries no OVERLAPPED.
-                let posted =
-                    unsafe { PostQueuedCompletionStatus(port, 0, SIGNAL_KEY, core::ptr::null()) };
-                // A failed post means the port itself is broken, and its
-                // engine's own wait reports that.
-                crate::sys::windows::check(posted).ok();
-            }
+        // `Acquire`: the partner of the `Release` in `block`, so the block
+        // it points to is seen whole.
+        let block = HANDLED.load(Ordering::Acquire);
+        // SAFETY: null, or set once from a `&'static Block` and never
+        // changed (`block`).
+        let Some(block) = (unsafe { block.as_ref() }) else {
+            return FALSE;
+        };
+        let delivered = block.deliver(signal, |port| {
+            let port = core::ptr::without_provenance_mut(port);
+            // SAFETY: the port is open: `deliver` holds the list's read
+            // lock, and its driver removes it under the write lock before
+            // it closes. The packet carries no OVERLAPPED.
+            let posted =
+                unsafe { PostQueuedCompletionStatus(port, 0, SIGNAL_KEY, core::ptr::null()) };
+            // A failed post means the port itself is broken, and its
+            // engine's own wait reports that.
+            crate::sys::windows::check(posted).ok();
+        });
+        if !delivered {
+            return FALSE;
         }
         if event == CTRL_LOGOFF {
             // Only services get log-off, and a service outlives it: the
@@ -351,92 +484,38 @@ mod process {
         }
     }
 
-    /// Checks that a buffer can wait for `set` here.
+    /// Has the handler serve `block`, installing it the first time, and
+    /// take the events of `set` from now on.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for an empty set or a signal no console event stands
-    /// for.
-    pub(crate) const fn check(set: SignalSet) -> Result<(), Error> {
-        if supported(set) { Ok(()) } else { Err(Error::new(ErrorKind::InvalidInput)) }
-    }
-
-    /// Installs the handler, if it is not yet, and has it take the events
-    /// of `set` from now on.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidInput` for a signal no console event stands for, and the
-    /// system's error if it refuses the handler. Nothing changes on an
-    /// error.
-    pub(crate) fn block(set: SignalSet) -> Result<(), Error> {
+    /// `InvalidInput` for a signal no console event stands for, or if the
+    /// handler already serves another block (every engine of the process
+    /// must share one); the system's error if it refuses the handler.
+    /// Nothing is blocked on an error.
+    pub(crate) fn block(block: &'static Block, set: SignalSet) -> Result<(), Error> {
         if !set.is_subset(CONSOLE) {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
-        let installed = INSTALLED.get_or_init(|| {
+        let ours = core::ptr::from_ref(block).cast_mut();
+        // `Release`: the partner of the handler's `Acquire`.
+        let claimed = HANDLED.compare_exchange(
+            core::ptr::null_mut(),
+            ours,
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+        if claimed.is_err_and(|current| current != ours) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        block.installed(|| {
             // SAFETY: `handler` matches `PHANDLER_ROUTINE` and lives for
             // the whole process; it is never removed.
             let added = unsafe { SetConsoleCtrlHandler(Some(handler), TRUE) };
             crate::sys::windows::check(added).map_err(Error::from_win32)
-        });
-        (*installed)?;
-        // After the install: a thread that sees `set` blocked sees the
-        // handler installed (`Shared::insert`).
-        BLOCKED.insert(set);
+        })?;
+        block.block(set);
         Ok(())
-    }
-
-    /// Whether the handler takes the events of every signal of `set`.
-    /// Process-wide: Windows has no per-thread mask.
-    pub(crate) fn blocked(set: SignalSet) -> bool {
-        set.is_subset(BLOCKED.get())
-    }
-
-    /// Takes a pending signal of `set`, if there is one.
-    pub(crate) fn take_pending(set: SignalSet) -> Option<AnySignal> {
-        super::take(&mut state().pending, set)
-    }
-
-    /// Has the handler act on the ending events of `set`, for a wait in
-    /// flight under `CONSOLE_END_NOTIFY_ONLY`; undone by `disarm`.
-    pub(crate) fn arm(set: SignalSet) {
-        let mut state = state();
-        if set.contains(AnySignal::Standard(Signal::Hangup)) {
-            state.armed_hangup = state.armed_hangup.saturating_add(1);
-        }
-        if set.contains(AnySignal::Standard(Signal::Terminate)) {
-            state.armed_terminate = state.armed_terminate.saturating_add(1);
-        }
-    }
-
-    /// Undoes one `arm(set)`.
-    pub(crate) fn disarm(set: SignalSet) {
-        let mut state = state();
-        if set.contains(AnySignal::Standard(Signal::Hangup)) {
-            state.armed_hangup = state.armed_hangup.saturating_sub(1);
-        }
-        if set.contains(AnySignal::Standard(Signal::Terminate)) {
-            state.armed_terminate = state.armed_terminate.saturating_sub(1);
-        }
-    }
-
-    /// Has the handler wake `port`, until `unlisten`.
-    ///
-    /// # Errors
-    ///
-    /// `Busy` if the list cannot grow.
-    pub(crate) fn listen(port: BorrowedHandle<'_>) -> Result<(), Error> {
-        let mut state = state();
-        // One entry per engine with a wait in flight, not per operation.
-        state.ports.try_reserve(1).map_err(|_| Error::new(ErrorKind::Busy))?;
-        state.ports.push(port.as_raw_handle().addr());
-        Ok(())
-    }
-
-    /// Stops waking `port`. Called before the port closes.
-    pub(crate) fn unlisten(port: BorrowedHandle<'_>) {
-        let address = port.as_raw_handle().addr();
-        state().ports.retain(|&listed| listed != address);
     }
 }
 
@@ -493,26 +572,80 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_set_only_grows() {
-        let shared = Shared::new();
-        assert_eq!(shared.get(), SignalSet::EMPTY);
-        shared.insert(SignalSet::of(Signal::Quit));
-        shared.insert(SignalSet::of(Signal::Interrupt).with(Signal::User1));
-        assert_eq!(shared.get(), SignalSet::of(Signal::Quit).with(Signal::Interrupt));
-        shared.insert(SignalSet::EMPTY);
-        assert_eq!(shared.get(), SignalSet::of(Signal::Quit).with(Signal::Interrupt), "control");
+    fn the_blocked_set_only_grows() {
+        let block = Block::new();
+        assert!(!block.blocked(SignalSet::of(Signal::Quit)));
+        block.block(SignalSet::of(Signal::Quit));
+        block.block(SignalSet::of(Signal::Interrupt));
+        assert!(block.blocked(SignalSet::of(Signal::Quit).with(Signal::Interrupt)));
+        block.block(SignalSet::EMPTY);
+        assert!(block.blocked(SignalSet::of(Signal::Quit)), "control: still blocked");
+        assert!(!block.blocked(SignalSet::of(Signal::Hangup)), "control: never blocked");
     }
 
     #[test]
-    fn the_shared_set_keeps_every_thread_s_insert() {
-        let shared = Shared::new();
+    fn the_blocked_set_keeps_every_thread_s_block() {
+        let block = Block::new();
         std::thread::scope(|scope| {
             for signal in [Signal::Interrupt, Signal::Quit, Signal::Hangup, Signal::Terminate] {
-                let shared = &shared;
-                scope.spawn(move || shared.insert(SignalSet::of(signal)));
+                let block = &block;
+                scope.spawn(move || block.block(SignalSet::of(signal)));
             }
         });
-        assert_eq!(shared.get(), CONSOLE);
+        assert!(block.blocked(CONSOLE));
+    }
+
+    #[test]
+    fn a_delivered_signal_wakes_every_port_and_is_taken_once() {
+        let block = Block::new();
+        block.block(SignalSet::of(Signal::Interrupt));
+        block.listen(10).expect("listen");
+        block.listen(20).expect("listen");
+        let mut posted = heapless::Vec::<_, 2>::new();
+        assert!(block.deliver(Signal::Interrupt, |port| posted.push(port).expect("two ports")));
+        assert_eq!(posted, [10, 20]);
+        let set = SignalSet::of(Signal::Interrupt).with(Signal::Quit);
+        assert_eq!(block.take(set), Some(Signal::Interrupt.into()));
+        assert_eq!(block.take(set), None, "control: taken once");
+    }
+
+    #[test]
+    fn an_unwanted_signal_is_left_to_the_default() {
+        let block = Block::new();
+        block.listen(10).expect("listen");
+        let mut posted = 0_u32;
+        assert!(!block.deliver(Signal::Quit, |_| posted = posted.wrapping_add(1)), "not blocked");
+        assert!(!block.deliver(Signal::Hangup, |_| posted = posted.wrapping_add(1)), "not armed");
+        assert_eq!(posted, 0);
+        assert_eq!(block.take(CONSOLE), None);
+    }
+
+    #[test]
+    fn arming_counts_waits() {
+        let block = Block::new();
+        let both = SignalSet::of(Signal::Hangup).with(Signal::Terminate);
+        block.arm(both);
+        block.arm(SignalSet::of(Signal::Hangup));
+        block.disarm(both);
+        assert!(block.wanted(Signal::Hangup), "one wait still arms it");
+        assert!(!block.wanted(Signal::Terminate));
+        block.disarm(SignalSet::of(Signal::Hangup));
+        block.disarm(SignalSet::of(Signal::Hangup));
+        assert!(!block.wanted(Signal::Hangup), "control: a count at zero stays there");
+        block.arm(SignalSet::of(Signal::Hangup));
+        assert!(block.wanted(Signal::Hangup));
+    }
+
+    #[test]
+    fn an_unlistened_port_is_not_posted_to() {
+        let block = Block::new();
+        block.block(SignalSet::of(Signal::Quit));
+        block.listen(10).expect("listen");
+        block.listen(20).expect("listen");
+        block.unlisten(10);
+        let mut posted = heapless::Vec::<_, 1>::new();
+        assert!(block.deliver(Signal::Quit, |port| posted.push(port).expect("one port")));
+        assert_eq!(posted, [20]);
     }
 
     #[test]
@@ -524,6 +657,61 @@ mod tests {
         // Controls: nothing of the set is pending any more.
         assert_eq!(take(&mut pending, set), None);
         assert_eq!(pending, SignalSet::of(Signal::Interrupt), "a miss changes nothing");
+    }
+}
+
+/// The wakeup race between the handler and an engine, under every
+/// interleaving: `cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']"
+/// test --release --lib console::model`.
+#[cfg(all(test, loom))]
+mod model {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    use super::Block;
+    use crate::op::{Signal, SignalSet};
+
+    /// An engine that lists its port and then takes a pending signal,
+    /// against a handler that delivers one: the engine takes it, or the
+    /// handler posts to its port, so the engine is woken to take it.
+    #[test]
+    fn a_wait_never_misses_a_signal() {
+        loom::model(|| {
+            let block = Arc::new(Block::new());
+            block.block(SignalSet::of(Signal::Interrupt));
+            let posted = Arc::new(AtomicBool::new(false));
+            let handler = {
+                let (block, posted) = (Arc::clone(&block), Arc::clone(&posted));
+                loom::thread::spawn(move || {
+                    block.deliver(Signal::Interrupt, |_| posted.store(true, Ordering::SeqCst));
+                })
+            };
+            block.listen(1).expect("listen");
+            let took = block.take(SignalSet::of(Signal::Interrupt)).is_some();
+            handler.join().expect("handler");
+            assert!(took || posted.load(Ordering::SeqCst));
+        });
+    }
+
+    /// Once `unlisten` returns, the handler does not post to the port: its
+    /// engine may close it.
+    #[test]
+    fn no_post_after_unlisten() {
+        loom::model(|| {
+            let block = Arc::new(Block::new());
+            block.block(SignalSet::of(Signal::Quit));
+            block.listen(1).expect("listen");
+            let closed = Arc::new(AtomicBool::new(false));
+            let handler = {
+                let (block, closed) = (Arc::clone(&block), Arc::clone(&closed));
+                loom::thread::spawn(move || {
+                    block.deliver(Signal::Quit, |_| assert!(!closed.load(Ordering::SeqCst)));
+                })
+            };
+            block.unlisten(1);
+            closed.store(true, Ordering::SeqCst);
+            handler.join().expect("handler");
+        });
     }
 }
 

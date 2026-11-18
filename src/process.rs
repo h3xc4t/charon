@@ -1,0 +1,147 @@
+//! [`ProcessControlBlock`]: the state charon keeps for the whole process,
+//! passed explicitly to every engine instead of hidden in a `static`
+//! (AGENTS.md §11, decision 28 in `docs/architecture.md`).
+
+use crate::error::Error;
+use crate::op::SignalSet;
+
+/// The state that belongs to the process rather than to one engine.
+///
+/// Today that is Windows' console handler: the signals it takes, the ones
+/// that came and no wait has taken, the waits that arm it and the engines'
+/// ports it wakes (`docs/quirks.md`, Q3 and Q4). On other systems the block
+/// holds nothing yet; pass it all the same, so code stays portable.
+///
+/// Create it with [`new`](Self::new), which is `const`, where you like: a
+/// `static` (needed to block signals, [`block_signals`](Self::block_signals))
+/// or the stack. [`Engine::scope`](crate::engine::Engine::scope) borrows it
+/// for as long as the engine lives.
+///
+/// **Give every engine of the process the same block.** The system has
+/// this state once; engines on different blocks each hold a copy and
+/// disagree about it, and behave erratically: an engine whose block did not
+/// block a signal rejects waits for it, and a second block cannot install
+/// the console handler at all.
+///
+/// ```
+/// use charon::buf::Heap;
+/// use charon::engine::{Config, Engine};
+/// use charon::process::ProcessControlBlock;
+///
+/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
+///
+/// let capacity = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity())
+///     .expect("engine");
+/// assert!(capacity > 0);
+/// ```
+#[derive(Debug)]
+#[cfg_attr(
+    not(windows),
+    expect(missing_copy_implementations, reason = "holds state on Windows; not a value to copy")
+)]
+pub struct ProcessControlBlock {
+    /// The console handler's state (`sys::console`).
+    #[cfg(windows)]
+    console: crate::sys::console::Block,
+    /// Keeps the fields private on every system.
+    _private: (),
+}
+
+// Shared by every engine, on any thread, and usable in a `static`.
+const _: () = {
+    const fn assert_shared<T: Send + Sync>() {}
+    assert_shared::<ProcessControlBlock>();
+};
+
+impl Default for ProcessControlBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessControlBlock {
+    /// An empty block: no signal blocked, nothing pending.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            console: crate::sys::console::Block::new(),
+            _private: (),
+        }
+    }
+
+    /// Blocks every signal in `signals` so that
+    /// [`SyscallOp::SignalWait`](crate::op::SyscallOp::SignalWait) can take
+    /// them. A wait needs its signals blocked on every thread of the
+    /// process.
+    ///
+    /// On Unix this blocks them on the calling thread
+    /// (`pthread_sigmask(SIG_BLOCK)`), adding to the signals already
+    /// blocked there; threads started afterwards inherit the mask, so call
+    /// it on the main thread before starting any. The block is not needed
+    /// there, but asked for everywhere, so the call is the same on every
+    /// system.
+    ///
+    /// On Windows, which has no signal mask, it installs charon's console
+    /// control handler for this block (once per process) and has it take
+    /// the console events of `signals`, for the whole process: Ctrl-C
+    /// ([`Signal::Interrupt`](crate::op::Signal::Interrupt)) and Ctrl-Break
+    /// ([`Signal::Quit`](crate::op::Signal::Quit)) then no longer end the
+    /// process, but stay pending until a wait takes them.
+    /// [`Signal::Hangup`](crate::op::Signal::Hangup) (the console closed)
+    /// and [`Signal::Terminate`](crate::op::Signal::Terminate) (log-off,
+    /// shutdown) are accepted, but their events end the process anyway:
+    /// they are only reported, to a wait under
+    /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY).
+    /// Ctrl-C is taken once blocked, with or without
+    /// [`Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`](crate::quirks::Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME),
+    /// which a wait for it needs: block it only where such a wait follows.
+    /// The handler is called by Windows with no context and stays installed
+    /// for the rest of the process, so it keeps a pointer to this block:
+    /// hence `&'static self`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// for a real-time signal past this system's `SIGRTMAX` (Apple systems
+    /// have none) or, on Windows, for a signal no console event stands for
+    /// or a second block (the handler already serves another); the C
+    /// library's or the system's error if it refuses; and
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+    /// outside Linux, macOS, FreeBSD, DragonFly and Windows, so far.
+    /// Nothing is blocked on an error.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
+    )]
+    pub fn block_signals(&'static self, signals: SignalSet) -> Result<(), Error> {
+        #[cfg(any(target_os = "linux", kqueue))]
+        return crate::sys::signal::block(signals);
+        #[cfg(windows)]
+        return crate::sys::console::block(&self.console, signals);
+        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+        return Err(Error::new(crate::error::ErrorKind::Unsupported));
+    }
+
+    /// Whether every signal of `signals` is blocked where a wait needs it:
+    /// on the calling thread on Unix, by this block's handler on Windows.
+    #[cfg(any(target_os = "linux", kqueue))]
+    #[expect(clippy::unused_self, reason = "the signature of Windows', which reads the block")]
+    pub(crate) fn blocked(&self, signals: SignalSet) -> Result<bool, Error> {
+        crate::sys::signal::blocked(signals)
+    }
+
+    /// Whether every signal of `signals` is blocked where a wait needs it:
+    /// on the calling thread on Unix, by this block's handler on Windows.
+    #[cfg(windows)]
+    #[expect(clippy::unnecessary_wraps, reason = "the signature of Unix's, which can fail")]
+    pub(crate) fn blocked(&self, signals: SignalSet) -> Result<bool, Error> {
+        Ok(self.console.blocked(signals))
+    }
+
+    /// The console handler's state, for the IOCP driver.
+    #[cfg(windows)]
+    pub(crate) const fn console(&self) -> &crate::sys::console::Block {
+        &self.console
+    }
+}

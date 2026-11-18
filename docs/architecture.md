@@ -555,7 +555,8 @@ The buffer changes state only after a backend accepts, so a declined or
 rejected operation is returned exactly as given. Filling the reserved slot
 cannot fail, so an accepted buffer is never handed back by mistake.
 
-`Engine::scope(&Config, |engine| ...)` creates the notifier, opens the first
+`Engine::scope(&pcb, &Config, |engine| ...)` borrows the process's
+`ProcessControlBlock` (decision 28), creates the notifier, opens the first
 allowed primary driver that passes its probe, starts the pool's scoped
 threads, runs the closure, and tears everything down: cancel all, wait for
 every terminal result, disconnect and join the workers. Teardown also runs
@@ -960,7 +961,7 @@ allocator metadata from backing memory:
   a `SignalBuf` holds a non-blocking signalfd for a `SignalSet` and the
   128-byte record, read through charon's own integer layout. The caller
   blocks the signals on the main thread before any other thread starts
-  (`SignalSet::block_on_this_thread`); charon checks the submitting thread
+  (`ProcessControlBlock::block_signals`); charon checks the submitting thread
   and offers no fault or uncatchable signal (`docs/quirks.md`). Real-time
   signals are offsets from `SIGRTMIN()` (`RealtimeSignal`, up to 64, the
   set a `u32` and a `u64` bit set), checked against `SIGRTMAX()` where they
@@ -975,10 +976,11 @@ allocator metadata from backing memory:
   and `sigwait`, and the wait is refused without it. On Windows console
   control events stand for signals (Ctrl-C `Interrupt`, Ctrl-Break
   `Quit`, close `Hangup`, log-off and shutdown `Terminate`): one
-  process-wide console handler, installed by `block_on_this_thread`,
-  marks a signal pending and posts to the port of each engine with a
-  wait in flight, under one lock the engine also takes to remove its
-  port before it closes; the IOCP driver takes the signal on the engine
+  process-wide console handler, installed by `block_signals`, marks a
+  signal pending (atomically, in the `ProcessControlBlock`) and posts to
+  the port of each engine with a wait in flight, read under an `RwLock`
+  the engine takes for writing to remove its port before it closes
+  (loom-modelled); the IOCP driver takes the signal on the engine
   thread. Close and shutdown end the process anyway (log-off, which only
   services get, is reported and left to the default), so a wait for them
   needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10); Ctrl-C can be disabled

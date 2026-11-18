@@ -26,13 +26,15 @@ pub(crate) const MAX_BYTES: u32 = 64 * 1024;
 #[derive(Debug)]
 pub(crate) struct Inline {
     ready: VecDeque<Event>,
+    /// What the blocking calls reuse, on the engine's thread.
+    local: sys::os::Local,
 }
 
 impl Inline {
     /// Room for one finished operation per engine slot, so an accepted
     /// operation always has room for its result.
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { ready: VecDeque::with_capacity(capacity) }
+        Self { ready: VecDeque::with_capacity(capacity), local: sys::os::Local::new() }
     }
 }
 
@@ -81,7 +83,7 @@ impl Driver for Inline {
         if buf.len > MAX_BYTES || !target.registered.is_some_and(|registered| registered.inline) {
             return Start::Declined;
         }
-        let result = sys::os::perform_blocking(request, target.descriptor);
+        let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
         self.ready.push_back(Event::new(cookie, result));
         Start::Accepted
     }

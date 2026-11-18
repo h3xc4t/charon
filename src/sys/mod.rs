@@ -33,7 +33,7 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::{RawMetadata, RawPath};
 
-#[cfg(any(windows, test, kani))]
+#[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -846,6 +846,8 @@ impl<'env> Primary<'env> {
         config: &crate::engine::Config,
         capacity: usize,
         notifier: &'env Notifier,
+        #[cfg_attr(not(windows), expect(unused_variables, reason = "only IOCP serves it"))]
+        pcb: &'env crate::process::ProcessControlBlock,
     ) -> Self {
         match notifier {
             Notifier::None => Self::None,
@@ -862,7 +864,12 @@ impl<'env> Primary<'env> {
             #[cfg(windows)]
             Notifier::Port(port) => {
                 use std::os::windows::io::AsHandle as _;
-                Self::Iocp(iocp::Driver::new(port.as_handle(), capacity, config.quirks))
+                Self::Iocp(iocp::Driver::new(
+                    port.as_handle(),
+                    capacity,
+                    config.quirks,
+                    pcb.console(),
+                ))
             }
         }
     }

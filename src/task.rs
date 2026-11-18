@@ -27,8 +27,8 @@ use alloc::task::Wake;
 use core::cell::RefCell;
 use core::future::Future;
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Thread};
 
 use crate::buf::MemorySource;
@@ -302,6 +302,10 @@ mod tests {
     use crate::engine::Config;
     use crate::error::ErrorKind;
     use crate::op::{Done, TerminalOutcome};
+    use crate::process::ProcessControlBlock;
+
+    /// Shared by every test engine (`ProcessControlBlock`).
+    static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
     /// Runs `test` once with each Linux primary backend.
     fn each_primary(test: impl Fn(&Driver<'_, '_, Heap>)) {
@@ -309,7 +313,7 @@ mod tests {
             let config = Config::default()
                 .with_capacity(8)
                 .with_backends(primary | BackendMask::BLOCKING_POOL);
-            Engine::<Heap>::scope(&config, |engine| {
+            Engine::<Heap>::scope(&PCB, &config, |engine| {
                 assert!(engine.active_backends().contains(primary), "{primary:?}");
                 test(&Driver::new(engine));
             })

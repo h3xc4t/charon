@@ -214,7 +214,7 @@ reported and then left to the default handler (ruled by the user,
 signal was taken, carry on"; here it means "the process is about to
 end". The flag says the caller knows the difference.
 
-`SignalSet::block_on_this_thread` accepts `Hangup` and `Terminate`, as
+`ProcessControlBlock::block_signals` accepts `Hangup` and `Terminate`, as
 it must for a wait to be submitted, but blocking them changes nothing:
 only an armed wait (one in flight under the flag) makes the handler act
 on their events. A wait for a set mixing them with `Interrupt` or `Quit`
@@ -271,7 +271,7 @@ looks like one that just has not been woken yet; the caller who knows
 how the process was started and that nothing turns processed input off
 (a terminal program run from a shell) says so with the flag.
 
-Blocking is not part of the choice: `block_on_this_thread` with
+Blocking is not part of the choice: `block_signals` with
 `Interrupt` still has charon's handler take Ctrl-C, flag or not, as a
 blocked signal no one waits for stays pending on Unix. A process that
 blocks it without the flag can no longer be interrupted by Ctrl-C, and
@@ -374,14 +374,14 @@ needs its signals blocked on every thread. Charon can read only the
 submitting thread's mask: a signal not blocked there is rejected with
 `InvalidInput`; the other threads are the caller's to keep, by blocking
 the signals on the main thread before any other thread starts
-(`SignalSet::block_on_this_thread`; threads inherit the mask, the engine's
+(`ProcessControlBlock::block_signals`; threads inherit the mask, the engine's
 pool workers included). Charon offers only signals sent from outside the
 running code (`Signal`): `SIGKILL` and `SIGSTOP` cannot be blocked, the
 fault signals belong to the faulting instruction. Real-time signals are
 named by their offset from `SIGRTMIN()` (`RealtimeSignal`), since the C
 library keeps the numbers below it; an offset past `SIGRTMAX()` is
 refused with `InvalidInput` by `SignalBuf::new` and
-`block_on_this_thread`. Standard signals do not queue, so for them a wait
+`block_signals`. Standard signals do not queue, so for them a wait
 promises one signal taken, not a count; real-time signals queue, and each
 one sent ends its own wait, in order, with its `sigqueue` value
 (`realtime_signals_queue_with_their_values`, control
@@ -422,26 +422,34 @@ thread; that `sigtimedwait` takes either; and FreeBSD's range.
 
 On Windows the signals are console control events (Q3 has the mapping).
 Charon installs one console handler for the process, the first time
-`block_on_this_thread` is called; "blocked" is then process-wide, since
-Windows has no per-thread mask, and a wait for a signal not blocked is
-rejected with `InvalidInput`. Signals no console event stands for, the
+`ProcessControlBlock::block_signals` is called; "blocked" is then
+process-wide, since Windows has no per-thread mask, and a wait for a
+signal not blocked is rejected with `InvalidInput`. The handler gets no
+context from Windows, so it reaches the block through one static
+pointer, set by that first call (hence `&'static self`); blocking through
+a second block is refused with `InvalidInput`. Signals no console event stands for, the
 real-time ones included, are refused with `InvalidInput` by
-`SignalBuf::new` and `block_on_this_thread`. The handler runs on a
+`SignalBuf::new` and `block_signals`. The handler runs on a
 thread of the system's: it only marks the signal pending and posts a
 packet to the completion port of every engine with a wait in flight,
-under one lock that each engine also takes to remove its port before
-the port closes; the engine's thread takes the signal and writes the
+whose list it reads under a read lock that each engine takes for writing
+to remove its port before the port closes; the engine's thread takes the signal and writes the
 record. Standard signals do not queue here either: Ctrl-C pressed twice
 before a wait takes it is pending once. Windows could count the presses,
 but Unix cannot count a standard signal, and a wait promises the same on
 every system, so the pending state is one bit per signal (ruled by the
 user: "pick the lowest common denominator to give consistent
-semantics"). `SignalInfo::origin` is `None`. The blocked set is the
-process's, so it is one atomic word that only grows (bits added with
-`fetch_or`, read with `load`), shared by every engine without a lock;
-the pending bits, the counts of armed waits and the port list stay under
-the lock, since they change both ways and together with what the
-handler does. Ctrl-C, which can be disabled unseen, is Q4. Limits
+semantics"). `SignalInfo::origin` is `None`. All of this lives in the
+`ProcessControlBlock` every engine borrows (AGENTS.md §11). The blocked
+set is one atomic word that only grows (`fetch_or`); the pending set is
+another, set by the handler with `fetch_or` before it reads the port
+list, and taken by an engine with `fetch_update` after it has listed its
+port, so either the engine sees the signal or the handler posts to its
+port; the armed waits are atomic counts. Only the port list is behind a
+lock, a read-mostly `RwLock`. The loom models in `sys::console` check
+that no wait misses a signal and no port is posted to after it is
+removed, under every interleaving (control: reading the list before
+setting the signal pending fails both). Ctrl-C, which can be disabled unseen, is Q4. Limits
 charon cannot see, so a wait can go on until cancelled: a process with
 no console (a GUI program) gets no events, and a service gets only
 log-off and shutdown; and a handler other code registers later is

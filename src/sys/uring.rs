@@ -23,7 +23,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
@@ -52,6 +52,12 @@ use crate::op::SyscallOpKind;
 use crate::op::UnlinkKind;
 use crate::slab::Pinning;
 use crate::slots::BySlot;
+
+/// The ring's head, tail and flags: shared with the kernel, which reads and
+/// writes them with native atomic instructions, so they stay `core`'s
+/// atomics whatever backend `portable_atomic` was given (AGENTS.md §11).
+#[expect(clippy::disallowed_types, reason = "the kernel is the other party")]
+type AtomicU32 = core::sync::atomic::AtomicU32;
 
 /// Offsets of the three ring mappings, from `<linux/io_uring.h>`.
 const OFF_SQ_RING: u64 = rustix::io_uring::IORING_OFF_SQ_RING;

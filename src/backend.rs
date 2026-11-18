@@ -401,7 +401,8 @@ mod tests {
     fn candidates_come_best_first() {
         use BackendMask as B;
         let active = B::LINUX_EPOLL | B::LINUX_IO_URING | B::BLOCKING_POOL;
-        let order: Vec<_> = candidates(SyscallOpKind::Read, active).collect();
+        let order: heapless::Vec<_, { Backend::COUNT }> =
+            candidates(SyscallOpKind::Read, active).collect();
         assert_eq!(order, [Backend::LinuxIoUring, Backend::LinuxEpoll, Backend::BlockingPool]);
         assert_eq!(candidates(SyscallOpKind::Read, B::empty()).count(), 0);
     }
@@ -445,7 +446,7 @@ mod tests {
         use BackendMask as B;
         use SyscallOpKind as K;
 
-        let unroutable = |active: BackendMask| -> Vec<K> {
+        let unroutable = |active: BackendMask| -> heapless::Vec<K, { K::COUNT }> {
             K::ALL.into_iter().filter(|&kind| select(kind, active).is_none()).collect()
         };
 

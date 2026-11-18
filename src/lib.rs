@@ -35,9 +35,12 @@
 //! use charon::buf::{Heap, IoBuf};
 //! use charon::engine::{Config, Engine};
 //! use charon::op::{Done, SyscallOp, TerminalOutcome};
+//! use charon::process::ProcessControlBlock;
 //!
+//! // The process's state; every engine of the process gets the same one.
+//! let pcb = ProcessControlBlock::new();
 //! let (reader, writer) = std::io::pipe()?;
-//! Engine::<Heap>::scope(&Config::default(), |engine| {
+//! Engine::<Heap>::scope(&pcb, &Config::default(), |engine| {
 //!     let mut buf = IoBuf::new(Heap::new(16));
 //!     buf.fill_from(b"obol");
 //!     let op = SyscallOp::Write { target: writer.as_fd().into(), buf, offset: None };
@@ -78,10 +81,13 @@ mod num;
 pub mod op;
 pub mod path;
 mod pool;
+pub mod process;
 pub mod quirks;
 pub mod slab;
 mod slots;
 pub mod state;
+#[cfg(any(windows, test, kani, loom))]
+mod sync;
 mod sys;
 pub mod task;
 mod timers;

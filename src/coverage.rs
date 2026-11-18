@@ -477,7 +477,7 @@ mod tests {
             if DRIVERS.contains(backend.mask()) {
                 continue;
             }
-            let kinds: Vec<_> = SyscallOpKind::ALL
+            let kinds: heapless::Vec<_, { SyscallOpKind::COUNT }> = SyscallOpKind::ALL
                 .into_iter()
                 .filter(|&kind| cell(kind, backend, Os::CURRENT).route == Route::Planned)
                 .map(|kind| format!("`{kind:?}`"))

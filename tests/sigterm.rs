@@ -31,6 +31,10 @@ mod linux {
     use charon::error::ErrorKind;
     use charon::op::{Done, Signal, SignalSet, SyscallOp, TerminalOutcome};
     use charon::path::SignalBuf;
+    use charon::process::ProcessControlBlock;
+
+    /// The process's state, shared by every engine here.
+    static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
     const PRIMARIES: [(&str, BackendMask); 2] = [
         ("io_uring", BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL)),
@@ -52,7 +56,7 @@ mod linux {
     pub(super) fn run() {
         // Negative control: before `SIGTERM` is blocked, a wait for it is
         // refused, and no signal is sent.
-        Engine::scope(&config(PRIMARIES[0].1), |engine| {
+        Engine::scope(&PCB, &config(PRIMARIES[0].1), |engine| {
             let rejected = engine.submit(terminate()).expect_err("SIGTERM is not blocked yet");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         })
@@ -60,10 +64,10 @@ mod linux {
         println!("sigterm: unblocked wait refused ... ok");
 
         // Only this thread exists now; every later one inherits the mask.
-        SignalSet::of(Signal::Terminate).block_on_this_thread().expect("block SIGTERM");
+        PCB.block_signals(SignalSet::of(Signal::Terminate)).expect("block SIGTERM");
 
         for (name, backends) in PRIMARIES {
-            Engine::scope(&config(backends), |engine| {
+            Engine::scope(&PCB, &config(backends), |engine| {
                 assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
                 sent_by_another_process(name, engine);
             })

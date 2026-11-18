@@ -15,6 +15,21 @@ bitflags = { version = "2.13.2", default-features = false }
 # Bounded MPMC channels between the engine and the blocking pool; `std` has
 # no bounded multi-consumer channel. `std` feature: the channels need it.
 crossbeam-channel = { version = "0.5.17", default-features = false, features = ["std"] }
+# Atomics whose backend the user picks through this crate's features
+# (native, `std`, `critical-section`; guide §10); `core` fixes it. No
+# feature here: a binary enables the fallback it wants.
+portable-atomic = { version = "1.15.0", default-features = false }
+
+# Fixed-capacity collections with the bound in the type, for the tests'
+# collections whose bound is a constant (guide §10); `std` has none. The
+# library has none yet: its run-time sizes come from `Engine::scope`.
+[dev-dependencies]
+heapless = { version = "0.9.4", default-features = false }
+
+# Model checking of the lock-free console state (AGENTS.md §11), only under
+# `--cfg loom`; it replaces the atomics and the lock through `crate::sync`.
+[target."cfg(loom)".dev-dependencies]
+loom = { version = "0.7.2", default-features = false }
 
 # A process-directed SIGTERM must find the signal blocked on every thread,
 # so this test runs as its own process, without the harness's threads.
@@ -37,7 +52,8 @@ unused_qualifications = "warn"
 trivial_numeric_casts = "warn"
 missing_copy_implementations = "warn"
 # `cfg(kani)`: proof harnesses, compiled only by `cargo kani`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+# `cfg(loom)`: the model-checked build of `crate::sync` users.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -66,6 +82,7 @@ multiple_unsafe_ops_per_block = "deny"
 mem_forget = "deny"
 # Allocation (types and methods listed in clippy.toml)
 disallowed_types = "deny"
+disallowed_macros = "deny"
 disallowed_methods = "deny"
 large_stack_arrays = "warn"
 large_types_passed_by_value = "warn"

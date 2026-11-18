@@ -37,8 +37,8 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
 use std::time::Instant;
 
@@ -58,6 +58,7 @@ use crate::op::{
 };
 use crate::path::{KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
+use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
@@ -639,6 +640,8 @@ pub struct Engine<'env, S: MemorySource> {
     quirks: Quirks,
     /// From [`Config::release_grace`].
     release_grace: Duration,
+    /// The process's state, shared with every other engine.
+    pcb: &'env ProcessControlBlock,
     _thread: PhantomData<*const ()>,
 }
 
@@ -708,19 +711,28 @@ impl<S: MemorySource> Engine<'_, S> {
     /// to finish, then joins the pool's workers. This also happens if `f`
     /// panics.
     ///
+    /// `pcb` holds the state charon keeps for the whole process. Give every
+    /// engine of the process the same block: engines on different blocks
+    /// disagree about state the system has only once, and behave
+    /// erratically ([`ProcessControlBlock`]).
+    ///
     /// # Errors
     ///
     /// If a notifier or pool threads could not be created. A primary
     /// backend that fails its probe is skipped instead (see
     /// [`active_backends`](Self::active_backends)).
-    pub fn scope<R>(config: &Config, f: impl FnOnce(&mut Engine<'_, S>) -> R) -> Result<R, Error> {
+    pub fn scope<R>(
+        pcb: &ProcessControlBlock,
+        config: &Config,
+        f: impl FnOnce(&mut Engine<'_, S>) -> R,
+    ) -> Result<R, Error> {
         let allowed = config.backends & BackendMask::IMPLEMENTED;
         if allowed.contains(BackendMask::LINUX_IO_URING) && config.ring_entries > MAX_RING_ENTRIES {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
-        let primary = Primary::open(config, usize_from(limit), shared.notifier());
+        let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
         let parts = Parts {
             capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
             inline: allowed.contains(BackendMask::INLINE),
@@ -729,6 +741,7 @@ impl<S: MemorySource> Engine<'_, S> {
             quirks: config.quirks,
             release_grace: config.release_grace,
             shared: &shared,
+            pcb,
         };
         thread::scope(move |scope| parts.run(scope, primary, f))
     }
@@ -747,6 +760,7 @@ struct Parts<'env> {
     quirks: Quirks,
     release_grace: Duration,
     shared: &'env pool::Shared,
+    pcb: &'env ProcessControlBlock,
 }
 
 impl<'env> Parts<'env> {
@@ -787,6 +801,7 @@ impl<'env> Parts<'env> {
             wake,
             quirks: self.quirks,
             release_grace: self.release_grace,
+            pcb: self.pcb,
             _thread: PhantomData,
         };
         // Dropping the engine drains it and disconnects the workers, also
@@ -1015,7 +1030,7 @@ impl<S: MemorySource> Engine<'_, S> {
         let Some(deadlines) = deadlines(&ops) else {
             return Err(RejectedChain { error: Error::new(ErrorKind::InvalidInput), ops });
         };
-        let requests = match describe_all(&ops, &self.files, &self.primary) {
+        let requests = match describe_all(&ops, &self.files, &self.primary, self.pcb) {
             Ok(requests) => requests,
             Err(error) => return Err(RejectedChain { error, ops }),
         };
@@ -1070,7 +1085,7 @@ impl<S: MemorySource> Engine<'_, S> {
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
-        let request = match describe(&op, &self.files, &self.primary) {
+        let request = match describe(&op, &self.files, &self.primary, self.pcb) {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
@@ -1519,11 +1534,12 @@ fn describe_all<'a, S: MemorySource, const N: usize>(
     ops: &[SyscallOp<'a, S>; N],
     files: &'a Slots<Registered>,
     primary: &Primary<'_>,
+    pcb: &ProcessControlBlock,
 ) -> Result<[Request<'a>; N], Error> {
     // Placeholder entries, each overwritten below.
     let mut requests = [Request::Timeout { duration: Duration::ZERO }; N];
     for (request, op) in requests.iter_mut().zip(ops) {
-        *request = describe(op, files, primary)?;
+        *request = describe(op, files, primary, pcb)?;
     }
     Ok(requests)
 }
@@ -1598,6 +1614,7 @@ fn describe<'a, S: MemorySource>(
     op: &SyscallOp<'a, S>,
     files: &'a Slots<Registered>,
     primary: &Primary<'_>,
+    pcb: &ProcessControlBlock,
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
@@ -1702,15 +1719,15 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
-        SyscallOp::SignalWait { ref buf } => signal_wait(buf)?,
+        SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
     })
 }
 
 /// A signal wait's request. Its signals must be blocked on this thread, or
 /// the kernel would deliver them before the signalfd sees them.
 #[cfg(target_os = "linux")]
-fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
-    if !crate::sys::signal::blocked(buf.signals())? {
+fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
+    if !pcb.blocked(buf.signals())? {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     // SAFETY: an accepted operation's buffer moves into its slot
@@ -1726,8 +1743,8 @@ fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
 /// the kernel would deliver them before the driver takes them, and not
 /// ignored, or the kernel would discard them (`sys::signal::ignored`).
 #[cfg(kqueue)]
-fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
-    if !crate::sys::signal::blocked(buf.signals())? || crate::sys::signal::ignored(buf.signals())? {
+fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
+    if !pcb.blocked(buf.signals())? || crate::sys::signal::ignored(buf.signals())? {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     // SAFETY: as on Linux: the buffer lives in the slot until the terminal
@@ -1740,8 +1757,8 @@ fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
 /// handler would leave their events to the default, which ends the
 /// process (process-wide on Windows, which has no per-thread mask).
 #[cfg(windows)]
-fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
-    if !crate::sys::signal::blocked(buf.signals()) {
+fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
+    if !pcb.blocked(buf.signals())? {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     // SAFETY: as on Linux: the buffer lives in the slot until the terminal
@@ -1751,7 +1768,10 @@ fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
 }
 
 #[cfg(not(any(target_os = "linux", kqueue, windows)))]
-const fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
+const fn signal_wait<'a>(
+    buf: &SignalBuf,
+    _pcb: &ProcessControlBlock,
+) -> Result<Request<'a>, Error> {
     buf.unreachable()
 }
 
@@ -1997,6 +2017,11 @@ mod tests {
     use crate::state::Unsubmitted;
     use crate::sys::{Start, Wait};
 
+    /// The process's state, shared by every test engine as the
+    /// documentation asks (`ProcessControlBlock`); a `static`, since
+    /// blocking signals needs `&'static`.
+    static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
     const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
     const POOL: BackendMask = BackendMask::BLOCKING_POOL;
@@ -2011,7 +2036,7 @@ mod tests {
     /// exactly those backends passed their probes.
     fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
         for &backends in backends {
-            Engine::scope(&config(backends), |engine| {
+            Engine::scope(&PCB, &config(backends), |engine| {
                 assert_eq!(engine.active_backends(), backends);
                 test(engine);
             })
@@ -2213,7 +2238,7 @@ mod tests {
     #[test]
     fn remote_outlives_its_engine() {
         let remote =
-            Engine::<Heap>::scope(&config(URING), |engine| engine.remote()).expect("engine");
+            Engine::<Heap>::scope(&PCB, &config(URING), |engine| engine.remote()).expect("engine");
         remote.wake(); // reaches a notifier nobody waits on
     }
 
@@ -2305,7 +2330,7 @@ mod tests {
         ];
         for (backends, kinds) in expected {
             each(&[backends], |engine| {
-                let supported: Vec<_> =
+                let supported: heapless::Vec<_, { K::COUNT }> =
                     K::ALL.into_iter().filter(|&kind| engine.supports(kind)).collect();
                 assert_eq!(supported, kinds, "{backends:?}");
             });
@@ -2931,7 +2956,7 @@ mod tests {
     fn mem_advise_dont_need_empties_the_buffer() {
         for &backends in &ALL {
             let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 let mut buf = IoBuf::new(slab.take().expect("granule"));
                 buf.fill_from(b"lethe");
                 let buf = advise(engine, buf, Advice::DontNeed);
@@ -2947,7 +2972,7 @@ mod tests {
     fn mem_advise_keeps_the_bytes_for_other_advice() {
         for &backends in &ALL {
             let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 for advice in [
                     Advice::WillNeed,
                     Advice::Cold,
@@ -2970,7 +2995,7 @@ mod tests {
         for &backends in &ALL {
             for advice in [Advice::PopulateRead, Advice::PopulateWrite] {
                 let slab = slab();
-                Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+                Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                     let buf = IoBuf::new(slab.take().expect("granule"));
                     let address = buf.raw_parts().0.as_ptr().cast_const();
                     assert!(!resident(address), "a fresh mapping is not populated yet");
@@ -2993,7 +3018,7 @@ mod tests {
             // Two half-page granules share one page.
             let order = GranuleOrder::new(11).expect("order");
             let slab = Slab::new(order, 2, PageSize::Base).expect("slab");
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 let mut first = IoBuf::new(slab.take().expect("granule"));
                 let mut second = IoBuf::new(slab.take().expect("granule"));
                 first.fill_from(b"charon");
@@ -3033,7 +3058,7 @@ mod tests {
     #[test]
     fn mem_advise_refuses_dont_need_on_pinned_slabs() {
         let slab = slab();
-        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
             assert_eq!(engine.register_slab(&slab).expect("register"), Pinning::Pinned);
             let mut buf = IoBuf::new(slab.take().expect("granule"));
             buf.fill_from(b"obol");
@@ -3056,7 +3081,7 @@ mod tests {
     #[test]
     fn dont_need_splits_a_pinned_page_from_its_mapping() {
         let slab = slab();
-        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
             engine.register_slab(&slab).expect("register");
             let mut buf = IoBuf::new(slab.take().expect("granule"));
             buf.fill_from(b"aaaa");
@@ -3087,7 +3112,7 @@ mod tests {
     #[test]
     fn register_slab_refuses_while_dont_need_is_in_flight() {
         let pinned = slab();
-        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
             let mut buf = IoBuf::new(pinned.take().expect("granule"));
             buf.fill_from(b"aaaa");
             let _ticket = engine
@@ -3114,7 +3139,7 @@ mod tests {
         // Other advice keeps the pages, and other primaries do not pin.
         for &backends in &ALL {
             let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 let buf = IoBuf::new(slab.take().expect("granule"));
                 let advice = if backends == URING { Advice::Cold } else { Advice::DontNeed };
                 let _ticket = engine.queue(SyscallOp::MemAdvise { buf, advice }).expect("queue");
@@ -3156,7 +3181,7 @@ mod tests {
         use crate::slab::{GranuleOrder, PageSize};
         for &backends in &ALL {
             let slab = slab();
-            Engine::<ClaimsHuge<'_>>::scope(&config(backends), |engine| {
+            Engine::<ClaimsHuge<'_>>::scope(&PCB, &config(backends), |engine| {
                 for advice in [Advice::DontNeed, Advice::WillNeed] {
                     let buf = IoBuf::new(ClaimsHuge(slab.take().expect("granule")));
                     let rejected = engine
@@ -3221,7 +3246,7 @@ mod tests {
             .and_then(|len| len.checked_add(rustix::param::page_size()))
             .expect("64-bit");
         for &backends in &ALL {
-            Engine::<Mapping>::scope(&config(backends), |engine| {
+            Engine::<Mapping>::scope(&PCB, &config(backends), |engine| {
                 let buf = IoBuf::new(Mapping::new(len));
                 let rejected = engine
                     .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
@@ -3239,7 +3264,7 @@ mod tests {
     fn mem_advise_cancel_returns_the_buffer() {
         for &backends in &ALL {
             let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 for _ in 0..50 {
                     let mut buf = IoBuf::new(slab.take().expect("granule"));
                     buf.fill_from(b"obol");
@@ -3288,19 +3313,26 @@ mod tests {
 
     #[test]
     fn oversized_rings_are_rejected_not_shrunk() {
-        let rejected =
-            Engine::<Heap>::scope(&config(URING).with_ring_entries(MAX_RING_ENTRIES + 1), |_| ())
-                .expect_err("io_uring takes at most 32768 entries");
+        let rejected = Engine::<Heap>::scope(
+            &PCB,
+            &config(URING).with_ring_entries(MAX_RING_ENTRIES + 1),
+            |_| (),
+        )
+        .expect_err("io_uring takes at most 32768 entries");
         assert_eq!(rejected.kind(), ErrorKind::InvalidInput);
         // Without io_uring the setting is unused.
-        Engine::<Heap>::scope(&config(EPOLL).with_ring_entries(MAX_RING_ENTRIES + 1), |engine| {
-            assert_eq!(engine.active_backends(), EPOLL);
-        })
+        Engine::<Heap>::scope(
+            &PCB,
+            &config(EPOLL).with_ring_entries(MAX_RING_ENTRIES + 1),
+            |engine| {
+                assert_eq!(engine.active_backends(), EPOLL);
+            },
+        )
         .expect("engine");
         // The largest ring is created as asked, its completion queue capped
         // at 65536 entries: (65536 - 2) / 3 operations.
         let largest = config(URING).with_ring_entries(MAX_RING_ENTRIES).with_capacity(1 << 16);
-        Engine::<Heap>::scope(&largest, |engine| {
+        Engine::<Heap>::scope(&PCB, &largest, |engine| {
             assert_eq!(engine.active_backends(), URING);
             assert_eq!(engine.capacity(), 21844);
         })
@@ -3346,7 +3378,7 @@ mod tests {
     #[test]
     fn unsupported_wins_over_busy() {
         let config = config(POOL).with_capacity(1);
-        Engine::<Heap>::scope(&config, |engine| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
             let file = memfd();
             let _held = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
             let rejected = engine
@@ -3360,7 +3392,7 @@ mod tests {
     #[test]
     fn rejected_operation_comes_back_intact() {
         let config = config(URING).with_capacity(1);
-        Engine::<Heap>::scope(&config, |engine| {
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
             let file = memfd();
             let _first = engine
                 .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
@@ -3600,7 +3632,8 @@ mod tests {
                 splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None),
                 SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
             ];
-            let requests = describe_all(&ops, &engine.files, &engine.primary).expect("describe");
+            let requests =
+                describe_all(&ops, &engine.files, &engine.primary, engine.pcb).expect("describe");
             let keys = engine.slots.next_keys::<2>().expect("room");
             let [splicing, deadline] = chain_cookies(&ops, keys).expect("cookies");
             let started =
@@ -3944,7 +3977,7 @@ mod tests {
     fn slab_slices_transfer_on_every_primary() {
         for &backends in &ALL {
             let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&config(backends), |engine| {
+            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
                 let uring = backends.contains(BackendMask::LINUX_IO_URING);
                 let pinning = engine.register_slab(&slab).expect("register");
                 assert_eq!(pinning, if uring { Pinning::Pinned } else { Pinning::Unpinned });
@@ -3979,7 +4012,7 @@ mod tests {
     #[test]
     fn unpinned_slabs_take_the_plain_path() {
         let (pinned, unpinned) = (slab(), slab());
-        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
             engine.register_slab(&pinned).expect("register");
             let file = memfd();
             for (slab, fixed) in [(&unpinned, 0), (&pinned, 1)] {
@@ -4001,7 +4034,7 @@ mod tests {
         // Two 1 GiB granules: mapped lazily, never touched.
         let order = GranuleOrder::new(GranuleOrder::MAX).expect("order");
         let big = Slab::new(order, 2, PageSize::Base).expect("slab");
-        Engine::<SlabSlice<'_>>::scope(&config(URING), |engine| {
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
             let refused = engine.register_slab(&big).expect_err("larger than one buffer");
             assert_eq!(refused.kind(), ErrorKind::InvalidInput);
         })
@@ -4272,7 +4305,7 @@ mod tests {
                 thread::sleep(DELAY);
                 drain_peer(&server)
             });
-            Engine::scope(&config(URING), |engine| {
+            Engine::scope(&PCB, &config(URING), |engine| {
                 assert_eq!(engine.active_backends(), URING);
                 let _ticket = send_zero_copy(engine, &client);
                 until_held(engine);
@@ -4292,7 +4325,7 @@ mod tests {
         let leaky =
             config(URING).with_quirks(Quirks::LEAK_UNRELEASED_ZERO_COPY).with_release_grace(GRACE);
         let start = Instant::now();
-        Engine::scope(&leaky, |engine| {
+        Engine::scope(&PCB, &leaky, |engine| {
             assert_eq!(engine.active_backends(), URING);
             let _ticket = send_zero_copy(engine, &client);
             until_held(engine);
@@ -4317,7 +4350,7 @@ mod tests {
             .with_quirks(Quirks::LEAK_UNRELEASED_ZERO_COPY)
             .with_release_grace(Duration::from_secs(30));
         let start = Instant::now();
-        Engine::scope(&leaky, |engine| {
+        Engine::scope(&PCB, &leaky, |engine| {
             let _ticket = engine
                 .submit(SyscallOp::SendZeroCopy {
                     target: client.as_fd().into(),
@@ -4703,7 +4736,7 @@ mod tests {
         for backends in ALL {
             let (reader, _writer) = std::io::pipe().expect("pipe");
             let file = memfd();
-            Engine::<Heap>::scope(&config(backends), |engine| {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
                 for _ in 0..2 {
                     // Some backends refuse some of these; only the accepted ones matter.
                     engine.submit(read_op(reader.as_fd().into(), 4096)).ok();
@@ -4722,7 +4755,7 @@ mod tests {
             let outcome = std::panic::catch_unwind(|| {
                 let (reader, _writer) = std::io::pipe().expect("pipe");
                 let file = memfd();
-                Engine::<Heap>::scope(&config(backends), |engine| {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
                     engine.submit(read_op(reader.as_fd().into(), 64)).ok();
                     engine.submit(read_op(file.as_fd().into(), 64)).ok();
                     panic!("inside the scope");
@@ -4755,7 +4788,7 @@ mod tests {
     fn pool_cancellation_races_workers() {
         for backends in [EPOLL, POOL] {
             let config = config(backends).with_capacity(64).with_workers(2);
-            Engine::<Heap>::scope(&config, |engine| {
+            Engine::<Heap>::scope(&PCB, &config, |engine| {
                 let file = memfd();
                 for _ in 0..20 {
                     let tickets: Vec<_> = (0..engine.capacity())
@@ -4790,7 +4823,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            use core::sync::atomic::AtomicU32;
+            use portable_atomic::AtomicU32;
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let unique = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!("charon-{tag}-{}-{unique}", std::process::id());
@@ -5074,7 +5107,7 @@ mod tests {
     fn a_cancelled_close_hands_the_descriptor_back() {
         for backends in [EPOLL, POOL] {
             let config = config(backends).with_capacity(64).with_workers(1);
-            Engine::<Heap>::scope(&config, |engine| {
+            Engine::<Heap>::scope(&PCB, &config, |engine| {
                 let file = memfd();
                 let mut returned = 0;
                 for _ in 0..10 {
@@ -5198,7 +5231,7 @@ mod tests {
         #[test]
         fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
             each(&POLLERS, |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
                 assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
                 let sender = send_later(Signal::User1, Duration::from_millis(20));
@@ -5247,7 +5280,7 @@ mod tests {
         #[test]
         fn the_pool_cannot_wait_for_a_signal() {
             each(&[POOL], |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 let rejected = engine.submit(wait_op(Signal::User1)).expect_err("no route");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
             });
@@ -5258,7 +5291,7 @@ mod tests {
         #[test]
         fn a_wait_cannot_be_linked() {
             each(&[URING], |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 let rejected = engine
                     .submit_chain([
                         wait_op(Signal::User1),
@@ -5281,7 +5314,7 @@ mod tests {
         #[test]
         fn a_cancelled_wait_leaves_the_signal_pending() {
             each(&POLLERS, |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
                 let _canceling = engine.cancel(ticket);
                 let done = only(engine);
@@ -5302,7 +5335,7 @@ mod tests {
         #[test]
         fn one_signal_ends_one_wait() {
             each(&POLLERS, |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 let first = engine.submit(wait_op(Signal::User1)).expect("first");
                 let second = engine.submit(wait_op(Signal::User1)).expect("second");
                 let waits = [first.cookie(), second.cookie()];
@@ -5330,7 +5363,7 @@ mod tests {
         #[test]
         fn a_wait_outlasts_unwanted_signals() {
             each(&POLLERS, |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 testing::block_realtime();
                 let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
                 let target = Thread::current();
@@ -5374,7 +5407,7 @@ mod tests {
             let signal = RealtimeSignal::new(1).expect("offset");
             let values = [0x7_u64, 0x1_0000_0008, 0x9, 0x7fff_ffff_0000_000a];
             each(&POLLERS, |engine| {
-                SignalSet::of_realtime(signal).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of_realtime(signal)).expect("block");
                 for value in values {
                     Thread::current().queue(signal, value);
                 }
@@ -5405,7 +5438,7 @@ mod tests {
         #[test]
         fn standard_signals_do_not_queue() {
             each(&POLLERS, |engine| {
-                SignalSet::of(Signal::User2).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User2)).expect("block");
                 for _ in 0..3 {
                     Thread::current().send(Signal::User2);
                 }
@@ -5440,7 +5473,7 @@ mod tests {
             if let Some(past) = last.offset().checked_add(1).and_then(RealtimeSignal::new) {
                 let set = SignalSet::of_realtime(past);
                 assert_eq!(SignalBuf::new(set).expect_err("past").kind(), ErrorKind::InvalidInput);
-                let refused = set.block_on_this_thread().expect_err("past");
+                let refused = PCB.block_signals(set).expect_err("past");
                 assert_eq!(refused.kind(), ErrorKind::InvalidInput);
             }
             // Not blocked by any test.
@@ -5457,7 +5490,7 @@ mod tests {
         #[test]
         fn a_wait_given_up_on_and_then_cancelled_ends() {
             each(&[URING], |engine| {
-                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                PCB.block_signals(SignalSet::of(Signal::User1)).expect("block");
                 testing::block_realtime();
                 let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
                 let target = Thread::current();

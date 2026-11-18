@@ -65,7 +65,8 @@ const WAKE_KEY: usize = 2;
 /// every poll while it has waits); the packet only ends a blocking wait.
 pub(crate) const SIGNAL_KEY: usize = 3;
 
-/// Most packets taken from the port per wait.
+/// Most packets taken from the port per wait: the length of the array on
+/// `poll`'s stack the system fills, so no buffer is allocated or kept.
 const ENTRIES: u32 = 64;
 
 /// Creates the completion port.
@@ -171,9 +172,10 @@ pub(crate) struct Driver<'env> {
     waits: usize,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
+    /// The console handler's state, in the engine's control block.
+    console: &'env console::Block,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
-    entries: Vec<OVERLAPPED_ENTRY>,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -187,7 +189,12 @@ impl core::fmt::Debug for Driver<'_> {
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(port: BorrowedHandle<'env>, capacity: usize, quirks: Quirks) -> Self {
+    pub(crate) fn new(
+        port: BorrowedHandle<'env>,
+        capacity: usize,
+        quirks: Quirks,
+        console: &'env console::Block,
+    ) -> Self {
         Self {
             port,
             overlapped: OverlappedArray::new(capacity),
@@ -196,8 +203,8 @@ impl<'env> Driver<'env> {
             waiters: BySlot::new(capacity),
             waits: 0,
             quirks,
+            console,
             ready: VecDeque::with_capacity(capacity),
-            entries: (0..ENTRIES).map(|_| OVERLAPPED_ENTRY::default()).collect(),
         }
     }
 
@@ -246,14 +253,14 @@ impl<'env> Driver<'env> {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         if self.waits == 0
-            && let Err(error) = console::listen(self.port)
+            && let Err(error) = self.console.listen(console::port(self.port))
         {
             self.waiters.remove(cookie);
             return Start::Rejected(error);
         }
         self.waits = self.waits.saturating_add(1);
         if ending {
-            console::arm(signals);
+            self.console.arm(signals);
         }
         if let Some(event) = self.take(cookie) {
             self.ready.push_back(event);
@@ -264,11 +271,11 @@ impl<'env> Driver<'env> {
     /// Ends a wait's hold on the console handler, for its `signals`.
     fn release(&mut self, signals: SignalSet) {
         if console::ending(signals) {
-            console::disarm(signals);
+            self.console.disarm(signals);
         }
         self.waits = self.waits.saturating_sub(1);
         if self.waits == 0 {
-            console::unlisten(self.port);
+            self.console.unlisten(console::port(self.port));
         }
     }
 
@@ -276,7 +283,7 @@ impl<'env> Driver<'env> {
     /// is one.
     fn take(&mut self, cookie: CompletionCookie) -> Option<Event> {
         let waiter = self.waiters.get(cookie)?;
-        let signal = console::take_pending(waiter.signals)?;
+        let signal = self.console.take(waiter.signals)?;
         let len = write_record(waiter.out, SignalInfo { signal, origin: None });
         let waiter = self.waiters.remove(cookie)?;
         self.release(waiter.signals);
@@ -472,11 +479,13 @@ impl DriverTrait for Driver<'_> {
         let timeout = self.timeout(wait, out.is_empty());
 
         let mut removed = 0_u32;
+        // On the stack, so the handlers can borrow the driver mutably.
+        let mut entries = [OVERLAPPED_ENTRY::default(); usize_from(ENTRIES)];
         // SAFETY: `entries` has room for `ENTRIES` entries.
         let ok = unsafe {
             GetQueuedCompletionStatusEx(
                 self.port.as_raw_handle(),
-                self.entries.as_mut_ptr(),
+                entries.as_mut_ptr(),
                 ENTRIES,
                 &raw mut removed,
                 timeout,
@@ -490,11 +499,9 @@ impl DriverTrait for Driver<'_> {
             }
             removed = 0;
         }
-        let entries = core::mem::take(&mut self.entries);
         for &entry in entries.iter().take(usize_from(removed)) {
             self.on_packet(entry, out);
         }
-        self.entries = entries;
         // The handler's packets only end the wait above: a signal that came
         // is in the pending set, checked whether or not a packet was seen.
         if self.waits > 0 {
