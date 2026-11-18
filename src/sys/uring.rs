@@ -812,7 +812,7 @@ impl<'env> Driver<'env> {
                 dirs = set_kernel_copy(&mut sqe, request)?;
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
-            Request::SignalWait { target, out } => set_signal_read(&mut sqe, target, out),
+            Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
             Request::Timeout { duration } => {
                 self.set_timeout(&mut sqe, cookie, duration)?;
                 sqe.opcode = IoringOp::Timeout;
@@ -867,7 +867,7 @@ impl<'env> Driver<'env> {
     /// Remembers a signal wait until `cookie` completes, to submit it again
     /// if the kernel gives up on it.
     fn track(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Result<(), Start> {
-        let Request::SignalWait { target, out } = *request else {
+        let Request::SignalWait { target, out, .. } = *request else {
             return Ok(());
         };
         let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };

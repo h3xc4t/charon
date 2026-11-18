@@ -47,6 +47,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Opt-in | Tier | Gives up | Status |
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
+| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
@@ -127,6 +128,49 @@ buffer that does not read, and a 4 MiB send):
   deadline ignored, or the driver not counting held sends, the scope hangs.
 - `teardown_does_not_wait_out_the_grace_needlessly`: with the flag and a
   30 s grace, a send whose peer reads still ends the scope at once.
+
+## Q2: signal waits on Apple systems
+
+**Backend:** kqueue on macOS and the other Apple systems (`SignalWait`).
+
+**What the kernel does.** `EVFILT_SIGNAL` reports that a signal was sent
+to the process, even a blocked one, but does not take it: it stays
+pending, and only a call that takes it ends its delivery. FreeBSD and
+DragonFly have `sigtimedwait(2)`, which with a zero timeout takes a
+pending signal of a set or returns `EAGAIN`; the kqueue driver uses it
+there. Apple systems lack it, and their `sigwait(3)` waits until a signal
+of the set is pending.
+
+**What it threatens.** P6: the engine thread does not block. The only
+route is to ask `sigpending(2)` which signals are pending, then
+`sigwait` for one of them. Another thread that takes the signal between
+the two calls (its own `sigwait`, or a thread that unblocks it) leaves
+`sigwait` waiting until the next signal of that kind, with the engine
+thread blocked. Apple's `siginfo` is not reported by `sigwait`, so
+`SignalInfo::origin` is `None`.
+
+**Options.**
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | `SignalWait` on Apple systems is `Unsupported` (the coverage matrix shows `R T1`) | No signal waits there |
+| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes signal waits, taking the first pending signal of the set (in `SignalSet::iter` order) with `sigwait` | The engine thread can block while another thread races it for the signal; no sender reported |
+
+**Why refusing is the default.** P6 is what lets an application drive the
+engine from an event loop; a caller who knows no other thread takes the
+signals (the usual case: they are blocked everywhere, and nothing calls
+`sigwait`) gives up nothing by opting in, and says so with the flag.
+
+**Not pinned:** no test runs on macOS. The code is type-checked for
+`aarch64-apple-darwin`; neither side has run against the real kernel,
+including the claim that `EVFILT_SIGNAL` fires for a blocked signal and
+that `sigpending` reports a signal pending for the process as well as
+the thread.
+
+The other thread can be a second charon engine waiting for the same
+signal: both kqueues report it, both see it pending, and one engine's
+`sigwait` blocks. Opt in only where a single engine waits for each
+signal and no other code takes them.
 
 ## Limits
 
@@ -243,6 +287,29 @@ its own process with no harness threads): a `kill -TERM` from another
 process ends the wait on io_uring and on epoll, reporting `SI_USER` and the
 sender's pid (control: one thread started before `SIGTERM` is blocked, and
 the signal ends the process).
+
+On kqueue the same rules hold, with the signal taken by the driver
+instead of read from a signalfd. One `EVFILT_SIGNAL` registration per
+signal serves every wait for it; its event wakes the waits whose set has
+the signal, each of which takes one with a zero-timeout `sigtimedwait`,
+and a wait takes one already pending when it starts, which no event
+would report. FreeBSD's real-time range, 65 to 126, comes from its
+`sys/signal.h`, since the `libc` crate defines no `SIGRTMIN` there;
+DragonFly has none wired up yet, so a real-time signal is refused there
+with `InvalidInput`, as on Apple systems, which have none. DragonFly is
+not among the `check-targets` targets, so its code is not even
+type-checked. A signal the process ignores is refused at submit with
+`InvalidInput`: `SIG_IGN`, or the default action of `Child`,
+`WindowChange`, `Urgent` and `Io`, whose default is to ignore. FreeBSD
+discards such a signal when it is sent, blocked or not
+(`kern.sig_discard_ign`, on by default), after `EVFILT_SIGNAL` has
+reported it, so the wait would never end (read in `sys/kern/kern_sig.c`,
+`tdsendsignal`); install a handler, even an empty one, to wait for it.
+Charon reads the action only at submit: setting `SIG_IGN` while a wait
+is in flight can leave it waiting until cancelled. Apple systems are
+assumed to discard the same way; not checked. Not pinned, since no kqueue test runs here: that
+`EVFILT_SIGNAL` fires for a blocked signal sent to the process or to a
+thread; that `sigtimedwait` takes either; and FreeBSD's range.
 
 ### Signal waits in chains
 

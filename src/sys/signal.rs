@@ -1,41 +1,25 @@
-//! Signals as descriptors (`signalfd(2)`) and the calling thread's signal
-//! mask (`pthread_sigmask(3)`), through `libc`: `rustix` has neither.
-#![allow(unsafe_code, reason = "libc calls for signalfd and the signal mask (AGENTS §9)")]
+//! Signals for `SignalWait`, through `libc`, since `rustix` has none of
+//! this: the calling thread's signal mask (`pthread_sigmask(3)`) on every
+//! target here, signals as descriptors (`signalfd(2)`) on Linux, and taking
+//! a pending signal on the kqueue targets (`sigtimedwait(2)`, or
+//! `sigpending(2)` and `sigwait(3)` on Apple systems).
+#![allow(
+    unsafe_code,
+    reason = "libc calls for the signal mask, signalfd and sigtimedwait (AGENTS §9)"
+)]
 
-use std::os::fd::{FromRawFd as _, OwnedFd};
+#[cfg(kqueue)]
+mod kqueue;
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(kqueue)]
+pub(crate) use kqueue::{RECORD_LEN, Record, Taken, decode, ignored, take};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{RECORD_LEN, Record, decode, open};
 
 use crate::error::{Error, ErrorKind};
-use crate::op::{AnySignal, RealtimeSignal, Signal, SignalInfo, SignalSet, SignalValue};
-
-/// `struct signalfd_siginfo` (`include/uapi/linux/signalfd.h`): what a
-/// read from a signalfd returns, one record per signal. Only the fields
-/// charon reports are named; every field is an integer, so any bytes the
-/// kernel writes are a valid value.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Record {
-    signo: u32,
-    errno: i32,
-    code: i32,
-    pid: u32,
-    uid: u32,
-    /// `ssi_fd`, `ssi_tid`, `ssi_band`, `ssi_overrun`, `ssi_trapno` and
-    /// `ssi_status`.
-    middle: [u32; 6],
-    /// `ssi_int`: the `int` half of the `sigval`.
-    int: i32,
-    /// `ssi_ptr`: the whole `sigval`, as an address.
-    ptr: u64,
-    /// `ssi_utime` to the end of the padding.
-    rest: [u8; 72],
-}
-
-/// The size the kernel writes, and the least a read must ask for.
-pub(crate) const RECORD_LEN: usize = 128;
-const _: () = assert!(size_of::<Record>() == RECORD_LEN);
-// The payload's offsets in the kernel's header.
-const _: () = assert!(core::mem::offset_of!(Record, int) == 44);
-const _: () = assert!(core::mem::offset_of!(Record, ptr) == 48);
+use crate::op::{AnySignal, RealtimeSignal, Signal, SignalSet};
 
 /// The C library's number for a standard signal.
 const fn standard_number(signal: Signal) -> libc::c_int {
@@ -62,8 +46,26 @@ const fn standard_number(signal: Signal) -> libc::c_int {
     }
 }
 
+// Every standard number is below 32, so below every real-time range
+// (`Realtime::signal` tries the range first), and no two are equal, so a
+// number names one signal.
+const _: () = {
+    let mut signals: &[Signal] = &Signal::ALL;
+    while let [signal, rest @ ..] = signals {
+        let signo = standard_number(*signal);
+        assert!(signo > 0 && signo < 32, "a classic signal number");
+        let mut others = rest;
+        while let [other, more @ ..] = others {
+            assert!(standard_number(*other) != signo, "two signals share a number");
+            others = more;
+        }
+        signals = rest;
+    }
+};
+
 /// The real-time signals this process may use: `SIGRTMIN()` to
-/// `SIGRTMAX()`, both included. The C library fixes them at start-up.
+/// `SIGRTMAX()`, both included. The C library fixes them at start-up
+/// (Linux), or the kernel does (FreeBSD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Realtime {
     pub(crate) min: libc::c_int,
@@ -71,9 +73,26 @@ pub(crate) struct Realtime {
 }
 
 impl Realtime {
+    /// No real-time signals: an empty range, which numbers nothing.
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    const NONE: Self = Self { min: 1, max: 0 };
+
     /// This process's range.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "asks the C library on Linux")
+    )]
     pub(crate) fn current() -> Self {
-        Self { min: libc::SIGRTMIN(), max: libc::SIGRTMAX() }
+        #[cfg(target_os = "linux")]
+        return Self { min: libc::SIGRTMIN(), max: libc::SIGRTMAX() };
+        // FreeBSD's `SIGRTMIN` and `SIGRTMAX` (`sys/sys/signal.h`), which
+        // the libc crate does not define. Not pinned by a test: none runs
+        // on FreeBSD.
+        #[cfg(target_os = "freebsd")]
+        return Self { min: 65, max: 126 };
+        // Apple systems have none; DragonFly's are not wired up yet.
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        return Self::NONE;
     }
 
     /// The number for `signal`, if it is in the range.
@@ -103,12 +122,12 @@ impl Realtime {
 
 /// The number for `signal` in this process, or `InvalidInput` for a
 /// real-time signal past `SIGRTMAX`.
-fn number(signal: AnySignal) -> Result<libc::c_int, Error> {
+pub(crate) fn number(signal: AnySignal) -> Result<libc::c_int, Error> {
     Realtime::current().number(signal).ok_or(Error::new(ErrorKind::InvalidInput))
 }
 
 /// `set` as the C library's `sigset_t`.
-fn sigset(set: SignalSet) -> Result<libc::sigset_t, Error> {
+pub(super) fn sigset(set: SignalSet) -> Result<libc::sigset_t, Error> {
     let mut raw = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `raw` is writable storage for one `sigset_t`.
     if unsafe { libc::sigemptyset(raw.as_mut_ptr()) } != 0 {
@@ -126,20 +145,18 @@ fn sigset(set: SignalSet) -> Result<libc::sigset_t, Error> {
     Ok(raw)
 }
 
-/// A non-blocking, close-on-exec signalfd for `set`.
-pub(crate) fn open(set: SignalSet) -> Result<OwnedFd, Error> {
+/// Whether `set` can be waited for here: not empty, and every signal
+/// numbered.
+///
+/// # Errors
+///
+/// `InvalidInput` if not, and the C library's error if it refuses.
+#[cfg(kqueue)]
+pub(crate) fn check(set: SignalSet) -> Result<(), Error> {
     if set.is_empty() {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
-    let mask = sigset(set)?;
-    // SAFETY: `mask` is an initialised `sigset_t`; -1 asks for a new
-    // descriptor.
-    let fd = unsafe { libc::signalfd(-1, &raw const mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: `signalfd` returned a new descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    sigset(set).map(drop)
 }
 
 /// The calling thread's signal mask.
@@ -181,23 +198,9 @@ pub(crate) fn block(set: SignalSet) -> Result<(), Error> {
     Ok(())
 }
 
-/// What `record` says. The kernel only writes signals of the descriptor's
-/// set, each of which [`Realtime::signal`] names (the round trip is
-/// proven), but the bytes are not trusted.
-pub(crate) fn decode(record: &Record) -> Option<SignalInfo> {
-    let signo = libc::c_int::try_from(record.signo).ok()?;
-    Some(SignalInfo {
-        signal: Realtime::current().signal(signo)?,
-        code: record.code,
-        sender_pid: record.pid,
-        sender_uid: record.uid,
-        value: SignalValue { int: record.int, ptr: record.ptr },
-    })
-}
-
 /// Test helpers: sending a signal to one thread, and looking at and taking
 /// pending ones.
-#[cfg(all(test, not(miri)))]
+#[cfg(all(test, target_os = "linux", not(miri)))]
 pub(crate) mod testing {
     #![expect(
         clippy::expect_used,
@@ -334,10 +337,7 @@ mod tests {
             assert_eq!(range.signal(signo), Some(signal), "{signal:?} as {signo}");
             numbered = numbered.checked_add(1).expect("count");
         }
-        let realtime = usize::try_from(range.max.checked_sub(range.min).expect("range"))
-            .expect("non-negative")
-            .checked_add(1)
-            .expect("count");
+        let realtime = (range.min..=range.max).count();
         assert_eq!(numbered, Signal::COUNT.checked_add(realtime).expect("count"));
     }
 }
@@ -360,12 +360,13 @@ mod proofs {
     }
 
     /// For any real-time range above the standard signals (32 and up on
-    /// Linux, 65 on FreeBSD), every signal the range numbers decodes back
-    /// to itself.
+    /// Linux, 65 on FreeBSD), and for an empty one (`Realtime::NONE`, on
+    /// Apple systems and DragonFly), every signal the range numbers
+    /// decodes back to itself.
     #[kani::proof]
     fn numbers_round_trip() {
         let (min, max): (libc::c_int, libc::c_int) = (kani::any(), kani::any());
-        kani::assume(min >= 32 && min <= max);
+        kani::assume(min > max || (min >= 32 && min <= max));
         let range = Realtime { min, max };
         let signal = any_signal();
         if let Some(signo) = range.number(signal) {

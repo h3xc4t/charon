@@ -139,8 +139,17 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 [target."cfg(target_os = \"linux\")".dev-dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["io_uring"] }
 
-# signalfd(2) and pthread_sigmask(3) for `SignalWait`: rustix leaves
-# signalfd unimplemented and has no signal-mask query. Linux only; already
-# in the tree through rustix, at the same version.
-[target."cfg(target_os = \"linux\")".dependencies]
+# kqueue targets: the `process` feature exports `rustix::process::Signal`,
+# the type `EventFilter::Signal` takes, for `SignalWait`. Adds no
+# dependency.
+[target."cfg(any(target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\"))".dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["process"] }
+
+# The signal mask (pthread_sigmask(3)) for `SignalWait`, with signalfd(2)
+# on Linux and sigtimedwait(2) (sigpending and sigwait on Apple systems) on
+# the kqueue targets: rustix leaves signalfd unimplemented and has no
+# signal-mask query or sigtimedwait. The targets are those of `build.rs`'s
+# `cfg(kqueue)` and Linux; already in the tree through rustix, at the same
+# version.
+[target."cfg(any(target_os = \"linux\", target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\"))".dependencies]
 libc = { version = "0.2.191", default-features = false }

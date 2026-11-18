@@ -170,6 +170,12 @@ impl<T> BySlot<T> {
         Self { entries: (0..capacity).map(|_| None).collect() }
     }
 
+    /// How many slots it has room for.
+    #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue visits every slot"))]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.entries.len()
+    }
+
     const fn slot(cookie: CompletionCookie) -> usize {
         usize_from(cookie.slot().value())
     }

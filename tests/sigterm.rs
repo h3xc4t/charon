@@ -92,8 +92,9 @@ mod linux {
         let Done::SignalWait { info, .. } = done.done else { panic!("{name}: not a signal wait") };
         let info = info.expect("a signal");
         assert_eq!(info.signal, Signal::Terminate.into());
-        assert_eq!(info.code, SI_USER, "{name}: sent with kill(2)");
-        assert_eq!(info.sender_pid, sender, "{name}: from the kill process");
+        let origin = info.origin.expect("signalfd reports the sender");
+        assert_eq!(origin.code, SI_USER, "{name}: sent with kill(2)");
+        assert_eq!(origin.sender_pid, sender, "{name}: from the kill process");
         let _canceling = engine.cancel(watchdog);
         while engine.wait().expect("wait").is_some() {}
     }

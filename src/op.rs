@@ -314,6 +314,21 @@ impl SignalSet {
         Self { standard: self.standard, realtime: self.realtime | Self::realtime_bit(signal) }
     }
 
+    /// This set with `signal`, of either kind, added.
+    #[must_use]
+    pub const fn with_any(self, signal: AnySignal) -> Self {
+        match signal {
+            AnySignal::Standard(signal) => self.with(signal),
+            AnySignal::Realtime(signal) => self.with_realtime(signal),
+        }
+    }
+
+    /// Whether the two sets hold a signal in common.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.standard & other.standard != 0 || self.realtime & other.realtime != 0
+    }
+
     /// Whether `signal` is in the set.
     #[must_use]
     pub const fn contains(self, signal: AnySignal) -> bool {
@@ -347,17 +362,17 @@ impl SignalSet {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`] for a real-time signal past this
-    /// system's `SIGRTMAX`, the C library's error if it refuses, and
-    /// [`ErrorKind::Unsupported`] outside Linux, so far. Nothing is
-    /// blocked on an error.
+    /// system's `SIGRTMAX` (Apple systems have none), the C library's error
+    /// if it refuses, and [`ErrorKind::Unsupported`] outside Linux, macOS,
+    /// FreeBSD and DragonFly, so far. Nothing is blocked on an error.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::missing_const_for_fn, reason = "calls the C library on Linux")
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
     )]
     pub fn block_on_this_thread(self) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", kqueue))]
         return crate::sys::signal::block(self);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", kqueue)))]
         return Err(Error::new(ErrorKind::Unsupported));
     }
 
@@ -409,10 +424,20 @@ pub struct SignalValue {
 pub struct SignalInfo {
     /// The signal.
     pub signal: AnySignal,
+    /// Who sent it and how, where the backend's kernel reports it: `None`
+    /// where it does not (the macOS opt-in route, Windows console events),
+    /// so a missing sender never reads as a `kill(2)` from process zero.
+    pub origin: Option<SignalOrigin>,
+}
+
+/// How a signal was sent, from the kernel's `siginfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignalOrigin {
     /// How it was sent: `si_code`, such as `SI_USER` (0) for `kill(2)`,
-    /// `SI_QUEUE` (-1) for `sigqueue(3)`, `SI_TKILL` (-6) for `tgkill(2)`,
-    /// `SI_KERNEL` (0x80), or a signal-specific code (`CLD_EXITED` for
-    /// [`Signal::Child`]).
+    /// `SI_QUEUE` (-1 on Linux) for `sigqueue(3)`, `SI_TKILL` (-6, Linux)
+    /// for `tgkill(2)`, `SI_KERNEL` (0x80, Linux), or a signal-specific code
+    /// (`CLD_EXITED` for [`Signal::Child`]). The numbers are the operating
+    /// system's own.
     pub code: i32,
     /// The sending process, where `code` says a process sent it; zero
     /// otherwise.
@@ -880,7 +905,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     ///
     /// Only valid in [`Engine::submit_chain`](crate::engine::Engine::submit_chain),
     /// directly after the operation it bounds; anywhere else it is
-    /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput).
+    /// rejected with [`ErrorKind::InvalidInput`].
     /// The operations after it in the chain start once the bounded one
     /// succeeds in time. io_uring only.
     ///
@@ -892,7 +917,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// first attempt returns, so it never fires on an operation that io_uring
     /// always runs in a worker thread, which makes that attempt there and
     /// blocks in it. Such a chain is rejected with
-    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported):
+    /// [`ErrorKind::Unsupported`]:
     /// a link timeout may follow neither [`Shutdown`](Self::Shutdown),
     /// [`Statx`](Self::Statx), [`MkdirAt`](Self::MkdirAt),
     /// [`UnlinkAt`](Self::UnlinkAt), [`RenameAt`](Self::RenameAt),
@@ -1210,5 +1235,42 @@ impl Ticket<Running> {
 
     pub(crate) const fn into_canceling(self) -> Ticket<Canceling> {
         Ticket { cookie: self.cookie, phase: PhantomData }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnySignal, RealtimeSignal, Signal, SignalSet};
+
+    fn realtime(offset: u8) -> RealtimeSignal {
+        RealtimeSignal::new(offset).expect("in range")
+    }
+
+    /// `with_any` adds a signal of either kind, as `with` and
+    /// `with_realtime` do.
+    #[test]
+    fn with_any_adds_either_kind() {
+        let set = SignalSet::EMPTY
+            .with_any(Signal::Terminate.into())
+            .with_any(AnySignal::Realtime(realtime(3)));
+        assert_eq!(set, SignalSet::of(Signal::Terminate).with_realtime(realtime(3)));
+        assert_eq!(set.iter().count(), 2);
+        // Adding one already there changes nothing.
+        assert_eq!(set.with_any(Signal::Terminate.into()), set);
+    }
+
+    /// Sets intersect only where they share a signal of the same kind.
+    #[test]
+    fn sets_intersect_on_a_shared_signal() {
+        let term = SignalSet::of(Signal::Terminate);
+        let rt = SignalSet::of_realtime(realtime(0));
+        assert!(term.intersects(term.with(Signal::Hangup)));
+        assert!(rt.intersects(rt.with(Signal::Terminate)));
+        // Controls: disjoint sets, of one kind and of both, and empty ones.
+        assert!(!term.intersects(SignalSet::of(Signal::Hangup)));
+        assert!(!term.intersects(rt));
+        assert!(!rt.intersects(SignalSet::of_realtime(realtime(1))));
+        assert!(!term.intersects(SignalSet::EMPTY));
+        assert!(!SignalSet::EMPTY.intersects(SignalSet::EMPTY));
     }
 }

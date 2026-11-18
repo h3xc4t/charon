@@ -234,19 +234,19 @@ impl RawMetadata {
 }
 
 /// The signals [`SyscallOp::SignalWait`](crate::op::SyscallOp::SignalWait)
-/// waits for, and room for the kernel's record of the one it takes.
+/// waits for, and room for the record of the one it takes.
 ///
-/// Holds a signalfd for the set, made by [`new`](Self::new), so running
-/// out of descriptors is an error there and never a failed wait. The
-/// kernel writes the record after `submit` returns; the engine decodes it
-/// into a [`SignalInfo`](crate::op::SignalInfo) and hands the buffer back
-/// in [`Done::SignalWait`](crate::op::Done::SignalWait), for the next
-/// wait.
+/// On Linux it holds a signalfd for the set, made by [`new`](Self::new),
+/// so running out of descriptors is an error there and never a failed
+/// wait. The kernel (Linux) or the kqueue driver writes the record after
+/// `submit` returns; the engine decodes it into a
+/// [`SignalInfo`](crate::op::SignalInfo) and hands the buffer back in
+/// [`Done::SignalWait`](crate::op::Done::SignalWait), for the next wait.
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", kqueue)),
     expect(
         missing_copy_implementations,
-        reason = "owns a descriptor on Linux, the same type everywhere"
+        reason = "owns a descriptor and an allocation on Unix, the same type everywhere"
     )
 )]
 pub struct SignalBuf {
@@ -254,18 +254,18 @@ pub struct SignalBuf {
     fd: std::os::fd::OwnedFd,
     /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
     /// `drop`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     ptr: NonNull<core::mem::MaybeUninit<crate::sys::signal::Record>>,
     signals: crate::op::SignalSet,
-    /// No backend outside Linux waits for signals yet, so there is no
+    /// No backend on this system waits for signals yet, so there is no
     /// buffer to make.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", kqueue)))]
     never: core::convert::Infallible,
 }
 
 // SAFETY: `SignalBuf` owns its allocation exclusively, like the `Box` it
-// came from, and its descriptor; the engine lets the kernel write the
-// record only while it owns the buffer.
+// came from, and its descriptor; the engine lets the kernel or the driver
+// write the record only while it owns the buffer.
 unsafe impl Send for SignalBuf {}
 
 // SAFETY: no method reads or writes the record through `&self` outside the
@@ -282,7 +282,7 @@ impl SignalBuf {
     /// `SIGRTMAX`, the kernel's error if it cannot make the signalfd
     /// (out of descriptors), and
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
-    /// outside Linux, so far.
+    /// outside Linux, macOS, FreeBSD and DragonFly, so far.
     #[cfg(target_os = "linux")]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         let fd = crate::sys::signal::open(signals)?;
@@ -295,9 +295,24 @@ impl SignalBuf {
     ///
     /// # Errors
     ///
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// for an empty set or a real-time signal past this system's
+    /// `SIGRTMAX` (Apple systems have none).
+    #[cfg(kqueue)]
+    pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
+        crate::sys::signal::check(signals)?;
+        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::uninit()));
+        // SAFETY: `Box::into_raw` never returns null.
+        Ok(Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, signals })
+    }
+
+    /// A buffer for waiting on `signals`.
+    ///
+    /// # Errors
+    ///
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported):
-    /// no backend outside Linux waits for signals yet.
-    #[cfg(not(target_os = "linux"))]
+    /// no backend on this system waits for signals yet.
+    #[cfg(not(any(target_os = "linux", kqueue)))]
     pub const fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         let _ = signals;
         Err(crate::error::Error::new(crate::error::ErrorKind::Unsupported))
@@ -326,30 +341,41 @@ impl SignalBuf {
         (fd, self.ptr.cast())
     }
 
+    /// Where the driver writes the record.
+    ///
+    /// # Safety
+    ///
+    /// The record is written only while this buffer is alive: the engine
+    /// keeps it in the operation's slot until the terminal event.
+    #[cfg(kqueue)]
+    pub(crate) const unsafe fn raw(&self) -> NonNull<u8> {
+        self.ptr.cast()
+    }
+
     /// The record a successful wait wrote.
     ///
     /// # Safety
     ///
     /// A wait on this buffer completed with a full record, and nothing
     /// writes it any more.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const unsafe fn read(&self) -> crate::sys::signal::Record {
         // SAFETY: the allocation is live and aligned, and nothing writes it
         // meanwhile (the caller's contract).
         let value = unsafe { self.ptr.as_ptr().read() };
-        // SAFETY: the caller's contract: the kernel wrote the whole record,
-        // every field of which is an integer.
+        // SAFETY: the caller's contract: the kernel or the driver wrote a
+        // whole, valid record.
         unsafe { value.assume_init() }
     }
 
-    /// Proof that no value exists outside Linux.
-    #[cfg(not(target_os = "linux"))]
+    /// Proof that no value exists on this system.
+    #[cfg(not(any(target_os = "linux", kqueue)))]
     pub(crate) const fn unreachable(&self) -> ! {
         match self.never {}
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 impl Drop for SignalBuf {
     fn drop(&mut self) {
         // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.

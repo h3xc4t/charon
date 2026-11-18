@@ -1718,17 +1718,33 @@ fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
     // rejected one's request is dropped before the operation goes back.
     let (descriptor, out) = unsafe { buf.raw() };
     let out = RawBuf::new(out, crate::sys::signal::RECORD_LEN);
-    Ok(Request::SignalWait { target: Target { descriptor, registered: None }, out })
+    let target = Target { descriptor, registered: None };
+    Ok(Request::SignalWait { signals: buf.signals(), target, out })
 }
 
-#[cfg(not(target_os = "linux"))]
+/// A signal wait's request. Its signals must be blocked on this thread, or
+/// the kernel would deliver them before the driver takes them, and not
+/// ignored, or the kernel would discard them (`sys::signal::ignored`).
+#[cfg(kqueue)]
+fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
+    if !crate::sys::signal::blocked(buf.signals())? || crate::sys::signal::ignored(buf.signals())? {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    // SAFETY: as on Linux: the buffer lives in the slot until the terminal
+    // event, and a rejected operation's request is dropped first.
+    let out = RawBuf::new(unsafe { buf.raw() }, crate::sys::signal::RECORD_LEN);
+    Ok(Request::SignalWait { signals: buf.signals(), out })
+}
+
+#[cfg(not(any(target_os = "linux", kqueue)))]
 const fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
     buf.unreachable()
 }
 
-/// The signal a finished wait took: the record the kernel wrote, if it
-/// wrote a whole one.
-#[cfg(target_os = "linux")]
+/// The signal a finished wait took: the record the kernel or the driver
+/// wrote, if it wrote a whole one.
+#[cfg(any(target_os = "linux", kqueue))]
+#[cfg_attr(kqueue, expect(clippy::missing_const_for_fn, reason = "decodes bytes on Linux"))]
 fn signal_info(buf: &SignalBuf, outcome: TerminalOutcome) -> Option<SignalInfo> {
     let TerminalOutcome::Completed(len) = outcome else {
         return None;
@@ -1742,7 +1758,7 @@ fn signal_info(buf: &SignalBuf, outcome: TerminalOutcome) -> Option<SignalInfo> 
     crate::sys::signal::decode(&record)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", kqueue)))]
 const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<SignalInfo> {
     buf.unreachable()
 }
@@ -5175,8 +5191,9 @@ mod tests {
                 let (info, buf) = signal_of(done.done);
                 let info = info.expect("a signal");
                 assert_eq!(info.signal, Signal::User1.into());
-                assert_eq!(info.code, -6, "SI_TKILL: sent to one thread");
-                assert_eq!(info.sender_pid, std::process::id());
+                let origin = info.origin.expect("signalfd reports the sender");
+                assert_eq!(origin.code, -6, "SI_TKILL: sent to one thread");
+                assert_eq!(origin.sender_pid, std::process::id());
                 assert!(!testing::pending(Signal::User1), "taken");
 
                 // The buffer serves the next wait.
@@ -5351,12 +5368,13 @@ mod tests {
                     assert_eq!(done.outcome, TerminalOutcome::Completed(128));
                     let info = signal_of(done.done).0.expect("a signal");
                     assert_eq!(info.signal, signal.into());
-                    assert_eq!(info.code, SI_QUEUE);
-                    assert_eq!(info.sender_pid, std::process::id());
-                    assert_eq!(info.value.ptr, value, "the whole sigval, signal {sent}");
+                    let origin = info.origin.expect("signalfd reports the sender");
+                    assert_eq!(origin.code, SI_QUEUE);
+                    assert_eq!(origin.sender_pid, std::process::id());
+                    assert_eq!(origin.value.ptr, value, "the whole sigval, signal {sent}");
                     #[cfg(target_endian = "little")]
                     assert_eq!(
-                        i64::from(info.value.int),
+                        i64::from(origin.value.int),
                         i64::try_from(value & 0xffff_ffff).expect("small"),
                         "the int half"
                     );

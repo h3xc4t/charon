@@ -198,8 +198,9 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             K::SignalWait,
             K::AsyncCancel,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[K::Send, K::SignalWait])),
-        (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[K::Send])),
+        (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
+            READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
+        }
         (Backend::DarwinKqueue, Os::Apple) => READINESS,
         (Backend::WinIocp, Os::Windows) => {
             KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout, K::AsyncCancel])
@@ -264,6 +265,14 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend) -> bool {
     )
 }
 
+/// Routing-table entries whose mechanism the backend has, where every
+/// route through it gives up a promise: refused unless the caller takes
+/// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
+/// take one without the risk of blocking (Q2, `docs/quirks.md`).
+const fn refused_by_default(kind: SyscallOpKind, backend: Backend) -> bool {
+    matches!((kind, backend), (SyscallOpKind::SignalWait, Backend::DarwinKqueue))
+}
+
 const fn built(tier: OptInTier) -> OptIn {
     OptIn { tier, status: Status::Built }
 }
@@ -277,8 +286,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
     match (kind, backend) {
-        // Q1: leak zero-copy buffers a stalled peer never releases.
-        (K::SendZeroCopy, B::LinuxIoUring) => Some(built(OptInTier::T1)),
+        // Q1: leak zero-copy buffers a stalled peer never releases. Q2:
+        // take a signal with `sigpending` and `sigwait`, which can block
+        // (P6).
+        (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue) => {
+            Some(built(OptInTier::T1))
+        }
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8); copying across file
         // systems through user space (P10).
@@ -311,7 +324,7 @@ pub const fn cell(kind: SyscallOpKind, backend: Backend, os: Os) -> Cell {
     let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend);
     let route = if routed && native(backend, os).contains(kind) {
         Route::Native
-    } else if routed {
+    } else if routed && !refused_by_default(kind, backend) {
         Route::Planned
     } else if opt_in.is_some() {
         Route::Refused
@@ -354,6 +367,7 @@ const fn check_native(os: Os) {
             assert!(!set.contains(*kind) || DRIVERS.contains(mask), "no driver");
             assert!(!set.contains(*kind) || capable(*kind).contains(mask), "not routed");
             assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend), "no mechanism");
+            assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend), "refused");
             kinds = rest;
         }
         backends = rest;
@@ -519,6 +533,14 @@ mod tests {
             Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
         );
         assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
+        assert_eq!(
+            cell(K::SignalWait, B::DarwinKqueue, Os::Apple),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
+        );
+        assert_eq!(
+            cell(K::SignalWait, B::BsdKqueue, Os::Bsd),
+            Cell { route: Route::Native, opt_in: None }
+        );
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
     }
 }

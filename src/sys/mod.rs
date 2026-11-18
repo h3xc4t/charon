@@ -39,7 +39,7 @@ pub(crate) mod epoll;
 pub(crate) mod iocp;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
 #[cfg(unix)]
 pub(crate) mod unix;
@@ -515,14 +515,22 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
         duration: Duration,
     },
-    /// A read of one record from the buffer's signalfd, which the engine
-    /// owns (in the operation's [`SignalBuf`](crate::path::SignalBuf))
-    /// until the terminal event; `out` is the record's room.
+    /// A wait for one of `signals`, writing its record to `out`, room the
+    /// engine owns (in the operation's [`SignalBuf`](crate::path::SignalBuf))
+    /// until the terminal event. On Linux a read of one record from the
+    /// buffer's signalfd, `target`; the kqueue driver takes the signal
+    /// itself and writes a [`SignalInfo`](crate::op::SignalInfo).
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "no `SignalBuf` exists outside Linux")
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "no `SignalBuf` exists on this system")
     )]
     SignalWait {
+        #[cfg_attr(
+            target_os = "linux",
+            expect(dead_code, reason = "the signalfd's own set holds them")
+        )]
+        signals: crate::op::SignalSet,
+        #[cfg(target_os = "linux")]
         target: Target<'a>,
         out: RawBuf,
     },
@@ -547,9 +555,13 @@ impl<'a> Request<'a> {
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
-            Self::SignalWait { target, out } => {
+            #[cfg(target_os = "linux")]
+            Self::SignalWait { target, out, .. } => {
                 (target, Attempt::Transfer(Transfer::Read { offset: None }, out))
             }
+            // The kqueue driver waits for signals itself.
+            #[cfg(not(target_os = "linux"))]
+            Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
             | Self::Shutdown { .. }
@@ -821,8 +833,8 @@ impl<'env> Primary<'env> {
     /// engine can use.
     pub(crate) fn open(
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(unused_variables, reason = "only Linux chooses between primaries")
+            not(any(target_os = "linux", kqueue)),
+            expect(unused_variables, reason = "only Linux and kqueue read it")
         )]
         config: &crate::engine::Config,
         capacity: usize,
@@ -838,7 +850,7 @@ impl<'env> Primary<'env> {
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity))
+                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks))
             }
             #[cfg(windows)]
             Notifier::Port(port) => {

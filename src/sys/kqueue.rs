@@ -9,7 +9,10 @@
 //!
 //! Every registration carries its operation's engine slot in `udata`, and
 //! timers use the slot as their identifier, so an event leads straight to
-//! the slot-indexed state. Timers are `EVFILT_TIMER` registrations and
+//! the slot-indexed state. Signal waits are the exception: one
+//! `EVFILT_SIGNAL` registration per signal serves every wait for it, and
+//! its event, which only says the signal came, wakes the waits for it,
+//! which take it with `sigtimedwait` (`sys::signal::take`). Timers are `EVFILT_TIMER` registrations and
 //! wakeups an `EVFILT_USER` trigger: neither uses a descriptor. kqueue
 //! removes a descriptor's registrations when it is closed, so dropping an
 //! operation's duplicate descriptor also deregisters it.
@@ -29,15 +32,17 @@ use rustix::event::kqueue::{
 };
 use rustix::io::Errno;
 
+use super::signal::{self, Taken};
 use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Wait,
+    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::SyscallOpKind;
+use crate::op::{AnySignal, SignalInfo, SignalSet, SyscallOpKind};
+use crate::quirks::Quirks;
 use crate::slots::BySlot;
 
 /// Identifier of the wakeup `EVFILT_USER` registration.
@@ -91,6 +96,43 @@ const fn timer_ident(cookie: CompletionCookie) -> isize {
     usize_from(cookie.slot().value()).cast_signed()
 }
 
+/// One past the highest signal number of any kqueue target (FreeBSD's
+/// `_SIG_MAXSIG`, 128): the length of the count of waits per signal.
+const SIGNALS: usize = 129;
+
+/// The registration watching signal `signo`. Not one-shot: it serves every
+/// wait for the signal until the last one ends. `CLEAR` resets it once
+/// reported, so a signal that came is reported once.
+fn signal_event(signo: libc::c_int, action: EventFlags) -> KEvent {
+    // SAFETY: `signo` is a signal number the C library names
+    // (`signal::number`), never zero, and this `Signal` only watches it:
+    // it never sends, takes or blocks one, or changes a handler.
+    let signal = unsafe { rustix::process::Signal::from_raw_unchecked(signo) };
+    KEvent::new(EventFilter::Signal { signal, times: 0 }, action, ptr::null_mut())
+}
+
+/// A signal wait: the signals it takes, and the room for the record of the
+/// one it takes, which the engine keeps until the terminal event.
+#[derive(Debug)]
+struct Waiter {
+    signals: SignalSet,
+    out: RawBuf,
+}
+
+/// Writes `info` to `out` and returns its length, or 0 for a signal the
+/// process does not name (which the engine reports as no record).
+fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
+    let Some(info) = info else {
+        return 0;
+    };
+    // SAFETY: `out` is a `SignalBuf`'s record, allocated for one
+    // `signal::Record` (`SignalInfo`) and so aligned for it, which the
+    // engine keeps alive and nothing else touches while the wait is in
+    // flight.
+    unsafe { out.ptr.cast::<signal::Record>().write(info) };
+    u32::try_from(signal::RECORD_LEN).unwrap_or(0)
+}
+
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
 struct Pending {
@@ -121,6 +163,13 @@ pub(crate) struct Driver<'env> {
     pending: BySlot<Pending>,
     /// Timers, by engine slot (also their kqueue identifier).
     timers: BySlot<()>,
+    /// Signal waits, by engine slot.
+    waiters: BySlot<Waiter>,
+    /// The waits for each signal, by number: its registration exists while
+    /// this is above zero. `SIGNALS` long, allocated at start-up.
+    watched: Box<[u32]>,
+    /// From [`Config::quirks`](crate::engine::Config::quirks).
+    quirks: Quirks,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
     events: Vec<KEvent>,
@@ -132,16 +181,20 @@ impl core::fmt::Debug for Driver<'_> {
             .field("kq", &self.kq)
             .field("pending", &self.pending)
             .field("timers", &self.timers)
+            .field("waiters", &self.waiters)
             .finish_non_exhaustive()
     }
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(kq: BorrowedFd<'env>, capacity: usize) -> Self {
+    pub(crate) fn new(kq: BorrowedFd<'env>, capacity: usize, quirks: Quirks) -> Self {
         Self {
             kq,
             pending: BySlot::new(capacity),
             timers: BySlot::new(capacity),
+            waiters: BySlot::new(capacity),
+            watched: vec![0; SIGNALS].into_boxed_slice(),
+            quirks,
             ready: VecDeque::with_capacity(capacity),
             events: Vec::with_capacity(EVENTS),
         }
@@ -219,6 +272,114 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, Ok(0)));
         }
     }
+
+    /// Whether this driver takes signal waits: everywhere but on Apple
+    /// systems, where only the `SIGNAL_WAIT_MAY_BLOCK` opt-in (Q2) lets it.
+    const fn waits_for_signals(&self) -> bool {
+        !cfg!(target_vendor = "apple") || self.quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)
+    }
+
+    /// Starts a signal wait: watches its signals, then takes one already
+    /// pending, which no event would report.
+    fn start_signal_wait(
+        &mut self,
+        cookie: CompletionCookie,
+        signals: SignalSet,
+        out: RawBuf,
+    ) -> Start {
+        if !self.waits_for_signals() {
+            return Start::Declined;
+        }
+        if self.waiters.insert(cookie, Waiter { signals, out }).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        if let Err(error) = self.watch(signals) {
+            self.waiters.remove(cookie);
+            return Start::Rejected(error);
+        }
+        if let Some(event) = self.take(cookie) {
+            self.ready.push_back(event);
+        }
+        Start::Accepted
+    }
+
+    /// Counts a wait for each of `signals`, registering a signal's event
+    /// for its first. On an error nothing is counted or registered.
+    fn watch(&mut self, signals: SignalSet) -> Result<(), Error> {
+        let mut done = SignalSet::EMPTY;
+        for signal in signals.iter() {
+            if let Err(error) = self.watch_one(signal) {
+                self.unwatch(done);
+                return Err(error);
+            }
+            done = done.with_any(signal);
+        }
+        Ok(())
+    }
+
+    fn watch_one(&mut self, signal: AnySignal) -> Result<(), Error> {
+        let signo = signal::number(signal)?;
+        let kq = self.kq;
+        let count = usize::try_from(signo)
+            .ok()
+            .and_then(|index| self.watched.get_mut(index))
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let more = count.checked_add(1).ok_or(Error::new(ErrorKind::Busy))?;
+        if *count == 0 {
+            apply(kq, &[signal_event(signo, EventFlags::ADD | EventFlags::CLEAR)])?;
+        }
+        *count = more;
+        Ok(())
+    }
+
+    /// Ends a wait for each of `signals`, deleting a signal's event after
+    /// its last.
+    fn unwatch(&mut self, signals: SignalSet) {
+        let kq = self.kq;
+        for signal in signals.iter() {
+            let Ok(signo) = signal::number(signal) else {
+                continue;
+            };
+            let Some(count) =
+                usize::try_from(signo).ok().and_then(|index| self.watched.get_mut(index))
+            else {
+                continue;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                // Fails only if the registration is already gone.
+                apply(kq, &[signal_event(signo, EventFlags::DELETE)]).ok();
+            }
+        }
+    }
+
+    /// Ends the wait `cookie` with a signal of its set, if one is pending.
+    fn take(&mut self, cookie: CompletionCookie) -> Option<Event> {
+        let waiter = self.waiters.get(cookie)?;
+        let result = match signal::take(waiter.signals) {
+            Ok(None) => return None,
+            Ok(Some(Taken(info))) => Ok(write_record(waiter.out, info)),
+            Err(error) => Err(error),
+        };
+        let waiter = self.waiters.remove(cookie)?;
+        self.unwatch(waiter.signals);
+        Some(Event::new(cookie, result))
+    }
+
+    /// Lets every wait for one of the signals `woken` take one.
+    fn on_signals(&mut self, woken: SignalSet, out: &mut VecDeque<Event>) {
+        for index in 0..self.waiters.capacity() {
+            let Some((cookie, waiter)) = self.waiters.get_slot(index) else {
+                continue;
+            };
+            if !waiter.signals.intersects(woken) {
+                continue;
+            }
+            if let Some(event) = self.take(cookie) {
+                out.push_back(event);
+            }
+        }
+    }
 }
 
 impl DriverTrait for Driver<'_> {
@@ -227,13 +388,18 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        // Apple's set leaves out `Send`, which could raise `SIGPIPE` there.
+        // Apple's set leaves out `Send`, which could raise `SIGPIPE` there,
+        // and `SignalWait`, which there needs an opt-in.
         coverage::native(self.backend(), Os::CURRENT).contains(kind)
+            || (kind == SyscallOpKind::SignalWait && self.waits_for_signals())
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         if let Request::Timeout { duration } = *request {
             return self.start_timer(cookie, duration);
+        }
+        if let Request::SignalWait { signals, out } = *request {
+            return self.start_signal_wait(cookie, signals, out);
         }
         // `supports` keeps `Send` away where it could raise `SIGPIPE`.
         if !self.supports(request.kind()) {
@@ -289,6 +455,9 @@ impl DriverTrait for Driver<'_> {
         } else if self.timers.remove(cookie).is_some() {
             self.deregister(EventFilter::Timer { ident: timer_ident(cookie), timer: None });
             self.ready.push_back(Event::canceled(cookie));
+        } else if let Some(waiter) = self.waiters.remove(cookie) {
+            self.unwatch(waiter.signals);
+            self.ready.push_back(Event::canceled(cookie));
         }
     }
 
@@ -308,6 +477,8 @@ impl DriverTrait for Driver<'_> {
         // Taken out so the handlers can borrow the driver mutably; the
         // allocation is reused across waits.
         let events = core::mem::take(&mut self.events);
+        let mut woken = SignalSet::EMPTY;
+        let range = signal::Realtime::current();
         for event in &events {
             let index = event.udata().addr();
             match event.filter() {
@@ -315,11 +486,17 @@ impl DriverTrait for Driver<'_> {
                 EventFilter::Read(_) | EventFilter::Write(_) => {
                     self.on_ready(index, event.flags(), event.data(), out);
                 }
+                EventFilter::Signal { signal, .. } => {
+                    woken = range.signal(signal.as_raw()).map_or(woken, |it| woken.with_any(it));
+                }
                 // The wakeup, or filters this driver never registers.
                 _ => {}
             }
         }
         self.events = events;
+        if !woken.is_empty() {
+            self.on_signals(woken, out);
+        }
         Ok(())
     }
 }

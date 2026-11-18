@@ -42,7 +42,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
 | `src/sys/iocp.rs` | Windows completion-port driver |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
-| `src/sys/signal.rs` | `signalfd` and the signal mask through `libc` (Linux), for `SignalWait` |
+| `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
@@ -436,7 +436,8 @@ states why it cannot lose information.
   unverified; a T4 route ships the proof that the claim is false and a
   reproducer instead.
 - Extern declarations come from `rustix` and `windows-sys`, and from `libc`
-  on Linux only where `rustix` has no call (`signalfd`, `pthread_sigmask`);
+  on Linux and the kqueue targets only where `rustix` has no call
+  (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`);
   wrap each call in a safe function that converts return codes to `Error`
   and ties lifetimes to the borrowed arguments. `#[repr(C)]` types only on that boundary.
 
@@ -544,7 +545,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `crossbeam-channel` | Bounded MPMC channels for the pool |
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
-| `libc` (Linux) | `signalfd(2)` and `pthread_sigmask(3)`, which `rustix` lacks (`SignalWait`) |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`) |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
