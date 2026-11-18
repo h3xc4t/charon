@@ -67,7 +67,7 @@ use crate::sys::{
     Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, Registered, Request, Start,
     Target, Wait,
 };
-use crate::vm::{Change, Registration, Reservation, VmId, VmRange, VmSlice};
+use crate::vm::{Change, Ended, Registration, Reservation, VmId, VmRange, VmSlice};
 
 /// How to set up an engine. Start from [`Config::default`].
 #[derive(Debug, Clone)]
@@ -1480,7 +1480,9 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
 }
 
 /// Reservations, for an engine whose buffers are their committed granules.
-impl<'r> Engine<'_, VmSlice<'r>> {
+/// One engine takes reservations of one [`Access`](crate::state::Access),
+/// the one its buffer type names.
+impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
     /// Registers `reservation`, so that [`SyscallOp::VmCommit`] and
     /// [`SyscallOp::VmDecommit`] can change its granules through the
     /// returned id.
@@ -1493,7 +1495,7 @@ impl<'r> Engine<'_, VmSlice<'r>> {
     ///
     /// [`ErrorKind::Busy`] if the table is full
     /// ([`Config::registered_reservations`]).
-    pub fn register_reservation(&mut self, reservation: &'r Reservation) -> Result<VmId, Error> {
+    pub fn register_reservation(&mut self, reservation: &'r Reservation<A>) -> Result<VmId, Error> {
         let vacant = self.reservations.vacant().ok_or(Error::new(ErrorKind::Busy))?;
         // SAFETY: the engine holds `VmSlice<'r>`s, so `'r` outlives it and
         // its table, which never hands the registration out.
@@ -1504,21 +1506,20 @@ impl<'r> Engine<'_, VmSlice<'r>> {
 }
 
 impl<S: KernelSource> Engine<'_, S> {
-    /// Marks the granules a finished commit or decommit changed: committed
-    /// after a commit that completed or a decommit cancelled before it
-    /// started, reserved otherwise.
+    /// Marks the granules a finished commit or decommit changed, as its
+    /// outcome says it left them (`vm::settle`).
     fn end_change(&self, done: &Done<S>, outcome: TerminalOutcome) {
-        let (range, committed) = if let Done::VmCommit(range) = *done {
-            (range, matches!(outcome, TerminalOutcome::Completed(_)))
+        let (range, change) = if let Done::VmCommit(range) = *done {
+            (range, Change::Commit)
         } else if let Done::VmDecommit(range) = *done {
-            (range, matches!(outcome, TerminalOutcome::Canceled(_)))
+            (range, Change::Decommit)
         } else {
             return;
         };
         if let Some(registration) =
             self.reservations.get(range.region.index, range.region.generation)
         {
-            registration.get().end(range.first, range.count, committed);
+            registration.get().end(range.first, range.count, change, Ended::from(outcome));
         }
     }
 }
@@ -3989,7 +3990,7 @@ mod tests {
             let two = NonZeroU32::new(2).expect("two");
             for change in [Change::Commit, Change::Decommit] {
                 for first in [0, 2] {
-                    let state = reservation.check(first, two, change);
+                    let state = reservation.core().check(first, two, change);
                     let busy = state.as_ref().is_err_and(|error| error.kind() == ErrorKind::Busy);
                     assert!(!busy, "granules {first}.. still changing ({backends:?})");
                 }

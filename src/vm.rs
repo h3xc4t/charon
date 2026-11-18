@@ -41,12 +41,15 @@
 
 use core::cell::RefCell;
 use core::fmt;
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use crate::buf::{CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource};
 use crate::error::{Error, ErrorKind};
+use crate::op::{CancelEffect, FailureEffect, TerminalOutcome};
 use crate::slab::{GranuleOrder, PageSize};
+use crate::state::{Access, ReadWrite, Readable, Writable};
 use crate::sys;
 
 /// A reservation registered with an engine
@@ -63,17 +66,17 @@ pub struct VmId {
 /// lifetime ([`VmSlice<'r>`]), so the reservation outlives the engine and
 /// every registration in it.
 #[derive(Debug)]
-pub(crate) struct Registration(NonNull<Reservation>);
+pub(crate) struct Registration(NonNull<Granules>);
 
 impl Registration {
     /// # Safety
     ///
     /// `reservation` outlives the registration.
-    pub(crate) unsafe fn new(reservation: &Reservation) -> Self {
-        Self(NonNull::from(reservation))
+    pub(crate) unsafe fn new<A: Access>(reservation: &Reservation<A>) -> Self {
+        Self(NonNull::from(&reservation.core))
     }
 
-    pub(crate) const fn get(&self) -> &Reservation {
+    pub(crate) const fn get(&self) -> &Granules {
         // SAFETY: `new`'s contract: the reservation is still alive, and is
         // only ever borrowed shared.
         unsafe { self.0.as_ref() }
@@ -93,17 +96,28 @@ pub struct VmRange {
     pub count: NonZeroU32,
 }
 
+/// What memory lies behind a granule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Backing {
+    /// The reservation's own anonymous memory, committed.
+    Anonymous,
+}
+
 /// What one granule of a reservation is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Granule {
     /// Address space only; no access.
     Reserved,
-    /// A commit or decommit on it is in flight.
+    /// An operation changing it is in flight.
     Changing,
-    /// Backed by memory, readable and writable, held by no slice.
-    Committed,
-    /// Committed and held by a [`VmSlice`].
-    Taken,
+    /// Memory behind it, held by no slice.
+    Backed(Backing),
+    /// Memory behind it, held by a [`VmSlice`].
+    Taken(Backing),
+    /// Something the reservation no longer knows may lie in it: a change
+    /// failed and could not put the address space back. Nothing starts on
+    /// it again, and dropping the reservation leaves it mapped.
+    Poisoned,
 }
 
 /// Which way an operation changes granules.
@@ -115,13 +129,61 @@ pub(crate) enum Change {
     Decommit,
 }
 
-impl Change {
-    /// The state every granule must be in for the change to start.
-    const fn from(self) -> Granule {
-        match self {
-            Self::Commit => Granule::Reserved,
-            Self::Decommit => Granule::Committed,
+/// How an operation that changed granules ended, as far as they are
+/// concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Ended {
+    /// It did what it was asked.
+    Done,
+    /// It did nothing: the granules are as they were.
+    Undone,
+    /// Part of it, or something else, may have happened.
+    Unknown,
+}
+
+impl From<TerminalOutcome> for Ended {
+    fn from(outcome: TerminalOutcome) -> Self {
+        match outcome {
+            TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(CancelEffect::Committed) => {
+                Self::Done
+            }
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+            | TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. } => Self::Undone,
+            TerminalOutcome::Canceled(CancelEffect::Partial(_) | CancelEffect::Uncertain)
+            | TerminalOutcome::Failed {
+                effect: FailureEffect::Partial(_) | FailureEffect::Uncertain,
+                ..
+            } => Self::Unknown,
         }
+    }
+}
+
+/// Whether `change` may start on a granule that is `state`: `None` if it
+/// may, otherwise why not.
+const fn refusal(change: Change, state: Granule) -> Option<ErrorKind> {
+    match (change, state) {
+        (Change::Commit, Granule::Reserved)
+        | (Change::Decommit, Granule::Backed(Backing::Anonymous)) => None,
+        // Wait for it, or for the slice to be dropped.
+        (_, Granule::Changing | Granule::Taken(_)) => Some(ErrorKind::Busy),
+        (Change::Commit, Granule::Backed(_))
+        | (Change::Decommit, Granule::Reserved)
+        | (_, Granule::Poisoned) => Some(ErrorKind::InvalidInput),
+    }
+}
+
+/// What a granule `change` started on becomes when it ends as `ended`. A
+/// commit that may have done part of its work leaves the granule
+/// reserved: committing again makes it accessible whatever the failure
+/// left, and nothing reads it before. A decommit that may have done part
+/// leaves it reserved too: its access may be gone.
+const fn settle(change: Change, ended: Ended) -> Granule {
+    match (change, ended) {
+        (Change::Commit, Ended::Done) | (Change::Decommit, Ended::Undone) => {
+            Granule::Backed(Backing::Anonymous)
+        }
+        (Change::Commit, Ended::Undone | Ended::Unknown)
+        | (Change::Decommit, Ended::Done | Ended::Unknown) => Granule::Reserved,
     }
 }
 
@@ -137,21 +199,39 @@ pub(crate) enum Commit {
     Lazy,
 }
 
+/// A reservation's address space and its granule table, whatever its
+/// [`Access`]: what an engine's registration points at.
+pub(crate) struct Granules {
+    base: NonNull<u8>,
+    granule: GranuleOrder,
+    count: u32,
+    table: RefCell<Box<[Granule]>>,
+}
+
 /// Address space reserved for granules of `2^order` bytes, committed and
-/// decommitted by an engine.
+/// decommitted by an engine. `A` says what user code may do with a
+/// granule's memory, and so what may back it ([`Access`]).
 ///
 /// Neither `Send` nor `Sync`: its granule table is used by one thread,
 /// like the engine it serves.
-pub struct Reservation {
-    base: NonNull<u8>,
-    /// Bytes reserved: every granule.
-    len: usize,
-    granule: GranuleOrder,
-    count: u32,
-    granules: RefCell<Box<[Granule]>>,
+pub struct Reservation<A: Access = ReadWrite> {
+    core: Granules,
+    access: PhantomData<fn() -> A>,
 }
 
 impl Reservation {
+    /// Reserves `count` granules of `2^order` bytes of [`ReadWrite`]
+    /// memory, with no memory behind them yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_access`](Self::with_access).
+    pub fn new(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+        Self::with_access(order, count)
+    }
+}
+
+impl<A: Access> Reservation<A> {
     /// Reserves `count` granules of `2^order` bytes, with no memory behind
     /// them.
     ///
@@ -160,7 +240,7 @@ impl Reservation {
     /// [`ErrorKind::InvalidInput`] if `count` is zero, a granule is smaller
     /// than the system's page, or the total overflows; the system's error
     /// if it cannot reserve the address space.
-    pub fn new(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+    pub fn with_access(order: GranuleOrder, count: u32) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         if count == 0 || order.bytes() < sys::os::page_size() {
             return Err(invalid());
@@ -168,52 +248,81 @@ impl Reservation {
         let len = span(order, count, 0, count).ok_or_else(invalid)?.1;
         let slots = usize::try_from(count).map_err(|_| invalid())?;
         let base = sys::os::reserve(len)?;
-        Ok(Self {
-            base,
-            len,
-            granule: order,
-            count,
-            granules: RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice()),
-        })
+        let table = RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice());
+        let core = Granules { base, granule: order, count, table };
+        Ok(Self { core, access: PhantomData })
     }
 
-    /// Takes committed granule `index`, or `None` if it is not committed,
-    /// is changing or is taken already.
+    /// Takes granule `index`, or `None` if it has no memory behind it, is
+    /// changing or is taken already.
     #[must_use]
-    pub fn take(&self, index: u32) -> Option<VmSlice<'_>> {
-        let mut granules = self.granules.try_borrow_mut().ok()?;
-        let granule = granules.get_mut(usize::try_from(index).ok()?)?;
-        if *granule != Granule::Committed {
-            return None;
-        }
-        let (offset, _) = span(self.granule, self.count, index, 1)?;
-        // In bounds: `span` keeps the granule inside the reservation.
-        let address = NonNull::new(self.base.as_ptr().wrapping_add(offset))?;
-        *granule = Granule::Taken;
-        Some(VmSlice { reservation: self, index, address })
+    pub fn take(&self, index: u32) -> Option<VmSlice<'_, A>> {
+        let address = self.core.take(index)?;
+        Some(VmSlice { core: &self.core, index, address, access: PhantomData })
     }
 
-    /// Whether granule `index` is committed, taken or not.
+    /// Whether granule `index` has memory behind it, taken or not.
     #[must_use]
     pub fn is_committed(&self, index: u32) -> bool {
-        self.state(index).is_some_and(|g| matches!(g, Granule::Committed | Granule::Taken))
+        self.core.state(index).is_some_and(|g| matches!(g, Granule::Backed(_) | Granule::Taken(_)))
     }
 
     /// Bytes in one granule.
     #[must_use]
     pub fn granule(&self) -> usize {
-        self.granule.bytes()
+        self.core.granule.bytes()
     }
 
     /// Granules in the reservation.
     #[must_use]
     pub const fn granules(&self) -> u32 {
-        self.count
+        self.core.count
     }
 
+    /// The granule table, for tests that change granules directly.
+    #[cfg(test)]
+    pub(crate) const fn core(&self) -> &Granules {
+        &self.core
+    }
+}
+
+impl Granules {
     fn state(&self, index: u32) -> Option<Granule> {
-        let granules = self.granules.try_borrow().ok()?;
-        granules.get(usize::try_from(index).ok()?).copied()
+        let table = self.table.try_borrow().ok()?;
+        table.get(usize::try_from(index).ok()?).copied()
+    }
+
+    /// Marks granule `index` taken and returns its address, if it has
+    /// memory behind it and is held by nothing.
+    fn take(&self, index: u32) -> Option<NonNull<u8>> {
+        let mut table = self.table.try_borrow_mut().ok()?;
+        let granule = table.get_mut(usize::try_from(index).ok()?)?;
+        let Granule::Backed(backing) = *granule else { return None };
+        let (offset, _) = span(self.granule, self.count, index, 1)?;
+        // In bounds: `span` keeps the granule inside the reservation.
+        let address = NonNull::new(self.base.as_ptr().wrapping_add(offset))?;
+        *granule = Granule::Taken(backing);
+        Some(address)
+    }
+
+    /// Gives back granule `index`, taken by a slice being dropped: it
+    /// keeps the memory it had.
+    fn give_back(&self, index: u32) {
+        let Ok(mut table) = self.table.try_borrow_mut() else {
+            debug_assert!(false, "the granule table is borrowed");
+            return;
+        };
+        let granule = usize::try_from(index).ok().and_then(|index| table.get_mut(index));
+        if let Some(granule) = granule
+            && let Granule::Taken(backing) = *granule
+        {
+            *granule = Granule::Backed(backing);
+        }
+    }
+
+    /// Bytes in one granule.
+    pub(crate) fn granule(&self) -> usize {
+        self.granule.bytes()
     }
 
     /// Where granules `first..first + count` lie, if `change` can start on
@@ -233,15 +342,11 @@ impl Reservation {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (offset, len) =
             span(self.granule, self.count, first, count.get()).ok_or_else(invalid)?;
-        let granules = self.granules.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
+        let table = self.table.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
         let range = granule_range(first, count).ok_or_else(invalid)?;
-        let granules = granules.get(range).ok_or_else(invalid)?;
-        for &granule in granules {
-            match granule {
-                state if state == change.from() => {}
-                Granule::Changing | Granule::Taken => return Err(Error::new(ErrorKind::Busy)),
-                Granule::Reserved | Granule::Committed => return Err(invalid()),
-            }
+        let granules = table.get(range).ok_or_else(invalid)?;
+        if let Some(kind) = granules.iter().find_map(|&granule| refusal(change, granule)) {
+            return Err(Error::new(kind));
         }
         // In bounds: `span` keeps the range inside the reservation.
         let address = NonNull::new(self.base.as_ptr().wrapping_add(offset)).ok_or_else(invalid)?;
@@ -254,22 +359,21 @@ impl Reservation {
         self.set(first, count, Granule::Changing);
     }
 
-    /// Marks granules `first..first + count` committed or reserved, as the
-    /// operation that changed them ended.
-    pub(crate) fn end(&self, first: u32, count: NonZeroU32, committed: bool) {
-        let state = if committed { Granule::Committed } else { Granule::Reserved };
-        self.set(first, count, state);
+    /// Marks granules `first..first + count` as `change`, ended as
+    /// `ended`, left them.
+    pub(crate) fn end(&self, first: u32, count: NonZeroU32, change: Change, ended: Ended) {
+        self.set(first, count, settle(change, ended));
     }
 
     fn set(&self, first: u32, count: NonZeroU32, state: Granule) {
         // The table is borrowed only inside this type's methods, none of
         // which calls out while holding it.
-        let Ok(mut granules) = self.granules.try_borrow_mut() else {
+        let Ok(mut table) = self.table.try_borrow_mut() else {
             debug_assert!(false, "the granule table is borrowed");
             return;
         };
         let Some(range) = granule_range(first, count) else { return };
-        if let Some(granules) = granules.get_mut(range) {
+        if let Some(granules) = table.get_mut(range) {
             granules.fill(state);
         }
     }
@@ -298,27 +402,59 @@ fn granule_range(first: u32, count: NonZeroU32) -> Option<core::ops::Range<usize
     Some(start..start.checked_add(usize::try_from(count.get()).ok()?)?)
 }
 
-impl Drop for Reservation {
+/// The runs of granules a dropped reservation releases, as `(first,
+/// count)`: every maximal run that holds no poisoned granule. `None` if
+/// a granule is changing or taken: the memory may still be used, so
+/// nothing is released.
+fn releasable(table: &[Granule]) -> Option<impl Iterator<Item = (usize, usize)> + '_> {
+    let busy = table.iter().any(|granule| matches!(granule, Granule::Changing | Granule::Taken(_)));
+    if busy {
+        return None;
+    }
+    let poisoned = |granule: &Granule| *granule == Granule::Poisoned;
+    let mut first = 0_usize;
+    Some(core::iter::from_fn(move || {
+        let rest = table.get(first..)?;
+        let skip = rest.iter().take_while(|&granule| poisoned(granule)).count();
+        let start = first.checked_add(skip)?;
+        let run = table.get(start..)?.iter().take_while(|&granule| !poisoned(granule)).count();
+        first = start.checked_add(run)?;
+        (run > 0).then_some((start, run))
+    }))
+}
+
+impl Drop for Granules {
     fn drop(&mut self) {
         // A slice borrows the reservation, so one still counted here was
         // leaked (`mem::forget`, or an engine that could not drain), as is
         // a change still in flight: the memory may still be used. Keep it.
-        let busy = self
-            .granules
-            .get_mut()
-            .iter()
-            .any(|granule| matches!(granule, Granule::Changing | Granule::Taken));
-        if busy {
-            return;
+        // A poisoned granule may hold a mapping that is not ours; keep it
+        // too, and release the rest.
+        let (granule, count) = (self.granule.bytes(), self.table.get_mut().len());
+        let Some(runs) = releasable(self.table.get_mut()) else { return };
+        for (first, run) in runs {
+            // Windows releases a reservation only whole, from its base.
+            if cfg!(windows) && run != count {
+                return;
+            }
+            let (Some(offset), Some(len)) = (first.checked_mul(granule), run.checked_mul(granule))
+            else {
+                return;
+            };
+            // In bounds: the run lies inside the table, so inside the
+            // reservation.
+            let Some(address) = NonNull::new(self.base.as_ptr().wrapping_add(offset)) else {
+                return;
+            };
+            // SAFETY: the run is whole granules of the address space
+            // `reserve` gave, is released only here, and nothing is left
+            // to use it. Failure leaves it reserved, which is harmless.
+            unsafe { sys::os::unmap(address, len) }.ok();
         }
-        // SAFETY: the address space came from `reserve` with this length,
-        // is released only here, and nothing is left to use it. Failure
-        // leaves it reserved, which is harmless.
-        unsafe { sys::os::unmap(self.base, self.len) }.ok();
     }
 }
 
-impl fmt::Debug for Reservation {
+impl<A: Access> fmt::Debug for Reservation<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reservation")
             .field("granule", &self.granule())
@@ -327,15 +463,25 @@ impl fmt::Debug for Reservation {
     }
 }
 
-/// One committed granule of a [`Reservation`], given back on drop; it
-/// stays committed.
-pub struct VmSlice<'r> {
-    reservation: &'r Reservation,
-    index: u32,
-    address: NonNull<u8>,
+impl fmt::Debug for Granules {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Granules")
+            .field("granule", &self.granule())
+            .field("granules", &self.count)
+            .finish_non_exhaustive()
+    }
 }
 
-impl VmSlice<'_> {
+/// One granule of a [`Reservation`] with memory behind it, given back on
+/// drop; it keeps its memory.
+pub struct VmSlice<'r, A: Access = ReadWrite> {
+    core: &'r Granules,
+    index: u32,
+    address: NonNull<u8>,
+    access: PhantomData<fn() -> A>,
+}
+
+impl<A: Access> VmSlice<'_, A> {
     /// Which granule this is.
     #[must_use]
     pub const fn index(&self) -> u32 {
@@ -343,27 +489,25 @@ impl VmSlice<'_> {
     }
 }
 
-impl Drop for VmSlice<'_> {
+impl<A: Access> Drop for VmSlice<'_, A> {
     fn drop(&mut self) {
-        let Some(count) = NonZeroU32::new(1) else { return };
-        self.reservation.end(self.index, count, true);
+        self.core.give_back(self.index);
     }
 }
 
-impl fmt::Debug for VmSlice<'_> {
+impl<A: Access> fmt::Debug for VmSlice<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmSlice").field("index", &self.index).finish_non_exhaustive()
     }
 }
 
 // SAFETY: the granule lies inside the reservation, which stays reserved
-// while any slice borrows it (and forever if one is leaked); it is
-// committed, readable and writable, and stays so while the slice holds it,
-// since a decommit is refused for a taken granule; its address is fixed at
-// `take`, so moves do not change it; each granule is held by one slice at a
-// time; committed anonymous memory is zero-filled or holds what was
-// written to it, so it is initialised, and usable from any thread.
-unsafe impl KernelSource for VmSlice<'_> {
+// while any slice borrows it (and forever if one is leaked); a change on it
+// is refused while the slice holds it, so nothing maps over or unmaps it;
+// its address is fixed at `take`, so moves do not change it; each granule
+// is held by one slice at a time, and the crate forms no reference to it;
+// the kernel checks each byte it reaches.
+unsafe impl<A: Access> KernelSource for VmSlice<'_, A> {
     fn as_ptr(&self) -> NonNull<u8> {
         self.address
     }
@@ -373,24 +517,28 @@ unsafe impl KernelSource for VmSlice<'_> {
     }
 }
 
-// SAFETY: as for `KernelSource` above.
-unsafe impl OpaqueSource for VmSlice<'_> {
+// SAFETY: as for `KernelSource` above: the granule is the slice's alone.
+unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
     fn capacity(&self) -> usize {
-        self.reservation.granule()
+        self.core.granule()
     }
 }
 
-// SAFETY: the facts above cover this contract too: the memory is
-// mapped, initialised, and reached only through this value.
-unsafe impl MemorySource for VmSlice<'_> {}
+// SAFETY: a `Readable` reservation maps no file (`ADMITS_FILES` is false),
+// so the granule is the reservation's own anonymous memory, committed
+// readable and writable: zero-filled or holding what was written to it,
+// so initialised; private, so nothing else writes it; usable from any
+// thread.
+unsafe impl<A: Readable> MemorySource for VmSlice<'_, A> {}
 
-// SAFETY: ordinary loads and stores to committed anonymous memory have no
-// side effects.
-unsafe impl CpuAccessible for VmSlice<'_> {}
+// SAFETY: ordinary loads from committed anonymous memory have no side
+// effects.
+unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 
-// SAFETY: committed anonymous memory is mapped writable, ordinary stores to it have no side
-// effects, and only this value reaches it.
-unsafe impl CpuWritable for VmSlice<'_> {}
+// SAFETY: a `Writable` reservation commits its anonymous memory writable,
+// ordinary stores to it have no side effects, and only this value reaches
+// it.
+unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 
 #[cfg(test)]
 mod tests {
@@ -417,20 +565,73 @@ mod tests {
             Reservation::new(GranuleOrder::new(16).expect("order"), 4).expect("reserve");
         let two = NonZeroU32::new(2).expect("two");
         assert!(reservation.take(0).is_none(), "nothing committed");
-        let decommit = reservation.check(0, one(), Change::Decommit).expect_err("reserved");
+        let decommit = reservation.core().check(0, one(), Change::Decommit).expect_err("reserved");
         assert_eq!(decommit.kind(), ErrorKind::InvalidInput);
-        let (_, len) = reservation.check(1, two, Change::Commit).expect("reserved");
+        let (_, len) = reservation.core().check(1, two, Change::Commit).expect("reserved");
         assert_eq!(len, 2 << 16);
-        let past = reservation.check(3, two, Change::Commit).expect_err("past the end");
+        let past = reservation.core().check(3, two, Change::Commit).expect_err("past the end");
         assert_eq!(past.kind(), ErrorKind::InvalidInput);
 
-        reservation.begin(1, two);
-        let busy = reservation.check(0, two, Change::Commit).expect_err("changing");
+        reservation.core().begin(1, two);
+        let busy = reservation.core().check(0, two, Change::Commit).expect_err("changing");
         assert_eq!(busy.kind(), ErrorKind::Busy);
         assert!(reservation.take(1).is_none(), "changing");
-        reservation.end(1, two, false);
+        reservation.core().end(1, two, Change::Commit, Ended::Undone);
         assert!(!reservation.is_committed(1), "a failed commit leaves it reserved");
-        reservation.check(1, two, Change::Commit).expect("reserved again");
+        reservation.core().check(1, two, Change::Commit).expect("reserved again");
+    }
+
+    /// A slice gives its granule back with the memory it had, and a
+    /// dropped reservation releases every run but a poisoned one.
+    #[test]
+    #[cfg(not(miri))]
+    fn slices_give_back_what_they_took() {
+        let reservation =
+            Reservation::new(GranuleOrder::new(16).expect("order"), 4).expect("reserve");
+        reservation.core().begin(0, one());
+        reservation.core().end(0, one(), Change::Commit, Ended::Done);
+        let slice = reservation.take(0).expect("committed");
+        assert!(reservation.take(0).is_none(), "taken");
+        let busy = reservation.core().check(0, one(), Change::Decommit).expect_err("taken");
+        assert_eq!(busy.kind(), ErrorKind::Busy);
+        drop(slice);
+        assert_eq!(reservation.core().state(0), Some(Granule::Backed(Backing::Anonymous)));
+        reservation.core().check(0, one(), Change::Decommit).expect("given back");
+    }
+
+    #[test]
+    fn releases_every_run_without_poison() {
+        use Granule::{Changing, Poisoned, Reserved, Taken};
+        let anon = Granule::Backed(Backing::Anonymous);
+        let runs = |table: &[Granule]| releasable(table).map(Iterator::collect::<Vec<_>>);
+        assert_eq!(runs(&[Reserved, anon, Reserved]), Some(vec![(0, 3)]));
+        assert_eq!(
+            runs(&[Poisoned, anon, Poisoned, Poisoned, Reserved]),
+            Some(vec![(1, 1), (4, 1)])
+        );
+        assert_eq!(runs(&[Poisoned, Poisoned]), Some(vec![]));
+        assert_eq!(runs(&[Reserved, Changing]), None, "in flight");
+        assert_eq!(runs(&[Taken(Backing::Anonymous)]), None, "leaked slice");
+    }
+
+    #[test]
+    fn outcomes_say_how_granules_were_left() {
+        let error = Error::new(ErrorKind::Other);
+        let failed = |effect| TerminalOutcome::Failed { error, effect };
+        let seven = NonZeroU32::new(7).expect("seven");
+        let cases = [
+            (TerminalOutcome::Completed(0), Ended::Done),
+            (TerminalOutcome::Canceled(CancelEffect::Committed), Ended::Done),
+            (TerminalOutcome::Canceled(CancelEffect::NoEffect), Ended::Undone),
+            (failed(FailureEffect::NoEffect), Ended::Undone),
+            (TerminalOutcome::Canceled(CancelEffect::Uncertain), Ended::Unknown),
+            (TerminalOutcome::Canceled(CancelEffect::Partial(seven)), Ended::Unknown),
+            (failed(FailureEffect::Uncertain), Ended::Unknown),
+            (failed(FailureEffect::Partial(seven)), Ended::Unknown),
+        ];
+        for (outcome, ended) in cases {
+            assert_eq!(Ended::from(outcome), ended, "{outcome:?}");
+        }
     }
 
     #[test]
@@ -447,6 +648,97 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// Granule tables the release proof explores: up to this many
+    /// granules, enough for a run on each side of a poisoned one.
+    const TABLE: usize = 4;
+
+    fn any_granule() -> Granule {
+        let backing = Backing::Anonymous;
+        match kani::any::<u8>() {
+            0 => Granule::Reserved,
+            1 => Granule::Changing,
+            2 => Granule::Backed(backing),
+            3 => Granule::Taken(backing),
+            _ => Granule::Poisoned,
+        }
+    }
+
+    fn any_change() -> Change {
+        if kani::any() { Change::Commit } else { Change::Decommit }
+    }
+
+    fn any_ended() -> Ended {
+        match kani::any::<u8>() {
+            0 => Ended::Done,
+            1 => Ended::Undone,
+            _ => Ended::Unknown,
+        }
+    }
+
+    /// The change that undoes `change`.
+    const fn inverse(change: Change) -> Change {
+        match change {
+            Change::Commit => Change::Decommit,
+            Change::Decommit => Change::Commit,
+        }
+    }
+
+    /// For every change, granule state and ending: a change starts only
+    /// from its own state, and is busy exactly on a changing or taken
+    /// granule; nothing starts on a poisoned one; an ending never leaves
+    /// a granule changing or taken; an undone change leaves it where the
+    /// change starts again, a done one where its inverse starts.
+    #[kani::proof]
+    fn granules_change_only_as_allowed() {
+        let (change, state, ended) = (any_change(), any_granule(), any_ended());
+        let refused = refusal(change, state);
+        let busy = matches!(state, Granule::Changing | Granule::Taken(_));
+        assert_eq!(refused == Some(ErrorKind::Busy), busy);
+        if state == Granule::Poisoned {
+            assert!(refused.is_some());
+        }
+        let after = settle(change, ended);
+        assert!(!matches!(after, Granule::Changing | Granule::Taken(_)));
+        assert_eq!(refusal(change, settle(change, Ended::Undone)), None);
+        assert_eq!(refusal(inverse(change), settle(change, Ended::Done)), None);
+        if refusal(change, state).is_none() {
+            assert_eq!(settle(change, Ended::Undone), state);
+        }
+    }
+
+    /// For every table of up to `TABLE` granules: nothing is released
+    /// while a granule is changing or taken; otherwise the runs are in
+    /// order, disjoint, non-empty and maximal, and cover exactly the
+    /// granules that are not poisoned.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn releases_exactly_the_unpoisoned_runs() {
+        let table: [Granule; TABLE] = core::array::from_fn(|_| any_granule());
+        let len: usize = kani::any_where(|&len| len <= TABLE);
+        let table = &table[..len];
+        let busy = table.iter().any(|g| matches!(g, Granule::Changing | Granule::Taken(_)));
+        let Some(runs) = releasable(table) else {
+            assert!(busy);
+            return;
+        };
+        assert!(!busy);
+        let mut covered = [false; TABLE];
+        let mut next = 0;
+        for (first, count) in runs {
+            assert!(count > 0 && first >= next && first + count <= len);
+            // Maximal: poison (or an end) on each side.
+            assert!(first == 0 || table[first - 1] == Granule::Poisoned);
+            assert!(first + count == len || table[first + count] == Granule::Poisoned);
+            for index in first..first + count {
+                covered[index] = true;
+            }
+            next = first + count;
+        }
+        for index in 0..len {
+            assert_eq!(covered[index], table[index] != Granule::Poisoned);
+        }
+    }
 
     /// Every span `span` returns lies inside the reservation, and every
     /// range inside it gets one.

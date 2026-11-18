@@ -44,6 +44,15 @@ mod sealed {
     // `pub` on purpose: `pub(crate)` here would put a private trait in the
     // public bounds of `BufState` and `Phase`.
     pub trait Sealed {}
+
+    /// What the crate reads from an [`Access`](super::Access), unnameable
+    /// downstream.
+    pub trait AccessRule {
+        /// Whether a reservation of this access may map a file: only if
+        /// its slices make no promise a file's pages could break (another
+        /// mapping writes them, a truncation leaves them unbacked).
+        const ADMITS_FILES: bool;
+    }
 }
 
 /// A lifecycle state of an [`IoBuf`](crate::buf::IoBuf).
@@ -55,6 +64,47 @@ pub trait UserOwned: BufState {}
 
 /// Sub-state of an operation the kernel currently owns.
 pub trait Phase: sealed::Sealed {}
+
+/// What user code may do with the memory of a
+/// [`Reservation`](crate::vm::Reservation)'s granules, and so what may back
+/// them.
+///
+/// A granule that may map a file is not loaded from:
+///
+/// ```compile_fail,E0277
+/// use charon::buf::CpuAccessible;
+/// use charon::state::KernelOnly;
+/// use charon::vm::VmSlice;
+///
+/// fn load<S: CpuAccessible>(_: &S) {}
+/// fn run(slice: &VmSlice<'_, KernelOnly>) {
+///     load(slice);
+/// }
+/// ```
+///
+/// and the set of accesses is closed:
+///
+/// ```compile_fail,E0277
+/// enum Mine {}
+/// impl charon::state::Access for Mine {} // `Sealed` is not implemented
+/// ```
+pub trait Access: sealed::Sealed + sealed::AccessRule {}
+
+/// An [`Access`] under which user code may load the memory.
+pub trait Readable: Access {}
+
+/// An [`Access`] under which user code may also store to the memory.
+pub trait Writable: Readable {}
+
+/// Only the kernel reaches the memory, through its address: granules may
+/// map a file, whose pages another mapping may write or a truncation may
+/// take away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KernelOnly {}
+
+/// Anonymous memory only, which user code reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadWrite {}
 
 /// Not handed to the kernel; the user fills or inspects the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,6 +134,21 @@ impl sealed::Sealed for Running {}
 impl sealed::Sealed for Canceling {}
 impl<P: Phase> sealed::Sealed for InFlight<P> {}
 
+impl sealed::Sealed for KernelOnly {}
+impl sealed::Sealed for ReadWrite {}
+
+impl sealed::AccessRule for KernelOnly {
+    const ADMITS_FILES: bool = true;
+}
+impl sealed::AccessRule for ReadWrite {
+    const ADMITS_FILES: bool = false;
+}
+
+impl Access for KernelOnly {}
+impl Access for ReadWrite {}
+impl Readable for ReadWrite {}
+impl Writable for ReadWrite {}
+
 impl BufState for Unsubmitted {}
 impl BufState for Completed {}
 impl<P: Phase> BufState for InFlight<P> {}
@@ -93,6 +158,10 @@ impl UserOwned for Completed {}
 
 impl Phase for Running {}
 impl Phase for Canceling {}
+
+// A `Readable` access maps no file: `VmSlice`'s `MemorySource` rests on
+// it. One line per `Readable` marker; the set is sealed.
+const _: () = assert!(!<ReadWrite as sealed::AccessRule>::ADMITS_FILES);
 
 // The trait set every marker must keep.
 const _: () = {
@@ -104,4 +173,6 @@ const _: () = {
     assert_marker::<Canceling>();
     assert_marker::<InFlight<Running>>();
     assert_marker::<InFlight<Canceling>>();
+    assert_marker::<KernelOnly>();
+    assert_marker::<ReadWrite>();
 };

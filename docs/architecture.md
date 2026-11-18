@@ -940,8 +940,10 @@ allocator metadata from backing memory:
     change its granules on the pool (`mprotect` + `MADV_POPULATE_WRITE`,
     Q6; `mprotect` + `MADV_DONTNEED`; `VirtualAlloc` `MEM_COMMIT` /
     `VirtualFree` `MEM_DECOMMIT`), with each granule's state (reserved,
-    changing, committed, taken) in host memory, and `Reservation::take`
-    lends a committed granule as a `VmSlice` buffer. *Open:* sparse
+    changing, backed, taken, poisoned) in host memory, and
+    `Reservation::take` lends a backed granule as a `VmSlice` buffer.
+    A reservation's access (`Reservation<A>`, `VmSlice<'r, A>`;
+    decision 36) says what user code may do with its memory. *Open:* sparse
     handles, and `VmBindSparse` / `VmUnbindSparse`
     (binding physical/DMA-heap/Vulkan backing chunks onto sparse sub-ranges).
   - *Residency & paging (`MemAdvise`):* `IORING_OP_MADVISE`
@@ -1582,3 +1584,29 @@ The questions previously open here are settled by Design decisions 6,
     the user: "Rejection seems reasonable"). Ruled by the user: "We
     take the read-only shared view approach, but we encode the
     readable/writable state as a new typestate parameter".
+36. **A reservation's access is a typestate parameter; how a change
+    ended decides its granules.** `Reservation<A: Access = ReadWrite>`
+    and `VmSlice<'r, A>` carry a sealed `Access`: `ReadWrite`
+    (anonymous memory only; slices are `MemorySource`, `CpuAccessible`
+    and `CpuWritable` through the capability traits `Readable` and
+    `Writable`) or `KernelOnly` (granules may map a file, so slices are
+    `KernelSource` only: another mapping may write the pages, a
+    truncation take them away, and the kernel answers `EFAULT` where a
+    load would raise `SIGBUS`). Whether an access admits files is a
+    sealed constant, asserted false for every `Readable` one. The
+    engine's registration points at the reservation's untyped core, so
+    its table stays one type; an engine registers reservations of the
+    access its buffer type names, one per engine. Each granule is
+    `Reserved`, `Changing`, `Backed(backing)`, `Taken(backing)` or
+    `Poisoned`; a slice gives its granule back with the backing it
+    had. When a change ends, its `TerminalOutcome` is reduced to done
+    (completed, or a cancel that committed), undone (`NoEffect`) or
+    unknown (`Partial`, `Uncertain`), and one pure function, proven
+    with Kani, maps change and ending to the granules' next state; the
+    effect the caller sees and the table cannot disagree. A commit or
+    decommit that ended unknown leaves its granules reserved, as
+    before. `Poisoned` is for a change that could not put the address
+    space back (stage 2b): nothing starts on it, and a dropped
+    reservation releases every maximal run without poison and keeps
+    the rest (Windows releases only the whole reservation). Ruled by
+    the user with decision 35's view.

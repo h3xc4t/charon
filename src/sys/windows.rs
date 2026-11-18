@@ -106,8 +106,9 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
 /// # Safety
 ///
 /// `address` came from one `map_anonymous` or `reserve` call, is not
-/// released yet, and
-/// nothing (no reference, no in-flight operation) uses it any more.
+/// released yet, and nothing (no reference, no in-flight operation) uses
+/// any of it any more: the whole allocation is released, whatever `len`
+/// says.
 pub(crate) unsafe fn unmap(address: NonNull<u8>, _len: usize) -> Result<(), Error> {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
     // SAFETY: the caller's contract; `MEM_RELEASE` takes size zero.

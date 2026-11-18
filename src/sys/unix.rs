@@ -150,9 +150,11 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
 ///
 /// # Safety
 ///
-/// `address` and `len` are exactly what one `map_anonymous` or `reserve`
-/// call returned and was given, the mapping is not unmapped yet, and nothing (no
-/// reference, no in-flight operation) uses it any more.
+/// `address` and `len` are what one `map_anonymous` or `reserve` call
+/// returned and was given, or a page-aligned range inside it (a
+/// reservation releases what it can when some granules must stay), that
+/// range is not unmapped yet, and nothing (no reference, no in-flight
+/// operation) uses it any more.
 pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error> {
     // SAFETY: the caller's contract.
     unsafe { rustix::mm::munmap(address.as_ptr().cast(), len) }?;
