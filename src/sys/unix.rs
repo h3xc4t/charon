@@ -146,6 +146,123 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
     Ok(0)
 }
 
+/// What a failed [`map_file`] or [`unmap_file`] left where the granules
+/// are.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// Reserved again, as [`reserve`] left it: no access, nothing else
+    /// mapped there.
+    Reserved,
+    /// Not known: a hole, part of the old mapping, or someone else's.
+    Unknown,
+}
+
+/// Maps `range.len` bytes of `fd` from `offset`, shared, readable and
+/// writable, over `range` of a reservation. The file is mapped where the
+/// kernel chooses first, so every refusal of the file (`EACCES` for one
+/// opened read-only, `ENODEV` for one that cannot be mapped) leaves the
+/// range untouched; then the mapping is moved onto the range
+/// (`mremap(2)` with `MREMAP_FIXED`). If the move fails, the range may
+/// have been unmapped, so it is reserved again ([`reserve_again`]).
+///
+/// # Errors
+///
+/// The system's error, with what it left in the range.
+///
+/// # Safety
+///
+/// As for [`commit`]: `range` lies inside one reservation, whose granules
+/// in it are reserved and changing (nothing refers to them, and nothing
+/// else changes them).
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn map_file(
+    range: RawRange,
+    fd: BorrowedFd<'_>,
+    offset: u64,
+) -> Result<u32, (Error, Left)> {
+    use rustix::mm::{MapFlags, MremapFlags, ProtFlags};
+    let (target, len) = (range.ptr.as_ptr().cast(), range.len);
+    let access = ProtFlags::READ | ProtFlags::WRITE;
+    // SAFETY: a new mapping at an address the kernel chooses replaces
+    // nothing that exists.
+    let mapped = unsafe {
+        rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, fd, offset)
+    };
+    let temporary = mapped.map_err(|errno| (Error::from(errno), Left::Reserved))?;
+    // SAFETY: `temporary` is the mapping just made, which nothing refers
+    // to; the range is the reservation's own and nothing refers to it
+    // (the caller's contract). `MREMAP_FIXED` moves the mapping exactly
+    // there or fails.
+    let moved =
+        unsafe { rustix::mm::mremap_fixed(temporary, len, len, MremapFlags::MAYMOVE, target) };
+    let Err(errno) = moved else { return Ok(0) };
+    // A failed move leaves the mapping where it was. Failing to unmap it
+    // leaks address space the reservation never owned, which is harmless.
+    // SAFETY: the temporary mapping is still ours alone.
+    unsafe { rustix::mm::munmap(temporary, len) }.ok();
+    // SAFETY: the caller's contract.
+    Err((errno.into(), unsafe { reserve_again(range) }))
+}
+
+/// Takes the file's mapping out of `range`, reserving it again: an
+/// anonymous mapping with no access over it (`MAP_FIXED`), as [`reserve`]
+/// makes. If that fails, the range is reserved again where nothing is
+/// mapped ([`reserve_again`]); only if that fails too is its state
+/// unknown.
+///
+/// # Errors
+///
+/// The system's error, when the range's state is unknown.
+///
+/// # Safety
+///
+/// As for [`map_file`], but the granules map a file that [`map_file`]
+/// mapped, and nothing refers to them.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    let (target, len) = (range.ptr.as_ptr().cast(), range.len);
+    let flags = MapFlags::PRIVATE | MapFlags::FIXED;
+    // SAFETY: the caller's contract: the range is the reservation's own,
+    // nothing refers to it, and only the file's mapping is replaced.
+    // `MAP_FIXED` maps exactly there or fails.
+    let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let Err(errno) = replaced else { return Ok(0) };
+    // SAFETY: the caller's contract.
+    match unsafe { reserve_again(range) } {
+        Left::Reserved => Ok(0),
+        Left::Unknown => Err(errno.into()),
+    }
+}
+
+/// Reserves `range` again after a change failed, without replacing
+/// anything (`MAP_FIXED_NOREPLACE`, Linux 4.17; an older kernel takes the
+/// address as a hint): [`Left::Reserved`] if the whole range was free and
+/// is reserved now, [`Left::Unknown`] if anything is mapped in it, which
+/// stays as it is.
+///
+/// # Safety
+///
+/// `range` lies inside one reservation, whose granules in it are
+/// changing, so nothing refers to them.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn reserve_again(range: RawRange) -> Left {
+    use rustix::mm::{MapFlags, ProtFlags};
+    let (target, len) = (range.ptr.as_ptr().cast(), range.len);
+    let flags = MapFlags::PRIVATE | MapFlags::FIXED_NOREPLACE;
+    // SAFETY: `MAP_FIXED_NOREPLACE` (or a hint) replaces nothing.
+    let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let Ok(address) = mapped else { return Left::Unknown };
+    if address == target {
+        return Left::Reserved;
+    }
+    // A kernel without the flag mapped elsewhere: undo that.
+    // SAFETY: the mapping just made, which nothing refers to.
+    unsafe { rustix::mm::munmap(address, len) }.ok();
+    Left::Unknown
+}
+
 /// Unmaps what [`map_anonymous`] mapped or [`reserve`] reserved.
 ///
 /// # Safety
@@ -260,7 +377,9 @@ pub(crate) fn perform_blocking(
             return Err(Errno::INVAL.into());
         }
         // Advice names memory, not a descriptor (`madvise`).
-        Request::MemAdvise { .. } | Request::Vm { .. } => return Err(Errno::INVAL.into()),
+        Request::MemAdvise { .. } | Request::Vm { .. } | Request::MemMap { .. } => {
+            return Err(Errno::INVAL.into());
+        }
         Request::Shutdown { how, .. } => {
             shutdown(fd, how)?;
             0
@@ -812,6 +931,7 @@ pub(crate) fn perform_ready(
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
+        | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -944,6 +1064,52 @@ mod tests {
         statx.stx_mtime.tv_sec = -1;
         statx.stx_mtime.tv_nsec = 5;
         statx
+    }
+
+    /// Pins what `reserve_again` relies on (`MAP_FIXED_NOREPLACE`,
+    /// journal 0071): a hole is reserved again, and a range with anything
+    /// mapped in it, whole or in part, is refused and left as it was.
+    #[test]
+    #[cfg(not(miri))]
+    fn reserving_again_replaces_nothing() {
+        use rustix::mm::{MapFlags, ProtFlags};
+        let page = page_size();
+        // Low in the address space: the kernel gives a mapping without
+        // an address the highest free gap that fits, so no other test's
+        // thread maps into a hole here while space above is free (and
+        // 128 GiB fits a 39-bit address space).
+        let low = core::ptr::without_provenance_mut::<core::ffi::c_void>(1 << 37);
+        let flags = MapFlags::PRIVATE | MapFlags::FIXED_NOREPLACE;
+        // SAFETY: `MAP_FIXED_NOREPLACE` replaces nothing.
+        let base = unsafe { rustix::mm::mmap_anonymous(low, 3 * page, ProtFlags::empty(), flags) }
+            .expect("reserve low");
+        let base = NonNull::new(base.cast::<u8>()).expect("mapped");
+        let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
+        let middle = RawRange { ptr: at(1), len: page };
+        // SAFETY: the test's own reservation; nothing refers to it.
+        unsafe { unmap(middle.ptr, page) }.expect("hole");
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved, "a hole");
+
+        let access = ProtFlags::READ | ProtFlags::WRITE;
+        let flags = MapFlags::PRIVATE | MapFlags::FIXED;
+        // SAFETY: as above; this stands for someone else's mapping.
+        let foreign =
+            unsafe { rustix::mm::mmap_anonymous(middle.ptr.as_ptr().cast(), page, access, flags) }
+                .expect("foreign");
+        // SAFETY: just mapped readable and writable, one page.
+        unsafe { foreign.cast::<u8>().write(0x77) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve_again(middle) }, Left::Unknown, "mapped");
+        // SAFETY: the first page, the test's own.
+        unsafe { unmap(base, page) }.expect("hole");
+        let both = RawRange { ptr: base, len: 2 * page };
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve_again(both) }, Left::Unknown, "partly mapped");
+        // SAFETY: still mapped readable: nothing replaced it.
+        assert_eq!(unsafe { foreign.cast::<u8>().read() }, 0x77);
+        // SAFETY: the test's own pages; nothing refers to them now.
+        unsafe { unmap(base, 3 * page) }.expect("release");
     }
 
     #[test]

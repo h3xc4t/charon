@@ -229,6 +229,8 @@ enum Held<S: KernelSource, P: Phase> {
     },
     VmCommit(VmRange),
     VmDecommit(VmRange),
+    MemMap(VmRange),
+    MemUnmap(VmRange),
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
@@ -265,6 +267,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
             SyscallOp::VmCommit { range } => Self::VmCommit(range),
             SyscallOp::VmDecommit { range } => Self::VmDecommit(range),
+            SyscallOp::MemMap { range, .. } => Self::MemMap(range),
+            SyscallOp::MemUnmap { range } => Self::MemUnmap(range),
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
@@ -297,6 +301,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
+            Self::MemMap(range) => Held::MemMap(range),
+            Self::MemUnmap(range) => Held::MemUnmap(range),
             Self::Timeout => Held::Timeout,
             Self::LinkTimeout => Held::LinkTimeout,
             Self::SignalWait(buf) => Held::SignalWait(buf),
@@ -331,6 +337,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::VmCommit(_) => SyscallOpKind::VmCommit,
             Self::VmDecommit(_) => SyscallOpKind::VmDecommit,
+            Self::MemMap(_) => SyscallOpKind::MemMap,
+            Self::MemUnmap(_) => SyscallOpKind::MemUnmap,
             Self::Timeout => SyscallOpKind::Timeout,
             Self::LinkTimeout => SyscallOpKind::LinkTimeout,
             Self::SignalWait(_) => SyscallOpKind::SignalWait,
@@ -363,6 +371,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MemAdvise { .. }
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
+            | Self::MemMap(_)
+            | Self::MemUnmap(_)
             | Self::Timeout
             | Self::LinkTimeout
             | Self::SignalWait(_)
@@ -396,7 +406,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A failed read of a signalfd took no signal; a failed
             // lookup changed nothing.
             | Self::SignalWait(_)
-            | Self::ResolveDns { .. } => FailureEffect::NoEffect,
+            | Self::ResolveDns { .. }
+            // A map that left its granules unknown says so
+            // (`Moved::Unknown`); any other failure reserved them again.
+            | Self::MemMap(_) => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
@@ -409,6 +422,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MemAdvise { .. }
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
+            // A failed unmap could not reserve its granules again.
+            | Self::MemUnmap(_)
             | Self::FsSync
             | Self::Fallocate
             | Self::CopyFileRange
@@ -458,9 +473,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
-            // The pool cancels a commit or decommit only before it starts.
+            // The pool cancels a change of granules only before it starts.
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
+            | Self::MemMap(_)
+            | Self::MemUnmap(_)
             // A cancelled wait took no signal; it stays pending. A
             // lookup is cancelled only before it starts.
             | Self::SignalWait(_)
@@ -533,6 +550,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(range) => Done::VmCommit(range),
             Self::VmDecommit(range) => Done::VmDecommit(range),
+            Self::MemMap(range) => Done::MemMap(range),
+            Self::MemUnmap(range) => Done::MemUnmap(range),
             Self::Timeout => Done::Timeout,
             Self::LinkTimeout => Done::LinkTimeout,
             Self::SignalWait(buf) => {
@@ -1506,13 +1525,17 @@ impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
 }
 
 impl<S: KernelSource> Engine<'_, S> {
-    /// Marks the granules a finished commit or decommit changed, as its
+    /// Marks the granules a finished change of them left, as its
     /// outcome says it left them (`vm::settle`).
     fn end_change(&self, done: &Done<S>, outcome: TerminalOutcome) {
         let (range, change) = if let Done::VmCommit(range) = *done {
             (range, Change::Commit)
         } else if let Done::VmDecommit(range) = *done {
             (range, Change::Decommit)
+        } else if let Done::MemMap(range) = *done {
+            (range, Change::Map)
+        } else if let Done::MemUnmap(range) = *done {
+            (range, Change::Unmap)
         } else {
             return;
         };
@@ -1683,7 +1706,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
-        | Request::Vm { .. }
+        | Request::Vm { .. } | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
@@ -1821,8 +1844,10 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::MemAdvise { ref buf, advice } => {
             Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
         }
-        SyscallOp::VmCommit { range } => vm_request(reservations, range, Change::Commit)?,
-        SyscallOp::VmDecommit { range } => vm_request(reservations, range, Change::Decommit)?,
+        SyscallOp::VmCommit { .. }
+        | SyscallOp::VmDecommit { .. }
+        | SyscallOp::MemMap { .. }
+        | SyscallOp::MemUnmap { .. } => vm_request(op, files, reservations)?,
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
@@ -1832,9 +1857,13 @@ fn describe<'a, S: KernelSource>(
     })
 }
 
-/// Marks the granules an accepted commit or decommit changes.
+/// Marks the granules an accepted change of them changes.
 fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, S>) {
-    let (SyscallOp::VmCommit { range } | SyscallOp::VmDecommit { range }) = *op else {
+    let (SyscallOp::VmCommit { range }
+    | SyscallOp::VmDecommit { range }
+    | SyscallOp::MemMap { range, .. }
+    | SyscallOp::MemUnmap { range }) = *op
+    else {
         return;
     };
     if let Some(registration) = reservations.get(range.region.index, range.region.generation) {
@@ -1842,22 +1871,68 @@ fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &Syscal
     }
 }
 
-/// The request to `change` `range`, if it can start.
+/// The request for `op`, a change of a reservation's granules, if it
+/// can start.
 ///
 /// # Errors
 ///
-/// [`ErrorKind::BadDescriptor`] if `range` names no reservation of this
-/// engine; otherwise as [`Reservation::check`].
-fn vm_request<'a>(
+/// [`ErrorKind::BadDescriptor`] if its range names no reservation of this
+/// engine; otherwise as [`Granules::check`](crate::vm::Granules::check),
+/// and for a map as [`map_request`].
+fn vm_request<'a, S: KernelSource>(
+    op: &SyscallOp<'a, S>,
+    files: &'a Slots<Registered>,
     reservations: &Slots<Registration>,
-    range: VmRange,
-    change: Change,
 ) -> Result<Request<'a>, Error> {
+    if let SyscallOp::MemMap { target, offset, range } = *op {
+        return map_request(resolve(files, target)?, offset, reservations, range);
+    }
+    let (range, change) = if let SyscallOp::VmCommit { range } = *op {
+        (range, Change::Commit)
+    } else if let SyscallOp::VmDecommit { range } = *op {
+        (range, Change::Decommit)
+    } else if let SyscallOp::MemUnmap { range } = *op {
+        (range, Change::Unmap)
+    } else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
     let VmId { index, generation } = range.region;
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let (ptr, len) = registration.get().check(range.first, range.count, change)?;
     Ok(Request::Vm { range: RawRange { ptr, len }, change })
+}
+
+/// The request to map `target` from `offset` into `range`, if it can
+/// start.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `offset` is not a multiple of the
+/// system's page or the mapping would reach past `i64::MAX` in the file;
+/// [`ErrorKind::BadDescriptor`] if `range` names no reservation of this
+/// engine; otherwise as [`Granules::check`](crate::vm::Granules::check).
+fn map_request<'a>(
+    target: Target<'a>,
+    offset: u64,
+    reservations: &Slots<Registration>,
+    range: VmRange,
+) -> Result<Request<'a>, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let page = u64::try_from(crate::sys::os::page_size()).map_err(|_| invalid())?;
+    if offset.checked_rem(page) != Some(0) {
+        return Err(invalid());
+    }
+    let VmId { index, generation } = range.region;
+    let registration =
+        reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+    let (ptr, len) = registration.get().check(range.first, range.count, Change::Map)?;
+    // `off_t`, as for `Fallocate`.
+    let end = u64::try_from(len).ok().and_then(|len| offset.checked_add(len));
+    if end.is_none_or(|end| i64::try_from(end).is_err()) {
+        return Err(invalid());
+    }
+    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len } })
 }
 
 /// An open's request. `O_TRUNC` without write access is unspecified
@@ -2145,6 +2220,24 @@ mod outcome_tests {
 
     /// Both changes may fail after part of their work (a commit's undo
     /// can fail too); neither has started when a cancel stops it.
+    /// A map that failed says whether it left its granules unknown
+    /// (`Moved::Unknown`), so its quiet failure did nothing; an unmap
+    /// fails only when it could not reserve them again. Neither has
+    /// started when a cancel stops it.
+    #[test]
+    fn maps_fail_quietly_and_unmaps_uncertainly() {
+        use crate::buf::Heap;
+        use crate::vm::{VmId, VmRange};
+        let region = VmId { index: 0, generation: 0 };
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        let (map, unmap) = (Held::<Heap, Running>::MemMap(range), Held::MemUnmap(range));
+        assert_eq!(map.quiet_failure(), FailureEffect::NoEffect);
+        assert_eq!(unmap.quiet_failure(), FailureEffect::Uncertain);
+        for held in [map, unmap] {
+            assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
+        }
+    }
+
     #[test]
     fn reservation_changes_fail_uncertainly() {
         use crate::buf::Heap;
@@ -2187,7 +2280,7 @@ mod tests {
         Symlinks, UnlinkKind,
     };
     use crate::path::MetadataBuf;
-    use crate::state::Unsubmitted;
+    use crate::state::{KernelOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
 
     /// The process's state, shared by every test engine as the
@@ -2447,6 +2540,8 @@ mod tests {
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
+                    K::MemMap,
+                    K::MemUnmap,
                     K::Timeout,
                     K::LinkTimeout,
                     K::SignalWait,
@@ -2479,6 +2574,8 @@ mod tests {
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
+                    K::MemMap,
+                    K::MemUnmap,
                     K::Timeout,
                     K::SignalWait,
                     K::AsyncCancel,
@@ -2503,6 +2600,8 @@ mod tests {
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
+                    K::MemMap,
+                    K::MemUnmap,
                     K::AsyncCancel,
                 ],
             ),
@@ -3773,20 +3872,29 @@ mod tests {
         VmRange { region, first, count: NonZeroU32::new(count).expect("count") }
     }
 
-    /// Submits a commit or decommit of `range` and returns its outcome.
-    fn change(
-        engine: &mut Engine<'_, VmSlice<'_>>,
+    /// Submits a commit, decommit or unmap of `range` and returns its
+    /// outcome.
+    fn change<A: crate::state::Access>(
+        engine: &mut Engine<'_, VmSlice<'_, A>>,
         range: VmRange,
         change: Change,
     ) -> TerminalOutcome {
         let op = match change {
             Change::Commit => SyscallOp::VmCommit { range },
             Change::Decommit => SyscallOp::VmDecommit { range },
+            Change::Unmap => SyscallOp::MemUnmap { range },
+            // A map names its file: `map` submits it.
+            Change::Map => {
+                let error = Error::new(ErrorKind::InvalidInput);
+                return TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
+            }
         };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        let back =
-            matches!(done.done, Done::VmCommit(back) | Done::VmDecommit(back) if back == range);
+        let back = matches!(
+            done.done,
+            Done::VmCommit(back) | Done::VmDecommit(back) | Done::MemUnmap(back) if back == range
+        );
         assert!(back, "the range comes back");
         done.outcome
     }
@@ -4030,6 +4138,196 @@ mod tests {
                     assert_eq!(reservation.is_committed(3), !decommitted);
                     if !decommitted {
                         let outcome = change(engine, range, Change::Decommit);
+                        assert_eq!(outcome, TerminalOutcome::Completed(0));
+                    }
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    const GRANULE: usize = 1 << 16;
+
+    /// A reservation of four 64 KiB granules that may map files.
+    fn kernel_only() -> Reservation<KernelOnly> {
+        let order = crate::slab::GranuleOrder::new(16).expect("order");
+        Reservation::with_access(order, 4).expect("reserve")
+    }
+
+    /// A memfd of two granules: the first all `0x5a`, the second zero.
+    fn mappable() -> File {
+        let file = File::from(memfd());
+        let len = u64::try_from(2 * GRANULE).expect("len");
+        file.set_len(len).expect("size");
+        file.write_all_at(&vec![0x5a; GRANULE], 0).expect("fill");
+        file
+    }
+
+    /// Maps `file` from `offset` into `range` and returns the outcome.
+    fn map(
+        engine: &mut Engine<'_, VmSlice<'_, KernelOnly>>,
+        file: &impl AsFd,
+        offset: u64,
+        range: VmRange,
+    ) -> TerminalOutcome {
+        let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range };
+        let _ticket = engine.submit(op).expect("submit");
+        let done = only(engine);
+        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        done.outcome
+    }
+
+    /// A mapped file's granules carry transfers both ways: the kernel
+    /// reads the file through them and writes it through them. A taken
+    /// granule is not unmapped; unmapping reserves the granules again.
+    #[test]
+    fn files_map_into_kernel_only_granules() {
+        for &backends in &ALL {
+            let (reservation, file, sink) = (kernel_only(), mappable(), File::from(memfd()));
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                assert!(reservation.is_committed(1) && !reservation.is_committed(2));
+                let whole = u32::try_from(GRANULE).expect("granule");
+
+                let mut first = IoBuf::new(reservation.take(0).expect("mapped"));
+                first.set_len(GRANULE);
+                let target = sink.as_fd().into();
+                let write = SyscallOp::Write { target, buf: first, offset: Some(0) };
+                let _ticket = engine.submit(write).expect("submit");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(whole));
+                let Done::Write(held) = done.done else { panic!("a write") };
+                let mut copied = vec![0; GRANULE];
+                sink.read_exact_at(&mut copied, 0).expect("read");
+                assert!(copied.iter().all(|&byte| byte == 0x5a), "read through the mapping");
+
+                let second = IoBuf::new(reservation.take(1).expect("mapped"));
+                let read = SyscallOp::Read { target, buf: second, offset: Some(0) };
+                let _ticket = engine.submit(read).expect("submit");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(whole));
+                let at = u64::try_from(GRANULE).expect("offset");
+                file.read_exact_at(&mut copied, at).expect("read");
+                assert!(copied.iter().all(|&byte| byte == 0x5a), "written through the mapping");
+
+                let busy = engine.submit(SyscallOp::MemUnmap { range }).expect_err("taken");
+                assert_eq!(busy.error.kind(), ErrorKind::Busy);
+                drop(held);
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+                // Reserved again, as a commit sees.
+                assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// What a map cannot start on is refused with the operation back, and
+    /// the granules stay as they were.
+    #[test]
+    fn maps_refuse_what_cannot_start() {
+        for &backends in &ALL {
+            let (reservation, file) = (kernel_only(), mappable());
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 1);
+                let page = u64::try_from(crate::sys::os::page_size()).expect("page");
+                let cases = [
+                    (file.as_fd(), 1, range, ErrorKind::InvalidInput),
+                    (file.as_fd(), u64::MAX - page + 1, range, ErrorKind::InvalidInput),
+                    (file.as_fd(), 0, granules(id, 3, 2), ErrorKind::InvalidInput),
+                    // A socket's mapping may wait on its driver: no backend
+                    // takes it.
+                    (socket.as_fd(), 0, range, ErrorKind::Unsupported),
+                ];
+                for (target, offset, range, kind) in cases {
+                    let op = SyscallOp::MemMap { target: target.into(), offset, range };
+                    let refused = engine.submit(op).expect_err("refused");
+                    assert_eq!(refused.error.kind(), kind, "{:?}", refused.op);
+                }
+                let reserved =
+                    engine.submit(SyscallOp::MemUnmap { range }).expect_err("nothing mapped");
+                assert_eq!(reserved.error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                let decommit = SyscallOp::VmDecommit { range };
+                let mapped = engine.submit(decommit).expect_err("a file, not committed memory");
+                assert_eq!(mapped.error.kind(), ErrorKind::InvalidInput);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A reservation user code reads and writes maps no file.
+    #[test]
+    fn read_write_reservations_refuse_files() {
+        let (reservation, file) = (reservation(), mappable());
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(POOL), |engine| {
+            let id = engine.register_reservation(&reservation).expect("register");
+            let range = granules(id, 0, 1);
+            let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range };
+            let refused = engine.submit(op).expect_err("refused");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        })
+        .expect("engine");
+    }
+
+    /// A file the system refuses to map (shared and writable, opened
+    /// read-only: `EACCES`) fails with no effect, before anything moves:
+    /// the granules are reserved and map the next file.
+    #[test]
+    fn refused_files_leave_granules_reserved() {
+        for &backends in &ALL {
+            let (reservation, file) = (kernel_only(), mappable());
+            let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+            let read_only = File::open(path).expect("reopen read-only");
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                let TerminalOutcome::Failed { error, effect } = map(engine, &read_only, 0, range)
+                else {
+                    panic!("a read-only file maps only read-only");
+                };
+                assert_eq!(error.os_code(), rustix::io::Errno::ACCESS.raw_os_error());
+                assert_eq!(effect, FailureEffect::NoEffect);
+                assert!(!reservation.is_committed(0));
+                assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Cancelling a map or unmap stops it only before it starts, leaving
+    /// the granules as they were; either way they end as the outcome says.
+    #[test]
+    fn cancelled_maps_leave_granules_as_they_were() {
+        for &backends in &ALL {
+            let (reservation, file) = (kernel_only(), mappable());
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                for _ in 0..50 {
+                    let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range };
+                    let ticket = engine.submit(op).expect("submit");
+                    let _canceling = engine.cancel(ticket);
+                    let outcome = only(engine).outcome;
+                    let mapped = outcome == TerminalOutcome::Completed(0);
+                    let stopped = outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect);
+                    assert!(mapped || stopped, "{outcome:?}");
+                    assert_eq!(reservation.is_committed(1), mapped);
+                    if !mapped {
+                        continue;
+                    }
+                    let ticket = engine.submit(SyscallOp::MemUnmap { range }).expect("submit");
+                    let _canceling = engine.cancel(ticket);
+                    let outcome = only(engine).outcome;
+                    let unmapped = outcome == TerminalOutcome::Completed(0);
+                    let stopped = outcome == TerminalOutcome::Canceled(CancelEffect::NoEffect);
+                    assert!(unmapped || stopped, "{outcome:?}");
+                    assert_eq!(reservation.is_committed(1), !unmapped);
+                    if !unmapped {
+                        let outcome = change(engine, range, Change::Unmap);
                         assert_eq!(outcome, TerminalOutcome::Completed(0));
                     }
                 }
@@ -4825,6 +5123,8 @@ mod tests {
                     | Done::MemAdvise(_)
                     | Done::VmCommit(_)
                     | Done::VmDecommit(_)
+                    | Done::MemMap(_)
+                    | Done::MemUnmap(_)
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -4912,6 +5212,8 @@ mod tests {
             | Done::MemAdvise(_)
             | Done::VmCommit(_)
             | Done::VmDecommit(_)
+            | Done::MemMap(_)
+            | Done::MemUnmap(_)
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)

@@ -33,7 +33,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
-| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit` and `VmDecommit` change; the proven transition function (`settle`) |
+| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; the proven transition function (`settle`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |

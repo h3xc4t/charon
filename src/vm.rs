@@ -101,6 +101,9 @@ pub struct VmRange {
 enum Backing {
     /// The reservation's own anonymous memory, committed.
     Anonymous,
+    /// A shared mapping of a file
+    /// ([`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)).
+    File,
 }
 
 /// What one granule of a reservation is.
@@ -127,6 +130,10 @@ pub(crate) enum Change {
     Commit,
     /// Committed to reserved.
     Decommit,
+    /// Reserved to a file's mapping.
+    Map,
+    /// A file's mapping to reserved.
+    Unmap,
 }
 
 /// How an operation that changed granules ended, as far as they are
@@ -162,12 +169,14 @@ impl From<TerminalOutcome> for Ended {
 /// may, otherwise why not.
 const fn refusal(change: Change, state: Granule) -> Option<ErrorKind> {
     match (change, state) {
-        (Change::Commit, Granule::Reserved)
-        | (Change::Decommit, Granule::Backed(Backing::Anonymous)) => None,
+        (Change::Commit | Change::Map, Granule::Reserved)
+        | (Change::Decommit, Granule::Backed(Backing::Anonymous))
+        | (Change::Unmap, Granule::Backed(Backing::File)) => None,
         // Wait for it, or for the slice to be dropped.
         (_, Granule::Changing | Granule::Taken(_)) => Some(ErrorKind::Busy),
-        (Change::Commit, Granule::Backed(_))
-        | (Change::Decommit, Granule::Reserved)
+        (Change::Commit | Change::Map, Granule::Backed(_))
+        | (Change::Decommit, Granule::Reserved | Granule::Backed(Backing::File))
+        | (Change::Unmap, Granule::Reserved | Granule::Backed(Backing::Anonymous))
         | (_, Granule::Poisoned) => Some(ErrorKind::InvalidInput),
     }
 }
@@ -176,14 +185,23 @@ const fn refusal(change: Change, state: Granule) -> Option<ErrorKind> {
 /// commit that may have done part of its work leaves the granule
 /// reserved: committing again makes it accessible whatever the failure
 /// left, and nothing reads it before. A decommit that may have done part
-/// leaves it reserved too: its access may be gone.
+/// leaves it reserved too: its access may be gone. A map or unmap that
+/// may have done part of its work, or failed to put the address space
+/// back, poisons the granule: what lies there may not be the
+/// reservation's.
 const fn settle(change: Change, ended: Ended) -> Granule {
     match (change, ended) {
         (Change::Commit, Ended::Done) | (Change::Decommit, Ended::Undone) => {
             Granule::Backed(Backing::Anonymous)
         }
-        (Change::Commit, Ended::Undone | Ended::Unknown)
+        (Change::Map, Ended::Done) | (Change::Unmap, Ended::Undone) => {
+            Granule::Backed(Backing::File)
+        }
+        (Change::Commit | Change::Map, Ended::Undone)
+        | (Change::Unmap, Ended::Done)
+        | (Change::Commit, Ended::Unknown)
         | (Change::Decommit, Ended::Done | Ended::Unknown) => Granule::Reserved,
+        (Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
     }
 }
 
@@ -202,6 +220,8 @@ pub(crate) enum Commit {
 /// A reservation's address space and its granule table, whatever its
 /// [`Access`]: what an engine's registration points at.
 pub(crate) struct Granules {
+    /// Whether a file may be mapped into it (`Access`'s `ADMITS_FILES`).
+    admits_files: bool,
     base: NonNull<u8>,
     granule: GranuleOrder,
     count: u32,
@@ -249,7 +269,7 @@ impl<A: Access> Reservation<A> {
         let slots = usize::try_from(count).map_err(|_| invalid())?;
         let base = sys::os::reserve(len)?;
         let table = RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice());
-        let core = Granules { base, granule: order, count, table };
+        let core = Granules { admits_files: A::ADMITS_FILES, base, granule: order, count, table };
         Ok(Self { core, access: PhantomData })
     }
 
@@ -330,9 +350,11 @@ impl Granules {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidInput`] if the range leaves the reservation or
+    /// [`ErrorKind::InvalidInput`] if the range leaves the reservation,
     /// a granule is in neither the state the change starts from nor in
-    /// use; [`ErrorKind::Busy`] if one is changing, or taken by a slice.
+    /// use, or a file is mapped into a reservation whose access does not
+    /// admit one; [`ErrorKind::Busy`] if one is changing, or taken by a
+    /// slice.
     pub(crate) fn check(
         &self,
         first: u32,
@@ -340,6 +362,9 @@ impl Granules {
         change: Change,
     ) -> Result<(NonNull<u8>, usize), Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
+        if matches!(change, Change::Map) && !self.admits_files {
+            return Err(invalid());
+        }
         let (offset, len) =
             span(self.granule, self.count, first, count.get()).ok_or_else(invalid)?;
         let table = self.table.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
@@ -599,6 +624,50 @@ mod tests {
         reservation.core().check(0, one(), Change::Decommit).expect("given back");
     }
 
+    /// A poisoned granule refuses every change, and a dropped
+    /// reservation leaves it mapped while releasing the rest.
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn poisoned_granules_stay_behind() {
+        let reservation = Reservation::<crate::state::KernelOnly>::with_access(
+            GranuleOrder::new(16).expect("order"),
+            3,
+        )
+        .expect("reserve");
+        reservation.core().begin(1, one());
+        reservation.core().end(1, one(), Change::Map, Ended::Unknown);
+        assert_eq!(reservation.core().state(1), Some(Granule::Poisoned));
+        for change in [Change::Commit, Change::Decommit, Change::Map, Change::Unmap] {
+            let refused = reservation.core().check(1, one(), change).expect_err("poisoned");
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{change:?}");
+        }
+        assert!(reservation.take(1).is_none());
+        let granule = |index: u32| {
+            let (ptr, len) = reservation.core().check(0, one(), Change::Commit).expect("reserved");
+            let offset = usize::try_from(index).expect("index") * len;
+            sys::RawRange { ptr: NonNull::new(ptr.as_ptr().wrapping_add(offset)).expect("in"), len }
+        };
+        let (first, poisoned, last) = (granule(0), granule(1), granule(2));
+        drop(reservation);
+        // SAFETY: left mapped by the reservation, and referred to by
+        // nothing; `MAP_FIXED_NOREPLACE` replaces nothing.
+        assert_eq!(unsafe { sys::os::reserve_again(poisoned) }, sys::os::Left::Unknown);
+        // The released granules are free, unless another test's thread
+        // has mapped there since, so they are not asserted (`releasable`
+        // has its proof); reserving them again replaces nothing, and only
+        // what this test reserved is released.
+        for range in [first, last] {
+            // SAFETY: as above.
+            if unsafe { sys::os::reserve_again(range) } == sys::os::Left::Reserved {
+                // SAFETY: just reserved by this test; nothing refers to it.
+                unsafe { sys::os::unmap(range.ptr, range.len) }.expect("release");
+            }
+        }
+        // SAFETY: left behind by the reservation, which is gone; nothing
+        // refers to it.
+        unsafe { sys::os::unmap(poisoned.ptr, poisoned.len) }.expect("release");
+    }
+
     #[test]
     fn releases_every_run_without_poison() {
         use Granule::{Changing, Poisoned, Reserved, Taken};
@@ -654,7 +723,7 @@ mod proofs {
     const TABLE: usize = 4;
 
     fn any_granule() -> Granule {
-        let backing = Backing::Anonymous;
+        let backing = if kani::any() { Backing::Anonymous } else { Backing::File };
         match kani::any::<u8>() {
             0 => Granule::Reserved,
             1 => Granule::Changing,
@@ -665,7 +734,12 @@ mod proofs {
     }
 
     fn any_change() -> Change {
-        if kani::any() { Change::Commit } else { Change::Decommit }
+        match kani::any::<u8>() {
+            0 => Change::Commit,
+            1 => Change::Decommit,
+            2 => Change::Map,
+            _ => Change::Unmap,
+        }
     }
 
     fn any_ended() -> Ended {
@@ -681,6 +755,8 @@ mod proofs {
         match change {
             Change::Commit => Change::Decommit,
             Change::Decommit => Change::Commit,
+            Change::Map => Change::Unmap,
+            Change::Unmap => Change::Map,
         }
     }
 
@@ -704,6 +780,14 @@ mod proofs {
         assert_eq!(refusal(inverse(change), settle(change, Ended::Done)), None);
         if refusal(change, state).is_none() {
             assert_eq!(settle(change, Ended::Undone), state);
+        }
+        // Only a map or unmap poisons, and only when it ended unknown; a
+        // file's mapping comes only from a map, or an unmap undone.
+        let file = Granule::Backed(Backing::File);
+        let maps = matches!(change, Change::Map | Change::Unmap);
+        assert_eq!(after == Granule::Poisoned, maps && ended == Ended::Unknown);
+        if after == file {
+            assert!(maps);
         }
     }
 

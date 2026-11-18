@@ -943,7 +943,9 @@ allocator metadata from backing memory:
     changing, backed, taken, poisoned) in host memory, and
     `Reservation::take` lends a backed granule as a `VmSlice` buffer.
     A reservation's access (`Reservation<A>`, `VmSlice<'r, A>`;
-    decision 36) says what user code may do with its memory. *Open:* sparse
+    decision 36) says what user code may do with its memory. `MemMap` /
+    `MemUnmap` (Linux pool) map a file shared into reserved granules of
+    a `KernelOnly` reservation and take it out again. *Open:* sparse
     handles, and `VmBindSparse` / `VmUnbindSparse`
     (binding physical/DMA-heap/Vulkan backing chunks onto sparse sub-ranges).
   - *Residency & paging (`MemAdvise`):* `IORING_OP_MADVISE`
@@ -961,8 +963,9 @@ allocator metadata from backing memory:
     `IORING_REGISTER_BUFFERS`, `O_DIRECT`, `SendZeroCopy`/`RecvZeroCopy`,
     `IORING_REGISTER_PBUF_RING`, RDMA MRs and `splice`/`sendfile` pipelines.
   - *Host mapping & non-coherent cache sync:* `MemMap` / `MemUnmap`
-    (typestate transition between `Unmapped` opaque handle and `Mapped`
-    `CpuAccessible` view for `HostVisible` / `dma-buf` memory) and
+    (file mappings into a reservation are done, decision 36; *open:*
+    the read-only view of a sealed memfd, `HostVisible` / `dma-buf`
+    memory) and
     `MemFlush` / `MemInvalidate` for non-coherent device memory.
 - **DAG composition:** memory ops sit directly inside `OpGraph` alongside I/O
   and compute nodes—for example `[VmCommit / VmBindSparse -> MemAdvise(prefault)
@@ -1092,13 +1095,13 @@ allocator metadata from backing memory:
   one operation registry with separate registration identities.
 - **Executor integrations:** primary readiness handle and feature-gated
   adapters for common runtimes (`tokio`, `async-io`/`smol`).
-- **Asynchronous virtual/device memory ops** (`MemAdvise`, `VmCommit`
-  and `VmDecommit` are done): Vulkan-style decoupled allocator state
-  (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue systems, and
-  `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`, built on `KernelSource`
-  (decision 31: anonymous mappings and kernel-only file mappings Native,
-  a read-only CPU view of a sealed memfd Native (decision 35), a CPU
-  view of any other file T2).
+- **Asynchronous virtual/device memory ops** (`MemAdvise`, `VmCommit`,
+  `VmDecommit`, and `MemMap`/`MemUnmap` of a file into a `KernelOnly`
+  reservation on Linux are done): Vulkan-style decoupled allocator
+  state (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue
+  systems, `MemMap`/`MemUnmap` elsewhere, and `MemFlush`/`MemInvalidate`,
+  built on `KernelSource` (decision 31: a read-only CPU view of a sealed
+  memfd Native (decision 35, next), a CPU view of any other file T2).
 
 ## Build order
 
@@ -1161,7 +1164,9 @@ Each phase unlocks the next without breaking earlier invariants:
       `VmCommit`/`VmDecommit` on the Linux and Windows pools (commits
       populate by default; lazy behind Q6, the only commit on the kqueue
       pools), with `ErrorKind::OutOfMemory`, *open there:* decommit on
-      the kqueue systems): `RecvZeroCopy`, `MemMap`/`MemUnmap`.
+      the kqueue systems); `MemMap`/`MemUnmap` of a file into a
+      `KernelOnly` reservation on the Linux pool (decision 36), *open
+      there:* the sealed memfd view, other systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
       RDMA).
@@ -1491,11 +1496,11 @@ The questions previously open here are settled by Design decisions 6,
     (`truncated_mappings_fail_transfers`, every Linux primary), reported
     as `BadAddress` and always `Uncertain`.
     `MemorySource` (mapped, initialised, exclusive) and `CpuAccessible`
-    (byte accessors) build on it. For `MemMap`/`MemUnmap` (planned):
-    anonymous mappings, at an address the kernel chooses or inside the
-    engine's own reservation, are Native, owned with `Busy` checks as
-    reservations are; a file mapping used only as a kernel buffer is
-    Native; a CPU view of a memfd sealed against writes and shrinking
+    (byte accessors) build on it. For `MemMap`/`MemUnmap`: an anonymous
+    mapping inside the engine's own reservation is what `VmCommit`
+    already does, so `MemMap` maps files only; a file mapping used only
+    as a kernel buffer is Native (done: a `KernelOnly` reservation,
+    decision 36); a CPU view of a memfd sealed against writes and shrinking
     (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, checked at submit) is Native,
     read-only and shared (decision 35: the kernel refuses a shared
     writable mapping of a write-sealed memfd); a
@@ -1556,8 +1561,10 @@ The questions previously open here are settled by Design decisions 6,
     backend registered is an engine id (index and generation, like
     `FileId`), not a trait. Taken before its first operation, which
     supersedes decision 33's "with the first operation that takes a
-    handle": mapping one (`MemMap`, stage 2b) needs only descriptor,
-    offset and length. Asked by the user: "then add the handle source".
+    handle". `MemMap` takes its file as a `TargetDescriptor` (a
+    registered `FileId`, or a borrowed descriptor the pool duplicates;
+    ruled "Both") with an offset and a granule range, not a
+    `HandleSource`: a constructor from one can come later. Asked by the user: "then add the handle source".
 35. **Readable and writable are separate promises (`CpuWritable`), and
     a mapping's access is a type parameter of its owner.**
     `MemorySource` promises memory mapped readable, initialised and
@@ -1575,7 +1582,7 @@ The questions previously open here are settled by Design decisions 6,
     (none, read, read-write) will be a typestate parameter on the
     mapping's owner and the slices it hands out, not on `IoBuf`: a
     parameter there could disagree with the memory, and a buffer set is
-    one `S`. It lands with `MemMap` (stage 2b). An operation the kernel
+    one `S`. It landed with `MemMap` as `Reservation<A>` (decision 36). An operation the kernel
     writes into (`Read`, `Recv`) is rejected at submit for a read-only
     buffer (`InvalidInput`, the operation returned intact) instead of
     failing with `BadAddress`, which is `Uncertain` and can lose a
@@ -1610,3 +1617,24 @@ The questions previously open here are settled by Design decisions 6,
     reservation releases every maximal run without poison and keeps
     the rest (Windows releases only the whole reservation). Ruled by
     the user with decision 35's view.
+
+    `MemMap` (Linux pool) maps a regular file or block device, shared
+    and read-write, into reserved granules of a `KernelOnly`
+    reservation; the pool declines any other descriptor (§11: mapping
+    a socket or device may wait on its driver). It maps where the
+    kernel chooses first, so every refusal of the file (`EACCES`,
+    `ENODEV`) leaves the reservation untouched, then moves the mapping
+    onto the granules with `mremap(MREMAP_FIXED)`. A socket's failing
+    `->mmap` under `MAP_FIXED` leaves a hole on Linux 7.3 (journal
+    0068), which this order avoids. If the move fails, the range is
+    reserved again with `MAP_FIXED_NOREPLACE`, which replaces nothing
+    (`reserving_again_replaces_nothing`); at the exact address the
+    failure had no effect and the granules are reserved, otherwise
+    the worker reports `Moved::Unknown`, the effect is `Uncertain` and
+    the granules are poisoned. `MemUnmap` maps anonymous memory with
+    no access over them (`MAP_FIXED`), falling back to the same
+    re-reserve; it fails only when that fails too (`Uncertain`,
+    poisoned). The fate travels in the event's `Moved`, so no new
+    channel exists between worker and engine. Ruled by the user:
+    file operand "Both", failed `MAP_FIXED` "Re-reserve, then trust"
+    (refined to re-reserve without replacing, then poison).

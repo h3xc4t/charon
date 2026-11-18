@@ -506,11 +506,24 @@ pub(crate) enum Request<'a> {
         )]
         advice: crate::op::Advice,
     },
-    /// Granules of a reservation to commit or decommit, changing, so
-    /// nothing else refers to them; the reservation outlives the engine.
+    /// Granules of a reservation to commit, decommit or unmap, changing,
+    /// so nothing else refers to them; the reservation outlives the
+    /// engine. A map comes as [`MemMap`](Self::MemMap), which names its
+    /// file.
     Vm {
         range: RawRange,
         change: crate::vm::Change,
+    },
+    /// Reserved granules of a reservation to map `target` into, from
+    /// `offset` (page-aligned, the range below `i64::MAX`), changing as
+    /// for [`Vm`](Self::Vm).
+    MemMap {
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        target: Target<'a>,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        offset: u64,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        range: RawRange,
     },
     Timeout {
         duration: Duration,
@@ -596,6 +609,7 @@ impl<'a> Request<'a> {
             | Self::CopyFileRange { .. }
             | Self::MemAdvise { .. }
             | Self::Vm { .. }
+            | Self::MemMap { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::ResolveDns { .. } => return None,
@@ -632,6 +646,10 @@ impl<'a> Request<'a> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Vm { change: crate::vm::Change::Commit, .. } => SyscallOpKind::VmCommit,
             Self::Vm { change: crate::vm::Change::Decommit, .. } => SyscallOpKind::VmDecommit,
+            Self::Vm { change: crate::vm::Change::Map, .. } | Self::MemMap { .. } => {
+                SyscallOpKind::MemMap
+            }
+            Self::Vm { change: crate::vm::Change::Unmap, .. } => SyscallOpKind::MemUnmap,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,

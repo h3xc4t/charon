@@ -131,6 +131,23 @@ enum Work {
     VmDecommit {
         range: sys::RawRange,
     },
+    /// `mmap(2)` of a regular file or block device, then `mremap(2)`
+    /// onto the granules: mapping reads no page (no `MAP_POPULATE`), so it
+    /// ends as a read of the same file would, and the granules are
+    /// changing, so nothing else refers to them. The file is held for
+    /// the job.
+    #[cfg(target_os = "linux")]
+    MemMap {
+        descriptor: HeldDescriptor,
+        offset: u64,
+        range: sys::RawRange,
+    },
+    /// `mmap(2)` with `MAP_FIXED` of anonymous memory with no access over
+    /// the granules: bounded as a decommit.
+    #[cfg(target_os = "linux")]
+    MemUnmap {
+        range: sys::RawRange,
+    },
     /// `socket(2)` returns at once.
     #[cfg(unix)]
     Socket {
@@ -197,6 +214,17 @@ enum Work {
 }
 
 impl Work {
+    /// Runs the work and says what a failure moved: nothing, except for
+    /// a map that could not reserve its granules again, whose effect is
+    /// then unknown (the engine poisons them).
+    fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
+        #[cfg(target_os = "linux")]
+        if let Self::MemMap { ref descriptor, offset, range } = *self {
+            return map(descriptor, offset, range);
+        }
+        (self.run(local), Moved::Nothing)
+    }
+
     /// Runs the work on this worker's thread, reusing `local`.
     fn run(&self, local: &sys::os::Local) -> Result<u32, Error> {
         let (descriptor, request) = match *self {
@@ -267,6 +295,17 @@ impl Work {
                 // SAFETY: as for `VmCommit`.
                 return unsafe { sys::os::decommit(range) };
             }
+            // `report` keeps what a failure left; this drops it.
+            #[cfg(target_os = "linux")]
+            Self::MemMap { ref descriptor, offset, range } => {
+                return map(descriptor, offset, range).0;
+            }
+            #[cfg(target_os = "linux")]
+            Self::MemUnmap { range } => {
+                // SAFETY: as for `VmCommit`; the granules map the file a
+                // `MemMap` mapped.
+                return unsafe { sys::os::unmap_file(range) };
+            }
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
                 // SAFETY: as for `MkdirAt`.
@@ -325,6 +364,47 @@ fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
     dir.map(|dir| dir.persist()).transpose()
 }
 
+/// The work for a map: storage only, as for a read (mapping a socket or
+/// a device may wait on its driver), so `None` for anything else, and
+/// everywhere but Linux.
+#[cfg(target_os = "linux")]
+fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
+    let Request::MemMap { target, offset, range } = *request else { return None };
+    match sys::os::is_disk(target.descriptor) {
+        Ok(true) => {
+            Some(target.persist().map(|descriptor| Work::MemMap { descriptor, offset, range }))
+        }
+        Ok(false) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
+/// See the Linux version: nothing is mapped here (planned).
+#[cfg(not(target_os = "linux"))]
+const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
+    None
+}
+
+/// Maps the file a [`Work::MemMap`] holds: a failure that left the
+/// granules reserved moved nothing, one that left them unknown is
+/// reported as such.
+#[cfg(target_os = "linux")]
+fn map(
+    descriptor: &HeldDescriptor,
+    offset: u64,
+    range: sys::RawRange,
+) -> (Result<u32, Error>, Moved) {
+    // SAFETY: the engine marked the granules changing when it accepted
+    // the operation, and keeps them so (and the reservation alive) until
+    // this job's result is reported; they are reserved, and the file is
+    // held for the job.
+    match unsafe { sys::os::map_file(range, descriptor.borrow(), offset) } {
+        Ok(result) => (Ok(result), Moved::Nothing),
+        Err((error, sys::os::Left::Reserved)) => (Err(error), Moved::Nothing),
+        Err((error, sys::os::Left::Unknown)) => (Err(error), Moved::Unknown),
+    }
+}
+
 /// The work for a call that touches no file contents and never waits for
 /// a peer, so any descriptor will do: `None` if the pool does not run it
 /// here, or the error from taking the references it needs.
@@ -369,6 +449,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
+        | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -504,10 +585,16 @@ impl<'env> Pool<'env> {
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
             #[cfg(any(target_os = "linux", windows))]
             Change::Decommit => Some(Ok(Work::VmDecommit { range })),
+            #[cfg(target_os = "linux")]
+            Change::Unmap => Some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
             #[cfg(not(any(target_os = "linux", windows)))]
             Change::Decommit => None,
+            #[cfg(not(target_os = "linux"))]
+            Change::Unmap => None,
+            // A map names its file: `Request::MemMap`.
+            Change::Map => None,
         }
     }
 
@@ -563,8 +650,8 @@ fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
         });
         let event = if !started {
             Event::canceled(cookie)
-        } else if let Ok(result) = catch_unwind(AssertUnwindSafe(|| work.run(&local))) {
-            Event::new(cookie, result)
+        } else if let Ok((result, moved)) = catch_unwind(AssertUnwindSafe(|| work.report(&local))) {
+            Event { cookie, result, moved }
         } else {
             // The work panicked part-way: nobody knows what it did.
             Event { cookie, result: Err(Error::new(ErrorKind::Other)), moved: Moved::Unknown }
@@ -590,6 +677,10 @@ impl Driver for Pool<'_> {
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
+    )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, offset) = match *request {
             Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
@@ -597,6 +688,7 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
+            Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
             #[cfg(target_os = "linux")]
             Request::Fallocate { target, .. } => (target, Some(0)),
             #[cfg(not(target_os = "linux"))]
@@ -668,6 +760,7 @@ impl Driver for Pool<'_> {
             #[cfg(not(target_os = "linux"))]
             Request::Fallocate { .. } => return Start::Declined,
             Request::Splice { .. }
+            | Request::MemMap { .. }
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }

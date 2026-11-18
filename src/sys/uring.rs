@@ -716,6 +716,10 @@ impl<'env> Driver<'env> {
     }
 
     /// Builds the entry for `request`, or says why there is none.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per request kind: the exhaustive match is the dispatch table (AGENTS.md §7)"
+    )]
     fn prepare(&self, cookie: CompletionCookie, request: &Request<'_>) -> Result<Prepared, Start> {
         #[cfg(test)]
         if self.declined == Some(request.kind()) {
@@ -819,9 +823,10 @@ impl<'env> Driver<'env> {
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
-            // No opcode: the system resolver runs in user space, and no
-            // opcode changes protection.
-            Request::ResolveDns { .. } | Request::Vm { .. } => return Err(Start::Declined),
+            // No opcode: the resolver runs in user space; none maps.
+            Request::ResolveDns { .. } | Request::Vm { .. } | Request::MemMap { .. } => {
+                return Err(Start::Declined);
+            }
             Request::Timeout { duration } => {
                 self.set_timeout(&mut sqe, cookie, duration)?;
                 sqe.opcode = IoringOp::Timeout;
@@ -1349,7 +1354,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::MemAdvise { .. }
-        | Request::Vm { .. }
+        | Request::Vm { .. } | Request::MemMap { .. }
         // Not io_uring work, or nothing to bound.
         | Request::CopyFileRange { .. }
         | Request::LinkTimeout { .. }
@@ -1402,6 +1407,9 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         // No opcode for changing protection; the pool does it.
         | K::VmCommit
         | K::VmDecommit
+        // No opcode for mapping; the pool maps.
+        | K::MemMap
+        | K::MemUnmap
         // No opcode; the pool copies.
         | K::CopyFileRange => None,
     }
@@ -1485,6 +1493,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
+        | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -1548,6 +1557,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
+        | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }

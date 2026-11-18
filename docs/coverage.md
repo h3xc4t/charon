@@ -69,6 +69,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `VmCommit` | – | – | – | N T1 | – | – | R T1 | – | N |
 | `VmDecommit` | – | – | – | N | – | – | P | – | N |
+| `MemMap` | – | – | – | N | – | – | P | – | P |
+| `MemUnmap` | – | – | – | N | – | – | P | – | P |
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
 | `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
 | `LinkTimeout` | – | N | – | – | – | – | – | – | – |
@@ -114,11 +116,12 @@ Every opcode below `IORING_OP_LAST` in the kernel headers `linux-raw-sys`
 until it is classified here. Kinds that use no opcode of their own:
 `ReadDirect` and `WriteDirect` (a read or write on an `O_DIRECT`
 descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
-(a read on a signalfd); `CopyFileRange`, `ResolveDns`, `VmCommit` and
-`VmDecommit` have no opcode and run on the pool (`copy_file_range(2)`,
-the resolver, only with `Quirks::DNS_MAY_BLOCK`, Q5; `mprotect(2)` with
-`madvise(2)`, a commit on the kqueue systems only with
-`Quirks::LAZY_COMMIT`, Q6).
+(a read on a signalfd); `CopyFileRange`, `ResolveDns`, `VmCommit`,
+`VmDecommit`, `MemMap` and `MemUnmap` have no opcode and run on the pool
+(`copy_file_range(2)`, the resolver, only with `Quirks::DNS_MAY_BLOCK`,
+Q5; `mprotect(2)` with `madvise(2)`, a commit on the kqueue systems only
+with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
+`mmap(2)` with `MAP_FIXED`, on Linux only so far).
 
 <!-- uring:begin -->
 29 of 63 opcodes have a kind.

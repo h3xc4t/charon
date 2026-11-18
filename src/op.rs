@@ -95,6 +95,10 @@ flat_enum! {
         VmCommit,
         /// Return the memory behind granules of a reservation.
         VmDecommit,
+        /// Map a file into granules of a reservation.
+        MemMap,
+        /// Take a file's mapping out of granules of a reservation.
+        MemUnmap,
         /// Post a completion to another ring or thread.
         MsgRing,
         /// Complete after a duration.
@@ -939,6 +943,55 @@ pub enum SyscallOp<'fd, S: KernelSource> {
         /// The granules.
         range: VmRange,
     },
+    /// Map `range.count` granules of `target`, from `offset`, into
+    /// reserved granules of a
+    /// [`Reservation<KernelOnly>`](crate::vm::Reservation) registered with
+    /// this engine. The mapping is shared and readable and writable: what
+    /// the kernel writes through it reaches the file, and what others
+    /// write to the file shows through it, which is why only a
+    /// [`KernelOnly`](crate::state::KernelOnly) reservation takes one
+    /// ([`ErrorKind::InvalidInput`] for any other). Afterwards
+    /// [`Reservation::take`](crate::vm::Reservation::take) hands each
+    /// granule out as a buffer the kernel transfers through; past the
+    /// end of the file it reports [`ErrorKind::BadAddress`].
+    ///
+    /// `target` must be a regular file or a block device, opened for
+    /// reading and writing, whose mapping ends in bounded time; any other
+    /// is [`ErrorKind::Unsupported`]. `offset` must be a multiple of the
+    /// system's page and leave the range below `i64::MAX`, the granules
+    /// must all be reserved ([`ErrorKind::InvalidInput`] otherwise), and
+    /// none may be changing ([`ErrorKind::Busy`]).
+    ///
+    /// The file is mapped where the system chooses, then moved onto the
+    /// granules, so a file the system refuses to map
+    /// (`EACCES` for one opened read-only) fails with no effect and leaves
+    /// them reserved. If the move fails, the address space is reserved
+    /// again without replacing anything; if even that fails, the effect
+    /// is `Uncertain` and the granules are lost to the reservation
+    /// (poisoned): nothing starts on them again, and dropping the
+    /// reservation leaves them mapped. On the blocking pool of Linux;
+    /// elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling has an
+    /// effect only before a worker starts it.
+    MemMap {
+        /// The file.
+        target: TargetDescriptor<'fd>,
+        /// Where the mapping starts in the file.
+        offset: u64,
+        /// The granules.
+        range: VmRange,
+    },
+    /// Take a file's mapping out of granules that
+    /// [`MemMap`](Self::MemMap) mapped, reserving them again. The granules
+    /// must all map a file ([`ErrorKind::InvalidInput`] otherwise), and
+    /// none may be changing or held by a
+    /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
+    /// is `Uncertain` and poisons the granules, as for `MemMap`; a
+    /// cancelled unmap, which never started, leaves the file mapped. On
+    /// the blocking pool of Linux.
+    MemUnmap {
+        /// The granules.
+        range: VmRange,
+    },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
         /// How long to wait.
@@ -1068,7 +1121,8 @@ impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
             | Self::Connect { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. }
-            | Self::Fallocate { target, .. } => Some(*target),
+            | Self::Fallocate { target, .. }
+            | Self::MemMap { target, .. } => Some(*target),
             // The output: what `splice(2)` and `tee(2)` name first.
             Self::Splice { to, .. } | Self::Tee { to, .. } | Self::CopyFileRange { to, .. } => {
                 Some(*to)
@@ -1084,6 +1138,7 @@ impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
             | Self::MemAdvise { .. }
             | Self::VmCommit { .. }
             | Self::VmDecommit { .. }
+            | Self::MemUnmap { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
             | Self::SignalWait { .. }
@@ -1118,6 +1173,8 @@ impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::VmCommit { .. } => SyscallOpKind::VmCommit,
             Self::VmDecommit { .. } => SyscallOpKind::VmDecommit,
+            Self::MemMap { .. } => SyscallOpKind::MemMap,
+            Self::MemUnmap { .. } => SyscallOpKind::MemUnmap,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
@@ -1199,6 +1256,10 @@ pub enum Done<S: KernelSource> {
     VmCommit(VmRange),
     /// The granules decommitted.
     VmDecommit(VmRange),
+    /// The granules mapping the file, or as the outcome left them.
+    MemMap(VmRange),
+    /// The granules reserved again, or as the outcome left them.
+    MemUnmap(VmRange),
     /// Nothing to return.
     Timeout,
     /// Nothing to return. `Completed(0)`: the time ran out, and the

@@ -264,6 +264,7 @@ pub(crate) fn perform_blocking(
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
+        | Request::MemMap { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }

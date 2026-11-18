@@ -228,6 +228,8 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
                     K::Fallocate,
                     K::CopyFileRange,
                     K::MemAdvise,
+                    K::MemMap,
+                    K::MemUnmap,
                 ]));
             }
             if os.is_unix() {

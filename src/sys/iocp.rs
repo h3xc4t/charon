@@ -697,7 +697,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }
-            | Request::Vm { .. }
+            | Request::Vm { .. } | Request::MemMap { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }

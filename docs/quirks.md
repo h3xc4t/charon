@@ -458,6 +458,35 @@ its bytes and the test fails), and
 check the slab is pinned, and a fixed write was seen to send the old
 bytes).
 
+### Files mapped into a reservation
+
+`MemMap` maps only regular files and block devices: mapping a socket or
+a character device calls its driver, which may wait, so the pool
+declines them and no backend takes the operation (`Unsupported`). It
+maps only into a `KernelOnly` reservation, whose slices the CPU never
+loads from: another mapping may write a file's pages and a truncation
+may take them away (`SIGBUS` on a load, `EFAULT` for the kernel). A CPU
+view of a file is planned behind T2, and a read-only one of a sealed
+memfd as Native (decision 35); until then a `ReadWrite` reservation
+refuses a file with `InvalidInput`.
+
+A failed `mmap(2)` with `MAP_FIXED` can leave a hole where the old
+mapping was (seen for a socket on Linux 7.3), and a hole in a
+reservation could be filled by any other mapping of the process. So
+`MemMap` maps where the kernel chooses first and moves the mapping onto
+the granules; if the move fails, or `MemUnmap`'s `MAP_FIXED` fails, the
+range is reserved again with `MAP_FIXED_NOREPLACE`, which replaces
+nothing. When even that fails, something charon does not own may lie
+there: the granules are poisoned, never changed again, and left mapped
+when the reservation is dropped. The cost is their address space, until
+the process ends; no opt-in trades it back, since replacing what lies
+there could unmap another owner's memory. Pinned by
+`refused_files_leave_granules_reserved` (a read-only file is refused
+before anything moves), `reserving_again_replaces_nothing` (a hole is
+reserved again; a range with anything mapped in it is refused and left
+as it was) and `poisoned_granules_stay_behind`. **Not pinned:** a failed
+move itself, which no test can provoke.
+
 ### Link timeouts on worker-only operations
 
 The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it
