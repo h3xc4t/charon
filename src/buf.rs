@@ -233,6 +233,232 @@ unsafe impl MemorySource for Heap {}
 // life of the value.
 unsafe impl CpuAccessible for Heap {}
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A buffer set: either a buffer of type `H` or one of the set `T`.
+///
+/// An engine takes one buffer type. A set lets it carry several, still
+/// without `dyn` or an allocation: write the set with
+/// [`buffer_set!`](crate::buffer_set), which ends the list in [`Nil`].
+/// The set keeps each promise all its members keep: it is a
+/// [`KernelSource`] when every member is, a [`MemorySource`] or
+/// [`CpuAccessible`] when every member is that too. A buffer enters with
+/// [`IoBuf::widen`] and leaves with [`IoBuf::narrow`], which gives the
+/// member's own type, and with it every accessor that type has, back.
+///
+/// ```
+/// use core::ptr::NonNull;
+/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource};
+///
+/// /// Heap memory a pool hands out.
+/// struct Pooled(Heap);
+/// // SAFETY: every answer is the owned `Heap`'s.
+/// unsafe impl KernelSource for Pooled {
+///     fn as_ptr(&self) -> NonNull<u8> { self.0.as_ptr() }
+///     fn capacity(&self) -> usize { self.0.capacity() }
+/// }
+/// // SAFETY: as above.
+/// unsafe impl MemorySource for Pooled {}
+/// // SAFETY: as above.
+/// unsafe impl CpuAccessible for Pooled {}
+///
+/// type Buffers = charon::buffer_set![Heap, Pooled];
+///
+/// let mut buf = IoBuf::new(Heap::new(8));
+/// buf.fill_from(b"obol");
+/// let buf = buf.widen::<Buffers, _>();
+/// assert_eq!(buf.as_slice(), b"obol"); // every member is `CpuAccessible`
+/// let Err(buf) = buf.narrow::<Pooled, _>() else { unreachable!() };
+/// let Ok(buf) = buf.narrow::<Heap, _>() else { unreachable!() };
+/// assert_eq!(buf.len(), 4);
+/// ```
+///
+/// A set is a list, not a mathematical set: `[A, B]` and `[B, A]` are
+/// different types, and a type listed twice cannot be narrowed to, since
+/// nothing says which position is meant:
+///
+/// ```compile_fail,E0283
+/// use charon::buf::{Heap, IoBuf};
+///
+/// type Twice = charon::buffer_set![Heap, Heap];
+///
+/// let buf = IoBuf::new(Heap::new(8)).widen::<Twice, _>();
+/// ```
+///
+/// A set is only as capable as its weakest member, so one member that is
+/// only a [`KernelSource`] takes the accessors away until the buffer is
+/// narrowed:
+///
+/// ```compile_fail,E0599
+/// use core::ptr::NonNull;
+/// use charon::buf::{Heap, IoBuf, KernelSource};
+/// use charon::state::Completed;
+///
+/// struct FileWindow(NonNull<u8>, usize);
+/// // SAFETY: (sketch) a shared file mapping this value holds.
+/// unsafe impl KernelSource for FileWindow {
+///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+///
+/// type Buffers = charon::buffer_set![Heap, FileWindow];
+///
+/// fn peek(buf: &IoBuf<Buffers, Completed>) -> &[u8] {
+///     buf.as_slice() // the buffer may be a `FileWindow`
+/// }
+/// ```
+#[derive(Debug)]
+pub enum Cons<H, T> {
+    /// A buffer of the first type.
+    Head(H),
+    /// A buffer of one of the other types.
+    Tail(T),
+}
+
+/// The end of a buffer set. Holds no value, so a set never is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Nil {}
+
+/// Position of a member at the head of a set: the index of [`Member`],
+/// which the compiler infers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Here {}
+
+/// Position of a member at `I` in the tail of a set: the index of
+/// [`Member`], which the compiler infers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct There<I>(PhantomData<fn() -> I>);
+
+/// A set that has `M` as a member, at position `I`.
+///
+/// `I` is inferred from `M` as long as `M` is listed once, so callers
+/// write it as `_`. Sealed: the sets are [`Cons`] lists only.
+///
+/// ```compile_fail,E0277
+/// use core::ptr::NonNull;
+/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource};
+///
+/// /// Heap memory a pool hands out.
+/// struct Pooled(Heap);
+/// // SAFETY: every answer is the owned `Heap`'s.
+/// unsafe impl KernelSource for Pooled {
+///     fn as_ptr(&self) -> NonNull<u8> { self.0.as_ptr() }
+///     fn capacity(&self) -> usize { self.0.capacity() }
+/// }
+/// // SAFETY: as above.
+/// unsafe impl MemorySource for Pooled {}
+/// // SAFETY: as above.
+/// unsafe impl CpuAccessible for Pooled {}
+///
+/// type Buffers = charon::buffer_set![Pooled];
+///
+/// let buf = IoBuf::new(Heap::new(8)).widen::<Buffers, _>(); // not a member
+/// ```
+pub trait Member<M, I>: sealed::Sealed + Sized {
+    /// Wraps a member as the set.
+    fn inject(member: M) -> Self;
+
+    /// The member, if the set holds an `M`, or the set unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The set itself when it holds another member.
+    fn uninject(self) -> Result<M, Self>;
+}
+
+impl<H, T> sealed::Sealed for Cons<H, T> {}
+
+impl<H, T> Member<H, Here> for Cons<H, T> {
+    fn inject(member: H) -> Self {
+        Self::Head(member)
+    }
+
+    fn uninject(self) -> Result<H, Self> {
+        match self {
+            Self::Head(head) => Ok(head),
+            Self::Tail(tail) => Err(Self::Tail(tail)),
+        }
+    }
+}
+
+impl<H, T: Member<M, I>, M, I> Member<M, There<I>> for Cons<H, T> {
+    fn inject(member: M) -> Self {
+        Self::Tail(T::inject(member))
+    }
+
+    fn uninject(self) -> Result<M, Self> {
+        match self {
+            Self::Head(head) => Err(Self::Head(head)),
+            Self::Tail(tail) => tail.uninject().map_err(Self::Tail),
+        }
+    }
+}
+
+// SAFETY: a set holds exactly one member for its whole life, and every
+// method answers with that member's answer, so the member's contract,
+// which holds across moves and threads, is the set's.
+unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
+    fn as_ptr(&self) -> NonNull<u8> {
+        match self {
+            Self::Head(head) => head.as_ptr(),
+            Self::Tail(tail) => tail.as_ptr(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Head(head) => head.capacity(),
+            Self::Tail(tail) => tail.capacity(),
+        }
+    }
+
+    fn page_size(&self) -> PageSize {
+        match self {
+            Self::Head(head) => head.page_size(),
+            Self::Tail(tail) => tail.page_size(),
+        }
+    }
+}
+
+// SAFETY: the member is a `MemorySource`, whichever it is, and the set
+// answers with its address and capacity.
+unsafe impl<H: MemorySource, T: MemorySource> MemorySource for Cons<H, T> {}
+
+// SAFETY: the member is `CpuAccessible`, whichever it is, and the set
+// answers with its address and capacity.
+unsafe impl<H: CpuAccessible, T: CpuAccessible> CpuAccessible for Cons<H, T> {}
+
+// SAFETY: `Nil` has no values, so no method can be called and the
+// contract holds vacuously.
+unsafe impl KernelSource for Nil {
+    fn as_ptr(&self) -> NonNull<u8> {
+        match *self {}
+    }
+
+    fn capacity(&self) -> usize {
+        match *self {}
+    }
+}
+
+// SAFETY: as for `KernelSource`: there is no value to break it.
+unsafe impl MemorySource for Nil {}
+
+// SAFETY: as for `KernelSource`: there is no value to break it.
+unsafe impl CpuAccessible for Nil {}
+
+/// The [`Cons`] list of a buffer set:
+/// `buffer_set![A, B, C]` is `Cons<A, Cons<B, Cons<C, Nil>>>`, and
+/// `buffer_set![]` the empty set [`Nil`]. See [`Cons`].
+#[macro_export]
+macro_rules! buffer_set {
+    () => { $crate::buf::Nil };
+    ($head:ty $(, $tail:ty)* $(,)?) => {
+        $crate::buf::Cons<$head, $crate::buffer_set![$($tail),*]>
+    };
+}
+
 /// A buffer whose ownership state `St` is tracked at compile time.
 ///
 /// `len` is the number of meaningful bytes: what a write sends, and what a
@@ -296,6 +522,50 @@ impl<S: KernelSource, St: UserOwned> IoBuf<S, St> {
     #[must_use]
     pub fn into_source(self) -> S {
         self.source
+    }
+
+    /// The same buffer, as a member of the buffer set `U` ([`Cons`]),
+    /// keeping its contents and `len`. Written `widen::<U, _>()`.
+    ///
+    /// An inherent method rather than `From`: the member's position `I`
+    /// would be a parameter no `From` impl could constrain, and the impl
+    /// would overlap `core`'s `From<T> for T`.
+    #[must_use]
+    pub fn widen<U, I>(self) -> IoBuf<U, St>
+    where
+        U: KernelSource + Member<S, I>,
+    {
+        IoBuf { source: U::inject(self.source), len: self.len, state: PhantomData }
+    }
+
+    /// The buffer as its member type `M`, keeping its contents and `len`.
+    /// Written `narrow::<M, _>()`.
+    ///
+    /// Only where the user owns the buffer: an in-flight one stays the
+    /// engine's.
+    ///
+    /// ```compile_fail,E0599
+    /// use charon::buf::{Heap, IoBuf};
+    /// use charon::state::{InFlight, Running};
+    ///
+    /// fn take(buf: IoBuf<charon::buffer_set![Heap], InFlight<Running>>) {
+    ///     let _ = buf.narrow::<Heap, _>();
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The buffer itself, unchanged, when it holds another member.
+    pub fn narrow<M, I>(self) -> Result<IoBuf<M, St>, Self>
+    where
+        M: KernelSource,
+        S: Member<M, I>,
+    {
+        let Self { source, len, state } = self;
+        match source.uninject() {
+            Ok(source) => Ok(IoBuf { source, len, state }),
+            Err(source) => Err(Self { source, len, state }),
+        }
     }
 }
 
@@ -451,5 +721,105 @@ mod tests {
     #[should_panic(expected = "exceeds capacity")]
     fn set_len_is_bounded() {
         IoBuf::new(Heap::new(2)).set_len(3);
+    }
+
+    /// Heap memory that says it is mapped by huge pages, to tell the
+    /// members of a set apart and see `page_size` forwarded.
+    #[derive(Debug)]
+    struct Huge(Heap);
+
+    // SAFETY: every answer but `page_size` is the owned `Heap`'s, and
+    // `page_size` is outside the contract.
+    unsafe impl KernelSource for Huge {
+        fn as_ptr(&self) -> NonNull<u8> {
+            self.0.as_ptr()
+        }
+
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+
+        fn page_size(&self) -> PageSize {
+            PageSize::Huge
+        }
+    }
+
+    // SAFETY: as above.
+    unsafe impl MemorySource for Huge {}
+
+    // SAFETY: as above.
+    unsafe impl CpuAccessible for Huge {}
+
+    /// A buffer of no bytes, the third member.
+    #[derive(Debug)]
+    struct Empty;
+
+    type Three = crate::buffer_set![Heap, Huge, Empty];
+
+    // SAFETY: a zero-length member never reaches a kernel, and
+    // `as_ptr` is dangling and aligned, as an empty slice's is.
+    unsafe impl KernelSource for Empty {
+        fn as_ptr(&self) -> NonNull<u8> {
+            NonNull::dangling()
+        }
+
+        fn capacity(&self) -> usize {
+            0
+        }
+    }
+
+    // SAFETY: zero bytes are trivially mapped, initialised and exclusive.
+    unsafe impl MemorySource for Empty {}
+
+    // SAFETY: as above.
+    unsafe impl CpuAccessible for Empty {}
+
+    #[test]
+    fn sets_forward_to_their_member() {
+        let mut head = IoBuf::new(Heap::new(8));
+        head.fill_from(b"head");
+        let address = head.as_slice().as_ptr();
+        let head = head.widen::<Three, _>();
+        assert_eq!((head.len(), head.capacity()), (4, 8));
+        assert_eq!(head.as_slice(), b"head");
+        assert_eq!(head.as_slice().as_ptr(), address);
+        assert_eq!(head.source.page_size(), PageSize::Base);
+
+        let mut middle = IoBuf::new(Huge(Heap::new(16)));
+        middle.fill_from(b"middle");
+        let middle = middle.widen::<Three, _>();
+        assert_eq!((middle.len(), middle.capacity()), (6, 16));
+        assert_eq!(middle.source.page_size(), PageSize::Huge);
+
+        let tail = IoBuf::new(Empty).widen::<Three, _>();
+        assert_eq!(tail.capacity(), 0);
+        assert!(matches!(tail.source, Cons::Tail(Cons::Tail(Cons::Head(_)))));
+    }
+
+    #[test]
+    fn narrowing_returns_the_member_or_the_set_unchanged() {
+        let mut buf = IoBuf::new(Huge(Heap::new(16)));
+        buf.fill_from(b"middle");
+        let address = buf.as_slice().as_ptr();
+        let buf = buf.widen::<Three, _>();
+
+        let Err(buf) = buf.narrow::<Heap, _>() else { panic!("a `Huge` is not a `Heap`") };
+        let Err(buf) = buf.narrow::<Empty, _>() else { panic!("nor `Empty`") };
+        assert_eq!((buf.len(), buf.capacity()), (6, 16));
+        assert_eq!(buf.as_slice().as_ptr(), address);
+
+        let Ok(buf) = buf.narrow::<Huge, _>() else { panic!("a `Huge` is a `Huge`") };
+        assert_eq!(buf.as_slice(), b"middle");
+        assert_eq!(buf.as_slice().as_ptr(), address);
+    }
+
+    #[test]
+    fn sets_keep_len_through_the_lifecycle() {
+        let mut buf = IoBuf::new(Heap::new(8)).widen::<Three, _>();
+        buf.fill_from(b"charon");
+        // SAFETY: no kernel is involved in this test.
+        let done = unsafe { buf.submit().complete_with_len(4) };
+        let Ok(done) = done.narrow::<Heap, _>() else { panic!("a `Heap` is a `Heap`") };
+        assert_eq!(done.as_slice(), b"char");
     }
 }

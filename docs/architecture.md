@@ -497,6 +497,17 @@ Three `unsafe trait`s, each adding to the one before (decision 31):
 
 `Heap`, `SlabSlice` and `VmSlice` are all three.
 
+One engine takes one buffer type `S`; a *buffer set* lets that type be
+one of several (decision 32). `buffer_set![A, B]` is
+`Cons<A, Cons<B, Nil>>`, an enum that answers with its member's address,
+capacity and page size, and holds each of the three contracts its
+members all hold, so one member without `CpuAccessible` takes the
+accessors from the set. `IoBuf::widen` puts a user-owned buffer in,
+`IoBuf::narrow` takes it back out as its member type (or returns it
+unchanged), keeping `len`. The set is an ordered list: a type listed
+twice is ambiguous to narrow to, a compile error
+(`buffer_sets_carry_every_member`, every Linux primary).
+
 ### Operations (`src/op.rs`)
 
 - `SyscallOpKind`: flat `#[repr(u8)]` enum of all 35 operations the router
@@ -1454,3 +1465,23 @@ The questions previously open here are settled by Design decisions 6,
     `MAP_FIXED` over memory charon does not own is refused. Ruled by
     the user: "Lets make the T2/Native split, with the addition of
     KernelSource".
+32. **Several buffer types in one engine are a closed list, not `dyn`.**
+    `Cons<H, T>`/`Nil`, written with `buffer_set!`, derives each of
+    `KernelSource`, `MemorySource` and `CpuAccessible` from its members;
+    `Member<M, I>` (sealed, index `Here`/`There<I>` inferred) gives
+    `IoBuf::widen` and `IoBuf::narrow`, the way back to the member's
+    own type and accessors, only in the user-owned states. Not `dyn
+    KernelSource`: a box per buffer (§8) and no typed way back.
+    Hand-written rather than `frunk`, of which it would use two traits.
+    Inherent methods, not `From`/`TryFrom`: the index would be
+    unconstrained in the impl, which would also overlap `From<T> for T`.
+    Rust has no type inequality on stable, so a set is ordered and keeps
+    duplicates; a duplicate only makes narrowing ambiguous. Purpose: the
+    way to hand external buffers (Vulkan) to the engine and back. Still
+    to come: embedding one set into a larger one, and handle-backed
+    members (`MemoryRegion`/`BufferSlice`, no address), which a set can
+    hold only once a contract below `KernelSource` exists for them; the
+    handoff itself is an engine operation waiting on the exported fence
+    (`sync_file`), not a type. Asked by the user: "evaluate if rust's
+    type system is capable of forming unions sets of buffer types",
+    then "continue with the Recommendation".

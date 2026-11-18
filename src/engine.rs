@@ -3590,6 +3590,52 @@ mod tests {
         }
     }
 
+    /// One engine carries heap memory and a file window as one buffer set:
+    /// each member transfers through its own address, comes back as its
+    /// own type, and only the `Heap` regains the byte accessors (control:
+    /// narrowing to the other member hands the buffer back unchanged).
+    #[test]
+    fn buffer_sets_carry_every_member() {
+        type Buffers<'w> = crate::buffer_set![Heap, View<'w>];
+        let len = rustix::param::page_size();
+        let size = u64::try_from(len).expect("size");
+        for &backends in &ALL {
+            let (file, other) = (memfd(), memfd());
+            rustix::fs::ftruncate(&file, size).expect("size");
+            let window = FileWindow::new(&file, len);
+            Engine::<Buffers<'_>>::scope(&PCB, &config(backends), |engine| {
+                let mut buf = IoBuf::new(Heap::new(8));
+                buf.fill_from(b"obol");
+                let buf = buf.widen::<Buffers<'_>, _>();
+                let op = SyscallOp::Write { target: other.as_fd().into(), buf, offset: Some(0) };
+                let _ticket = engine.submit(op).expect("submit");
+                let completion = only(engine);
+                assert_eq!(completion.outcome, TerminalOutcome::Completed(4), "{backends:?}");
+                let Done::Write(buf) = completion.done else { panic!("{:?}", completion.done) };
+                let Err(buf) = buf.narrow::<View<'_>, _>() else { panic!("a `Heap` is no view") };
+                let Ok(buf) = buf.narrow::<Heap, _>() else { panic!("a `Heap` is a `Heap`") };
+                assert_eq!(buf.as_slice(), b"obol");
+
+                let mut buf = IoBuf::new(View(&window));
+                buf.set_len(4);
+                let buf = buf.widen::<Buffers<'_>, _>();
+                let op = SyscallOp::Read { target: other.as_fd().into(), buf, offset: Some(0) };
+                let _ticket = engine.submit(op).expect("submit");
+                let completion = only(engine);
+                assert_eq!(completion.outcome, TerminalOutcome::Completed(4), "{backends:?}");
+                let Done::Read(buf) = completion.done else { panic!("{:?}", completion.done) };
+                let Err(buf) = buf.narrow::<Heap, _>() else { panic!("a view is no `Heap`") };
+                assert_eq!(buf.len(), 4);
+                let Ok(buf) = buf.narrow::<View<'_>, _>() else { panic!("a view is a view") };
+                assert_eq!(buf.into_source().0.base, window.base);
+            })
+            .expect("engine");
+            let mut bytes = [0_u8; 4];
+            assert_eq!(rustix::io::pread(&file, &mut bytes, 0).expect("pread"), 4);
+            assert_eq!(&bytes, b"obol", "{backends:?}");
+        }
+    }
+
     /// io_uring takes a 32-bit length, so advice for more is rejected
     /// rather than cut short (4 GiB and a page would become one page).
     #[test]

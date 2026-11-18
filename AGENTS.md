@@ -24,7 +24,7 @@ completions, with buffer ownership tracked in the type system.
 | Path | Holds |
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern |
-| `src/buf.rs` | `IoBuf<S, St>`; `KernelSource` (the kernel may use it), `MemorySource` (mapped, initialised, exclusive), `CpuAccessible` (byte accessors); `Heap` |
+| `src/buf.rs` | `IoBuf<S, St>`; `KernelSource` (the kernel may use it), `MemorySource` (mapped, initialised, exclusive), `CpuAccessible` (byte accessors); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
