@@ -1,8 +1,10 @@
-# Operating-system quirks
+# Operating-system quirks and opt-ins
 
 Places where a kernel's behaviour conflicts with a promise charon makes,
 and how the user chooses what gives. The design is in
-`docs/architecture.md`; the rule for adding an entry is in `AGENTS.md` §10.
+`docs/architecture.md` (decisions 26 and 27); the rules are in `AGENTS.md`
+§10 and §18. Promise ids (P1–P10) are those of the architecture's
+"Contract".
 
 ## Policy
 
@@ -12,11 +14,12 @@ memory, copying, falling back to a slower path, or refusing an operation.
 Charon never pays such a cost on the user's behalf without saying so.
 
 Routing down the backend chain is not a quirk: when a backend is missing,
-fails its probe or fails to start because of the environment, the next tier
-takes the operation without notice, provided it keeps every guarantee the
-operation names (`AGENTS.md` §8). A "slower path" here means degrading an
-operation on any tier, such as a copying send in place of a zero-copy one;
-an operation that names a mechanism is `Unsupported` where it is missing.
+fails its probe or fails to start because of the environment, the next
+backend takes the operation without notice, provided it keeps every
+guarantee the operation names (`AGENTS.md` §8). A "slower path" here means
+degrading an operation on any backend, such as a copying send in place of
+a zero-copy one; an operation that names a mechanism is `Unsupported`
+where it is missing, unless the user opts into the degraded route.
 
 - **The user decides.** Each quirk with more than one acceptable answer has
   a flag in `charon::quirks::Quirks` (a `bitflags` set in
@@ -29,9 +32,36 @@ an operation that names a mechanism is `Unsupported` where it is missing.
 - **Every quirk is documented here** with the behaviour, the promise it
   threatens, the options, the default and why, and the tests that pin each
   side against the real kernel.
-- **A limit with only one sound answer is not a choice.** It is handled
-  explicitly (an error, a reported capacity) and listed under "Limits" below,
-  so it is never silent.
+- **A refusal is a default, not the end.** Where charon refuses today (the
+  "Limits" below, the pool declining sockets), the refusal stays the
+  default and an opt-in lifts it. Its tier (`AGENTS.md` §18) follows from
+  what the alternative gives up: a `Quirks` flag (T1) only for one that
+  keeps memory safety (P1), an `unsafe` call (T2) for one that does not,
+  and a build `cfg` for hazmat (T3) and provably unsound (T4) routes.
+
+## Opt-ins
+
+Every opt-in, built or planned. A planned opt-in has no code and no
+pinning tests yet; until it lands, its route is refused as described.
+
+| Opt-in | Tier | Gives up | Status |
+|---|---|---|---|
+| Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
+| A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
+| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
+| `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
+| `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
+| `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
+| `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
+| `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T1 | P10 (fixed transfers use the old pages, not what the buffer shows) | Planned |
+
+The pinned-slab case is T1, not T2: the old pages stay pinned by the
+buffer table and the new ones belong to the slab, so no memory is freed
+early and nothing changes under a reference charon handed out; what
+breaks is that fixed transfers no longer see the buffer's bytes. The
+partial-page `DontNeed` case is T2 because it zeroes memory charon does
+not own, which may be a live Rust value.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -99,7 +129,9 @@ buffer that does not read, and a 4 MiB send):
 
 ## Limits
 
-Kernel limits charon reports instead of working around.
+Kernel limits charon reports by default instead of working around. Each
+one's opt-in, when it lands, is listed under "Opt-ins" above; the text
+below is today's behaviour.
 
 ### io_uring ring size
 

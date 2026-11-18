@@ -128,16 +128,27 @@ model and cancellation contract.
 
 ## Contract
 
-What the engine promises, whatever the backend:
+What the engine promises, whatever the backend. Each promise has an id
+(P1–P10) that a `Quirks` flag or an opt-in tier names when it gives the
+promise up (`AGENTS.md` §18); ids are append-only and never renumbered.
+Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
+`--cfg`), every promise holds exactly.
 
-- **Exactly one completion per accepted operation**, and none for a rejected
+- **P1. Safe calls cannot cause undefined behaviour.** No sequence of safe
+  calls into charon, on any backend, lets memory change under a live
+  reference or be freed while the kernel can still reach it. A `Quirks`
+  flag (tier T1) never gives this up; only an `unsafe` opt-in (T2 and
+  above) can, and then the caller carries the obligation it states.
+- **P2. Exactly one completion per accepted operation**, and none for a rejected
   one. Completions arrive in no particular order. Each carries a
   `TerminalOutcome` that says whether the operation completed, was
   cancelled or failed, and what it did before a cancel or a failure.
-- **A rejected operation comes back intact** (`Rejected`): `Unsupported` if
-  no active backend takes it, `Busy` if the engine is full, `BadDescriptor`
-  for a stale registration, or the backend's own refusal.
-- **Resources stay valid until the last native access has ceased.**
+- **P3. A rejected operation comes back intact** (`Rejected`):
+  `Unsupported` if no active backend takes it, `Busy` if the engine is
+  full, `BadDescriptor` for a stale registration, or the backend's own
+  refusal. (Planned, decision 27: `NeedsOptIn` where a route exists behind
+  an opt-in the caller has not taken.)
+- **P4. Resources stay valid until the last native access has ceased.**
   In-flight buffers live in the engine's slot table; neither dropping a
   ticket, dropping a future nor dropping the engine frees one early. Pool
   workers are scoped threads, so the engine's scope cannot end while one
@@ -145,7 +156,7 @@ What the engine promises, whatever the backend:
   freed. Where the kernel alone decides when quiescence comes (a zero-copy
   send's release, `docs/quirks.md` Q1), teardown waits for it unless the
   user opts into a bounded wait followed by a leak (`Quirks`).
-- **Every accepted operation has room for its terminal result.** Under
+- **P5. Every accepted operation has room for its terminal result.** Under
   io_uring a single-shot operation produces at most three completion
   entries: its own, a zero-copy send's `IORING_CQE_F_NOTIF`, and one for a
   cancel request. In-flight operations are capped at a third of the
@@ -155,10 +166,10 @@ What the engine promises, whatever the backend:
   (`IORING_SETUP_CQSIZE`), so the cap does not fall below it up to 16384
   entries; above that the kernel's 65536-entry limit lowers the cap, which
   `Engine::capacity` reports. More than 32768 entries is rejected, not
-  clamped (`docs/quirks.md`, "Limits"). Multishot streams reserve
+  clamped (`docs/quirks.md`, "Limits"; clamping is a planned T1 opt-in). Multishot streams reserve
   explicit CQ headroom and bounded provided buffer rings so bursty events
   cannot starve other slots. `Busy` is also the backpressure signal.
-- **The engine thread does not block on I/O.** Readiness drivers only attempt
+- **P6. The engine thread does not block on I/O.** Readiness drivers only attempt
   transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
   the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
   if another process drains a blocking descriptor between the event and the
@@ -167,21 +178,25 @@ What the engine promises, whatever the backend:
   finish in bounded O(1) time (for example `/dev/null`, `/dev/zero`,
   `/dev/full`, classified once when registered); unknown character devices
   and borrowed descriptors decline.
-- **A transfer the descriptor cannot perform fails at once.** Readiness
+- **P7. A transfer the descriptor cannot perform fails at once.** Readiness
   drivers check the access mode before waiting, so writing to a read-only
   descriptor reports `EBADF` as io_uring does, instead of waiting forever.
-- **No worker can block forever.** The blocking pool accepts only storage
+- **P8. No worker can block forever.** The blocking pool accepts only storage
   descriptors (regular files and block devices; disk handles on Windows) and
   bounded unparallelizable work, so shutdown always completes. Planned
   `CpuBound` (Rayon) tasks are similarly scoped or barriered inside
   `Engine::scope` so no worker outlives an in-flight buffer.
-- **Explicit permanent registrations.** Associating a Windows handle with an
+- **P9. Explicit permanent registrations.** Associating a Windows handle with an
   IOCP port is permanent; pipes and sockets on Windows must be registered
   explicitly (`Engine::register`) rather than implicitly on submit.
-- **Guarantees are not weakened silently.** A backend is used only if this
-  build has a driver for it and its probe passed. A parameter a backend cannot
-  honour (the current file position on a Windows overlapped handle) is
-  rejected, not substituted.
+- **P10. An operation does what it names, or is refused.** A backend is
+  used only if this build has a driver for it and its probe passed, and
+  only if it keeps every guarantee the operation names (`AGENTS.md` §8). A
+  parameter a backend cannot honour (the current file position on a
+  Windows overlapped handle, a ring larger than the kernel allows) is
+  rejected, not substituted, and an operation is never degraded (a copy
+  for a zero-copy send, advice on less or more memory than the buffer)
+  without an opt-in.
 
 ### What cancelling means per backend
 
@@ -313,7 +328,8 @@ also counts the held-back result; without the hold-back the engine sees a
 second event for a finished slot). The kernel posts both entries even
 when the send fails, as on a Unix-domain socket, which cannot send
 zero-copy (`Unsupported`). Only io_uring runs it; other backends reject
-it rather than fall back to a copying send.
+it rather than fall back to a copying send (a copying send is a planned
+T1 opt-in, decision 27).
 
 For TCP the notification comes when the peer has acknowledged the data, so
 a peer that stops reading keeps the send in flight: it counts against the
@@ -353,7 +369,7 @@ no backend (`Unsupported`, `copy_file_range_takes_no_pipe`, either end).
 Files on two file systems fail with `CrossesDevices` unless both are of a
 type that copies between its instances
 (`copy_file_range_reports_crossing_file_systems`; `docs/quirks.md`,
-Limits). Offsets past
+Limits; copying through user space is a planned T1 opt-in). Offsets past
 `i64::MAX` are rejected with `InvalidInput`. A failure is `Uncertain`:
 the system call reports a short count where it can, but a server-side copy
 on a network file system may have written part of the range before failing.
@@ -394,7 +410,9 @@ refusal; `docs/quirks.md`, Limits). That check runs when the advice is
 described, so `register_slab` closes the other order: while a `DontNeed`
 on the slab is in flight (staged or running) it reports `Busy`
 (`register_slab_refuses_while_dont_need_is_in_flight`; registering first
-was seen to send the old bytes). A failed `DontNeed` is `Uncertain`
+was seen to send the old bytes). Each of these refusals is the default
+of a planned opt-in (`docs/quirks.md`, "Opt-ins", for the tier of each).
+A failed `DontNeed` is `Uncertain`
 (it may have emptied some pages), any other failure `NoEffect`
 (`only_dont_need_fails_uncertainly`); a cancelled advice never ran and is
 `NoEffect`, its bytes intact (`mem_advise_cancel_returns_the_buffer`, which
@@ -797,7 +815,7 @@ or socket setup and paired with a deterministic software fallback:
 | kTLS + NIC TLS offload | `TCP_ULP`/`TLS_TX`/`TLS_RX`, `ethtool` HW offload | `[Aead <-> Send/Recv]` DAG on `CpuBound` / `Inline` (per direction) |
 | `io_uring` multishot + `PBUF_RING` | `ACCEPT_MULTISHOT`, `RECV_MULTISHOT`, `POLL_MULTISHOT` | Re-arming single-shot stream slot + userspace buffer ring |
 | Fixed files & pinned buffers | `IORING_REGISTER_FILES`/`BUFFERS`, `RIO`, `IoRing` | Engine `Arc<OwnedDescriptor>` (`FileId`) + `Heap` `IoBuf` |
-| Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | None for `SendZeroCopy`/`RecvZeroCopy`, which name the mechanism (`Unsupported`; a copying path only as a `Quirks` opt-in); GSO/GRO: regular `SendMsg`/`RecvMsg` or chunked DAG |
+| Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | None for `SendZeroCopy`/`RecvZeroCopy`, which name the mechanism (`Unsupported`; a copying path only as a T1 opt-in, decision 27); GSO/GRO: regular `SendMsg`/`RecvMsg` or chunked DAG |
 | In-kernel `fd -> fd` copy | `sendfile`, `splice`, `tee`, `copy_file_range`, `TransmitFile` | `CpuBound` -> `BlockingPool` bounded copy / `[Read -> Write]` DAG |
 | Async prefault & timers | `IORING_OP_MADVISE`, `IORING_OP_TIMEOUT`/`LINK_TIMEOUT` | `BlockingPool` `madvise`, `timers.rs` deadline queue |
 | Virtual/device memory & sparse bind | `mmap`/`mprotect`, `dma-buf`, Vulkan sparse bind, `VirtualAlloc` | `BlockingPool` commit/map/flush, `Inline` metadata sub-alloc |
@@ -1172,7 +1190,10 @@ None. The questions previously open here are settled by Design decisions 6,
     tools (Verus, Creusot, Prusti) and translations to Lean (Aeneas) were
     rejected: they cannot reach the unsafe modules or cost a manual proof
     per property. A model of the slot lifecycle, in Lean 4 or TLA+, is
-    decided when multishot streams and DAG edges land.
+    decided when multishot streams and DAG edges land. Lean 4 is also used
+    for the input predicates of opt-in routes (decision 27) where Kani's
+    bounds do not reach; each such proof is tied to the Rust by a Kani
+    harness or test checking the same predicate.
 26. **Operating-system quirks are the user's choice, with
     guarantee-keeping defaults.** Where a kernel forces a cost onto one of
     charon's promises (an unbounded wait, a leak, a copy, a fallback, a
@@ -1187,14 +1208,42 @@ None. The questions previously open here are settled by Design decisions 6,
     `LEAK_UNRELEASED_ZERO_COPY` with `release_grace` trades it for a leak.
     Falling down the backend chain (a backend absent, refused by its probe
     or failing to start because of the environment) is routing, not a
-    quirk, and happens silently, but only to a tier that keeps every
+    quirk, and happens silently, but only to a backend that keeps every
     guarantee the operation names: an operation naming a mechanism
     (`SendZeroCopy`) is `Unsupported` where the mechanism is missing, one
-    naming a result runs on any tier that delivers it, and an invalid
+    naming a result runs on any backend that delivers it, and an invalid
     `Config` is rejected rather than routed around (`AGENTS.md` §8).
     `Engine::active_backends` and `Engine::supports` show where it landed.
-    Limits with one sound answer (the ring size) are reported as errors or
-    capacities and listed there as well. Ruled by the user: "document the
+    Limits (the ring size, partial-page advice) are reported as errors or
+    capacities by default and listed there as well; decision 27 makes each
+    one's alternative an opt-in. Ruled by the user: "document the
     behaviour and give the users the choice"; "the policy should always be
     to let the end user decide via bitbybit/bitflags config values how to
     handle quirks and provide sensible defaults".
+27. **Opt-in tiers replace refusal as policy.** Charon aims to cover every
+    asynchronous and system-call interface of its targets with no hole: a
+    route that cannot keep the whole contract is offered behind an opt-in
+    that names the promises (P1–P10, "Contract") it gives up, not refused.
+    Four tiers, with gates that escalate so each is visible in review: T1
+    breaks a promise other than memory safety (a `Quirks` flag, as in
+    decision 26); T2 is unsafe by construction (an `unsafe fn`, and
+    `IoBuf<S, Unchecked>` where the buffer leaves the engine's ownership);
+    T3 is hazmat, resting on a claim nothing here can verify (`unsafe` plus
+    `--cfg charon_hazmat`, `charon::hazmat`); T4 is provably unsound
+    because of an OS defect and exists to report it (`unsafe` plus
+    `--cfg charon_unsound`, `charon::unsound`, with the proof and a
+    reproducer). The tier can depend on the input: a cell records the worst
+    case, and a proven predicate at submit may run safe inputs at a lower
+    tier. Without an opt-in every promise holds exactly. A refusal for a
+    route behind an opt-in not taken is a new `ErrorKind`, `NeedsOptIn`,
+    naming the tier and the way in; `Unsupported` remains for no route
+    (not built yet, or the OS has no mechanism) and for the kernel's own
+    answer. Coverage becomes a `const` per-operation table of Native,
+    T1–T4, Planned or Absent per backend, with the inventory in
+    `docs/coverage.md`. Today's Limits keep their refusal as the default
+    and gain an opt-in each (`docs/quirks.md`, "Opt-ins"). The rules are
+    `AGENTS.md` §18; only T1 exists in code so far, and the other names are
+    planned. Ruled by the user: "cover 100% of the various OS async/syscall
+    API without hole, but with the caveat of letting the user opt-in to
+    breakage and document why it breaks"; "Todays limits should also
+    become opt-ins".

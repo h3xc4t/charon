@@ -52,7 +52,7 @@ before relying on a detail.
 | Dafny, F*, Isabelle | Separate verified languages | No | Varies | Not applicable | High | No route to Rust code |
 | loom, Miri | Exhaustive thread schedules; an interpreter that detects undefined behaviour | Yes | Yes | Yes | Low | Already in use; not proofs, but complementary |
 
-## The choice: Kani for code, Lean in reserve for design
+## The choice: Kani for code, Lean for models
 
 **Kani** is the only candidate that meets all five requirements. It checks
 the code that ships, including `unsafe` code; a failure prints the
@@ -80,7 +80,13 @@ Its limits decide where proofs go:
 - **No system calls and no threads.** The drivers, the pool and the
   kernel's behaviour stay with tests, Miri and loom.
 
-**Lean 4** is kept for one job Kani cannot do: proving a property of the
+**Lean 4** has two jobs Kani cannot do. The first is proving that an
+opt-in route's input predicate (`AGENTS.md` §18) admits only safe inputs
+when the inputs are unbounded; the proof is about a model, so a Kani
+harness or test checks the shipped Rust predicate against the same
+statement, and the Lean file names the function it models. No Lean file
+exists yet, so the suite has no Lean command; the first one adds it.
+The second is proving a property of the
 design for unbounded state, such as the slot lifecycle with multishot
 streams, zero-copy notifications and DAG edges (build order 8 and later). If a model is written then, it goes in `verification/lean/`,
 names the code it models, and is updated in the same change as that code

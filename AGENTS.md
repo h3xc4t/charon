@@ -13,9 +13,9 @@ completions, with buffer ownership tracked in the type system.
   same change.
 - **`docs/verification.md`** holds the formal verification: why Kani, what
   is proven, and how to write and read a proof.
-- **`docs/quirks.md`** holds the operating-system quirks: kernel behaviour
-  that conflicts with a promise charon makes, the choices the user has, and
-  the defaults.
+- **`docs/quirks.md`** holds the operating-system quirks and the opt-ins
+  (§18): kernel behaviour that conflicts with a promise charon makes, the
+  choices the user has, the defaults, and the tier of each opt-in.
 
 ## Layout
 
@@ -184,7 +184,10 @@ state that changes at run time in response to events (the slot table's
    dropping would be unsound (the kernel still holds a pointer) must never be
    reachable by user code: make its constructor crate-private and keep the
    value inside an owner that outlives the hazard. This is why in-flight
-   buffers live in the engine and callers hold a `Ticket`.
+   buffers live in the engine and callers hold a `Ticket`. The one
+   exception is a T2 opt-in (§18): an `unsafe fn` may hand such a value to
+   the caller in its own state (`IoBuf<S, Unchecked>`, planned), and its
+   `# Safety` section makes keeping it alive the caller's obligation.
 5. **Tokens are not `Clone` or `Copy`** when holding one is what authorises an
    action (`Ticket<Running>` authorises exactly one cancel). Where
    `missing_copy_implementations` asks for `Copy` on such a type, answer
@@ -327,7 +330,8 @@ states why it cannot lose information.
 - **Kernel-visible memory is owned by the engine from submission until the
   terminal completion.** No code path frees or hands out an in-flight buffer,
   including error paths, `Drop` and panics. If quiescence cannot be reached,
-  leak; never free.
+  leak; never free. Only a T2 or higher opt-in (§18) hands that obligation
+  to the caller, through `unsafe`.
 - **Whatever the kernel dereferences after `submit` returns lives in the
   operation's slot.** No raw pointers in public operation types (paths,
   addresses and out-structs are owned values).
@@ -345,6 +349,7 @@ states why it cannot lose information.
 - **`Inline` ops must never block.** Probing for non-blocking, bounded
   runtime must be conservative (e.g. proven device numbers such as
   `/dev/null`, `/dev/zero`, `/dev/full`); unknown character devices decline.
+  Outside an opt-in tier (§18): a `Quirks` flag naming P6 may lift it.
 - **Declining is side-effect free.** A driver returns `Start::Declined` only
   if nothing happened, so the next backend can be offered the same operation.
 - **Capacity is explicit and exhaustion is a return value.** Admission is
@@ -355,19 +360,18 @@ states why it cannot lose information.
   A backend that is missing, fails its probe or fails to start because of
   the environment (no kernel support, a seccomp or sysctl refusal, a
   resource limit; io_uring refused, so epoll is primary) leaves the next
-  tier to take the operation, silently; that is the design of the chain.
+  backend to take the operation, silently; that is the design of the chain.
   A `Config` that no backend could honour as given is rejected by
   `Engine::scope` with `InvalidInput`, never routed around.
-- **A tier takes an operation only if it keeps every guarantee the
+- **A backend takes an operation only if it keeps every guarantee the
   operation names.** An operation that names a mechanism (`SendZeroCopy`)
   runs only where that mechanism exists and is `Unsupported` elsewhere;
   one that names a result (`MemAdvise`, a future `TlsSend`) may run on any
-  tier that delivers it. Degrading an
-  operation (a copying send for a zero-copy one) needs the user's choice
-  (§10), on any tier. Silent is not hidden: `Engine::active_backends` and
-  `Engine::supports` report where the chain landed, and
-  `Config::with_backends` keeps a caller that must not fall off the tiers
-  it forbids.
+  backend that delivers it. Degrading an operation (a copying send for a
+  zero-copy one) needs the user's opt-in (§10, §18), on any backend.
+  Silent is not hidden: `Engine::active_backends` and `Engine::supports`
+  report where the chain landed, and `Config::with_backends` keeps a
+  caller off the backends it forbids.
 - **Reserve room for terminal results.** Any change to how many completion
   entries an operation (including zero-copy `NOTIF` or multishot nodes) can
   produce must keep the in-flight cap consistent with the completion queue
@@ -403,7 +407,9 @@ states why it cannot lose information.
   for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
-  to that list needs the same justification.
+  to that list needs the same justification. The planned opt-in modules
+  `hazmat.rs` (T3, `cfg(charon_hazmat)`) and `unsound.rs` (T4,
+  `cfg(charon_unsound)`) join the list when they are written (§18).
   Every block has a `// SAFETY:` comment that states the specific fact relied
   on, and holds one unsafe operation; every `unsafe fn` and `unsafe trait`
   has a `# Safety` section stating the caller's obligation.
@@ -420,7 +426,10 @@ states why it cannot lose information.
   exclusion (see `pool::Job`).
 - Every claim about kernel behaviour that soundness depends on is pinned by a
   test that would fail if the claim were false
-  (`target_may_be_closed_once_submitted`).
+  (`target_may_be_closed_once_submitted`). Outside an opt-in tier (§18):
+  a T3 route rests on a claim no test can pin and is reported as
+  unverified; a T4 route ships the proof that the claim is false and a
+  reproducer instead.
 - Extern declarations come from `rustix` and `windows-sys`; wrap each call in
   a safe function that converts return codes to `Error` and ties lifetimes to
   the borrowed arguments. `#[repr(C)]` types only on that boundary.
@@ -452,12 +461,15 @@ states why it cannot lose information.
   several small ones). The empty set is the default, and each default keeps
   the documented guarantees exactly; a flag opts into the alternative, so a
   new quirk never changes an existing configuration. Both sides are tested
-  against the real kernel. A limit with one sound answer is handled
-  explicitly (an error, a reported capacity) and listed there too.
+  against the real kernel. A limit charon refuses by default (an error, a
+  reported capacity) is listed there too, with the opt-in tier (§18) that
+  lifts it; an alternative that gives up memory safety is not a flag but
+  an `unsafe` opt-in (T2 and above).
 - Platform-specific code is behind `cfg` at module level, not sprinkled
-  through shared modules. Do not weaken a guarantee to make a backend fit: if
-  a backend cannot meet the contract, the operation is `Unsupported` there or
-  gets an explicit, documented adapter.
+  through shared modules. Outside an opt-in tier (§18), do not weaken a
+  guarantee to make a backend fit: if a backend cannot meet the contract,
+  the operation is `Unsupported` there or gets an explicit, documented
+  adapter; the weaker route is offered only behind an opt-in.
 
 ## 11. Concurrency
 
@@ -486,7 +498,9 @@ message or wakeup mechanism, not shared mutable state.
   quiescence fails; never free early).
 - **Nothing in the blocking pool may block indefinitely.** Workers only get
   storage descriptors or bounded unparallelizable work; a new pool operation
-  must justify why it always terminates.
+  must justify why it always terminates. Outside an opt-in tier (§18): a
+  `Quirks` flag naming P8 may let the pool take work that can block
+  (sockets), and teardown then waits for it.
 - Never hold a `RefCell` borrow across a call into foreign code (wakers are
   called after the borrow ends).
 - New lock-free code beyond channels and single-writer state is model-checked
@@ -660,6 +674,9 @@ When a lint's setting changes, update this section and the override table
 - [ ] Kernel data is read through integer layouts, never as Rust enums (§10).
 - [ ] A new quirk has a `docs/quirks.md` entry, a `Quirks` flag where users
       have a choice, a guarantee-keeping default and tests on both sides (§10).
+- [ ] A new opt-in route is classified by the §18 test, sits behind its
+      tier's gate, names the promises (P-ids) it gives up, and has its
+      row in `docs/quirks.md`; the default without it is unchanged (§18).
 - [ ] Atomics name their ordering; post-then-notify holds for both
       `BlockingPool` and `CpuBound` (Rayon); neither pool outlives
       `Engine::scope` or blocks forever; new behaviour lands in the engine
@@ -671,3 +688,123 @@ When a lint's setting changes, update this section and the override table
       (§15).
 - [ ] `docs/architecture.md`, `docs/quirks.md` and the lint section (§14)
       are up to date.
+
+## 18. Opt-in tiers
+
+Charon aims to cover every asynchronous and system-call interface of the
+operating systems it targets, with no hole. Where an operation cannot run
+under the full contract (`docs/architecture.md`, "Contract", promises
+P1–P10), charon offers it behind an opt-in that says which promise it
+gives up and why, instead of refusing it as policy. Ruled by the user:
+"cover 100% of the various OS async/syscall API without hole, but with
+the caveat of letting the user opt-in to breakage and document why it
+breaks". The design is decision 27 in `docs/architecture.md`.
+
+*Status:* this section is the policy. Today only T1 exists in code (the
+`Quirks` flags). `NeedsOptIn`, `IoBuf<S, Unchecked>`, the `charon::hazmat`
+and `charon::unsound` modules and their `cfg`s are planned names; until
+they land, every route this section describes is refused as it is today.
+
+### The default is the contract
+
+With no `Quirks` flag set, no `unsafe` opt-in called and no opt-in `cfg`,
+every promise holds exactly and every existing configuration keeps its
+behaviour. An opt-in never changes what code that does not take it does.
+
+### Tiers
+
+| Tier | What it gives up | Gate | Proof of the route |
+|---|---|---|---|
+| T1 | One or more named promises (P2–P10), never memory safety (P1) | A `Quirks` flag (with a typed `Config` value if needed) | Both sides tested against the real kernel |
+| T2 | Memory safety, unless the caller keeps a stated obligation | An `unsafe fn` and, where the buffer leaves the engine's ownership, its own state `IoBuf<S, Unchecked>` | The obligation proven sufficient (Kani, or Lean for the input predicate); sound inputs proven where possible |
+| T3 | Soundness rests on a claim no type, proof or test here can establish (hazmat) | `unsafe` plus `--cfg charon_hazmat`, items in `charon::hazmat` | Reported as unverified; the unverifiable claim is named |
+| T4 | Provably unsound for some input it accepts, because of an OS bug or design defect | `unsafe` plus `--cfg charon_unsound`, items in `charon::unsound` | A proof of the unsoundness and a reproducer, kept for reporting to the OS maintainers |
+
+Gates escalate: each tier needs everything the tier below needs to be
+visible in code review (a flag, then `unsafe`, then a build `cfg`).
+
+Two further states complete a coverage cell; neither is an opt-in:
+
+- **Planned:** charon could run the operation but has not built it yet.
+- **Absent:** the operating system has no mechanism for it.
+
+Native routes keep every promise and need nothing.
+
+### Classifying a route
+
+Ask in order and stop at the first yes:
+
+1. Is it unsound for some input it accepts, and can that be proven? **T4.**
+2. Does its soundness rest on behaviour that no test, proof or type can
+   pin here (foreign code, an unverifiable kernel claim)? **T3.**
+3. Can it cause undefined behaviour (memory changing under a live
+   reference, freed while the kernel can reach it) unless the caller
+   keeps a condition? **T2.**
+4. Does it break a numbered promise? **T1**, naming each P-id.
+5. Otherwise it is **Native**.
+
+The tier can depend on the input. A cell records the worst case; a
+predicate checked at submit may run inputs proven safe at a lower tier,
+as `Inline` already accepts only proven devices. The predicate is a pure
+function with a Kani proof (or a Lean proof of the model, tied to the
+Rust by a Kani harness or test checking the same predicate). Example,
+`MemAdvise` on a buffer that is not whole pages: advice that keeps the
+bytes (`Cold`, `WillNeed`) only reaches neighbouring pages (T1, P10);
+`DontNeed` empties the neighbour's memory (T2).
+
+### Errors
+
+- **`NeedsOptIn`** (planned `ErrorKind`): a route exists behind an opt-in
+  the caller has not taken. The error names the tier and the way in.
+- **`Unsupported`**: no route exists, because it is Planned or Absent
+  (the coverage matrix says which), or it is the kernel's own answer
+  (`ENOSYS`, `EOPNOTSUPP`, `ERROR_NOT_SUPPORTED`).
+
+### Rules a tier may set aside
+
+Each of these rules carries "outside an opt-in tier (§18)" where it is
+stated. Nothing else may be set aside, at any tier.
+
+| Rule | Lowest tier that may set it aside |
+|---|---|
+| §2 rule 4: unsound states unreachable from user code | T2 |
+| §8 kernel-visible memory owned by the engine; leak, never free | T2 |
+| §8 `Inline` never blocks (P6) | T1 |
+| §8 a backend keeps every guarantee the operation names; no degrading (P10) | T1 |
+| §9 boundary-module list | T3 (`hazmat.rs`), T4 (`unsound.rs`) |
+| §9 kernel claims pinned by tests | T3 (unverified), T4 (shown false) |
+| §10 do not weaken a guarantee to make a backend fit | T1 |
+| §11 nothing in the pool blocks indefinitely (P8) | T1 |
+
+### Setting the `cfg`s
+
+A `RUSTFLAGS` environment variable replaces the flags in
+`.cargo/config.toml`, dropping the hardening flags; do not use it in this
+repository. Add the `cfg` on the command line instead, which cargo joins
+with the configured list:
+
+```sh
+cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']" test
+```
+
+`build.rustflags` does not work here: the `[target.'cfg(all())']` list in
+`.cargo/config.toml` takes precedence over it. A crate that depends on
+charon does not read charon's `.cargo/config.toml` at all; it sets the
+`cfg` in its own cargo configuration or `RUSTFLAGS`. Once the gated
+modules exist, the suite runs `clippy` and `check-targets` once more with
+each `cfg` set.
+
+### Verification by tier
+
+- **T1:** both sides tested against the real kernel (§10, `docs/quirks.md`).
+- **T2:** the `# Safety` obligation is stated, and the proof that it
+  suffices is a Kani harness over the shipped code or a Lean proof of the
+  input predicate's model tied to the Rust as above (`docs/verification.md`).
+  On the ladder (§1) a Lean proof sits with Kani proofs, below lints.
+- **T3:** reported as unverified, naming the claim that no test can pin.
+- **T4:** the reproducer is undefined behaviour by design, so it stays out
+  of `cargo test` and Miri: it lives in `examples/` or a separate task,
+  next to the proof of unsoundness.
+
+Every opt-in route gets a row in `docs/quirks.md` (the catalogue of
+opt-ins) and, once the matrix exists, a cell in `docs/coverage.md`.
