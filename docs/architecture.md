@@ -988,8 +988,16 @@ allocator metadata from backing memory:
   `CONSOLE_INTERRUPT_MAY_NEVER_COME` (Q4, T1, P10). The blocked set is a
   process-wide atomic word that only grows. kqueue and IOCP
   are type-checked only.
-- **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
-  `SyscallOpKind` (build order item 7).
+- **Name lookups:** `ResolveDns` on the Unix pool is done, behind
+  `DNS_MAY_BLOCK` (Q5, T1, P8): the system resolver (`getaddrinfo`,
+  through `libc`, so its errors keep their meaning) may wait without
+  bound and cannot be stopped once running. Results go to an `AddrBuf`
+  the caller builds and reuses: a `heapless` list of up to 16 addresses
+  behind a stable pointer (the slot's `Held` moves), with the count
+  found, so truncation is reported. *Open:* `GetAddrInfoExW` on IOCP,
+  which needs Winsock set up (state for the `ProcessControlBlock`).
+- **More operations:** `RecvZeroCopy`, and the rest of `SyscallOpKind`
+  (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
   and `RdmaVerbs` for InfiniBand/RDMA. Combining RIO, IoRing and IOCP needs
   one operation registry with separate registration identities.
@@ -1055,8 +1063,9 @@ Each phase unlocks the next without breaking earlier invariants:
       io_uring, *open there:* a deadline for worker-only operations, timers
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue
       (Apple behind Q2) and IOCP (console close, log-off and shutdown
-      behind Q3, Ctrl-C behind Q4)):
-      `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
+      behind Q3, Ctrl-C behind Q4); `ResolveDns` on the Unix pool (behind
+      Q5), *open there:* IOCP):
+      `RecvZeroCopy`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,

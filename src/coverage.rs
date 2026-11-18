@@ -276,9 +276,14 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend) -> bool {
 /// Routing-table entries whose mechanism the backend has, where every
 /// route through it gives up a promise: refused unless the caller takes
 /// the opt-in [`opt_in`] names. Apple's kqueue reports a signal but cannot
-/// take one without the risk of blocking (Q2, `docs/quirks.md`).
+/// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
+/// can resolve a name, but the resolver may wait without bound (Q5).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend) -> bool {
-    matches!((kind, backend), (SyscallOpKind::SignalWait, Backend::DarwinKqueue))
+    matches!(
+        (kind, backend),
+        (SyscallOpKind::SignalWait, Backend::DarwinKqueue)
+            | (SyscallOpKind::ResolveDns, Backend::BlockingPool)
+    )
 }
 
 const fn built(tier: OptInTier) -> OptIn {
@@ -290,7 +295,7 @@ const fn planned(tier: OptInTier) -> OptIn {
 }
 
 /// The worst opt-in for `kind` on `backend` (`docs/quirks.md`, "Opt-ins").
-const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
+const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
     match (kind, backend) {
@@ -298,13 +303,16 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
         // take a signal with `sigpending` and `sigwait`, which can block
         // (P6). Q3: report console close, log-off and shutdown, which end
         // the process anyway (P10). Q4: wait for Ctrl-C, which may be
-        // disabled unseen (P10).
+        // disabled unseen (P10). Q5: resolve names on the Unix pool, where
+        // the resolver may wait without bound (P8); Windows' pool needs
+        // Winsock set up first, which is planned with the IOCP route.
         (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
             Some(built(OptInTier::T1))
         }
+        (K::ResolveDns, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T1)),
         // A copying send where `SEND_ZC` is missing (P10); work that can
-        // wait on another party, on the pool (P8); copying across file
-        // systems through user space (P10).
+        // wait on another party, on the pool (P8), and lookups on Windows'
+        // pool (Q5); copying across file systems through user space (P10).
         (
             K::SendZeroCopy,
             B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue | B::WinIocp | B::BlockingPool,
@@ -317,7 +325,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
             | K::Accept
             | K::Connect
             | K::Timeout
-            | K::CopyFileRange,
+            | K::CopyFileRange
+            | K::ResolveDns,
             B::BlockingPool,
         ) => Some(planned(OptInTier::T1)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
@@ -330,7 +339,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
 /// The classification of `kind` on `backend`, for a build for `os`.
 #[must_use]
 pub const fn cell(kind: SyscallOpKind, backend: Backend, os: Os) -> Cell {
-    let opt_in = opt_in(kind, backend);
+    let opt_in = opt_in(kind, backend, os);
     let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend);
     let route = if routed && native(backend, os).contains(kind) {
         Route::Native
@@ -556,6 +565,10 @@ mod tests {
             Cell { route: Route::Native, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
+        assert_eq!(
+            at(K::ResolveDns, B::BlockingPool),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
+        );
     }
 }
 

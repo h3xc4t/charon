@@ -58,6 +58,7 @@ impl Driver for Inline {
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::ResolveDns { .. }
             | Request::FsSync { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

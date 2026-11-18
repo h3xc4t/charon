@@ -97,7 +97,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 26 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 27 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -118,6 +118,7 @@ operation proofs at 15–25 seconds each.
 | | `next_keys_predict_inserts` | The predicted keys are the keys inserts get |
 | | `by_slot_answers_only_its_cookie` | Driver state answers only to the exact cookie stored |
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
+| `path.rs` | `addresses_are_kept_in_order_and_all_counted` | For up to `CAPACITY + 1` addresses, `Addrs::collect` counts every one and keeps the first `CAPACITY` in order, so an `AddrBuf` reports truncation; a worker's write reads back through the buffer |
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |

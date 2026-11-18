@@ -169,6 +169,7 @@ pub(crate) fn perform_blocking(
         Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::ResolveDns { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -692,6 +693,7 @@ pub(crate) fn perform_ready(
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::ResolveDns { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }

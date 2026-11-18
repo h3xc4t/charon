@@ -819,6 +819,8 @@ impl<'env> Driver<'env> {
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
+            // No opcode: the system resolver runs in user space.
+            Request::ResolveDns { .. } => return Err(Start::Declined),
             Request::Timeout { duration } => {
                 self.set_timeout(&mut sqe, cookie, duration)?;
                 sqe.opcode = IoringOp::Timeout;
@@ -1351,7 +1353,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::LinkTimeout { .. }
         // Never linked: `submit_chain` refuses it, since `terminal` may
         // submit it again.
-        | Request::SignalWait { .. } => false,
+        | Request::SignalWait { .. }
+        | Request::ResolveDns { .. } => false,
     }
 }
 
@@ -1478,7 +1481,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
-        | Request::SignalWait { .. } => return Err(Start::Declined),
+        | Request::SignalWait { .. }
+        | Request::ResolveDns { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }
@@ -1539,7 +1543,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
-        | Request::SignalWait { .. } => return Err(Start::Declined),
+        | Request::SignalWait { .. }
+        | Request::ResolveDns { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }

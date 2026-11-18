@@ -50,6 +50,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
+| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; planned on Windows (needs Winsock set up, with the IOCP route) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
@@ -280,6 +281,61 @@ cannot wait for it either; block it only where a wait will follow.
 **Not pinned:** no test runs on Windows. The code is type-checked for
 `x86_64-pc-windows-msvc`; neither side has run, and the three ways and
 Ctrl-Break's exemption are read in the documentation, not measured.
+
+## Q5: name lookups may wait without bound
+
+**Backend:** the blocking pool (`ResolveDns`), on Linux, macOS, FreeBSD
+and DragonFly. No kernel has an asynchronous resolver: io_uring, epoll
+and kqueue have nothing to submit, and Windows' `GetAddrInfoExW` with a
+completion is the planned IOCP route.
+
+**What the system does.** `getaddrinfo(3)` runs the C library's
+resolver on the calling thread. It asks every source the system is
+configured with, in order (`/etc/nsswitch.conf` on glibc: the hosts
+file, DNS, and modules such as LDAP, multicast DNS or a VPN's), and
+returns when one answers or all have given up. DNS gives up after its
+configured timeouts and attempts (`resolv.conf`), but a module can wait
+as long as it likes, and nothing in the call takes a deadline or can be
+interrupted. The standard library's `ToSocketAddrs` runs the same call.
+
+**What it threatens.** P8: no pool worker blocks forever. A lookup that
+hangs keeps its worker until it returns. Cancelling the lookup takes it
+back only while it is queued; once a worker runs it, the cancel has no
+effect and the lookup completes when the resolver returns. Teardown
+waits for every running lookup, so `Engine::scope` returns only then.
+
+**Options.**
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | No backend takes `ResolveDns`: it is `Unsupported`, returned intact | No name lookups through the engine |
+| `Quirks::DNS_MAY_BLOCK` | The pool runs the lookup on a worker and completes it with the number of addresses found; `AddrBuf` keeps up to `AddrBuf::CAPACITY` (16), in the resolver's order, and reports how many there were | A hung lookup holds a worker, cannot be stopped once running, and holds up teardown |
+
+**Why refusing is the default.** The pool's other work ends on its own;
+a lookup ends when foreign code chooses to, and the engine cannot stop
+it. The caller who knows the system's resolver answers (a host whose
+lookups go to the hosts file and DNS) says so with the flag, and can
+bound the wait with a `Timeout` beside it, cancelling the lookup if it
+loses (which stops it only if it has not started).
+
+Errors are kept apart: no address (`EAI_NONAME`, and glibc's
+`EAI_NODATA` and `EAI_ADDRFAMILY` for none of the family asked) is
+`NotFound`, a name server failing for now (`EAI_AGAIN`) is `TryAgain`,
+and the system's own error (`EAI_SYSTEM`) keeps its `errno`. The other
+`EAI_*` codes are not `errno` values, so those errors carry no OS code.
+The standard library's resolver merges all of these into one, which is
+why charon calls `getaddrinfo` itself.
+
+**Pinned by** `name_lookups_need_the_opt_in` (refused on every Linux
+primary, returned intact; control: a pool that ignores the flag takes
+it) and `name_lookups_fill_the_buffer` (numeric IPv4 and IPv6
+addresses, `localhost` from the hosts file, and a failure for the wrong
+family that empties the reused buffer; control: a failure that keeps the
+old addresses), with `addresses_past_the_capacity_are_counted_not_kept`
+under Miri and the Kani proof `addresses_are_kept_in_order_and_all_counted`
+(control: counting only what fits fails it). No test asks the network. **Not pinned:** a lookup that
+hangs (no test can make the resolver hang without root), and the kqueue
+targets (type-checked only).
 
 ## Limits
 

@@ -401,8 +401,9 @@ impl DriverTrait for Driver<'_> {
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
-            // Only io_uring links operations.
-            | Request::LinkTimeout { .. } => return Start::Declined,
+            // Only io_uring links operations; lookups go to the pool.
+            | Request::LinkTimeout { .. }
+            | Request::ResolveDns { .. } => return Start::Declined,
             Request::SignalWait { signals, out } => {
                 return self.start_signal_wait(cookie, signals, out);
             }

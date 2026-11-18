@@ -87,6 +87,24 @@ bitflags! {
         /// With this flag such a wait is accepted, and takes Ctrl-C if it
         /// comes (P10). No effect on other systems.
         const CONSOLE_INTERRUPT_MAY_NEVER_COME = 1 << 3;
+
+        /// Q5: name lookups may wait without bound (`docs/quirks.md`).
+        ///
+        /// [`SyscallOp::ResolveDns`](crate::op::SyscallOp::ResolveDns)
+        /// calls the system resolver (`getaddrinfo(3)`), which has no
+        /// deadline of its own beyond its configuration and asks whatever
+        /// the system lists (the hosts file, DNS, LDAP, multicast DNS): a
+        /// name server or module that never answers keeps it waiting, and
+        /// nothing can stop a lookup once it runs. The blocking pool
+        /// promises to take no work that can block indefinitely (P8), so
+        /// by default the lookup is refused with
+        /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
+        ///
+        /// With this flag the pool runs it. A lookup that hangs then holds
+        /// one pool worker for as long as it hangs, cancelling it has an
+        /// effect only before a worker starts it, and the engine's
+        /// teardown waits for it to return.
+        const DNS_MAY_BLOCK = 1 << 4;
     }
 }
 

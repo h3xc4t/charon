@@ -15,6 +15,7 @@
 
 use alloc::ffi::CString;
 use core::ffi::{CStr, c_char};
+use core::net::SocketAddr;
 use core::ptr::NonNull;
 
 /// A NUL-terminated path the engine can hand to the kernel.
@@ -407,6 +408,164 @@ impl core::fmt::Debug for SignalBuf {
     }
 }
 
+/// What an [`AddrBuf`] holds: the addresses kept, and how many the lookup
+/// found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Addrs {
+    kept: heapless::Vec<SocketAddr, { AddrBuf::CAPACITY }>,
+    found: usize,
+}
+
+impl Addrs {
+    /// The first [`AddrBuf::CAPACITY`] of `addresses`, in order, and how
+    /// many there were in all: the rest are counted, never dropped silently.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, test)),
+        expect(dead_code, reason = "only the Unix pool resolves names")
+    )]
+    pub(crate) fn collect(addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
+        let mut this = Self::default();
+        for address in addresses {
+            // A full list counts what it cannot keep.
+            this.kept.push(address).ok();
+            this.found = this.found.saturating_add(1);
+        }
+        this
+    }
+
+    /// How many the lookup found.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, test)),
+        expect(dead_code, reason = "only the Unix pool resolves names")
+    )]
+    pub(crate) const fn found(&self) -> usize {
+        self.found
+    }
+}
+
+/// Room for the addresses [`SyscallOp::ResolveDns`](crate::op::SyscallOp::ResolveDns)
+/// finds: up to [`CAPACITY`](Self::CAPACITY), with no allocation per
+/// lookup. A worker fills it after `submit` returns; the engine hands it
+/// back in [`Done::ResolveDns`](crate::op::Done::ResolveDns), holding what
+/// the lookup found if it succeeded and nothing otherwise, so it can be
+/// reused.
+pub struct AddrBuf {
+    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// `drop`.
+    ptr: NonNull<Addrs>,
+}
+
+// SAFETY: `AddrBuf` owns its allocation exclusively, like the `Box` it
+// came from; a worker writes it only while the engine owns the buffer.
+unsafe impl Send for AddrBuf {}
+
+// SAFETY: `&self` methods only read, and the caller holds the buffer
+// only while no operation is in flight with it, so nothing writes it then.
+unsafe impl Sync for AddrBuf {}
+
+impl AddrBuf {
+    /// How many addresses a buffer keeps. A lookup that finds more keeps
+    /// the first ones, in the resolver's order, and reports the count
+    /// ([`found`](Self::found)).
+    pub const CAPACITY: usize = 16;
+
+    /// Allocates an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        let ptr = Box::into_raw(Box::new(Addrs::default()));
+        // SAFETY: `Box::into_raw` never returns null.
+        Self { ptr: unsafe { NonNull::new_unchecked(ptr) } }
+    }
+
+    const fn addrs(&self) -> &Addrs {
+        // SAFETY: the allocation is live as long as `self`, and nothing
+        // writes it while the caller can reach `self` (no operation is in
+        // flight with it; see `RawAddrs::write`).
+        unsafe { self.ptr.as_ref() }
+    }
+
+    /// The addresses the last successful lookup kept, in the resolver's
+    /// order; empty after a failed or cancelled one.
+    #[must_use]
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addrs().kept
+    }
+
+    /// How many addresses the last successful lookup found: more than
+    /// [`addresses`](Self::addresses) holds if it found more than
+    /// [`CAPACITY`](Self::CAPACITY).
+    #[must_use]
+    pub const fn found(&self) -> usize {
+        self.addrs().found
+    }
+
+    /// Whether the last lookup found more than the buffer kept.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.found() > self.addresses().len()
+    }
+
+    /// Empties the buffer, for an operation that did not succeed.
+    pub(crate) fn clear(&mut self) {
+        // SAFETY: as in `addrs`; `&mut self` excludes other references.
+        *unsafe { self.ptr.as_mut() } = Addrs::default();
+    }
+
+    /// Where a worker writes.
+    pub(crate) const fn raw(&self) -> RawAddrs {
+        RawAddrs(self.ptr)
+    }
+}
+
+impl Default for AddrBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AddrBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
+        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+    }
+}
+
+impl core::fmt::Debug for AddrBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AddrBuf")
+            .field("addresses", &self.addresses())
+            .field("found", &self.found())
+            .finish()
+    }
+}
+
+/// An address buffer's address, as a worker sees it. The engine keeps the
+/// [`AddrBuf`] alive and untouched until the operation's terminal event.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawAddrs(
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, test)),
+        expect(dead_code, reason = "only the Unix pool resolves names")
+    )]
+    NonNull<Addrs>,
+);
+
+impl RawAddrs {
+    /// Stores a worker's result.
+    ///
+    /// # Safety
+    ///
+    /// The operation must be in flight, and nothing else may access the
+    /// buffer meanwhile.
+    #[cfg(any(target_os = "linux", kqueue, test))]
+    pub(crate) unsafe fn write(self, value: Addrs) {
+        // SAFETY: the buffer is allocated, aligned, initialised and
+        // exclusively the operation's while it is in flight; assigning
+        // drops the old value, which owns nothing.
+        unsafe { *self.0.as_ptr() = value };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +595,41 @@ mod tests {
         assert_eq!(moved.raw().as_ptr(), raw.as_ptr());
         assert_eq!(format!("{moved:?}"), "MetadataBuf { .. }");
         drop(moved);
+    }
+
+    #[test]
+    fn addresses_past_the_capacity_are_counted_not_kept() {
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        let address = |n: u8| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 53));
+        let count = u8::try_from(AddrBuf::CAPACITY).expect("small").saturating_add(3);
+        let addrs = Addrs::collect((0..count).map(address));
+        assert_eq!(addrs.found(), usize::from(count));
+        assert_eq!(addrs.kept.len(), AddrBuf::CAPACITY);
+        assert!(addrs.kept.iter().copied().eq((0..count).map(address).take(AddrBuf::CAPACITY)));
+        // Control: a list that fits is kept whole.
+        let few = Addrs::collect((0..2).map(address));
+        assert_eq!((few.found(), few.kept.as_slice()), (2, [address(0), address(1)].as_slice()));
+    }
+
+    #[test]
+    fn address_buffers_report_and_clear() {
+        use core::net::{Ipv6Addr, SocketAddrV6};
+        let address = |n: u16| SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, n, 0, 0));
+        let count = u16::try_from(AddrBuf::CAPACITY).expect("small").saturating_add(1);
+        let buf = AddrBuf::new();
+        assert!(buf.addresses().is_empty() && !buf.truncated());
+        let raw = buf.raw();
+        let moved = buf;
+        // SAFETY: nothing else accesses the buffer; `moved` is not used
+        // until the write is done.
+        unsafe { raw.write(Addrs::collect((0..count).map(address))) };
+        assert_eq!(moved.found(), usize::from(count));
+        assert_eq!(moved.addresses().len(), AddrBuf::CAPACITY);
+        assert!(moved.truncated());
+        let mut buf = moved;
+        buf.clear();
+        assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0));
+        assert_eq!(format!("{buf:?}"), "AddrBuf { addresses: [], found: 0 }");
     }
 
     #[test]
@@ -477,5 +671,34 @@ mod proofs {
         let read = unsafe { moved.read() };
         assert_eq!(read.stx_size, value.stx_size);
         assert_eq!(read.stx_mask, value.stx_mask);
+    }
+    /// Lists one past the capacity: enough to cross it, small enough to
+    /// unwind.
+    const MAX_FOUND: usize = AddrBuf::CAPACITY + 1;
+
+    /// For any count of addresses up to `MAX_FOUND`: all are counted, the
+    /// first ones up to the capacity are kept in order, so truncation is
+    /// never silent; and a worker's write reads back through the buffer.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn addresses_are_kept_in_order_and_all_counted() {
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        let count: usize = kani::any();
+        kani::assume(count <= MAX_FOUND);
+        let address = |n: usize| {
+            let port = u16::try_from(n).unwrap_or(u16::MAX);
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        };
+        let addrs = Addrs::collect((0..count).map(address));
+        assert_eq!(addrs.found(), count);
+        assert_eq!(addrs.kept.len(), count.min(AddrBuf::CAPACITY));
+        if let Some(index) = kani::any::<Option<usize>>().filter(|&i| i < addrs.kept.len()) {
+            assert_eq!(addrs.kept.get(index), Some(&address(index)));
+        }
+        let buf = AddrBuf::new();
+        // SAFETY: nothing else accesses the buffer.
+        unsafe { buf.raw().write(addrs) };
+        assert_eq!(buf.found(), count);
+        assert_eq!(buf.truncated(), count > AddrBuf::CAPACITY);
     }
 }

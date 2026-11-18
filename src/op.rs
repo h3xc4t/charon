@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::path::{KernelPath, MetadataBuf, SignalBuf};
+use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -962,6 +962,38 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// is written. Comes back in [`Done::SignalWait`].
         buf: SignalBuf,
     },
+    /// Look up the addresses of `host` (`getaddrinfo(3)`), as the system
+    /// resolves names: the hosts file, DNS and whatever else the system
+    /// is configured to ask. A numeric address is returned as it is.
+    /// Completes with the number of addresses found; `buf` keeps up to
+    /// [`AddrBuf::CAPACITY`] of them, in the resolver's order, each with
+    /// `port`, once per address (not once per socket type).
+    ///
+    /// The resolver may wait without bound (a name server that never
+    /// answers, a lookup module that hangs), and a lookup cannot be
+    /// stopped once it runs: it is taken only with
+    /// [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
+    /// (Q5 in `docs/quirks.md`), and [`ErrorKind::Unsupported`] without
+    /// it. With it, the blocking pool runs the lookup, a cancellation
+    /// stops it only before it starts, and the engine's teardown waits
+    /// for every lookup running. On the pool of Linux, macOS, FreeBSD and
+    /// DragonFly so far.
+    ///
+    /// Fails with [`ErrorKind::NotFound`] if the name has no address (of
+    /// `family`), [`ErrorKind::TryAgain`] if a name server failed for
+    /// now, and [`ErrorKind::InvalidInput`] if the system rejects the
+    /// family.
+    ResolveDns {
+        /// The host name or numeric address. Comes back in
+        /// [`Done::ResolveDns`].
+        host: KernelPath,
+        /// The port every address gets.
+        port: u16,
+        /// Only addresses of this family, or `None` for both.
+        family: Option<SocketDomain>,
+        /// Where the addresses go. Comes back in [`Done::ResolveDns`].
+        buf: AddrBuf,
+    },
 }
 
 impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
@@ -995,7 +1027,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::MemAdvise { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
-            | Self::SignalWait { .. } => None,
+            | Self::SignalWait { .. }
+            | Self::ResolveDns { .. } => None,
         }
     }
 
@@ -1027,6 +1060,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
+            Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
     }
 }
@@ -1113,6 +1147,14 @@ pub enum Done<S: MemorySource> {
         info: Option<SignalInfo>,
         /// The buffer.
         buf: SignalBuf,
+    },
+    /// The host name, and the buffer, holding what the lookup found if it
+    /// succeeded and nothing otherwise.
+    ResolveDns {
+        /// The host name.
+        host: KernelPath,
+        /// The addresses.
+        buf: AddrBuf,
     },
 }
 

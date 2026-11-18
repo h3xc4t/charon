@@ -27,7 +27,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
-| `src/path.rs` | `KernelPath`, `MetadataBuf` and `SignalBuf`: a path the kernel reads, and metadata or a signal record it writes, after `submit`, owned through raw pointers |
+| `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
@@ -44,6 +44,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
+| `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
@@ -415,7 +416,7 @@ states why it cannot lose information.
 ## 9. `unsafe`
 
 - Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
-  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata and signal records), `sys/` and `pool.rs`, plus the engine's calls
+  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
   to that list needs the same justification. The planned opt-in modules
@@ -443,7 +444,8 @@ states why it cannot lose information.
   reproducer instead.
 - Extern declarations come from `rustix` and `windows-sys`, and from `libc`
   on Linux and the kqueue targets only where `rustix` has no call
-  (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`);
+  (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`,
+  `getaddrinfo`, `freeaddrinfo`);
   wrap each call in a safe function that converts return codes to `Error`
   and ties lifetimes to the borrowed arguments. `#[repr(C)]` types only on that boundary.
 
@@ -581,8 +583,8 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
-| `heapless` (dev) | Collections whose bound is a constant, with no allocation (guide §10); only tests have one so far |
-| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`) |
+| `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`) |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,

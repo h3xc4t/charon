@@ -42,6 +42,8 @@ pub(crate) mod iocp;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
 #[cfg(any(target_os = "linux", kqueue))]
+pub(crate) mod resolve;
+#[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
 #[cfg(unix)]
 pub(crate) mod unix;
@@ -541,6 +543,19 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         out: RawBuf,
     },
+    /// A lookup of `host`, writing to `out`, room the engine owns (in the
+    /// operation's [`AddrBuf`](crate::path::AddrBuf)) until the terminal
+    /// event. Only the Unix pool runs it.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "only the Unix pool resolves names")
+    )]
+    ResolveDns {
+        host: RawPath,
+        port: u16,
+        family: Option<SocketDomain>,
+        out: crate::path::RawAddrs,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -586,7 +601,8 @@ impl<'a> Request<'a> {
             | Self::CopyFileRange { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout { .. }
-            | Self::LinkTimeout { .. } => return None,
+            | Self::LinkTimeout { .. }
+            | Self::ResolveDns { .. } => return None,
         };
         Some((target, attempt))
     }
@@ -621,6 +637,7 @@ impl<'a> Request<'a> {
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
+            Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
     }
 }

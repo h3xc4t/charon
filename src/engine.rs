@@ -56,7 +56,7 @@ use crate::op::{
     OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome,
     Ticket,
 };
-use crate::path::{KernelPath, MetadataBuf, RawPath, SignalBuf};
+use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
@@ -217,6 +217,10 @@ enum Held<S: MemorySource, P: Phase> {
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
+    ResolveDns {
+        host: KernelPath,
+        buf: AddrBuf,
+    },
 }
 
 impl<S: MemorySource> Held<S, Running> {
@@ -247,6 +251,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
+            SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
         }
     }
 
@@ -276,6 +281,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::Timeout => Held::Timeout,
             Self::LinkTimeout => Held::LinkTimeout,
             Self::SignalWait(buf) => Held::SignalWait(buf),
+            Self::ResolveDns { host, buf } => Held::ResolveDns { host, buf },
         }
     }
 }
@@ -307,6 +313,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::Timeout => SyscallOpKind::Timeout,
             Self::LinkTimeout => SyscallOpKind::LinkTimeout,
             Self::SignalWait(_) => SyscallOpKind::SignalWait,
+            Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
     }
 
@@ -335,7 +342,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
-            | Self::SignalWait(_) => false,
+            | Self::SignalWait(_)
+            | Self::ResolveDns { .. } => false,
         }
     }
 
@@ -362,8 +370,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::Timeout
             | Self::LinkTimeout
-            // A failed read of a signalfd took no signal.
-            | Self::SignalWait(_) => FailureEffect::NoEffect,
+            // A failed read of a signalfd took no signal; a failed
+            // lookup changed nothing.
+            | Self::SignalWait(_)
+            | Self::ResolveDns { .. } => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
@@ -420,8 +430,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
-            // A cancelled wait took no signal; it stays pending.
-            | Self::SignalWait(_) => CancelEffect::NoEffect,
+            // A cancelled wait took no signal; it stays pending. A
+            // lookup is cancelled only before it starts.
+            | Self::SignalWait(_)
+            | Self::ResolveDns { .. } => CancelEffect::NoEffect,
         }
     }
 
@@ -493,6 +505,12 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::SignalWait(buf) => {
                 let info = signal_info(&buf, outcome);
                 Done::SignalWait { info, buf }
+            }
+            Self::ResolveDns { host, mut buf } => {
+                if !matches!(outcome, TerminalOutcome::Completed(_)) {
+                    buf.clear();
+                }
+                Done::ResolveDns { host, buf }
             }
         }
     }
@@ -771,7 +789,7 @@ impl<'env> Parts<'env> {
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
         let pool = if self.workers > 0 {
-            Some(Pool::start(scope, self.workers, self.shared)?)
+            Some(Pool::start(scope, self.workers, self.shared, self.quirks)?)
         } else {
             None
         };
@@ -1576,7 +1594,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
-        | Request::SignalWait { .. } => None,
+        | Request::SignalWait { .. }
+        | Request::ResolveDns { .. } => None,
     }
 }
 
@@ -1641,16 +1660,7 @@ fn describe<'a, S: MemorySource>(
             Request::Shutdown { target: resolve(files, target)?, how }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition } => {
-            // `O_TRUNC` without write access is unspecified (POSIX).
-            if disposition.truncates() && matches!(access, FileAccess::Read) {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
-            Request::OpenAt {
-                dir: resolve_dir(files, dir)?,
-                path: RawPath::new(path),
-                access,
-                disposition,
-            }
+            open_at(resolve_dir(files, dir)?, path, access, disposition)?
         }
         SyscallOp::Close { ref descriptor } => {
             Request::Close { descriptor: crate::sys::os::raw(descriptor) }
@@ -1720,7 +1730,24 @@ fn describe<'a, S: MemorySource>(
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
+        SyscallOp::ResolveDns { ref host, port, family, ref buf } => {
+            Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
+        }
     })
+}
+
+/// An open's request. `O_TRUNC` without write access is unspecified
+/// (POSIX), so it is rejected.
+const fn open_at<'a>(
+    dir: Option<Target<'a>>,
+    path: &KernelPath,
+    access: FileAccess,
+    disposition: Disposition,
+) -> Result<Request<'a>, Error> {
+    if disposition.truncates() && matches!(access, FileAccess::Read) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition })
 }
 
 /// A signal wait's request. Its signals must be blocked on this thread, or
@@ -2334,6 +2361,79 @@ mod tests {
                     K::ALL.into_iter().filter(|&kind| engine.supports(kind)).collect();
                 assert_eq!(supported, kinds, "{backends:?}");
             });
+        }
+    }
+
+    /// A lookup of `host` for port 8080, into a fresh buffer.
+    fn lookup(host: &core::ffi::CStr, family: Option<SocketDomain>) -> SyscallOp<'static, Heap> {
+        let host = KernelPath::from(alloc::ffi::CString::from(host));
+        SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::new() }
+    }
+
+    /// The resolver may wait without bound (Q5): without the opt-in no
+    /// backend takes a lookup, and it comes back intact.
+    #[test]
+    fn name_lookups_need_the_opt_in() {
+        each(&ALL, |engine| {
+            assert!(!engine.supports(SyscallOpKind::ResolveDns));
+            let rejected = engine.submit(lookup(c"127.0.0.1", None)).expect_err("no route");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::ResolveDns { host, .. } = rejected.op else { panic!("returned intact") };
+            assert_eq!(host.as_c_str(), c"127.0.0.1");
+            assert!(engine.reap().is_none(), "nothing in flight");
+        });
+    }
+
+    /// With the opt-in the pool resolves: numeric addresses as they are,
+    /// `localhost` from the hosts file, never the network. A failed lookup
+    /// empties the buffer it reuses.
+    #[test]
+    fn name_lookups_fill_the_buffer() {
+        use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        for backends in ALL {
+            let config = config(backends).with_quirks(Quirks::DNS_MAY_BLOCK);
+            Engine::scope(&PCB, &config, |engine| {
+                assert!(engine.supports(SyscallOpKind::ResolveDns));
+                let resolve = |engine: &mut Engine<'_, Heap>, op| {
+                    let ticket = engine.submit(op).expect("submit");
+                    let done = only(engine);
+                    assert_eq!(done.cookie, ticket.cookie());
+                    let Done::ResolveDns { host, buf } = done.done else { panic!("a lookup") };
+                    (done.outcome, host, buf)
+                };
+                let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+                let (outcome, host, buf) = resolve(engine, lookup(c"127.0.0.1", None));
+                assert_eq!(outcome, TerminalOutcome::Completed(1), "{backends:?}");
+                assert_eq!((host.as_c_str(), buf.addresses()), (c"127.0.0.1", [v4].as_slice()));
+                assert!(!buf.truncated());
+
+                let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
+                let (outcome, _, buf) = resolve(engine, lookup(c"::1", Some(SocketDomain::Ipv6)));
+                assert_eq!(outcome, TerminalOutcome::Completed(1));
+                assert_eq!(buf.addresses(), [v6]);
+
+                // Reuse the filled buffer for a lookup that fails.
+                let op = SyscallOp::ResolveDns {
+                    host: KernelPath::from(alloc::ffi::CString::from(c"127.0.0.1")),
+                    port: 8080,
+                    family: Some(SocketDomain::Ipv6),
+                    buf,
+                };
+                let (outcome, _, buf) = resolve(engine, op);
+                let TerminalOutcome::Failed { error, .. } = outcome else { panic!("{outcome:?}") };
+                assert_eq!(error.kind(), ErrorKind::NotFound, "no IPv6 address");
+                assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0), "emptied");
+
+                let (outcome, _, buf) =
+                    resolve(engine, lookup(c"localhost", Some(SocketDomain::Ipv4)));
+                assert_eq!(
+                    outcome,
+                    TerminalOutcome::Completed(u32::try_from(buf.found()).expect("few"))
+                );
+                assert_ne!(buf.addresses(), []);
+                assert!(buf.addresses().iter().all(|a| a.ip().is_loopback() && a.port() == 8080));
+            })
+            .expect("engine");
         }
     }
 
@@ -4083,7 +4183,8 @@ mod tests {
                     | Done::CopyFileRange
                     | Done::Timeout
                     | Done::LinkTimeout
-                    | Done::SignalWait { .. }) => panic!("unexpected {other:?}"),
+                    | Done::SignalWait { .. }
+                    | Done::ResolveDns { .. }) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -4168,7 +4269,8 @@ mod tests {
             | Done::CopyFileRange
             | Done::Timeout
             | Done::LinkTimeout
-            | Done::SignalWait { .. } => None,
+            | Done::SignalWait { .. }
+            | Done::ResolveDns { .. } => None,
         };
         let fd = fd.expect("a created descriptor");
         assert_socket_flags(&fd);

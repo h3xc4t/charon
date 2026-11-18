@@ -74,7 +74,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `FutexWait` | – | P | – | P | – | – | P | – | P |
 | `FutexWake` | – | P | – | P | – | – | P | – | P |
 | `AsyncCancel` | – | N | N | N | N | N | N | N | N |
-| `ResolveDns` | – | – | – | P | – | – | P | – | P |
+| `ResolveDns` | – | – | – | R T1 | – | – | R T1 | – | R T1? |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -113,7 +113,8 @@ until it is classified here. Kinds that use no opcode of their own:
 `ReadDirect` and `WriteDirect` (a read or write on an `O_DIRECT`
 descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
 (a read on a signalfd); `CopyFileRange` and `ResolveDns` have no opcode
-and run on the pool (`copy_file_range(2)`, the resolver).
+and run on the pool (`copy_file_range(2)`, the resolver; the latter only
+with `Quirks::DNS_MAY_BLOCK`, Q5).
 
 <!-- uring:begin -->
 29 of 63 opcodes have a kind.

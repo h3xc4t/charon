@@ -38,6 +38,7 @@ use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+use crate::quirks::Quirks;
 #[cfg(target_os = "linux")]
 use crate::sys::RawMetadata;
 #[cfg(unix)]
@@ -169,6 +170,16 @@ enum Work {
         to_dir: Option<HeldDescriptor>,
         to: RawPath,
     },
+    /// `getaddrinfo(3)`, which may wait without bound: queued only under
+    /// `Quirks::DNS_MAY_BLOCK` (Q5). The host name and the buffer belong
+    /// to the engine's slot, like a path and a metadata buffer.
+    #[cfg(any(target_os = "linux", kqueue))]
+    ResolveDns {
+        host: RawPath,
+        port: u16,
+        family: Option<SocketDomain>,
+        out: crate::path::RawAddrs,
+    },
 }
 
 impl Work {
@@ -238,6 +249,17 @@ impl Work {
                 let to = unsafe { to.as_c_str() };
                 let (from_dir, to_dir) = (borrow(from_dir.as_ref()), borrow(to_dir.as_ref()));
                 return sys::os::rename_at(from_dir, from, to_dir, to).map(|()| 0);
+            }
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::ResolveDns { host, port, family, out } => {
+                // SAFETY: as for `OpenAt`.
+                let host = unsafe { host.as_c_str() };
+                let addrs = sys::resolve::resolve(host, port, family)?;
+                let found = u32::try_from(addrs.found()).unwrap_or(u32::MAX);
+                // SAFETY: the engine keeps the buffer, untouched, until this
+                // job's result has been reported.
+                unsafe { out.write(addrs) };
+                return Ok(found);
             }
             Self::Read { ref descriptor, buf, offset } => {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
@@ -322,7 +344,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
-        | Request::SignalWait { .. } => return None,
+        | Request::SignalWait { .. }
+        | Request::ResolveDns { .. } => return None,
     };
     Some(work)
 }
@@ -369,6 +392,8 @@ pub(crate) struct Pool<'env> {
     jobs: Sender<Job>,
     results: Receiver<Event>,
     shared: &'env Shared,
+    /// From [`Config::quirks`](crate::engine::Config::quirks).
+    quirks: Quirks,
 }
 
 impl<'env> Pool<'env> {
@@ -381,6 +406,7 @@ impl<'env> Pool<'env> {
         scope: &'scope Scope<'scope, 'env>,
         workers: usize,
         shared: &'env Shared,
+        quirks: Quirks,
     ) -> Result<Self, Error> {
         let capacity = shared.states.len();
         let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
@@ -397,7 +423,24 @@ impl<'env> Pool<'env> {
                 Err(_) => break,
             }
         }
-        Ok(Self { jobs, results, shared })
+        Ok(Self { jobs, results, shared, quirks })
+    }
+
+    /// Whether the pool takes name lookups: where it can run one, and
+    /// only with [`Quirks::DNS_MAY_BLOCK`] (Q5), since a lookup may wait
+    /// without bound.
+    const fn resolves(&self) -> bool {
+        cfg!(any(target_os = "linux", kqueue)) && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
+    }
+
+    /// Hands `work` to the workers if there is any: `None` declines, an
+    /// error from preparing it rejects.
+    fn offer(&self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
+        match work {
+            Some(Ok(work)) => self.enqueue(cookie, work),
+            Some(Err(error)) => Start::Rejected(error),
+            None => Start::Declined,
+        }
     }
 
     /// Hands `work` to the workers.
@@ -465,6 +508,7 @@ impl Driver for Pool<'_> {
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
         coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
+            || (kind == SyscallOpKind::ResolveDns && self.resolves())
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -482,11 +526,8 @@ impl Driver for Pool<'_> {
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
-                return match copy_work(from, from_offset, to, to_offset, len) {
-                    Ok(Some(work)) => self.enqueue(cookie, work),
-                    Ok(None) => Start::Declined,
-                    Err(error) => Start::Rejected(error),
-                };
+                let work = copy_work(from, from_offset, to, to_offset, len).transpose();
+                return self.offer(cookie, work);
             }
             #[cfg(not(target_os = "linux"))]
             Request::CopyFileRange { .. } => return Start::Declined,
@@ -503,18 +544,17 @@ impl Driver for Pool<'_> {
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
-            | Request::RenameAt { .. } => {
-                return match bounded_work(request) {
-                    Some(Ok(work)) => self.enqueue(cookie, work),
-                    Some(Err(error)) => Start::Rejected(error),
-                    None => Start::Declined,
-                };
+            | Request::RenameAt { .. } => return self.offer(cookie, bounded_work(request)),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Request::ResolveDns { host, port, family, out } if self.resolves() => {
+                return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
             }
             // Transfers on sockets, and waiting for a connection, can block
-            // forever; the pool takes none.
+            // forever; the pool takes none. Nor a lookup, without Q5.
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::ResolveDns { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -554,6 +594,7 @@ impl Driver for Pool<'_> {
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::ResolveDns { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -601,7 +642,7 @@ mod tests {
         thread::scope(|scope| {
             // An idle worker and no jobs: only the wakeup can arrive. (The
             // engine never starts a pool without workers.)
-            let mut pool = Pool::start(scope, 1, &shared).expect("pool");
+            let mut pool = Pool::start(scope, 1, &shared, Quirks::empty()).expect("pool");
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(20));
                 wake.send(()).expect("waiter alive");

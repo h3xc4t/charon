@@ -48,6 +48,9 @@ pub enum ErrorKind {
     /// The operation cannot span two file systems (a rename or a
     /// file-range copy between them).
     CrossesDevices,
+    /// A temporary failure: the same call may succeed later (a name
+    /// server that did not answer, `EAI_AGAIN`).
+    TryAgain,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
