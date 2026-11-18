@@ -47,8 +47,12 @@ pub enum Route {
     Native,
     /// The backend has a mechanism for it, but charon has not built it.
     Planned,
-    /// No route keeps the contract: the backend has no mechanism, or only
-    /// an opt-in reaches one (see [`Cell::opt_in`]).
+    /// The backend has a mechanism, but every route through it gives up a
+    /// promise, so charon refuses it unless the caller takes the opt-in
+    /// in [`Cell::opt_in`], which such a cell always has (the pool and
+    /// sockets, a copying send for a zero-copy one).
+    Refused,
+    /// The backend has no mechanism for it, with or without an opt-in.
     Absent,
 }
 
@@ -302,14 +306,18 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
 /// The classification of `kind` on `backend`, for a build for `os`.
 #[must_use]
 pub const fn cell(kind: SyscallOpKind, backend: Backend, os: Os) -> Cell {
-    let route = if !capable(kind).contains(backend.mask()) || mechanism_absent(kind, backend) {
-        Route::Absent
-    } else if native(backend, os).contains(kind) {
+    let opt_in = opt_in(kind, backend);
+    let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend);
+    let route = if routed && native(backend, os).contains(kind) {
         Route::Native
-    } else {
+    } else if routed {
         Route::Planned
+    } else if opt_in.is_some() {
+        Route::Refused
+    } else {
+        Route::Absent
     };
-    Cell { route, opt_in: opt_in(kind, backend) }
+    Cell { route, opt_in }
 }
 
 /// [`cell`] for every kind and backend on the system this crate is built
@@ -351,7 +359,31 @@ const fn check_native(os: Os) {
     }
 }
 
+/// Asserts that a refused cell names its opt-in and an absent one has
+/// none, for every kind and backend on `os`. `cell` makes this so today;
+/// the check keeps an edit to it from breaking the meaning of the states.
+const fn check_refusals(os: Os) {
+    let mut backends: &[Backend] = &Backend::ALL;
+    while let [backend, rest @ ..] = backends {
+        let mut kinds: &[SyscallOpKind] = &SyscallOpKind::ALL;
+        while let [kind, rest @ ..] = kinds {
+            let cell = cell(*kind, *backend, os);
+            let refused = matches!(cell.route, Route::Refused);
+            let absent = matches!(cell.route, Route::Absent);
+            assert!(!refused || cell.opt_in.is_some(), "a refusal with no way in");
+            assert!(!absent || cell.opt_in.is_none(), "an absent route with an opt-in");
+            kinds = rest;
+        }
+        backends = rest;
+    }
+}
+
 const _: () = {
+    check_refusals(Os::Linux);
+    check_refusals(Os::Apple);
+    check_refusals(Os::Bsd);
+    check_refusals(Os::Windows);
+    check_refusals(Os::Other);
     check_native(Os::Linux);
     check_native(Os::Apple);
     check_native(Os::Bsd);
@@ -364,9 +396,6 @@ mod tests {
     use core::fmt::Write as _;
 
     use super::*;
-
-    const MATRIX_BEGIN: &str = "<!-- matrix:begin -->\n";
-    const MATRIX_END: &str = "<!-- matrix:end -->";
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.
@@ -386,6 +415,7 @@ mod tests {
         let route = match cell.route {
             Route::Native => "N",
             Route::Planned => "P",
+            Route::Refused => "R",
             Route::Absent => "–",
         };
         let Some(OptIn { tier, status }) = cell.opt_in else {
@@ -432,14 +462,22 @@ mod tests {
         out
     }
 
+    /// The text between `<!-- {name}:begin -->` and `<!-- {name}:end -->`
+    /// in `docs/coverage.md`.
+    pub(super) fn shown(name: &str) -> &'static str {
+        let doc = include_str!("../docs/coverage.md");
+        let begin = format!("<!-- {name}:begin -->\n");
+        let end = format!("<!-- {name}:end -->");
+        let (_, rest) = doc.split_once(&begin).expect("start marker");
+        let (shown, _) = rest.split_once(&end).expect("end marker");
+        shown
+    }
+
     #[test]
     fn the_matrix_in_the_docs_is_current() {
-        let doc = include_str!("../docs/coverage.md");
-        let (_, rest) = doc.split_once(MATRIX_BEGIN).expect("matrix start marker");
-        let (shown, _) = rest.split_once(MATRIX_END).expect("matrix end marker");
         let rendered = render();
         assert!(
-            shown == rendered,
+            shown("matrix") == rendered,
             "docs/coverage.md is out of date; the matrix should read:\n{rendered}"
         );
     }
@@ -469,11 +507,11 @@ mod tests {
         );
         assert_eq!(
             at(K::SendZeroCopy, B::BlockingPool),
-            Cell { route: Route::Absent, opt_in: Some(planned(OptInTier::T1)) }
+            Cell { route: Route::Refused, opt_in: Some(planned(OptInTier::T1)) }
         );
         assert_eq!(
             at(K::Recv, B::BlockingPool),
-            Cell { route: Route::Absent, opt_in: Some(planned(OptInTier::T1)) }
+            Cell { route: Route::Refused, opt_in: Some(planned(OptInTier::T1)) }
         );
         assert_eq!(
             at(K::MemAdvise, B::BlockingPool),
@@ -484,5 +522,138 @@ mod tests {
             Cell { route: Route::Planned, opt_in: None }
         );
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
+    }
+}
+
+/// The inventory of io_uring opcodes against charon's operation kinds
+/// (`docs/coverage.md`, "Inventory"): every opcode of the kernel headers
+/// `linux-raw-sys` was generated from, and the kind that reaches it.
+#[cfg(all(test, target_os = "linux"))]
+#[expect(
+    clippy::expect_used,
+    reason = "test code; `allow-expect-in-tests` does not see this module's cfg"
+)]
+mod uring_inventory {
+    use core::fmt::Write as _;
+
+    use linux_raw_sys::io_uring::io_uring_op as Op;
+
+    use super::tests::shown;
+    use crate::op::SyscallOpKind as K;
+
+    /// Each opcode, the kind charon submits it for (`None`: no kind yet),
+    /// and what it does.
+    const OPCODES: [(Op, Option<K>, &str); 63] = [
+        (Op::IORING_OP_NOP, None, "no operation"),
+        (Op::IORING_OP_READV, None, "vectored read"),
+        (Op::IORING_OP_WRITEV, None, "vectored write"),
+        (Op::IORING_OP_FSYNC, Some(K::FsSync), "flush a file"),
+        (Op::IORING_OP_READ_FIXED, Some(K::ReadFixed), "read into a registered buffer"),
+        (Op::IORING_OP_WRITE_FIXED, Some(K::WriteFixed), "write from a registered buffer"),
+        (Op::IORING_OP_POLL_ADD, None, "readiness wait"),
+        (Op::IORING_OP_POLL_REMOVE, None, "remove a readiness wait"),
+        (Op::IORING_OP_SYNC_FILE_RANGE, None, "flush part of a file"),
+        (Op::IORING_OP_SENDMSG, None, "send a message (addresses, control data)"),
+        (Op::IORING_OP_RECVMSG, None, "receive a message"),
+        (Op::IORING_OP_TIMEOUT, Some(K::Timeout), "timer"),
+        (Op::IORING_OP_TIMEOUT_REMOVE, None, "remove or update a timer"),
+        (Op::IORING_OP_ACCEPT, Some(K::Accept), "accept a connection"),
+        (Op::IORING_OP_ASYNC_CANCEL, Some(K::AsyncCancel), "cancel a request"),
+        (Op::IORING_OP_LINK_TIMEOUT, Some(K::LinkTimeout), "timeout for a linked request"),
+        (Op::IORING_OP_CONNECT, Some(K::Connect), "connect a socket"),
+        (Op::IORING_OP_FALLOCATE, Some(K::Fallocate), "allocate file space"),
+        (Op::IORING_OP_OPENAT, Some(K::OpenAt), "open a path"),
+        (Op::IORING_OP_CLOSE, Some(K::Close), "close a descriptor"),
+        (Op::IORING_OP_FILES_UPDATE, None, "update registered files"),
+        (Op::IORING_OP_STATX, Some(K::Statx), "file metadata"),
+        (Op::IORING_OP_READ, Some(K::Read), "read"),
+        (Op::IORING_OP_WRITE, Some(K::Write), "write"),
+        (Op::IORING_OP_FADVISE, None, "advise about file access"),
+        (Op::IORING_OP_MADVISE, Some(K::MemAdvise), "advise about memory"),
+        (Op::IORING_OP_SEND, Some(K::Send), "send on a socket"),
+        (Op::IORING_OP_RECV, Some(K::Recv), "receive on a socket"),
+        (Op::IORING_OP_OPENAT2, None, "open a path with resolve flags"),
+        (Op::IORING_OP_EPOLL_CTL, None, "change an epoll set"),
+        (Op::IORING_OP_SPLICE, Some(K::Splice), "move data through a pipe"),
+        (Op::IORING_OP_PROVIDE_BUFFERS, None, "provide buffers for selection"),
+        (Op::IORING_OP_REMOVE_BUFFERS, None, "remove provided buffers"),
+        (Op::IORING_OP_TEE, Some(K::Tee), "duplicate pipe contents"),
+        (Op::IORING_OP_SHUTDOWN, Some(K::Shutdown), "shut down a connection"),
+        (Op::IORING_OP_RENAMEAT, Some(K::RenameAt), "rename a path"),
+        (Op::IORING_OP_UNLINKAT, Some(K::UnlinkAt), "remove a path"),
+        (Op::IORING_OP_MKDIRAT, Some(K::MkdirAt), "create a directory"),
+        (Op::IORING_OP_SYMLINKAT, None, "create a symbolic link"),
+        (Op::IORING_OP_LINKAT, None, "create a hard link"),
+        (Op::IORING_OP_MSG_RING, Some(K::MsgRing), "post to another ring"),
+        (Op::IORING_OP_FSETXATTR, None, "set an extended attribute (descriptor)"),
+        (Op::IORING_OP_SETXATTR, None, "set an extended attribute (path)"),
+        (Op::IORING_OP_FGETXATTR, None, "read an extended attribute (descriptor)"),
+        (Op::IORING_OP_GETXATTR, None, "read an extended attribute (path)"),
+        (Op::IORING_OP_SOCKET, Some(K::Socket), "create a socket"),
+        (Op::IORING_OP_URING_CMD, None, "driver-specific command (NVMe, sockets)"),
+        (Op::IORING_OP_SEND_ZC, Some(K::SendZeroCopy), "zero-copy send"),
+        (Op::IORING_OP_SENDMSG_ZC, None, "zero-copy message send"),
+        (Op::IORING_OP_READ_MULTISHOT, None, "repeated reads into provided buffers"),
+        (Op::IORING_OP_WAITID, None, "wait for a child process"),
+        (Op::IORING_OP_FUTEX_WAIT, Some(K::FutexWait), "wait on a futex"),
+        (Op::IORING_OP_FUTEX_WAKE, Some(K::FutexWake), "wake futex waiters"),
+        (Op::IORING_OP_FUTEX_WAITV, None, "wait on several futexes"),
+        (Op::IORING_OP_FIXED_FD_INSTALL, None, "turn a registered file into a descriptor"),
+        (Op::IORING_OP_FTRUNCATE, None, "truncate a file"),
+        (Op::IORING_OP_BIND, None, "bind a socket"),
+        (Op::IORING_OP_LISTEN, None, "listen on a socket"),
+        (Op::IORING_OP_RECV_ZC, Some(K::RecvZeroCopy), "zero-copy receive"),
+        (Op::IORING_OP_EPOLL_WAIT, None, "wait on an epoll set"),
+        (Op::IORING_OP_READV_FIXED, None, "vectored read into registered buffers"),
+        (Op::IORING_OP_WRITEV_FIXED, None, "vectored write from registered buffers"),
+        (Op::IORING_OP_PIPE, None, "create a pipe"),
+    ];
+
+    #[expect(clippy::as_conversions, reason = "repr(u32) discriminant of a C enum")]
+    const fn number(op: Op) -> u32 {
+        op as u32
+    }
+
+    /// The list holds every opcode below `IORING_OP_LAST` once, in order,
+    /// so a newer header fails here until its opcodes are classified.
+    #[test]
+    fn every_opcode_is_listed() {
+        assert_eq!(OPCODES.len(), usize::try_from(number(Op::IORING_OP_LAST)).expect("small"));
+        for (expected, (op, _, _)) in (0_u32..).zip(OPCODES) {
+            assert_eq!(number(op), expected, "{op:?} out of order");
+        }
+    }
+
+    /// A kind named here is one the io_uring column runs natively or plans.
+    #[test]
+    fn named_kinds_are_routed_to_io_uring() {
+        for (op, kind, _) in OPCODES {
+            let Some(kind) = kind else { continue };
+            let cell = super::cell(kind, crate::backend::Backend::LinuxIoUring, super::Os::Linux);
+            assert!(
+                matches!(cell.route, super::Route::Native | super::Route::Planned),
+                "{op:?} names {kind:?}, which io_uring does not route"
+            );
+        }
+    }
+
+    fn render() -> String {
+        let reached = OPCODES.iter().filter(|(_, kind, _)| kind.is_some()).count();
+        let mut out = format!("{reached} of {} opcodes have a kind.\n\n", OPCODES.len());
+        out.push_str("| # | Opcode | Does | Kind |\n|---|---|---|---|\n");
+        for (op, kind, does) in OPCODES {
+            let kind = kind.map_or_else(|| "no kind yet".to_owned(), |kind| format!("`{kind:?}`"));
+            writeln!(out, "| {} | `{op:?}` | {does} | {kind} |", number(op)).expect("write");
+        }
+        out
+    }
+
+    #[test]
+    fn the_inventory_in_the_docs_is_current() {
+        let rendered = render();
+        assert!(
+            shown("uring") == rendered,
+            "docs/coverage.md is out of date; the io_uring inventory should read:\n{rendered}"
+        );
     }
 }

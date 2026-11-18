@@ -1,11 +1,13 @@
 # Coverage
 
 What charon does with each operation on each backend, with no opt-in and
-with the worst opt-in the cell offers. The policy is `AGENTS.md` §18; the
-opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". The table
-below is generated from `charon::coverage` (`src/coverage.rs`), and the
-test `the_matrix_in_the_docs_is_current` fails until this file matches it;
-on failure it prints the text to paste between the markers.
+with the worst opt-in the cell offers, and how charon's operations measure
+against each system's full interface. The policy is `AGENTS.md` §18; the
+opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". The matrix
+and the io_uring inventory are generated from `src/coverage.rs`, and the
+tests `the_matrix_in_the_docs_is_current` and
+`the_inventory_in_the_docs_is_current` fail until this file matches; on
+failure they print the text to paste between the markers.
 
 ## Reading a cell
 
@@ -15,13 +17,15 @@ The first mark is the route without an opt-in:
 |---|---|
 | `N` | Native: a driver runs it and keeps the whole contract, for the targets it accepts (it may decline others to the next backend) |
 | `P` | Planned: the backend has a mechanism; charon has not built it. Submitting it there is `Unsupported` |
-| `–` | Absent: no route keeps the contract, because the backend has no mechanism or only an opt-in reaches one |
+| `R` | Refused: the backend has a mechanism, but every route through it gives up a promise, so only the opt-in that follows opens it (the pool and sockets, a copying send in place of a zero-copy one) |
+| `–` | Absent: the backend has no mechanism for it, with or without an opt-in |
 
 An opt-in tier may follow: `T1` to `T4`, the worst tier among the cell's
-opt-ins, with `?` while that opt-in is planned rather than built. For
-example, `N T2?` on `MemAdvise` is a native route whose planned `DontNeed`
-opt-ins are T2, and `– T1?` on `Recv` for the pool is a route that only a
-planned T1 opt-in will open.
+opt-ins, with `?` while that opt-in is planned rather than built. A
+refused cell always has one, an absent cell never. For example, `N T2?`
+on `MemAdvise` is a native route whose planned `DontNeed` opt-ins are T2,
+and `R T1?` on `Recv` for the pool is a route that only a planned T1
+opt-in will open.
 
 Each column is the backend as built for the system named. Only the Linux
 columns run in tests; the kqueue and IOCP columns, and the pool on other
@@ -52,11 +56,11 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MkdirAt` | – | N | – | N | – | – | N | – | P |
 | `WatchVnode` | – | P | P | – | P | P | – | P | – |
 | `Socket` | – | N | – | N | – | – | N | – | P |
-| `Accept` | – | N | N | – T1? | N | N | – T1? | P | – T1? |
-| `Connect` | – | N | N | – T1? | N | N | – T1? | P | – T1? |
-| `Send` | – | N | N | – T1? | P | N | – T1? | N | – T1? |
-| `Recv` | – | N | N | – T1? | N | N | – T1? | N | – T1? |
-| `SendZeroCopy` | – | N T1 | – T1? | – T1? | – T1? | – T1? | – T1? | P T1? | – T1? |
+| `Accept` | – | N | N | R T1? | N | N | R T1? | P | R T1? |
+| `Connect` | – | N | N | R T1? | N | N | R T1? | P | R T1? |
+| `Send` | – | N | N | R T1? | P | N | R T1? | N | R T1? |
+| `Recv` | – | N | N | R T1? | N | N | R T1? | N | R T1? |
+| `SendZeroCopy` | – | N T1 | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `RecvZeroCopy` | – | P | – | – | – | – | – | – | – |
 | `Shutdown` | – | N | – | N | – | – | N | P | P |
 | `Splice` | – | N | P | P | – | – | P | – | P |
@@ -64,7 +68,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `CopyFileRange` | – | – | – | N T1? | – | – | P T1? | – | P T1? |
 | `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
-| `Timeout` | N | N | N | – T1? | N | N | – T1? | N | – T1? |
+| `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
 | `LinkTimeout` | – | P | – | – | – | – | – | – | – |
 | `SignalWait` | – | P | P | – | P | P | – | P | – |
 | `FutexWait` | – | P | – | P | – | – | P | – | P |
@@ -90,11 +94,187 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSigio`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `AsyncCancel`
 <!-- matrix:end -->
 
-## What this does not show
+## Inventory
 
-The rows are charon's own operation kinds, so the matrix cannot show an
-operation the operating system offers that charon has no kind for. The
-inventory against each system's full interface (every `IORING_OP_*`, the
-Windows `IoRing`, Registered I/O and completion-port calls, the kqueue
-filters), each pinned to the header or SDK version it was taken from, is
-the next step.
+The matrix's rows are charon's own operation kinds, so it cannot show what
+a system offers that charon has no kind for. The inventory lists each
+system's asynchronous interface in full, from the sources this build
+uses, with the kind that reaches each entry. "No kind yet" is a hole
+charon means to close, with an opt-in where the entry cannot keep the
+contract (`AGENTS.md` §18). A kind listed here may still be only planned
+on that backend; the matrix says which.
+
+### Linux: io_uring
+
+Every opcode below `IORING_OP_LAST` in the kernel headers `linux-raw-sys`
+0.12.1 was generated from (63 opcodes). Generated from `src/coverage.rs`;
+`every_opcode_is_listed` fails when a newer `linux-raw-sys` adds one,
+until it is classified here. Kinds that use no opcode of their own:
+`ReadDirect` and `WriteDirect` (a read or write on an `O_DIRECT`
+descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
+(a read on a signalfd); `CopyFileRange` and `ResolveDns` have no opcode
+and run on the pool (`copy_file_range(2)`, the resolver).
+
+<!-- uring:begin -->
+29 of 63 opcodes have a kind.
+
+| # | Opcode | Does | Kind |
+|---|---|---|---|
+| 0 | `IORING_OP_NOP` | no operation | no kind yet |
+| 1 | `IORING_OP_READV` | vectored read | no kind yet |
+| 2 | `IORING_OP_WRITEV` | vectored write | no kind yet |
+| 3 | `IORING_OP_FSYNC` | flush a file | `FsSync` |
+| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | `ReadFixed` |
+| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | `WriteFixed` |
+| 6 | `IORING_OP_POLL_ADD` | readiness wait | no kind yet |
+| 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | no kind yet |
+| 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | no kind yet |
+| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | no kind yet |
+| 10 | `IORING_OP_RECVMSG` | receive a message | no kind yet |
+| 11 | `IORING_OP_TIMEOUT` | timer | `Timeout` |
+| 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | no kind yet |
+| 13 | `IORING_OP_ACCEPT` | accept a connection | `Accept` |
+| 14 | `IORING_OP_ASYNC_CANCEL` | cancel a request | `AsyncCancel` |
+| 15 | `IORING_OP_LINK_TIMEOUT` | timeout for a linked request | `LinkTimeout` |
+| 16 | `IORING_OP_CONNECT` | connect a socket | `Connect` |
+| 17 | `IORING_OP_FALLOCATE` | allocate file space | `Fallocate` |
+| 18 | `IORING_OP_OPENAT` | open a path | `OpenAt` |
+| 19 | `IORING_OP_CLOSE` | close a descriptor | `Close` |
+| 20 | `IORING_OP_FILES_UPDATE` | update registered files | no kind yet |
+| 21 | `IORING_OP_STATX` | file metadata | `Statx` |
+| 22 | `IORING_OP_READ` | read | `Read` |
+| 23 | `IORING_OP_WRITE` | write | `Write` |
+| 24 | `IORING_OP_FADVISE` | advise about file access | no kind yet |
+| 25 | `IORING_OP_MADVISE` | advise about memory | `MemAdvise` |
+| 26 | `IORING_OP_SEND` | send on a socket | `Send` |
+| 27 | `IORING_OP_RECV` | receive on a socket | `Recv` |
+| 28 | `IORING_OP_OPENAT2` | open a path with resolve flags | no kind yet |
+| 29 | `IORING_OP_EPOLL_CTL` | change an epoll set | no kind yet |
+| 30 | `IORING_OP_SPLICE` | move data through a pipe | `Splice` |
+| 31 | `IORING_OP_PROVIDE_BUFFERS` | provide buffers for selection | no kind yet |
+| 32 | `IORING_OP_REMOVE_BUFFERS` | remove provided buffers | no kind yet |
+| 33 | `IORING_OP_TEE` | duplicate pipe contents | `Tee` |
+| 34 | `IORING_OP_SHUTDOWN` | shut down a connection | `Shutdown` |
+| 35 | `IORING_OP_RENAMEAT` | rename a path | `RenameAt` |
+| 36 | `IORING_OP_UNLINKAT` | remove a path | `UnlinkAt` |
+| 37 | `IORING_OP_MKDIRAT` | create a directory | `MkdirAt` |
+| 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | no kind yet |
+| 39 | `IORING_OP_LINKAT` | create a hard link | no kind yet |
+| 40 | `IORING_OP_MSG_RING` | post to another ring | `MsgRing` |
+| 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | no kind yet |
+| 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | no kind yet |
+| 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | no kind yet |
+| 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | no kind yet |
+| 45 | `IORING_OP_SOCKET` | create a socket | `Socket` |
+| 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | no kind yet |
+| 47 | `IORING_OP_SEND_ZC` | zero-copy send | `SendZeroCopy` |
+| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | no kind yet |
+| 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | no kind yet |
+| 50 | `IORING_OP_WAITID` | wait for a child process | no kind yet |
+| 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | `FutexWait` |
+| 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | `FutexWake` |
+| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | no kind yet |
+| 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | no kind yet |
+| 55 | `IORING_OP_FTRUNCATE` | truncate a file | no kind yet |
+| 56 | `IORING_OP_BIND` | bind a socket | no kind yet |
+| 57 | `IORING_OP_LISTEN` | listen on a socket | no kind yet |
+| 58 | `IORING_OP_RECV_ZC` | zero-copy receive | `RecvZeroCopy` |
+| 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | no kind yet |
+| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | no kind yet |
+| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | no kind yet |
+| 62 | `IORING_OP_PIPE` | create a pipe | no kind yet |
+<!-- uring:end -->
+
+### Windows
+
+Taken from `windows-sys` 0.61.2: the `IORING_OP_CODE` values, the
+`RIO_EXTENSION_FUNCTION_TABLE`, and every function or extension pointer
+whose signature takes an `OVERLAPPED` (found with
+`grep -E 'fn [A-Za-z0-9]+\([^)]*OVERLAPPED'` over its `src/Windows/Win32`).
+Not checked by a test: no Windows test runs here.
+
+**IoRing** (`WinIoRing`, no driver yet), 7 operations:
+
+| Operation | Kind |
+|---|---|
+| `IORING_OP_NOP` | no kind yet |
+| `IORING_OP_READ` | `Read` |
+| `IORING_OP_WRITE` | `Write` |
+| `IORING_OP_FLUSH` | `FsSync` |
+| `IORING_OP_CANCEL` | `AsyncCancel` |
+| `IORING_OP_REGISTER_FILES` | no kind yet (registration) |
+| `IORING_OP_REGISTER_BUFFERS` | no kind yet (registration) |
+
+**Registered I/O** (`WinRio`, no driver yet), 13 functions: `RIOSend`
+(`Send`), `RIOReceive` (`Recv`); `RIOSendEx` and `RIOReceiveEx` (addresses
+and control data) have no kind yet; the other nine set up and drain
+queues and buffers (`RIOCreateCompletionQueue`, `RIOCreateRequestQueue`,
+`RIOResizeCompletionQueue`, `RIOResizeRequestQueue`,
+`RIOCloseCompletionQueue`, `RIODequeueCompletion`, `RIONotify`,
+`RIORegisterBuffer`, `RIODeregisterBuffer`): machinery a driver would use,
+not operations.
+
+**Completion ports** (`WinIocp`): the calls in `kernel32`, `ws2_32` and
+`mswsock`, and the Winsock extension pointers.
+
+| Call | Kind |
+|---|---|
+| `ReadFile` | `Read` |
+| `WriteFile` | `Write` |
+| `WSARecv` | `Recv` |
+| `WSASend` | `Send` |
+| `AcceptEx` (`LPFN_ACCEPTEX`) | `Accept` |
+| `LPFN_CONNECTEX` | `Connect` |
+| `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
+| `ReadDirectoryChangesW` | `WatchVnode` |
+| `PostQueuedCompletionStatus` | `MsgRing` |
+| `CancelIoEx` | `AsyncCancel` |
+| `GetAddrInfoExW` | `ResolveDns` (routing sends it to the pool only) |
+| `ReadDirectoryChangesExW` | no kind yet |
+| `ReadFileScatter`, `WriteFileGather` | no kind yet |
+| `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |
+| `DeviceIoControl` | no kind yet |
+| `LockFileEx`, `UnlockFileEx` | no kind yet |
+| `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
+| `WaitCommEvent` | no kind yet |
+| `WSARecvFrom`, `WSASendTo` | no kind yet |
+| `WSASendMsg` (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG` | no kind yet |
+| `LPFN_DISCONNECTEX` | no kind yet |
+| `LPFN_TRANSMITPACKETS` | no kind yet |
+| `WSAIoctl` | no kind yet |
+| `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | no kind yet |
+| `WSAProviderConfigChange` | no kind yet |
+| `GetAddrInfoExA`, `SetAddrInfoExA`, `SetAddrInfoExW` | no kind yet |
+| `GetQueuedCompletionStatus`, `GetQueuedCompletionStatusEx`, `GetOverlappedResult`, `GetOverlappedResultEx`, `WSAGetOverlappedResult`, `GetAddrInfoExOverlappedResult`, `BindIoCompletionCallback`, `ProcessSocketNotifications`, `WPUCompleteOverlappedRequest` | machinery, not operations |
+
+Other libraries whose calls take an `OVERLAPPED`, none with a kind yet:
+`cldapi` (cloud-file placeholders, 6), `clfsw32` (the Common Log File
+System, 14), `fltlib` (`FilterGetMessage`), `fwpuclnt` (socket security,
+4), `httpapi` (the kernel HTTP server, 17), `iphlpapi` (address and route
+change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
+`peerdist` (BranchCache, 14), `qwave` (quality of service, 4), `virtdisk`
+(virtual disks, 9), `wnvapi` (1).
+
+### kqueue
+
+Filters from `libc` 0.2.191, for the systems charon has a kqueue driver
+for. Not checked by a test: no kqueue test runs here.
+
+| Filter | Apple | FreeBSD | DragonFly | Kind |
+|---|---|---|---|---|
+| `EVFILT_READ` | yes | yes | yes | `Read`, `Recv`, `Accept` |
+| `EVFILT_WRITE` | yes | yes | yes | `Write`, `Send`, `Connect` |
+| `EVFILT_TIMER` | yes | yes | yes | `Timeout` |
+| `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
+| `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
+| `EVFILT_USER` | yes | yes | yes | `MsgRing` |
+| `EVFILT_AIO` | yes | yes | yes | no kind yet (POSIX AIO completions; `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` would use it) |
+| `EVFILT_PROC` | yes | yes | yes | no kind yet |
+| `EVFILT_FS` | yes | yes | yes | no kind yet |
+| `EVFILT_EXCEPT` | yes | no | yes | no kind yet |
+| `EVFILT_MACHPORT` | yes | no | no | no kind yet |
+| `EVFILT_VM` | yes | no | no | no kind yet |
+| `EVFILT_PROCDESC` | no | yes | no | no kind yet |
+| `EVFILT_LIO` | no | yes | no | no kind yet |
+| `EVFILT_SENDFILE` | no | yes | no | no kind yet |
+| `EVFILT_EMPTY` | no | yes | no | no kind yet |

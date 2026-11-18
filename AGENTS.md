@@ -553,7 +553,9 @@ could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
 runtime crates for executor integrations, protocol/RDMA crates) must stay
 behind opt-in Cargo features (`default-features = false`, off by default) so
 the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
-`loom`) are dev-dependencies. Kani is a cargo subcommand with its own
+`loom`) are dev-dependencies, as is `linux-raw-sys` (Linux only, already
+in the tree through `rustix`): its io_uring opcode list is what the
+coverage inventory test checks itself against. Kani is a cargo subcommand with its own
 toolchain, not a dependency; its only trace in `Cargo.toml` is the
 `check-cfg` entry for `cfg(kani)`.
 
@@ -728,13 +730,17 @@ behaviour. An opt-in never changes what code that does not take it does.
 Gates escalate: each tier needs everything the tier below needs to be
 visible in code review (a flag, then `unsafe`, then a build `cfg`).
 
-Two further states complete a coverage cell; neither is an opt-in:
+Three further states complete a coverage cell's route; none is an
+opt-in:
 
 - **Planned:** the backend has a mechanism; charon has not built it yet.
-- **Absent:** no route keeps the contract: the backend has no mechanism,
-  or only an opt-in reaches one (the pool and sockets). A cell's opt-in
-  tier is recorded beside its route, so `Absent` with a T1 opt-in is a
-  route that only that opt-in opens.
+- **Refused:** the backend has a mechanism, but every route through it
+  gives up a promise, so charon refuses it unless the caller takes the
+  opt-in recorded beside it (the pool and sockets, a copying send for a
+  zero-copy one). A refused cell always names its opt-in. Ruled by the
+  user: such cases "warrant their own, dedicated state", for transparency.
+- **Absent:** the backend has no mechanism for it, with or without an
+  opt-in.
 
 Native routes keep every promise and need nothing.
 
@@ -766,7 +772,8 @@ bytes (`Cold`, `WillNeed`) only reaches neighbouring pages (T1, P10);
 - **`NeedsOptIn`** (planned `ErrorKind`): a route exists behind an opt-in
   the caller has not taken. The error names the tier and the way in.
 - **`Unsupported`**: no route exists, because it is Planned or Absent
-  (the coverage matrix says which), or it is the kernel's own answer
+  (the coverage matrix says which), or it is Refused and its opt-in is
+  not built yet, or it is the kernel's own answer
   (`ENOSYS`, `EOPNOTSUPP`, `ERROR_NOT_SUPPORTED`).
 
 ### Rules a tier may set aside

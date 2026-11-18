@@ -1246,10 +1246,15 @@ None. The questions previously open here are settled by Design decisions 6,
     (not built yet, or the OS has no mechanism) and for the kernel's own
     answer. Coverage is a `const` table (`charon::coverage`) with a cell
     per operation and backend: the route without an opt-in (Native,
-    Planned or Absent) and the worst opt-in tier, built or planned. The
-    drivers' `supports` read its native sets, and `docs/coverage.md` shows
-    it as a matrix kept current by a test; the inventory against each
-    system's full interface follows. Today's Limits keep their refusal as the default
+    Planned, Refused or Absent) and the worst opt-in tier, built or
+    planned. Refused, its own state by the user's ruling, marks a route
+    the backend has that only an opt-in opens; Absent, no mechanism at
+    all. The drivers' `supports` read its native sets, and
+    `docs/coverage.md` shows it as a matrix kept current by a test, with
+    an inventory of each system's full asynchronous interface (every
+    io_uring opcode, checked against `linux-raw-sys`; IoRing, Registered
+    I/O, the calls taking an `OVERLAPPED`, the kqueue filters) and the
+    kind that reaches each entry. Today's Limits keep their refusal as the default
     and gain an opt-in each (`docs/quirks.md`, "Opt-ins"). The rules are
     `AGENTS.md` §18; only T1 exists in code so far, and the other names are
     planned. Ruled by the user: "cover 100% of the various OS async/syscall
