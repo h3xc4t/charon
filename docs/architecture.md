@@ -485,7 +485,7 @@ accessors and are only ever held by the engine.
 
 Four `unsafe trait`s, each adding to the one before (decisions 31, 33):
 
-- `RemoteSource`: memory of a fixed size that the value holds, which
+- `OpaqueSource`: memory of a fixed size that the value holds, which
   this process may have no address for (device memory reached through a
   handle). It carries `capacity`; `IoBuf` needs only this, so a buffer
   set may hold such a member. No operation takes one: the engine and
@@ -905,7 +905,7 @@ allocator metadata from backing memory:
   `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`, one
   per level). Still to come for device-local `dma-buf` and Vulkan
   `VkDeviceMemory`: *handle-backed* storage (`MemoryRegion` /
-  `BufferSlice`) with no address at all, `RemoteSource` only (decision 33):
+  `BufferSlice`) with no address at all, `OpaqueSource` only (decision 33):
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
@@ -1492,21 +1492,23 @@ The questions previously open here are settled by Design decisions 6,
     way to hand external buffers (Vulkan) to the engine and back. Still
     to come: embedding one set into a larger one; handle-backed
     members (`MemoryRegion`/`BufferSlice`, no address) are
-    `RemoteSource` (decision 33); the
+    `OpaqueSource` (decision 33); the
     handoff itself is an engine operation waiting on the exported fence
     (`sync_file`), not a type. Asked by the user: "evaluate if rust's
     type system is capable of forming unions sets of buffer types",
     then "continue with the Recommendation".
-33. **Memory with no address is a contract of its own (`RemoteSource`),
+33. **Memory with no address is a contract of its own (`OpaqueSource`),
     below `KernelSource`.** It holds only `capacity` (moved down from
     `KernelSource`) and the promise that the value holds that much
-    memory, fixed across moves and threads; `KernelSource: RemoteSource`
+    memory, fixed across moves and threads; `KernelSource: OpaqueSource`
     adds the address. `IoBuf` and `widen`/`narrow` need only
-    `RemoteSource`, so a buffer set carries device memory (Vulkan,
+    `OpaqueSource`, so a buffer set carries device memory (Vulkan,
     unmapped `dma-buf`) beside host memory; the engine, `SyscallOp` and
     the drivers keep `KernelSource`, so a set with such a member cannot
     be submitted (`compile_fail` in `buf.rs`). No handle accessor yet:
     it comes with the first operation that takes a handle, so its shape
-    (descriptor, `VkDeviceMemory`, offset) is set by a real user. Unrelated
-    to `engine::Remote`. Asked by the user: "add a contract
-    "RemoteSource"".
+    (descriptor, `VkDeviceMemory`, offset) is set by a real user. Asked
+    by the user: "add a contract "RemoteSource"", then renamed: "Let's
+    go with your suggestion" (`OpaqueSource`: the bytes are opaque to
+    this process; "remote" suggested another machine, and
+    `engine::Remote` exists).

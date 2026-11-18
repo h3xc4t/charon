@@ -41,7 +41,7 @@
 //! The memory behind a buffer makes one of four promises, each adding
 //! to the one before:
 //!
-//! * [`RemoteSource`]: the value holds memory of a fixed size, which this
+//! * [`OpaqueSource`]: the value holds memory of a fixed size, which this
 //!   process may have no address for (device memory reached through a
 //!   handle). An [`IoBuf`] and a buffer set carry it; no operation takes
 //!   it yet.
@@ -53,7 +53,7 @@
 //!
 //! ```compile_fail,E0599
 //! use core::ptr::NonNull;
-//! use charon::buf::{IoBuf, KernelSource, RemoteSource};
+//! use charon::buf::{IoBuf, KernelSource, OpaqueSource};
 //! use charon::state::Completed;
 //!
 //! struct FileWindow(NonNull<u8>, usize);
@@ -63,7 +63,7 @@
 //! }
 //!
 //! // SAFETY: (sketch) as above.
-//! unsafe impl RemoteSource for FileWindow {
+//! unsafe impl OpaqueSource for FileWindow {
 //!     fn capacity(&self) -> usize { self.1 }
 //! }
 //!
@@ -78,7 +78,7 @@
 //!
 //! ```compile_fail,E0599
 //! use core::ptr::NonNull;
-//! use charon::buf::{IoBuf, KernelSource, MemorySource, RemoteSource};
+//! use charon::buf::{IoBuf, KernelSource, MemorySource, OpaqueSource};
 //! use charon::state::Completed;
 //!
 //! struct Device(NonNull<u8>, usize);
@@ -88,7 +88,7 @@
 //! }
 //!
 //! // SAFETY: (sketch) as above.
-//! unsafe impl RemoteSource for Device {
+//! unsafe impl OpaqueSource for Device {
 //!     fn capacity(&self) -> usize { self.1 }
 //! }
 //! // SAFETY: (sketch) as above.
@@ -123,17 +123,15 @@ use crate::state::{
 /// its owner is still a buffer that a [buffer set](Cons) can carry and
 /// whose length an [`IoBuf`] tracks. Nothing in charon takes such a
 /// buffer to the kernel yet: every operation needs a [`KernelSource`],
-/// the address. (Not to be confused with
-/// [`engine::Remote`](crate::engine::Remote), an engine's handle for
-/// other threads.)
+/// the address.
 ///
 /// ```
-/// use charon::buf::{Heap, IoBuf, RemoteSource};
+/// use charon::buf::{Heap, IoBuf, OpaqueSource};
 ///
 /// /// Device memory with no mapping in this process.
 /// struct Vram(usize);
 /// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl RemoteSource for Vram {
+/// unsafe impl OpaqueSource for Vram {
 ///     fn capacity(&self) -> usize { self.0 }
 /// }
 ///
@@ -147,11 +145,11 @@ use crate::state::{
 /// Its bytes have no accessor:
 ///
 /// ```compile_fail,E0599
-/// use charon::buf::{IoBuf, RemoteSource};
+/// use charon::buf::{IoBuf, OpaqueSource};
 ///
 /// struct Vram(usize);
 /// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl RemoteSource for Vram {
+/// unsafe impl OpaqueSource for Vram {
 ///     fn capacity(&self) -> usize { self.0 }
 /// }
 ///
@@ -163,11 +161,11 @@ use crate::state::{
 /// and no engine takes it, alone
 ///
 /// ```compile_fail,E0277
-/// use charon::buf::RemoteSource;
+/// use charon::buf::OpaqueSource;
 ///
 /// struct Vram(usize);
 /// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl RemoteSource for Vram {
+/// unsafe impl OpaqueSource for Vram {
 ///     fn capacity(&self) -> usize { self.0 }
 /// }
 ///
@@ -177,11 +175,11 @@ use crate::state::{
 /// or in a set:
 ///
 /// ```compile_fail,E0277
-/// use charon::buf::{Heap, RemoteSource};
+/// use charon::buf::{Heap, OpaqueSource};
 ///
 /// struct Vram(usize);
 /// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl RemoteSource for Vram {
+/// unsafe impl OpaqueSource for Vram {
 ///     fn capacity(&self) -> usize { self.0 }
 /// }
 ///
@@ -196,7 +194,7 @@ use crate::state::{
 /// * [`capacity`](Self::capacity) returns the same size;
 /// * that many bytes of memory are held by this value: not freed, and not
 ///   handed to anything else, until it is dropped.
-pub unsafe trait RemoteSource {
+pub unsafe trait OpaqueSource {
     /// Size of the memory region in bytes.
     fn capacity(&self) -> usize;
 }
@@ -215,18 +213,18 @@ pub unsafe trait RemoteSource {
 ///
 /// # Safety
 ///
-/// In addition to the [`RemoteSource`] contract, for as long as the value
+/// In addition to the [`OpaqueSource`] contract, for as long as the value
 /// exists, **including across moves of the value**:
 ///
 /// * [`as_ptr`](Self::as_ptr) returns the same address, and the
-///   [`capacity`](RemoteSource::capacity) bytes there are address space this value
+///   [`capacity`](OpaqueSource::capacity) bytes there are address space this value
 ///   holds: no other allocation of this process lies in them, and nothing
 ///   maps over or unmaps them;
 /// * no Rust reference to any of those bytes exists in this process, other
 ///   than one an [`IoBuf`] accessor forms under [`CpuAccessible`];
 /// * the address may be passed to the kernel from any thread, as a
 ///   blocking-pool worker does.
-pub unsafe trait KernelSource: RemoteSource {
+pub unsafe trait KernelSource: OpaqueSource {
     /// Start of the memory region.
     fn as_ptr(&self) -> NonNull<u8>;
 
@@ -250,7 +248,7 @@ pub unsafe trait KernelSource: RemoteSource {
 /// In addition to the [`KernelSource`] contract, for as long as the value
 /// exists, including across moves:
 ///
-/// * the [`capacity`](RemoteSource::capacity) bytes at
+/// * the [`capacity`](OpaqueSource::capacity) bytes at
 ///   [`as_ptr`](KernelSource::as_ptr) are mapped readable and writable in
 ///   this process, and all of them are initialised;
 /// * nothing else reads or writes that memory: no other process, device or
@@ -269,7 +267,7 @@ pub unsafe trait MemorySource: KernelSource {}
 ///
 /// In addition to the [`MemorySource`] contract, for as long as the value
 /// exists: ordinary loads and stores to the
-/// [`capacity`](RemoteSource::capacity) bytes at
+/// [`capacity`](OpaqueSource::capacity) bytes at
 /// [`as_ptr`](KernelSource::as_ptr) have no side effects, so user code may
 /// view them as plain slices.
 pub unsafe trait CpuAccessible: MemorySource {}
@@ -319,7 +317,7 @@ unsafe impl KernelSource for Heap {
 }
 
 // SAFETY: as for `KernelSource` above.
-unsafe impl RemoteSource for Heap {
+unsafe impl OpaqueSource for Heap {
     fn capacity(&self) -> usize {
         self.memory.len()
     }
@@ -350,7 +348,7 @@ mod sealed {
 ///
 /// ```
 /// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, RemoteSource};
+/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
 ///
 /// /// Heap memory a pool hands out.
 /// struct Pooled(Heap);
@@ -360,7 +358,7 @@ mod sealed {
 /// }
 ///
 /// // SAFETY: (sketch) as above.
-/// unsafe impl RemoteSource for Pooled {
+/// unsafe impl OpaqueSource for Pooled {
 ///     fn capacity(&self) -> usize { self.0.capacity() }
 /// }
 /// // SAFETY: as above.
@@ -397,7 +395,7 @@ mod sealed {
 ///
 /// ```compile_fail,E0599
 /// use core::ptr::NonNull;
-/// use charon::buf::{Heap, IoBuf, KernelSource, RemoteSource};
+/// use charon::buf::{Heap, IoBuf, KernelSource, OpaqueSource};
 /// use charon::state::Completed;
 ///
 /// struct FileWindow(NonNull<u8>, usize);
@@ -407,7 +405,7 @@ mod sealed {
 /// }
 ///
 /// // SAFETY: (sketch) as above.
-/// unsafe impl RemoteSource for FileWindow {
+/// unsafe impl OpaqueSource for FileWindow {
 ///     fn capacity(&self) -> usize { self.1 }
 /// }
 ///
@@ -446,7 +444,7 @@ pub struct There<I>(PhantomData<fn() -> I>);
 ///
 /// ```compile_fail,E0277
 /// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, RemoteSource};
+/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
 ///
 /// /// Heap memory a pool hands out.
 /// struct Pooled(Heap);
@@ -456,7 +454,7 @@ pub struct There<I>(PhantomData<fn() -> I>);
 /// }
 ///
 /// // SAFETY: (sketch) as above.
-/// unsafe impl RemoteSource for Pooled {
+/// unsafe impl OpaqueSource for Pooled {
 ///     fn capacity(&self) -> usize { self.0.capacity() }
 /// }
 /// // SAFETY: as above.
@@ -529,7 +527,7 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
 
 // SAFETY: a set holds exactly one member for its whole life and answers
 // with that member's capacity, so the member's contract is the set's.
-unsafe impl<H: RemoteSource, T: RemoteSource> RemoteSource for Cons<H, T> {
+unsafe impl<H: OpaqueSource, T: OpaqueSource> OpaqueSource for Cons<H, T> {
     fn capacity(&self) -> usize {
         match self {
             Self::Head(head) => head.capacity(),
@@ -555,7 +553,7 @@ unsafe impl KernelSource for Nil {
 }
 
 // SAFETY: as for `KernelSource`: there is no value to break it.
-unsafe impl RemoteSource for Nil {
+unsafe impl OpaqueSource for Nil {
     fn capacity(&self) -> usize {
         match *self {}
     }
@@ -582,7 +580,7 @@ macro_rules! buffer_set {
 ///
 /// `len` is the number of meaningful bytes: what a write sends, and what a
 /// read received.
-pub struct IoBuf<S: RemoteSource, St: BufState> {
+pub struct IoBuf<S: OpaqueSource, St: BufState> {
     source: S,
     len: usize,
     state: PhantomData<fn() -> St>,
@@ -603,7 +601,7 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     }
 }
 
-impl<S: RemoteSource, St: BufState> IoBuf<S, St> {
+impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
     fn retag<To: BufState>(self) -> IoBuf<S, To> {
         IoBuf { source: self.source, len: self.len, state: PhantomData }
     }
@@ -615,7 +613,7 @@ impl<S: RemoteSource, St: BufState> IoBuf<S, St> {
     }
 }
 
-impl<S: RemoteSource, St: BufState> fmt::Debug for IoBuf<S, St> {
+impl<S: OpaqueSource, St: BufState> fmt::Debug for IoBuf<S, St> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoBuf")
             .field("state", &core::any::type_name::<St>())
@@ -626,7 +624,7 @@ impl<S: RemoteSource, St: BufState> fmt::Debug for IoBuf<S, St> {
 }
 
 /// Length and ownership, in every state where the user owns the buffer.
-impl<S: RemoteSource, St: UserOwned> IoBuf<S, St> {
+impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
     /// Number of meaningful bytes.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -654,7 +652,7 @@ impl<S: RemoteSource, St: UserOwned> IoBuf<S, St> {
     #[must_use]
     pub fn widen<U, I>(self) -> IoBuf<U, St>
     where
-        U: RemoteSource + Member<S, I>,
+        U: OpaqueSource + Member<S, I>,
     {
         IoBuf { source: U::inject(self.source), len: self.len, state: PhantomData }
     }
@@ -679,7 +677,7 @@ impl<S: RemoteSource, St: UserOwned> IoBuf<S, St> {
     /// The buffer itself, unchanged, when it holds another member.
     pub fn narrow<M, I>(self) -> Result<IoBuf<M, St>, Self>
     where
-        M: RemoteSource,
+        M: OpaqueSource,
         S: Member<M, I>,
     {
         let Self { source, len, state } = self;
@@ -711,7 +709,7 @@ impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
     }
 }
 
-impl<S: RemoteSource> IoBuf<S, Unsubmitted> {
+impl<S: OpaqueSource> IoBuf<S, Unsubmitted> {
     /// Wraps `source` as an empty buffer.
     #[must_use]
     pub fn new(source: S) -> Self {
@@ -760,7 +758,7 @@ impl<S: CpuAccessible> IoBuf<S, Unsubmitted> {
     }
 }
 
-impl<S: RemoteSource> IoBuf<S, Completed> {
+impl<S: OpaqueSource> IoBuf<S, Completed> {
     /// Makes the buffer submittable again, keeping its contents and `len`.
     #[must_use]
     pub fn reset(self) -> IoBuf<S, Unsubmitted> {
@@ -864,7 +862,7 @@ mod tests {
     }
 
     // SAFETY: as for `KernelSource` above.
-    unsafe impl RemoteSource for Huge {
+    unsafe impl OpaqueSource for Huge {
         fn capacity(&self) -> usize {
             self.0.capacity()
         }
@@ -891,7 +889,7 @@ mod tests {
     }
 
     // SAFETY: as for `KernelSource` above.
-    unsafe impl RemoteSource for Empty {
+    unsafe impl OpaqueSource for Empty {
         fn capacity(&self) -> usize {
             0
         }
@@ -944,11 +942,11 @@ mod tests {
 
     /// Memory with no address, only a size.
     #[derive(Debug)]
-    struct Remote(usize);
+    struct Opaque(usize);
 
     // SAFETY: test-only; the value stands for memory it holds, and no
     // code reaches it.
-    unsafe impl RemoteSource for Remote {
+    unsafe impl OpaqueSource for Opaque {
         fn capacity(&self) -> usize {
             self.0
         }
@@ -956,13 +954,13 @@ mod tests {
 
     #[test]
     fn sets_carry_memory_with_no_address() {
-        type Mixed = crate::buffer_set![Heap, Remote];
-        let mut buf = IoBuf::new(Remote(4096));
+        type Mixed = crate::buffer_set![Heap, Opaque];
+        let mut buf = IoBuf::new(Opaque(4096));
         buf.set_len(512);
         let buf = buf.widen::<Mixed, _>();
         assert_eq!((buf.len(), buf.capacity()), (512, 4096));
-        let Err(buf) = buf.narrow::<Heap, _>() else { panic!("a `Remote` is no `Heap`") };
-        let Ok(buf) = buf.narrow::<Remote, _>() else { panic!("a `Remote` is a `Remote`") };
+        let Err(buf) = buf.narrow::<Heap, _>() else { panic!("an `Opaque` is no `Heap`") };
+        let Ok(buf) = buf.narrow::<Opaque, _>() else { panic!("an `Opaque` is an `Opaque`") };
         assert_eq!(buf.len(), 512);
         assert_eq!(buf.into_source().0, 4096);
 

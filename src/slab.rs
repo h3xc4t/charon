@@ -37,7 +37,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, KernelSource, MemorySource, RemoteSource};
+use crate::buf::{CpuAccessible, KernelSource, MemorySource, OpaqueSource};
 use crate::error::{Error, ErrorKind};
 use crate::slots::Slots;
 use crate::sys;
@@ -301,7 +301,7 @@ unsafe impl KernelSource for SlabSlice<'_> {
 }
 
 // SAFETY: as for `KernelSource` above.
-unsafe impl RemoteSource for SlabSlice<'_> {
+unsafe impl OpaqueSource for SlabSlice<'_> {
     fn capacity(&self) -> usize {
         self.slab.granule()
     }

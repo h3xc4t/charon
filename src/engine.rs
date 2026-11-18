@@ -2176,7 +2176,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::buf::{Heap, RemoteSource};
+    use crate::buf::{Heap, OpaqueSource};
     use core::num::NonZeroU64;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
@@ -3420,7 +3420,7 @@ mod tests {
     }
 
     // SAFETY: as for `KernelSource` above.
-    unsafe impl RemoteSource for ClaimsHuge<'_> {
+    unsafe impl OpaqueSource for ClaimsHuge<'_> {
         fn capacity(&self) -> usize {
             self.0.capacity()
         }
@@ -3492,7 +3492,7 @@ mod tests {
     }
 
     // SAFETY: as for `KernelSource` above.
-    unsafe impl RemoteSource for Mapping {
+    unsafe impl OpaqueSource for Mapping {
         fn capacity(&self) -> usize {
             self.len
         }
@@ -3544,7 +3544,7 @@ mod tests {
     }
 
     // SAFETY: as for `KernelSource` above.
-    unsafe impl RemoteSource for View<'_> {
+    unsafe impl OpaqueSource for View<'_> {
         fn capacity(&self) -> usize {
             self.0.len
         }
