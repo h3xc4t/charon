@@ -1307,3 +1307,25 @@ None. The questions previously open here are settled by Design decisions 6,
     API without hole, but with the caveat of letting the user opt-in to
     breakage and document why it breaks"; "Todays limits should also
     become opt-ins".
+28. **Process-wide state is explicit: a `ProcessControlBlock`.** The
+    library keeps no implicit global state (no `static`, `OnceLock` or
+    `thread_local!` holding state). What belongs to the process rather
+    than to one engine (the Windows console handler's blocked and pending
+    signals, its armed waits and the ports it wakes) is in a
+    `ProcessControlBlock` the user allocates (`const fn new()`, so a
+    `static` or the stack) and passes by shared reference to every engine
+    (`Engine::scope`). Every engine of a process must get the same block;
+    engines on different blocks disagree about state the system has once.
+    One system callback has no context argument, the console handler
+    (`SetConsoleCtrlHandler`), and cannot be unregistered while the system
+    may be running it, so blocking signals takes `&'static self` on every
+    system: the first call installs the handler and records the block in
+    one `static` pointer, and blocking through a different block is
+    rejected. Engines themselves only borrow it. Atomics are
+    `portable_atomic` (the user picks the backend), except those the
+    kernel shares (the io_uring ring); interior mutability prefers atomics,
+    then `crossbeam` structures, then hand-written lock-free code under
+    `loom`, then a read-mostly lock; constant-bounded collections are
+    `heapless`; `static mut` appears only in test bodies. Ruled by the
+    user: "Avoid implicit/internal global state, make it explicitly passed
+    to the engine instead" (`AGENTS.md` §11, guide §10).

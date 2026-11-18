@@ -98,7 +98,7 @@ reason. Anything not listed here follows the guide.
 | Guide rule | Charon | Why |
 |---|---|---|
 | Libraries are `#![no_std]` (§8.1) | `std` crate | Threads, `OwnedFd`/`OwnedHandle`, `std::thread::scope` and OS errors are the job. Still write `core::` paths where an item lives there (`std_instead_of_core`) |
-| `Vec`, `VecDeque`, `Box` banned (§2.2) | Allowed, sized in `Engine::scope` | Host-side engine allocated once at start-up; per-operation allocation needs a reason (§8). `HashMap` and `HashSet` stay banned: per-operation state is slot-indexed |
+| `Vec`, `VecDeque`, `Box` banned (§2.2) | Allowed, sized in `Engine::scope`, where the size is only known at run time | Host-side engine allocated once at start-up; per-operation allocation needs a reason (§8). A collection whose bound is a constant is `heapless` (guide §10). `HashMap` and `HashSet` stay banned: per-operation state is slot-indexed |
 | `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files; one `Arc` per engine behind `Remote`; `task`'s waker | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy`. `std::task::Wake` needs `Arc`, and a `Remote` inside a `'static` waker cannot borrow from the scope |
 | `Rc<RefCell<_>>` banned (§8.5) | Used by `task::Driver` | Futures on one thread share one engine; the borrow never crosses a waker call |
 | `panic = "abort"` in release (§2.1) | Unwinding kept | `Engine::scope` promises teardown (drain, join) when the closure panics, and tests check it |
@@ -385,7 +385,9 @@ states why it cannot lose information.
   until the terminal CQE without `F_MORE`, replenish provided buffer rings
   only when downstream consumers release buffer tokens, and preserve stream
   ordering across parallel `CpuBound` DAG stages.
-- **Allocate at start-up, not per operation.** Everything sized by the
+- **Allocate at start-up, not per operation.** A collection with a
+  constant bound is a `heapless` type, with no allocation at all; one
+  sized at run time follows this rule. Everything sized by the
   engine's capacity is allocated in `Engine::scope` (see "Memory" in
   `docs/architecture.md`). Per-operation driver state goes in a
   `slots::BySlot` indexed by the operation's slot, never in a hash map; a new
@@ -489,7 +491,36 @@ message or wakeup mechanism, not shared mutable state.
   publication, with a comment naming the partner access; `Relaxed` only for
   statistics. Ring head and tail use atomics because the kernel is the other
   party, not because user threads share them.
-- **No `static mut`.** Use `static` plus atomics or `OnceLock`.
+- **No implicit global state** (guide §10). What belongs to the whole
+  process, not to one engine (today: the Windows console handler's
+  blocked and pending signals, armed waits and ports), lives in a
+  `ProcessControlBlock`: private interior-mutable fields, `const fn
+  new()`, allocated by the user (a `static`, or the stack) and passed to
+  every engine by shared reference (`Engine::scope`). Its documentation
+  says every engine of the process must get the same block; engines on
+  different blocks disagree about state the system has once and behave
+  erratically. No `static`, `OnceLock` or `thread_local!` holds state in
+  the library. The one exception is a system callback without a context
+  argument (the console handler): it reaches the block through one
+  `static` pointer, set once by a call that takes `&'static self`
+  (blocking signals); a different block is then rejected.
+- **Atomics are `portable_atomic`**, so the user picks the backend through
+  its features (`std` in most cases). Atomics whose other party is the
+  kernel (the io_uring ring head, tail and flags) stay
+  `core::sync::atomic`: a lock-based fallback would be invisible to it.
+- **Interior mutability, in order:** an atomic; a `crossbeam` structure
+  (`crossbeam-queue`, `crossbeam-utils`); a small hand-written lock-free
+  structure on `portable_atomic`, checked with `loom` and Miri; a lock
+  only where state must change together with a decision made under it,
+  then read-mostly (`RwLock`) where readers outnumber writers. Not the
+  `lockfree` crate (RUSTSEC-2026-0284, unmaintained).
+- **`static mut` only in tests** (guide §10): declared in a plain block
+  directly in a `#[test]` function body, never in a helper, the
+  `&'static mut` synthesised with `&raw mut` and returned from the block
+  (a tuple for several), with a `// SAFETY:` naming the fact it rests on:
+  the harness runs each test function once. The library has no entry
+  function, and rule one leaves it no process state of its own, so the
+  pattern has no place there.
 - **Worker threads are scoped** (`std::thread::scope`), spawned inside
   `Engine::scope`, and borrow engine-wide state instead of sharing it through
   `Arc`. Anything a worker touches lives outside the scope closure.
@@ -511,8 +542,8 @@ message or wakeup mechanism, not shared mutable state.
   (sockets), and teardown then waits for it.
 - Never hold a `RefCell` borrow across a call into foreign code (wakers are
   called after the borrow ends).
-- New lock-free code beyond channels and single-writer state is model-checked
-  with `loom` and run under Miri.
+- New lock-free code beyond channels, `crossbeam` structures and
+  single-writer state is model-checked with `loom` and run under Miri.
 
 **The state machine is the API; async is a layer** (`docs/architecture.md`,
 "Layers"):
@@ -688,6 +719,11 @@ When a lint's setting changes, update this section and the override table
 - [ ] A new opt-in route is classified by the §18 test, sits behind its
       tier's gate, names the promises (P-ids) it gives up, and has its
       row in `docs/quirks.md`; the default without it is unchanged (§18).
+- [ ] No implicit global state: process-wide state is in the
+      `ProcessControlBlock`; `static mut` only in `#[test]` bodies;
+      atomics are `portable_atomic` (kernel-shared ones excepted);
+      lock-free before locks, `RwLock` before `Mutex`; const-bounded
+      collections are `heapless` (§11, guide §10).
 - [ ] Atomics name their ordering; post-then-notify holds for both
       `BlockingPool` and `CpuBound` (Rayon); neither pool outlives
       `Engine::scope` or blocks forever; new behaviour lands in the engine

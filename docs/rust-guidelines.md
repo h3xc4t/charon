@@ -14,7 +14,7 @@ only document, so most rules here move **up** the enforcement ladder.
   unrelated methods to save space. `// ...` marks bodies that were elided. Prose rules
   without a code block are guidance and were not compiled.
 - **Crate versions checked:** `thiserror 2`, `bitflags 2`, `bitbybit 2` + `arbitrary-int 2`,
-  `zerocopy 0.8`, `bumpalo 3` (`collections`), `heapless 0.9`, `fixed 1.30`,
+  `zerocopy 0.8`, `bumpalo 3` (`collections`), `heapless 0.9`, `portable-atomic 1`, `fixed 1.30`,
   `ultraviolet 0.10`, `serde 1` and `defmt 1` (both optional), all with
   `default-features = false`. Cargo's MSRV-aware resolver picks `fixed 1.30` under a 1.88
   floor, because `fixed 1.31` needs Rust 1.93.
@@ -725,7 +725,7 @@ Choose by lifetime:
 
 | Lifetime | Storage |
 |---|---|
-| process | `static` / `static` + `OnceLock` / start-up reservation |
+| process | in a binary: `static` / `static` + `OnceLock` / start-up reservation; in a library: a control block the caller allocates and passes (§10) |
 | frame, request, decoded file | `bumpalo::Bump` with `reset()` (O(1), and the borrow checker proves nothing outlives it) |
 | many same-size objects, individual lifetimes | fixed-capacity slab with **generational handles** |
 | variable sizes and lifetimes | buddy/page allocator over a reserved region. Never a general-purpose heap |
@@ -1011,18 +1011,70 @@ in the generator, and emit `const _: () = assert!(..)` for every invariant you d
 
 - **Share nothing by default.** Ownership transfer (`move`) is the first tool. `Send`/`Sync` are
   type-level proofs, so never `unsafe impl Send` without a `// SAFETY:` explaining the exclusion.
-- **`static mut` is not allowed.** Use `static` + atomics, `static` + `critical_section::Mutex`
-  or a platform mutex, or `OnceLock`/a static-cell crate for one-time initialisation.
+- **No implicit global state.** State that belongs to the whole process or device (a signal
+  handler's bookkeeping, a peripheral's claim bits) lives in a **control block** the user
+  allocates and passes, by shared reference, to every instance that needs it: no hidden
+  `static`, `OnceLock` or `thread_local!` inside a library. The block's fields are private
+  interior-mutable types, and its constructor is a `const fn new()`, so the user chooses where
+  it lives (a `static`, ideally, or the stack). Its documentation says that every instance must
+  be given the **same** block: two blocks are two copies of state the system has only once, and
+  instances that disagree about it behave erratically.
+  - **The one exception** is a callback from the OS or hardware that receives no context
+    argument (a Windows console handler, a C signal handler, an interrupt vector). It reaches
+    the block through a single `static` pointer, set once from a `&'static` block: the call
+    that installs the callback takes `&'static self`, and a second, different block is rejected.
+    Name the callback and why it has no context next to the pointer.
+- **Atomics come from `portable-atomic`**, not `core::sync::atomic`, so the user chooses the
+  backend (native instructions where the target has them, `std`, or `critical-section` where
+  it does not) through Cargo features. `default-features = false`; enable `std` or a fallback
+  only in the binary. **Exception:** memory whose other party is not Rust code under this
+  build (a ring shared with the kernel, memory shared with another process or a device) keeps
+  `core::sync::atomic`, because a lock-based fallback is invisible to that party.
+- **Interior mutability, in order of preference:**
+  1. an atomic (above), for a value that fits in one word;
+  2. a maintained lock-free structure: the `crossbeam` family (`crossbeam-queue`,
+     `crossbeam-utils`) on the host, `heapless::spsc`/`heapless::mpmc` in `no_std`;
+  3. a small hand-written lock-free structure on `portable-atomic`, model-checked with `loom`
+     and run under Miri (below);
+  4. a lock, only where none of these fits (state that must change together with a decision
+     made under it). Prefer a **read-mostly** lock (`RwLock`, a seqlock) when readers
+     outnumber writers, and never hold any lock across I/O.
+
+  The `lockfree` crate is not allowed: unmaintained since 2018, with an unpatched soundness
+  advisory (RUSTSEC-2026-0284: a double free and an uninitialized `Arc`, both reachable from
+  safe code).
+- **Collections with a bound known at compile time are `heapless`** (`heapless::Vec<T, N>`,
+  `heapless::Deque`, `heapless::IndexMap`), also on the host and also for `collect`: the
+  capacity is in the type, and the overflow is a `Result` at the push (§8.2).
+- **`static mut` only in a run-once entry function.** A `static mut` declared inside a plain
+  block in the entry function (`main`, a `#[entry]` function, a `#[test]` function body) has
+  no other name in the program, and the entry function runs once, so the `&'static mut` the
+  block returns is the only reference ever made to it. That is what makes it sound, so:
+  - the block sits directly in the entry function, never in a helper, a library function or a
+    loop, because a second call makes a second `&mut` to the same memory;
+  - the entry function is never called again: deny `clippy::main_recursion` in binaries (it
+    covers `main` only; no lint marks a function non-reentrant, so the rule is reviewed); in
+    tests the harness calls each `#[test]` function once;
+  - take the address with `&raw mut` (`&mut STATIC` is the denied `static_mut_refs`), each
+    dereference in its own `unsafe` block with a `// SAFETY:` naming the run-once fact;
+  - several statics go in one block returning a tuple for a destructuring `let`, or in
+    several blocks.
+
+  A library has no entry function, so in a library the pattern appears only in its tests,
+  where it places large buffers in the binary's static memory instead of on the stack or the
+  heap. For one-time initialisation outside an entry function in a binary, use `static` +
+  an atomic, `OnceLock`, or `static_cell`; in a library, a field of the control block.
 - **Name the ordering on every atomic access.** `Relaxed` for statistics counters,
   `Release`/`Acquire` pairs for publication, `SeqCst` only for Dekker-style pairs, with a comment
   naming the partner access.
 - **Scoped threads** (`std::thread::scope`) and borrowing replace `Arc` on the host.
-- **Approved lock-free set:** `heapless::spsc::Queue` (wait-free 1→1), single-writer counters,
-  multi-producer `fetch_or` dirty masks, seqlock/snapshot publication. Anything else must be
-  model-checked with `loom` and run under Miri.
+- **Approved lock-free set:** `heapless::spsc::Queue` (wait-free 1→1), the `crossbeam`
+  queues, single-writer counters, multi-producer `fetch_or` dirty masks, seqlock/snapshot
+  publication. Anything else must be model-checked with `loom` and run under Miri; `loom`
+  replaces the atomic types, so hand-written structures take them through one `cfg(loom)`
+  alias module.
 - **Every wait has a timeout**, and a timeout is a `Result`. Never hold a lock across I/O or a
   display refresh.
-- On targets without native RMW atomics, use `portable-atomic` instead of rolling your own.
 
 - **Separate hot atomics by cache line.** Counters or indices written by different threads sit
   in their own `#[repr(align(64))]` wrapper (or `crossbeam_utils::CachePadded`); false sharing
@@ -1035,8 +1087,8 @@ in the generator, and emit `const _: () = assert!(..)` for every invariant you d
   called after every lock and `RefCell` borrow is released.
 
 ```rust
-use core::sync::atomic::{AtomicU32, Ordering};
 use heapless::spsc::{Consumer, Producer, Queue};
+use portable_atomic::{AtomicU32, Ordering};
 
 fn produce(mut tx: Producer<'_, u16>, dirty: &AtomicU32) {
     for v in 0..5u16 {
@@ -1057,6 +1109,75 @@ let sum = std::thread::scope(|s| {
     consume(rx, 5)
 });
 let changed = dirty.swap(0, Ordering::Acquire);
+```
+
+A control block, on the stack here, shared by two instances:
+
+```rust
+use core::marker::PhantomData;
+use portable_atomic::{AtomicU32, Ordering};
+
+/// State that belongs to the whole process, not to one instance. Give every instance the
+/// same block: two blocks are two copies of state the system has only once, and instances
+/// that disagree about it behave erratically.
+#[derive(Debug)]
+pub struct ProcessControlBlock {
+    /// Bits only ever added: `fetch_or`, `load`.
+    claimed: AtomicU32,
+}
+
+impl ProcessControlBlock {
+    /// An empty block, usable in a `static` or on the stack.
+    pub const fn new() -> Self {
+        Self { claimed: AtomicU32::new(0) }
+    }
+}
+
+#[derive(Debug)]
+pub struct Driver<'pcb> {
+    pcb: &'pcb ProcessControlBlock,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl<'pcb> Driver<'pcb> {
+    pub const fn new(pcb: &'pcb ProcessControlBlock) -> Self {
+        Self { pcb, _not_send: PhantomData }
+    }
+
+    /// `Release`: pairs with the `Acquire` in `claimed`.
+    pub fn claim(&self, bit: u32) {
+        self.pcb.claimed.fetch_or(1 << (bit & 31), Ordering::Release);
+    }
+
+    pub fn claimed(&self) -> u32 {
+        self.pcb.claimed.load(Ordering::Acquire)
+    }
+}
+
+let pcb = ProcessControlBlock::new();
+let (a, b) = (Driver::new(&pcb), Driver::new(&pcb));
+a.claim(3);
+assert_eq!(b.claimed(), 1 << 3);
+```
+
+Mutable statics in a run-once entry function, two of them destructured from one block:
+
+```rust
+fn main() {
+    let (rx, tx): (&'static mut [u8; 64], &'static mut heapless::Vec<u8, 64>) = {
+        static mut RX: [u8; 64] = [0; 64];
+        static mut TX: heapless::Vec<u8, 64> = heapless::Vec::new();
+        let (rx, tx) = (&raw mut RX, &raw mut TX);
+        // SAFETY: `main` runs once (`clippy::main_recursion` is denied) and `RX` is named
+        // only in this block, so this is the only reference to it ever made.
+        let rx = unsafe { &mut *rx };
+        // SAFETY: as for `RX`.
+        let tx = unsafe { &mut *tx };
+        (rx, tx)
+    };
+    rx[0] = 1;
+    tx.push(rx[0]).ok();
+}
 ```
 
 ---
@@ -1424,7 +1545,9 @@ the language** or **improves ergonomics significantly**, and say which in a comm
 | `serde`, `defmt` (optional features) | Serialization, compact logging on targets | derived behind `cfg_attr(feature = ..)` (§18.2) |
 | `mint` (optional feature) | Interop types between math crates | lets `ultraviolet` values cross into `glam`/`nalgebra` APIs |
 | `subtle` | No language guarantee of constant-time code | `ConstantTimeEq`, `Choice`, `CtOption` for secret-dependent logic |
-| `critical-section` / `portable-atomic` | Portable interrupt-safe sections and atomics on targets without CAS | |
+| `portable-atomic` | Atomics whose backend the user picks (native, `std`, `critical-section`) | every atomic except memory shared with a party outside the build (§10) |
+| `critical-section` | Portable interrupt-safe sections on targets without CAS | |
+| `crossbeam-queue`, `crossbeam-utils` (host) | Maintained lock-free queues, `CachePadded`, scoped helpers | preferred interior mutability after atomics (§10); not `lockfree` |
 | `slotmap` (host) | Generational handles with growth | prefer a fixed slab on targets |
 | `rayon` (host) | Data-parallel thread pool | never in libraries meant for `no_std` |
 | `proptest`, `trybuild`, `loom` (dev) | Property tests, compile-fail fixtures, interleaving model checks | dev-dependencies only |
@@ -1882,7 +2005,11 @@ then found nine types that could be `Copy`. Eight gained it (six tag enums, `Ste
 - [ ] No allocation outside start-up/edges; capacity in the type; arenas and slabs explicit;
       "need memory" is an event (§8).
 - [ ] Per-kind data is in enum-indexed tables; behaviour uses exhaustive `match` (§9).
-- [ ] No `static mut`; atomics name their ordering; lock-free code is loom/Miri-tested (§10).
+- [ ] No implicit global state (a control block is passed instead); `static mut` only in a
+      run-once entry function; atomics from `portable-atomic` (except memory shared outside
+      the build) and name their ordering; lock-free before locks, read-mostly locks before
+      `Mutex`; const-bounded collections are `heapless`; lock-free code is loom/Miri-tested
+      (§10).
 - [ ] Wire data uses zerocopy views, bitbybit fields and `bitflags::from_bits`, behind a
       private-field validated view; the four layers are checked separately (§11).
 - [ ] `unsafe` is confined to boundary modules, one op per block, with a `SAFETY` comment, and
