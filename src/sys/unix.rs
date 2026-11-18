@@ -152,6 +152,7 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         // it.
         Request::Timeout { .. }
         | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -674,6 +675,7 @@ pub(crate) fn perform_ready(
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }

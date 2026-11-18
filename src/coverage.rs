@@ -195,11 +195,11 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             K::Timeout,
             K::LinkTimeout,
             K::MemAdvise,
+            K::SignalWait,
             K::AsyncCancel,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[K::Send]))
-        }
+        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[K::Send, K::SignalWait])),
+        (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[K::Send])),
         (Backend::DarwinKqueue, Os::Apple) => READINESS,
         (Backend::WinIocp, Os::Windows) => {
             KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout, K::AsyncCancel])

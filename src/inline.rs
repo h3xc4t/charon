@@ -55,6 +55,7 @@ impl Driver for Inline {
             // Sockets can always block.
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
             | Request::FsSync { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

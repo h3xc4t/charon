@@ -210,3 +210,44 @@ cancel ends both) and `a_link_timeout_after_worker_only_work_is_refused`
 tee are seen blocking here; the rest of the list is read from the kernel
 source (`io_uring/fs.c`, `sync.c`, `statx.c`, `advise.c`, `net.c`,
 `openclose.c`), not pinned.
+
+### Signal waits and other threads' signal masks
+
+The kernel hands a signal sent to the process to any thread that does not
+block it, and a signal sent to one thread to that thread; either is then
+delivered the usual way (its handler, or its default action: `SIGTERM`
+ends the process) and a signalfd never sees it. `SignalWait` therefore
+needs its signals blocked on every thread. Charon can read only the
+submitting thread's mask: a signal not blocked there is rejected with
+`InvalidInput`; the other threads are the caller's to keep, by blocking
+the signals on the main thread before any other thread starts
+(`SignalSet::block_on_this_thread`; threads inherit the mask, the engine's
+pool workers included). Charon offers only signals sent from outside the
+running code (`Signal`): `SIGKILL` and `SIGSTOP` cannot be blocked, the
+fault signals belong to the faulting instruction, and the C library keeps
+real-time signals for itself. Standard signals do not queue, so a wait
+promises one signal taken, not a count. No opt-in: a wait for a signal
+delivered elsewhere has no route. Pinned by
+`a_signal_not_blocked_here_is_rejected` (control: without the check the
+wait is accepted), and by the `sigterm` test binary (`tests/sigterm.rs`,
+its own process with no harness threads): a `kill -TERM` from another
+process ends the wait on io_uring and on epoll, reporting `SI_USER` and the
+sender's pid (control: one thread started before `SIGTERM` is blocked, and
+the signal ends the process).
+
+### Signal waits in chains
+
+Every signal sent to the process, wanted or not, wakes each signalfd's
+wait queue, and io_uring then reads the signalfd again; after 128 such
+attempts (`APOLL_MAX_RETRY`) it completes the read with `EAGAIN`. Charon
+absorbs this: the io_uring driver submits the wait again, under the same
+ticket, unless it was cancelled meanwhile, in which case it ends as
+cancelled. A link cannot follow a request submitted again, so
+`submit_chain` refuses a chain holding a `SignalWait` with `Unsupported`,
+intact. No opt-in: bound a wait with a `Timeout` beside it and cancel the
+one that loses. Pinned by `a_wait_outlasts_unwanted_signals` (300
+real-time signals before the wanted one; control: without the retry it
+fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
+(control: without the cancel mark the wait is submitted again and the
+engine never finishes) and `a_wait_cannot_be_linked` (control: without the
+check the chain without a link timeout is accepted).

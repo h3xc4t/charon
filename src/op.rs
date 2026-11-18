@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, MemorySource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::path::{KernelPath, MetadataBuf};
+use crate::path::{KernelPath, MetadataBuf, SignalBuf};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -163,6 +163,158 @@ pub enum Advice {
     /// Never back the memory with transparent huge pages
     /// (`MADV_NOHUGEPAGE`).
     NoHugePage,
+}
+
+flat_enum! {
+    /// A signal [`SyscallOp::SignalWait`] can wait for.
+    ///
+    /// Only signals that are sent to a process or thread from outside the
+    /// code it is running: `SIGKILL` and `SIGSTOP` cannot be blocked; the
+    /// fault signals (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`,
+    /// `SIGSYS`) and `SIGXFSZ` are raised by the faulting thread's own
+    /// instruction or call and cannot wait for a completion; `SIGABRT` is
+    /// how a process stops itself; and the C library keeps real-time
+    /// signals for itself, so they are not offered yet.
+    #[derive(PartialOrd, Ord)]
+    pub enum Signal {
+        /// `SIGHUP`: the controlling terminal hung up, or a daemon is asked
+        /// to reload.
+        Hangup,
+        /// `SIGINT`: interrupt from the terminal (Ctrl-C).
+        Interrupt,
+        /// `SIGQUIT`: quit from the terminal (Ctrl-\\).
+        Quit,
+        /// `SIGTERM`: a polite request to stop.
+        Terminate,
+        /// `SIGUSR1`.
+        User1,
+        /// `SIGUSR2`.
+        User2,
+        /// `SIGPIPE`: a write to a pipe or socket nobody reads.
+        Pipe,
+        /// `SIGALRM`: an `alarm(2)` or real-time interval timer ran out.
+        Alarm,
+        /// `SIGVTALRM`: a virtual interval timer ran out.
+        VirtualAlarm,
+        /// `SIGPROF`: a profiling interval timer ran out.
+        Profile,
+        /// `SIGCHLD`: a child stopped, continued or exited.
+        Child,
+        /// `SIGCONT`: continued after a stop.
+        Continue,
+        /// `SIGTSTP`: stop from the terminal (Ctrl-Z).
+        TerminalStop,
+        /// `SIGTTIN`: a background process read from its terminal.
+        TerminalInput,
+        /// `SIGTTOU`: a background process wrote to its terminal.
+        TerminalOutput,
+        /// `SIGWINCH`: the terminal's window changed size.
+        WindowChange,
+        /// `SIGURG`: urgent data arrived on a socket.
+        Urgent,
+        /// `SIGIO`: a descriptor set up for signal-driven I/O is ready.
+        Io,
+        /// `SIGXCPU`: the process ran past its soft CPU time limit.
+        CpuLimit,
+    }
+}
+
+/// A set of [`Signal`]s, for [`SignalBuf::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SignalSet(u32);
+
+// One bit per signal.
+const _: () = assert!(Signal::COUNT <= 32);
+
+impl SignalSet {
+    /// No signal.
+    pub const EMPTY: Self = Self(0);
+
+    /// The set holding only `signal`.
+    #[must_use]
+    pub const fn of(signal: Signal) -> Self {
+        Self::EMPTY.with(signal)
+    }
+
+    /// This set with `signal` added.
+    #[must_use]
+    pub const fn with(self, signal: Signal) -> Self {
+        Self(self.0 | Self::bit(signal))
+    }
+
+    /// Whether `signal` is in the set.
+    #[must_use]
+    pub const fn contains(self, signal: Signal) -> bool {
+        self.0 & Self::bit(signal) != 0
+    }
+
+    /// Whether the set holds no signal.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The signals in the set, in [`Signal`] order.
+    pub fn iter(self) -> impl Iterator<Item = Signal> {
+        Signal::ALL.into_iter().filter(move |&signal| self.contains(signal))
+    }
+
+    /// Blocks every signal in the set on the calling thread
+    /// (`pthread_sigmask(SIG_BLOCK)`), adding to the signals already
+    /// blocked there. [`SyscallOp::SignalWait`] needs its signals blocked
+    /// on every thread of the process; threads started afterwards inherit
+    /// the mask, so block them on the main thread before starting any.
+    ///
+    /// # Errors
+    ///
+    /// The C library's error if it refuses, and
+    /// [`ErrorKind::Unsupported`] outside Linux, so far.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::missing_const_for_fn, reason = "calls the C library on Linux")
+    )]
+    pub fn block_on_this_thread(self) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        return crate::sys::signal::block(self);
+        #[cfg(not(target_os = "linux"))]
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+
+    /// `1 << index`, which [`Signal::COUNT`] keeps in range.
+    const fn bit(signal: Signal) -> u32 {
+        1_u32.wrapping_shl(crate::num::u32_from_u8(signal.discriminant()))
+    }
+}
+
+impl core::ops::BitOr for SignalSet {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl From<Signal> for SignalSet {
+    fn from(signal: Signal) -> Self {
+        Self::of(signal)
+    }
+}
+
+/// The signal [`SyscallOp::SignalWait`] took, from the kernel's record of
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignalInfo {
+    /// The signal.
+    pub signal: Signal,
+    /// How it was sent: `si_code`, such as `SI_USER` (0) for `kill(2)`,
+    /// `SI_TKILL` (-6) for `tgkill(2)`, `SI_KERNEL` (0x80), or a
+    /// signal-specific code (`CLD_EXITED` for [`Signal::Child`]).
+    pub code: i32,
+    /// The sending process, where `code` says a process sent it; zero
+    /// otherwise.
+    pub sender_pid: u32,
+    /// The sending process's real user, as for `sender_pid`.
+    pub sender_uid: u32,
 }
 
 /// What [`SyscallOp::OpenAt`] opens a file for.
@@ -646,6 +798,31 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// How long the operation before it may take.
         duration: Duration,
     },
+    /// Wait for one of the signals in `buf` and take it, as an ordinary
+    /// completion (`signalfd(2)`). Completes with the size of the kernel's
+    /// record (128 bytes); [`Done::SignalWait`] says which signal came.
+    ///
+    /// The signals must be blocked on every thread of the process, or the
+    /// kernel delivers them the usual way and this operation never sees
+    /// them: see [`SignalSet::block_on_this_thread`]. A signal not
+    /// blocked on the submitting thread is rejected with
+    /// [`ErrorKind::InvalidInput`]; charon cannot see other threads'
+    /// masks, so the rest is the caller's to keep.
+    ///
+    /// One wait takes one signal: the first of several waits on the same
+    /// signal gets it, the others go on waiting. A cancelled wait takes
+    /// none, and a signal that arrives meanwhile stays pending. Standard
+    /// signals do not queue: one sent several times before it is taken
+    /// arrives once, so a wait counts no signals.
+    ///
+    /// Not in [`Engine::submit_chain`](crate::engine::Engine::submit_chain)
+    /// ([`ErrorKind::Unsupported`]). Linux only so far, on io_uring and
+    /// epoll; the blocking pool cannot wait for a signal.
+    SignalWait {
+        /// The signals, and where the kernel's record of the one taken
+        /// is written. Comes back in [`Done::SignalWait`].
+        buf: SignalBuf,
+    },
 }
 
 impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
@@ -678,7 +855,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             | Self::Close { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout { .. }
-            | Self::LinkTimeout { .. } => None,
+            | Self::LinkTimeout { .. }
+            | Self::SignalWait { .. } => None,
         }
     }
 
@@ -709,6 +887,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
+            Self::SignalWait { .. } => SyscallOpKind::SignalWait,
         }
     }
 }
@@ -788,6 +967,14 @@ pub enum Done<S: MemorySource> {
     /// operation before it was cancelled; `Canceled`: that operation
     /// finished first.
     LinkTimeout,
+    /// The signal taken, or `None` if the wait failed or was cancelled,
+    /// and the buffer, for the next wait.
+    SignalWait {
+        /// The signal and who sent it.
+        info: Option<SignalInfo>,
+        /// The buffer.
+        buf: SignalBuf,
+    },
 }
 
 /// What a cancelled operation did before it stopped.

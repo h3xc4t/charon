@@ -65,6 +65,15 @@ const OFF_SQES: u64 = rustix::io_uring::IORING_OFF_SQES;
 /// directory, a duplicate for a borrowed one.
 type Dirs = [Option<HeldDescriptor>; 2];
 
+/// A signal wait in flight: what its entry reads, and whether it was
+/// cancelled.
+#[derive(Debug, Clone, Copy)]
+struct SignalRead {
+    fd: RawFd,
+    out: RawBuf,
+    canceled: bool,
+}
+
 /// An entry, and the directories it names.
 struct Prepared {
     sqe: io_uring_sqe,
@@ -581,6 +590,9 @@ pub(crate) struct Driver<'env> {
     sent: BySlot<i32>,
     /// Entries in `sent`.
     unreleased: u32,
+    /// Signal waits in flight, to submit again when the kernel gives up
+    /// on one (`terminal`).
+    waits: BySlot<SignalRead>,
     /// Entries in the sparse fixed-file table, or `None` if the kernel has
     /// none (before Linux 5.19, or refused): registered files then go by
     /// descriptor number.
@@ -596,6 +608,9 @@ pub(crate) struct Driver<'env> {
     pub(crate) held_back: u32,
     #[cfg(test)]
     pub(crate) declined: Option<SyscallOpKind>,
+    /// Signal waits submitted again after `EAGAIN`.
+    #[cfg(test)]
+    pub(crate) retried: u32,
 }
 
 impl<'env> Driver<'env> {
@@ -626,6 +641,7 @@ impl<'env> Driver<'env> {
             dirs: BySlot::new(usize_from(capacity)),
             sent: BySlot::new(usize_from(capacity)),
             unreleased: 0,
+            waits: BySlot::new(usize_from(capacity)),
             fixed_files,
             fixed_buffers: None,
             #[cfg(test)]
@@ -634,6 +650,8 @@ impl<'env> Driver<'env> {
             held_back: 0,
             #[cfg(test)]
             declined: None,
+            #[cfg(test)]
+            retried: 0,
         };
         if !driver.opcode_supported(IoringOp::PollAdd)
             || !driver.opcode_supported(IoringOp::AsyncCancel)
@@ -794,6 +812,7 @@ impl<'env> Driver<'env> {
                 dirs = set_kernel_copy(&mut sqe, request)?;
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
+            Request::SignalWait { target, out } => set_signal_read(&mut sqe, target, out),
             Request::Timeout { duration } => {
                 self.set_timeout(&mut sqe, cookie, duration)?;
                 sqe.opcode = IoringOp::Timeout;
@@ -843,6 +862,53 @@ impl<'env> Driver<'env> {
         // The engine never reuses a live slot, so this only fails on a bug
         // elsewhere; refusing then is still sound.
         self.dirs.insert(cookie, dirs).map_err(|_| Start::Rejected(Errno::BUSY.into()))
+    }
+
+    /// Remembers a signal wait until `cookie` completes, to submit it again
+    /// if the kernel gives up on it.
+    fn track(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Result<(), Start> {
+        let Request::SignalWait { target, out } = *request else {
+            return Ok(());
+        };
+        let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };
+        // As for `keep`: only a bug elsewhere makes this fail.
+        self.waits.insert(cookie, read).map_err(|_| Start::Rejected(Errno::BUSY.into()))
+    }
+
+    /// The result to report for `cookie`'s completion entry `res`, or
+    /// `None` if the operation goes on: a signal wait the kernel gave up on
+    /// with `EAGAIN` is submitted again, unless it was cancelled meanwhile.
+    fn signal_retry(&mut self, cookie: CompletionCookie, res: i32) -> Option<Result<u32, Error>> {
+        let Some(read) = self.waits.remove(cookie) else {
+            return Some(result_of(cookie, res));
+        };
+        if res.checked_neg() != Some(Errno::AGAIN.raw_os_error()) {
+            return Some(result_of(cookie, res));
+        }
+        if read.canceled {
+            // The cancel request found nothing to cancel: the wait had
+            // ended. It took no signal, so it ends as cancelled.
+            return Some(Err(Errno::CANCELED.into()));
+        }
+        let mut sqe = io_uring_sqe { opcode: IoringOp::Read, fd: read.fd, ..Default::default() };
+        set_transfer(&mut sqe, read.out.ptr, read.out.len, None);
+        sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
+        if self.waits.insert(cookie, read).is_err() {
+            return Some(Err(Errno::BUSY.into()));
+        }
+        #[cfg(test)]
+        {
+            self.retried = self.retried.saturating_add(1);
+        }
+        // SAFETY: the descriptor and the record belong to the operation's
+        // slot (its `SignalBuf`) until its CQE is reported.
+        match unsafe { self.ring.push(sqe) } {
+            Ok(()) => None,
+            Err(errno) => {
+                self.waits.remove(cookie);
+                Some(Err(errno.into()))
+            }
+        }
     }
 
     /// Puts a newly registered descriptor in the fixed-file table at the
@@ -938,12 +1004,17 @@ impl<'env> Driver<'env> {
         if let Err(start) = self.keep(cookie, dirs) {
             return start;
         }
+        if let Err(start) = self.track(cookie, request) {
+            self.dirs.remove(cookie);
+            return start;
+        }
         // SAFETY: as in `start`; the engine only stages operations whose
         // targets outlive the staging (`'static` borrows or registered).
         match unsafe { self.ring.stage(sqe) } {
             Ok(()) => Start::Accepted,
             Err(errno) => {
                 self.dirs.remove(cookie);
+                self.waits.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -1041,18 +1112,29 @@ impl DriverTrait for Driver<'_> {
         if let Err(start) = self.keep(cookie, dirs) {
             return start;
         }
+        if let Err(start) = self.track(cookie, request) {
+            self.dirs.remove(cookie);
+            return start;
+        }
         // SAFETY: buffers, paths and the timespec the SQE points at belong
         // to the operation's engine slot until its CQE is reported.
         match unsafe { self.ring.push(sqe) } {
             Ok(()) => Start::Accepted,
             Err(errno) => {
                 self.dirs.remove(cookie);
+                self.waits.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
+        // A signal wait that ended with `EAGAIN` before the cancel request
+        // arrives must not be submitted again.
+        if let Some(mut read) = self.waits.remove(cookie) {
+            read.canceled = true;
+            self.waits.insert(cookie, read).ok();
+        }
         let mut sqe = io_uring_sqe { opcode: IoringOp::AsyncCancel, fd: -1, ..Default::default() };
         sqe.addr_or_splice_off_in.user_data = io_uring_user_data::from_u64(cookie.raw_value());
         sqe.op_flags.cancel_flags = IoringAsyncCancelFlags::empty();
@@ -1159,9 +1241,13 @@ impl Driver<'_> {
         } else {
             res
         };
+        // A signalfd read is polled again on every signal sent to the
+        // process, wanted or not, and the kernel gives up after 128 tries
+        // (`APOLL_MAX_RETRY`) with `EAGAIN`; the wait goes on.
+        let result = self.signal_retry(cookie, res)?;
         // The kernel is done with the entry's descriptors.
         self.dirs.remove(cookie);
-        Some(Event::new(cookie, result_of(cookie, res)))
+        Some(Event::new(cookie, result))
     }
 }
 
@@ -1256,7 +1342,10 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::MemAdvise { .. }
         // Not io_uring work, or nothing to bound.
         | Request::CopyFileRange { .. }
-        | Request::LinkTimeout { .. } => false,
+        | Request::LinkTimeout { .. }
+        // Never linked: `submit_chain` refuses it, since `terminal` may
+        // submit it again.
+        | Request::SignalWait { .. } => false,
     }
 }
 
@@ -1265,7 +1354,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
 const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
     use SyscallOpKind as K;
     match kind {
-        K::Read => Some(IoringOp::Read),
+        // A signal wait reads its signalfd.
+        K::Read | K::SignalWait => Some(IoringOp::Read),
         K::Write => Some(IoringOp::Write),
         K::FsSync => Some(IoringOp::Fsync),
         K::Recv => Some(IoringOp::Recv),
@@ -1295,7 +1385,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::WatchVnode
         | K::RecvZeroCopy
         | K::MsgRing
-        | K::SignalWait
         | K::FutexWait
         | K::FutexWake
         | K::ResolveDns
@@ -1308,6 +1397,14 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
 /// which the kernel refuses for path operations (`EBADF`).
 fn dirfd(dir: Option<&HeldDescriptor>) -> RawFd {
     dir.map_or(rustix::fs::CWD, HeldDescriptor::borrow).as_raw_fd()
+}
+
+/// Fills a signal wait's entry: a read of one record from the signalfd, by
+/// number (the engine owns it, never as a fixed file).
+fn set_signal_read(sqe: &mut io_uring_sqe, target: Target<'_>, out: RawBuf) {
+    sqe.opcode = IoringOp::Read;
+    sqe.fd = target.descriptor.as_raw_fd();
+    set_transfer(sqe, out.ptr, out.len, None);
 }
 
 /// Fills the entry for a path operation, and returns the directories it
@@ -1374,7 +1471,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
-        | Request::LinkTimeout { .. } => return Err(Start::Declined),
+        | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }
@@ -1434,7 +1532,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
-        | Request::LinkTimeout { .. } => return Err(Start::Declined),
+        | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }

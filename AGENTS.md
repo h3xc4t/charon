@@ -27,7 +27,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
-| `src/path.rs` | `KernelPath` and `MetadataBuf`: a path the kernel reads, and metadata it writes, after `submit`, owned through raw pointers |
+| `src/path.rs` | `KernelPath`, `MetadataBuf` and `SignalBuf`: a path the kernel reads, and metadata or a signal record it writes, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
@@ -42,6 +42,8 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
 | `src/sys/iocp.rs` | Windows completion-port driver |
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
+| `src/sys/signal.rs` | `signalfd` and the signal mask through `libc` (Linux), for `SignalWait` |
+| `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
 | `src/timers.rs` | Deadline queue for drivers without kernel timers |
@@ -407,7 +409,7 @@ states why it cannot lose information.
 ## 9. `unsafe`
 
 - Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
-  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata), `sys/` and `pool.rs`, plus the engine's calls
+  for slices, unmapping), `path.rs` (kernel-read paths, kernel-written metadata and signal records), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
   to that list needs the same justification. The planned opt-in modules
@@ -433,9 +435,10 @@ states why it cannot lose information.
   a T3 route rests on a claim no test can pin and is reported as
   unverified; a T4 route ships the proof that the claim is false and a
   reproducer instead.
-- Extern declarations come from `rustix` and `windows-sys`; wrap each call in
-  a safe function that converts return codes to `Error` and ties lifetimes to
-  the borrowed arguments. `#[repr(C)]` types only on that boundary.
+- Extern declarations come from `rustix` and `windows-sys`, and from `libc`
+  on Linux only where `rustix` has no call (`signalfd`, `pthread_sigmask`);
+  wrap each call in a safe function that converts return codes to `Error`
+  and ties lifetimes to the borrowed arguments. `#[repr(C)]` types only on that boundary.
 
 ## 10. Kernel ABI and wire layouts
 
@@ -541,6 +544,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `crossbeam-channel` | Bounded MPMC channels for the pool |
 | `bitflags` | Flag-set types |
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
+| `libc` (Linux) | `signalfd(2)` and `pthread_sigmask(3)`, which `rustix` lacks (`SignalWait`) |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,

@@ -53,9 +53,10 @@ use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
     Advice, CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
-    OwnedDescriptor, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
+    OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome,
+    Ticket,
 };
-use crate::path::{KernelPath, MetadataBuf, RawPath};
+use crate::path::{KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::quirks::Quirks;
 use crate::slab::{Pinning, Slab, SlabSlice};
@@ -214,6 +215,7 @@ enum Held<S: MemorySource, P: Phase> {
     },
     Timeout,
     LinkTimeout,
+    SignalWait(SignalBuf),
 }
 
 impl<S: MemorySource> Held<S, Running> {
@@ -243,6 +245,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
+            SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
         }
     }
 
@@ -271,6 +274,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::Timeout => Held::Timeout,
             Self::LinkTimeout => Held::LinkTimeout,
+            Self::SignalWait(buf) => Held::SignalWait(buf),
         }
     }
 }
@@ -301,6 +305,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout => SyscallOpKind::Timeout,
             Self::LinkTimeout => SyscallOpKind::LinkTimeout,
+            Self::SignalWait(_) => SyscallOpKind::SignalWait,
         }
     }
 
@@ -328,7 +333,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::MemAdvise { .. }
             | Self::Timeout
-            | Self::LinkTimeout => false,
+            | Self::LinkTimeout
+            | Self::SignalWait(_) => false,
         }
     }
 
@@ -354,7 +360,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::Timeout
-            | Self::LinkTimeout => FailureEffect::NoEffect,
+            | Self::LinkTimeout
+            // A failed read of a signalfd took no signal.
+            | Self::SignalWait(_) => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
@@ -410,7 +418,9 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::MemAdvise { .. }
             | Self::Timeout
-            | Self::LinkTimeout => CancelEffect::NoEffect,
+            | Self::LinkTimeout
+            // A cancelled wait took no signal; it stays pending.
+            | Self::SignalWait(_) => CancelEffect::NoEffect,
         }
     }
 
@@ -479,6 +489,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::Timeout => Done::Timeout,
             Self::LinkTimeout => Done::LinkTimeout,
+            Self::SignalWait(buf) => {
+                let info = signal_info(&buf, outcome);
+                Done::SignalWait { info, buf }
+            }
         }
     }
 }
@@ -990,7 +1004,12 @@ impl<S: MemorySource> Engine<'_, S> {
         &mut self,
         ops: [SyscallOp<'static, S>; N],
     ) -> Result<[Ticket<Running>; N], RejectedChain<S, N>> {
-        if !self.primary.links() || !ops.iter().all(|op| self.primary.supports(op.kind())) {
+        // A signal wait is retried by the driver when the kernel gives up
+        // on it (`uring::Driver::terminal`), which a link cannot follow.
+        if !self.primary.links()
+            || !ops.iter().all(|op| self.primary.supports(op.kind()))
+            || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait)
+        {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
         let Some(deadlines) = deadlines(&ops) else {
@@ -1539,7 +1558,9 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
-        | Request::LinkTimeout { .. } => None,
+        | Request::LinkTimeout { .. }
+        // The engine owns the signalfd, in the operation's slot.
+        | Request::SignalWait { .. } => None,
     }
 }
 
@@ -1681,7 +1702,49 @@ fn describe<'a, S: MemorySource>(
         }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
         SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
+        SyscallOp::SignalWait { ref buf } => signal_wait(buf)?,
     })
+}
+
+/// A signal wait's request. Its signals must be blocked on this thread, or
+/// the kernel would deliver them before the signalfd sees them.
+#[cfg(target_os = "linux")]
+fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
+    if !crate::sys::signal::blocked(buf.signals())? {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    // SAFETY: an accepted operation's buffer moves into its slot
+    // (`Held::SignalWait`) and stays there until the terminal event; a
+    // rejected one's request is dropped before the operation goes back.
+    let (descriptor, out) = unsafe { buf.raw() };
+    let out = RawBuf::new(out, crate::sys::signal::RECORD_LEN);
+    Ok(Request::SignalWait { target: Target { descriptor, registered: None }, out })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
+    buf.unreachable()
+}
+
+/// The signal a finished wait took: the record the kernel wrote, if it
+/// wrote a whole one.
+#[cfg(target_os = "linux")]
+fn signal_info(buf: &SignalBuf, outcome: TerminalOutcome) -> Option<SignalInfo> {
+    let TerminalOutcome::Completed(len) = outcome else {
+        return None;
+    };
+    if usize_from(len) != crate::sys::signal::RECORD_LEN {
+        return None;
+    }
+    // SAFETY: the wait completed with a full record, and the backend is
+    // done with the buffer (`complete`'s contract).
+    let record = unsafe { buf.read() };
+    crate::sys::signal::decode(&record)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<SignalInfo> {
+    buf.unreachable()
 }
 
 /// The range `madvise` gets for `buf`: its whole capacity, which must
@@ -1745,6 +1808,12 @@ impl<S: MemorySource> Engine<'_, S> {
     /// notification, if it is the primary.
     const fn held_back(&self) -> Option<u32> {
         if let Primary::Uring(driver) = &self.primary { Some(driver.held_back) } else { None }
+    }
+
+    /// Signal waits io_uring submitted again after `EAGAIN`, if it is the
+    /// primary.
+    const fn retried(&self) -> Option<u32> {
+        if let Primary::Uring(driver) = &self.primary { Some(driver.retried) } else { None }
     }
 
     /// How the primary holds a registered file.
@@ -2147,6 +2216,7 @@ mod tests {
                     K::MemAdvise,
                     K::Timeout,
                     K::LinkTimeout,
+                    K::SignalWait,
                     K::AsyncCancel,
                 ],
             ),
@@ -2175,6 +2245,7 @@ mod tests {
                     K::CopyFileRange,
                     K::MemAdvise,
                     K::Timeout,
+                    K::SignalWait,
                     K::AsyncCancel,
                 ],
             ),
@@ -3945,7 +4016,8 @@ mod tests {
                     | Done::Tee
                     | Done::CopyFileRange
                     | Done::Timeout
-                    | Done::LinkTimeout) => panic!("unexpected {other:?}"),
+                    | Done::LinkTimeout
+                    | Done::SignalWait { .. }) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -4029,7 +4101,8 @@ mod tests {
             | Done::Tee
             | Done::CopyFileRange
             | Done::Timeout
-            | Done::LinkTimeout => None,
+            | Done::LinkTimeout
+            | Done::SignalWait { .. } => None,
         };
         let fd = fd.expect("a created descriptor");
         assert_socket_flags(&fd);
@@ -5061,5 +5134,223 @@ mod tests {
             assert_eq!(metadata, None);
             drop(engine.unregister(id).expect("unregister"));
         });
+    }
+
+    mod signals {
+        use super::*;
+        use crate::op::{Signal, SignalSet};
+        use crate::sys::signal::testing::{self, Thread};
+
+        /// Sends `signal` to the calling thread from another thread, after
+        /// `delay`, so that the engine is waiting when it arrives.
+        fn send_later(signal: Signal, delay: Duration) -> thread::JoinHandle<()> {
+            let target = Thread::current();
+            thread::spawn(move || {
+                thread::sleep(delay);
+                target.send(signal);
+            })
+        }
+
+        fn wait_op(signal: Signal) -> SyscallOp<'static, Heap> {
+            let buf = SignalBuf::new(SignalSet::of(signal)).expect("signalfd");
+            SyscallOp::SignalWait { buf }
+        }
+
+        fn signal_of(done: Done<Heap>) -> (Option<SignalInfo>, SignalBuf) {
+            let signal =
+                if let Done::SignalWait { info, buf } = done { Some((info, buf)) } else { None };
+            signal.expect("a signal wait")
+        }
+
+        #[test]
+        fn a_wait_takes_a_signal_sent_to_the_engine_thread() {
+            each(&POLLERS, |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
+                assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+                let sender = send_later(Signal::User1, Duration::from_millis(20));
+                let done = only(engine);
+                sender.join().expect("sender");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+                let (info, buf) = signal_of(done.done);
+                let info = info.expect("a signal");
+                assert_eq!(info.signal, Signal::User1);
+                assert_eq!(info.code, -6, "SI_TKILL: sent to one thread");
+                assert_eq!(info.sender_pid, std::process::id());
+                assert!(!testing::pending(Signal::User1), "taken");
+
+                // The buffer serves the next wait.
+                assert_eq!(buf.signals(), SignalSet::of(Signal::User1));
+                let _ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("again");
+                let sender = send_later(Signal::User1, Duration::from_millis(20));
+                let done = only(engine);
+                sender.join().expect("sender");
+                assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1));
+            });
+        }
+
+        /// The signal is checked on the submitting thread: one it does not
+        /// block would be delivered, never read.
+        #[test]
+        fn a_signal_not_blocked_here_is_rejected() {
+            each(&POLLERS, |engine| {
+                // No test blocks `SIGWINCH`.
+                let rejected = engine.submit(wait_op(Signal::WindowChange)).expect_err("unblocked");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::SignalWait { buf } = rejected.op else { panic!("returned intact") };
+                assert_eq!(buf.signals(), SignalSet::of(Signal::WindowChange));
+                assert!(engine.reap().is_none(), "nothing in flight");
+            });
+            assert_eq!(
+                SignalBuf::new(SignalSet::EMPTY).expect_err("no signal").kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+
+        #[test]
+        fn the_pool_cannot_wait_for_a_signal() {
+            each(&[POOL], |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                let rejected = engine.submit(wait_op(Signal::User1)).expect_err("no route");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            });
+        }
+
+        /// The driver submits a wait again when the kernel gives up, so a
+        /// link could not follow it.
+        #[test]
+        fn a_wait_cannot_be_linked() {
+            each(&[URING], |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                let rejected = engine
+                    .submit_chain([
+                        wait_op(Signal::User1),
+                        SyscallOp::LinkTimeout { duration: Duration::from_millis(10) },
+                    ])
+                    .expect_err("not linked");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                assert!(matches!(rejected.ops, [SyscallOp::SignalWait { .. }, _]), "intact");
+                let rejected = engine
+                    .submit_chain([
+                        wait_op(Signal::User1),
+                        SyscallOp::Timeout { duration: Duration::from_millis(10) },
+                    ])
+                    .expect_err("not linked");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                assert!(engine.reap().is_none(), "nothing in flight");
+            });
+        }
+
+        #[test]
+        fn a_cancelled_wait_leaves_the_signal_pending() {
+            each(&POLLERS, |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
+                let _canceling = engine.cancel(ticket);
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                assert_eq!(signal_of(done.done).0, None);
+                Thread::current().send(Signal::User1);
+                assert!(testing::pending(Signal::User1), "nobody took it");
+                testing::take(Signal::User1);
+
+                // Ending the engine cancels a wait the same way.
+                let _ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
+            });
+            Thread::current().send(Signal::User1);
+            assert!(testing::pending(Signal::User1), "teardown took nothing");
+            testing::take(Signal::User1);
+        }
+
+        #[test]
+        fn one_signal_ends_one_wait() {
+            each(&POLLERS, |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                let first = engine.submit(wait_op(Signal::User1)).expect("first");
+                let second = engine.submit(wait_op(Signal::User1)).expect("second");
+                let waits = [first.cookie(), second.cookie()];
+                let sender = send_later(Signal::User1, Duration::from_millis(20));
+                let done = only(engine);
+                sender.join().expect("sender");
+                assert!(waits.contains(&done.cookie));
+                assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+                // The other goes on waiting, past a timer.
+                let _timer =
+                    engine.submit(SyscallOp::Timeout { duration: Duration::from_millis(50) });
+                assert!(matches!(only(engine).done, Done::Timeout), "still waiting");
+                let sender = send_later(Signal::User1, Duration::from_millis(20));
+                let done = only(engine);
+                sender.join().expect("sender");
+                assert!(waits.contains(&done.cookie));
+                assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+            });
+        }
+
+        /// Every signal sent to the process wakes the wait; io_uring polls
+        /// the signalfd again each time and gives up after 128 tries with
+        /// `EAGAIN` (`APOLL_MAX_RETRY`). Without the driver's retry the
+        /// wait fails.
+        #[test]
+        fn a_wait_outlasts_unwanted_signals() {
+            each(&POLLERS, |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                testing::block_realtime();
+                let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
+                let target = Thread::current();
+                let sender = thread::spawn(move || {
+                    for _ in 0..300 {
+                        target.send_realtime();
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    target.send(Signal::User1);
+                });
+                let watchdog =
+                    engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(10) });
+                let done = only(engine);
+                sender.join().expect("sender");
+                assert_eq!(done.cookie, ticket.cookie(), "the wait ended first");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+                assert_eq!(signal_of(done.done).0.map(|info| info.signal), Some(Signal::User1));
+                if let Some(retried) = engine.retried() {
+                    assert!(retried > 0, "the kernel gave up at least once");
+                }
+                let _cancel = engine.cancel(Ticket::new(watchdog.expect("watchdog").cookie()));
+                while engine.wait().expect("wait").is_some() {}
+                testing::take_realtime();
+            });
+        }
+
+        /// A wait the kernel gave up on just before it was cancelled is
+        /// not submitted again: it ends as cancelled.
+        #[test]
+        fn a_wait_given_up_on_and_then_cancelled_ends() {
+            each(&[URING], |engine| {
+                SignalSet::of(Signal::User1).block_on_this_thread().expect("block");
+                testing::block_realtime();
+                let ticket = engine.submit(wait_op(Signal::User1)).expect("submit");
+                let target = Thread::current();
+                let sender = thread::spawn(move || {
+                    for _ in 0..300 {
+                        target.send_realtime();
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                });
+                sender.join().expect("sender");
+                // The kernel's retries run on this thread; give it time to
+                // post `EAGAIN` before the cancel is asked for.
+                thread::sleep(Duration::from_millis(50));
+                let _canceling = engine.cancel(ticket);
+                let watchdog =
+                    engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(2) });
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+                assert!(matches!(done.done, Done::SignalWait { info: None, .. }));
+                assert_eq!(engine.retried(), Some(0), "not submitted again");
+                let _cancel = engine.cancel(Ticket::new(watchdog.expect("watchdog").cookie()));
+                while engine.wait().expect("wait").is_some() {}
+                testing::take_realtime();
+            });
+        }
     }
 }

@@ -1,4 +1,5 @@
-//! Paths handed to the kernel, and the buffer file metadata comes back in.
+//! Paths handed to the kernel, and the buffers file metadata and signals
+//! come back in.
 //!
 //! A path operation's path stays with the engine until the operation's
 //! terminal completion: io_uring copies it only when it prepares the entry,
@@ -229,6 +230,135 @@ impl RawMetadata {
         // SAFETY: the buffer is allocated, aligned and exclusively the
         // operation's while it is in flight.
         unsafe { self.as_ptr().write(value) };
+    }
+}
+
+/// The signals [`SyscallOp::SignalWait`](crate::op::SyscallOp::SignalWait)
+/// waits for, and room for the kernel's record of the one it takes.
+///
+/// Holds a signalfd for the set, made by [`new`](Self::new), so running
+/// out of descriptors is an error there and never a failed wait. The
+/// kernel writes the record after `submit` returns; the engine decodes it
+/// into a [`SignalInfo`](crate::op::SignalInfo) and hands the buffer back
+/// in [`Done::SignalWait`](crate::op::Done::SignalWait), for the next
+/// wait.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        missing_copy_implementations,
+        reason = "owns a descriptor on Linux, the same type everywhere"
+    )
+)]
+pub struct SignalBuf {
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::OwnedFd,
+    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// `drop`.
+    #[cfg(target_os = "linux")]
+    ptr: NonNull<core::mem::MaybeUninit<crate::sys::signal::Record>>,
+    signals: crate::op::SignalSet,
+    /// No backend outside Linux waits for signals yet, so there is no
+    /// buffer to make.
+    #[cfg(not(target_os = "linux"))]
+    never: core::convert::Infallible,
+}
+
+// SAFETY: `SignalBuf` owns its allocation exclusively, like the `Box` it
+// came from, and its descriptor; the engine lets the kernel write the
+// record only while it owns the buffer.
+unsafe impl Send for SignalBuf {}
+
+// SAFETY: no method reads or writes the record through `&self` outside the
+// engine, which holds the buffer exclusively while it is written.
+unsafe impl Sync for SignalBuf {}
+
+impl SignalBuf {
+    /// A buffer for waiting on `signals`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// for an empty set, the kernel's error if it cannot make the signalfd
+    /// (out of descriptors), and
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+    /// outside Linux, so far.
+    #[cfg(target_os = "linux")]
+    pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
+        let fd = crate::sys::signal::open(signals)?;
+        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::uninit()));
+        // SAFETY: `Box::into_raw` never returns null.
+        Ok(Self { fd, ptr: unsafe { NonNull::new_unchecked(ptr) }, signals })
+    }
+
+    /// A buffer for waiting on `signals`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported):
+    /// no backend outside Linux waits for signals yet.
+    #[cfg(not(target_os = "linux"))]
+    pub const fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
+        let _ = signals;
+        Err(crate::error::Error::new(crate::error::ErrorKind::Unsupported))
+    }
+
+    /// The signals it waits for.
+    #[must_use]
+    pub const fn signals(&self) -> crate::op::SignalSet {
+        self.signals
+    }
+
+    /// The signalfd, borrowed for as long as the caller says, and where the
+    /// kernel writes.
+    ///
+    /// # Safety
+    ///
+    /// The descriptor and the record are used only while this buffer is
+    /// alive: the engine keeps it in the operation's slot until the
+    /// terminal event.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn raw<'a>(&self) -> (std::os::fd::BorrowedFd<'a>, NonNull<u8>) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the descriptor is open while `self` lives, which the
+        // caller's contract extends over every use.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd.as_raw_fd()) };
+        (fd, self.ptr.cast())
+    }
+
+    /// The record a successful wait wrote.
+    ///
+    /// # Safety
+    ///
+    /// A wait on this buffer completed with a full record, and nothing
+    /// writes it any more.
+    #[cfg(target_os = "linux")]
+    pub(crate) const unsafe fn read(&self) -> crate::sys::signal::Record {
+        // SAFETY: the allocation is live and aligned, and nothing writes it
+        // meanwhile (the caller's contract).
+        let value = unsafe { self.ptr.as_ptr().read() };
+        // SAFETY: the caller's contract: the kernel wrote the whole record,
+        // every field of which is an integer.
+        unsafe { value.assume_init() }
+    }
+
+    /// Proof that no value exists outside Linux.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) const fn unreachable(&self) -> ! {
+        match self.never {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SignalBuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
+        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+    }
+}
+
+impl core::fmt::Debug for SignalBuf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignalBuf").field("signals", &self.signals).finish_non_exhaustive()
     }
 }
 

@@ -276,7 +276,8 @@ impl DriverTrait for Driver<'_> {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             // Only io_uring links operations.
-            | Request::LinkTimeout { .. } => return Start::Declined,
+            | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. } => return Start::Declined,
         };
         let Some(registered) =
             target.registered.filter(|registered| registered.attachment == Attachment::Associated)

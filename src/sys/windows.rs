@@ -177,6 +177,7 @@ pub(crate) fn perform_blocking(
         // timeouts never reach it.
         Request::Timeout { .. }
         | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

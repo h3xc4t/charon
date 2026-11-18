@@ -33,6 +33,7 @@ dependencies = [
  "bitbybit",
  "bitflags",
  "crossbeam-channel",
+ "libc",
  "linux-raw-sys",
  "rustix",
  "windows-sys",

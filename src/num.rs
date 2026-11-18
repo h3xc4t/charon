@@ -13,6 +13,12 @@ pub(crate) const fn usize_from(value: u32) -> usize {
     value as usize
 }
 
+/// Widens a `u8` to `u32` in a `const fn`, where `From` cannot be called.
+#[expect(clippy::as_conversions, reason = "lossless: u32 holds every u8")]
+pub(crate) const fn u32_from_u8(value: u8) -> u32 {
+    value as u32
+}
+
 /// The `MADV_*` number of `advice`, for io_uring's 32-bit advice field.
 #[cfg(target_os = "linux")]
 #[expect(

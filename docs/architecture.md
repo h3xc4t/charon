@@ -955,11 +955,15 @@ allocator metadata from backing memory:
   while they are pending, and the kernel keeps the file they started with
   (`a_pending_operation_keeps_its_file_when_the_slot_is_reused`). Other
   primaries keep using the engine's descriptor.
-- **Signals as completions:** block the handled signals on the main thread
-  before any other thread starts, then read a `signalfd` through the ring
-  (`EVFILT_SIGNAL` on BSD/macOS, console handler posting to the port on
-  Windows). Never block `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`; build the mask
-  from an empty set so glibc's internal real-time signals stay unblocked.
+- **Signals as completions:** `SignalWait` on io_uring and epoll is done:
+  a `SignalBuf` holds a non-blocking signalfd for a `SignalSet` and the
+  128-byte record, read through charon's own integer layout. The caller
+  blocks the signals on the main thread before any other thread starts
+  (`SignalSet::block_on_this_thread`); charon checks the submitting thread
+  and offers no fault, uncatchable or real-time signal (`docs/quirks.md`).
+  *Open:* `EVFILT_SIGNAL` on BSD/macOS, which observes a signal without
+  taking it (a different contract), console events on Windows, real-time
+  signals.
 - **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
   `SyscallOpKind` (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
@@ -1025,9 +1029,10 @@ Each phase unlocks the next without breaking earlier invariants:
       *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
       *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
       io_uring, *open there:* a deadline for worker-only operations, timers
-      on the other primaries):
+      on the other primaries; `SignalWait` on io_uring and epoll, *open
+      there:* kqueue, Windows, real-time signals):
       `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
-      `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
+      `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
       RDMA).

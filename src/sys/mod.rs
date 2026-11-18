@@ -39,6 +39,8 @@ pub(crate) mod epoll;
 pub(crate) mod iocp;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
+#[cfg(target_os = "linux")]
+pub(crate) mod signal;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(target_os = "linux")]
@@ -513,6 +515,17 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
         duration: Duration,
     },
+    /// A read of one record from the buffer's signalfd, which the engine
+    /// owns (in the operation's [`SignalBuf`](crate::path::SignalBuf))
+    /// until the terminal event; `out` is the record's room.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "no `SignalBuf` exists outside Linux")
+    )]
+    SignalWait {
+        target: Target<'a>,
+        out: RawBuf,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -533,6 +546,10 @@ impl<'a> Request<'a> {
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
             Self::Accept { target } => (target, Attempt::Accept),
+            // A read like any other, of the signalfd.
+            Self::SignalWait { target, out } => {
+                (target, Attempt::Transfer(Transfer::Read { offset: None }, out))
+            }
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
             | Self::Shutdown { .. }
@@ -584,6 +601,7 @@ impl<'a> Request<'a> {
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
+            Self::SignalWait { .. } => SyscallOpKind::SignalWait,
         }
     }
 }

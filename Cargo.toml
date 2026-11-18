@@ -16,6 +16,12 @@ bitflags = { version = "2.13.2", default-features = false }
 # no bounded multi-consumer channel. `std` feature: the channels need it.
 crossbeam-channel = { version = "0.5.17", default-features = false, features = ["std"] }
 
+# A process-directed SIGTERM must find the signal blocked on every thread,
+# so this test runs as its own process, without the harness's threads.
+[[test]]
+name = "sigterm"
+harness = false
+
 # Baseline from docs/rust-guidelines.md §2.1; departures are listed in
 # AGENTS.md §0.
 [lints.rust]
@@ -132,3 +138,9 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 # enumerated. Already in the tree through rustix, at the same version.
 [target."cfg(target_os = \"linux\")".dev-dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["io_uring"] }
+
+# signalfd(2) and pthread_sigmask(3) for `SignalWait`: rustix leaves
+# signalfd unimplemented and has no signal-mask query. Linux only; already
+# in the tree through rustix, at the same version.
+[target."cfg(target_os = \"linux\")".dependencies]
+libc = { version = "0.2.191", default-features = false }

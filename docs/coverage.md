@@ -70,7 +70,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
 | `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
 | `LinkTimeout` | – | N | – | – | – | – | – | – | – |
-| `SignalWait` | – | P | P | – | P | P | – | P | – |
+| `SignalWait` | – | N | N | – | P | P | – | P | – |
 | `FutexWait` | – | P | – | P | – | – | P | – | P |
 | `FutexWake` | – | P | – | P | – | – | P | – | P |
 | `AsyncCancel` | – | N | N | N | N | N | N | N | N |

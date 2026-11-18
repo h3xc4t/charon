@@ -320,7 +320,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
-        | Request::LinkTimeout { .. } => return None,
+        | Request::LinkTimeout { .. }
+        | Request::SignalWait { .. } => return None,
     };
     Some(work)
 }
@@ -510,6 +511,7 @@ impl Driver for Pool<'_> {
             // forever; the pool takes none.
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -548,6 +550,7 @@ impl Driver for Pool<'_> {
             }
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
