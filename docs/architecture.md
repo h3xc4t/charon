@@ -1340,3 +1340,27 @@ None. The questions previously open here are settled by Design decisions 6,
     `heapless`; `static mut` appears only in test bodies. Ruled by the
     user: "Avoid implicit/internal global state, make it explicitly passed
     to the engine instead" (`AGENTS.md` §11, guide §10).
+29. **Bip buffers (`bbqueue`) only where a byte stream has one writer and
+    one reader.** A bip buffer lends contiguous slices of a byte ring,
+    released in order; `bbqueue` 0.7 does it lock-free (CAS on any target
+    with pointer atomics, `portable-atomic` as a feature, `critical-section`
+    and `maitake-sync` optional), enforcing one open slice per side at run
+    time; a slice dropped uncommitted commits or releases nothing. None of
+    today's queues fits: pool jobs have several readers and pool results
+    several writers (and the engine waits on them with its wakeup channel
+    in one `select!`); the ready and timer queues hold typed events on one
+    thread; and kernel-visible buffers cannot be slices, since a slice is a
+    borrow the kernel would outlive (§8, P1), `mem_forget` is denied, and
+    completions arrive out of order while a bip buffer releases in order.
+    *Candidates, when they are built:* (a) a per-stream receive buffer for
+    the protocol layer (`Tcp`, TLS record and QUIC framing), where one
+    receive is in flight per stream and the parser wants whole frames
+    contiguous; it lives on the engine's thread, so a small single-thread
+    bip buffer is weighed against the crate first (§12), and the receive
+    still lands in an engine-owned buffer that is copied or handed over on
+    completion, never a slice the kernel writes into; (b) byte pipes
+    between `CpuBound` DAG stages on different threads, a true
+    one-writer, one-reader stream, if the stages stream bytes rather than
+    hand over whole buffers. Either adds `bbqueue` behind its feature,
+    with `default-features = false` and `portable-atomic`, after a RustSec
+    check. Asked by the user; verdict from a review of the crate's source.

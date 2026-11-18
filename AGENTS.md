@@ -589,7 +589,9 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
 `chacha20poly1305` and `sha2` (`crypto`), `tokio` and `async-io` (adapters).
-Never write cryptographic primitives in this crate.
+`bbqueue` is a candidate for byte streams with one writer and one reader
+(protocol receive framing, `CpuBound` byte pipes), not for any queue
+today (decision 29). Never write cryptographic primitives in this crate.
 
 Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
 `once_cell` (`std` has `OnceLock`/`LazyLock`, and §11 keeps state out of
