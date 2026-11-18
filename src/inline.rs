@@ -54,6 +54,7 @@ impl Driver for Inline {
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             // Sockets can always block.
             Request::Timeout { .. }
+            | Request::LinkTimeout { .. }
             | Request::FsSync { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

@@ -189,3 +189,24 @@ its bytes and the test fails), and
 `register_slab_refuses_while_dont_need_is_in_flight` (control: without the
 check the slab is pinned, and a fixed write was seen to send the old
 bytes).
+
+### Link timeouts on worker-only operations
+
+The kernel arms an `IORING_OP_LINK_TIMEOUT` only once the operation it
+bounds returns from its first attempt (`__io_issue_sqe`). Opcodes whose
+`prep` sets `REQ_F_FORCE_ASYNC` make that attempt in an io-wq worker and
+block in it, so the deadline is armed after the operation ended and never
+fires: a splice or tee from an empty pipe waits for ever. A `LinkTimeout`
+directly after `Shutdown`, `Statx`, `MkdirAt`, `UnlinkAt`, `RenameAt`,
+`FsSync`, `Fallocate`, `Splice`, `Tee`, `MemAdvise`, or an `OpenAt` that
+may create or empty a file, is rejected with `Unsupported` instead of being
+accepted as a deadline that does not hold; the chain comes back intact. No
+opt-in lifts it: an unbounded deadline is no route at any tier. Cancelling
+the bounded operation by its ticket still works. Pinned by
+`a_link_timeout_cannot_bound_a_worker` (the kernel's side, below the
+engine: no completion 200 ms past a 20 ms deadline, then the splice's
+cancel ends both) and `a_link_timeout_after_worker_only_work_is_refused`
+(control: without the check the fsync chain is accepted). Only splice and
+tee are seen blocking here; the rest of the list is read from the kernel
+source (`io_uring/fs.c`, `sync.c`, `statx.c`, `advise.c`, `net.c`,
+`openclose.c`), not pinned.

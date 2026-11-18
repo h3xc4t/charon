@@ -151,6 +151,7 @@ pub(crate) fn perform_blocking(request: &Request<'_>, fd: BorrowedFd<'_>) -> Res
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
         // it.
         Request::Timeout { .. }
+        | Request::LinkTimeout { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -672,6 +673,7 @@ pub(crate) fn perform_ready(
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
         | Request::Timeout { .. }
+        | Request::LinkTimeout { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }

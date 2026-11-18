@@ -319,7 +319,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
-        | Request::Timeout { .. } => return None,
+        | Request::Timeout { .. }
+        | Request::LinkTimeout { .. } => return None,
     };
     Some(work)
 }
@@ -508,6 +509,7 @@ impl Driver for Pool<'_> {
             // Transfers on sockets, and waiting for a connection, can block
             // forever; the pool takes none.
             Request::Timeout { .. }
+            | Request::LinkTimeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -545,6 +547,7 @@ impl Driver for Pool<'_> {
                 return Start::Declined;
             }
             Request::Timeout { .. }
+            | Request::LinkTimeout { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }

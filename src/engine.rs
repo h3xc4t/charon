@@ -213,6 +213,7 @@ enum Held<S: MemorySource, P: Phase> {
         advice: Advice,
     },
     Timeout,
+    LinkTimeout,
 }
 
 impl<S: MemorySource> Held<S, Running> {
@@ -241,6 +242,7 @@ impl<S: MemorySource> Held<S, Running> {
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
             SyscallOp::Timeout { .. } => Self::Timeout,
+            SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
         }
     }
 
@@ -268,6 +270,7 @@ impl<S: MemorySource> Held<S, Running> {
             Self::CopyFileRange => Held::CopyFileRange,
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::Timeout => Held::Timeout,
+            Self::LinkTimeout => Held::LinkTimeout,
         }
     }
 }
@@ -297,6 +300,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             Self::CopyFileRange => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout => SyscallOpKind::Timeout,
+            Self::LinkTimeout => SyscallOpKind::LinkTimeout,
         }
     }
 
@@ -323,7 +327,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::CopyFileRange
             | Self::MemAdvise { .. }
-            | Self::Timeout => false,
+            | Self::Timeout
+            | Self::LinkTimeout => false,
         }
     }
 
@@ -348,7 +353,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::RenameAt { .. }
             | Self::Splice
             | Self::Tee
-            | Self::Timeout => FailureEffect::NoEffect,
+            | Self::Timeout
+            | Self::LinkTimeout => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
@@ -403,7 +409,8 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::CopyFileRange
             | Self::MemAdvise { .. }
-            | Self::Timeout => CancelEffect::NoEffect,
+            | Self::Timeout
+            | Self::LinkTimeout => CancelEffect::NoEffect,
         }
     }
 
@@ -471,6 +478,7 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::Timeout => Done::Timeout,
+            Self::LinkTimeout => Done::LinkTimeout,
         }
     }
 }
@@ -513,6 +521,13 @@ struct Flight<S: MemorySource> {
     /// look a link's file up only when the link starts (assumed, not
     /// pinned; holding is safe either way).
     hold: Option<Arc<OwnedDescriptor>>,
+}
+
+/// Whether a [`SyscallOp::LinkTimeout`] bounds an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Deadline {
+    None,
+    Linked,
 }
 
 #[derive(Debug)]
@@ -978,10 +993,21 @@ impl<S: MemorySource> Engine<'_, S> {
         if !self.primary.links() || !ops.iter().all(|op| self.primary.supports(op.kind())) {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
+        let Some(deadlines) = deadlines(&ops) else {
+            return Err(RejectedChain { error: Error::new(ErrorKind::InvalidInput), ops });
+        };
         let requests = match describe_all(&ops, &self.files, &self.primary) {
             Ok(requests) => requests,
             Err(error) => return Err(RejectedChain { error, ops }),
         };
+        // A deadline the kernel would never arm is refused, not accepted
+        // as a bound that does not hold.
+        let mut bounded = deadlines.iter().zip(&requests);
+        if bounded.any(|(deadline, request)| {
+            *deadline == Deadline::Linked && !self.primary.bounds(request)
+        }) {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
+        }
         let Some(cookies) = self.slots.next_keys::<N>().and_then(|keys| chain_cookies(&ops, keys))
         else {
             return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
@@ -1020,6 +1046,10 @@ impl<S: MemorySource> Engine<'_, S> {
         // rather than "retry" for an operation no backend takes.
         if candidates(kind, self.active).next().is_none() {
             return Err(Rejected { error: Error::new(ErrorKind::Unsupported), op });
+        }
+        // Alone, a link timeout has nothing to bound.
+        if kind == SyscallOpKind::LinkTimeout {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
         let request = match describe(&op, &self.files, &self.primary) {
             Ok(request) => request,
@@ -1508,8 +1538,27 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
-        | Request::Timeout { .. } => None,
+        | Request::Timeout { .. }
+        | Request::LinkTimeout { .. } => None,
     }
+}
+
+/// Which of a chain's operations a link timeout bounds: the one directly
+/// before each [`SyscallOp::LinkTimeout`]. `None` if a link timeout comes
+/// first or follows another, with nothing to bound.
+fn deadlines<S: MemorySource, const N: usize>(
+    ops: &[SyscallOp<'_, S>; N],
+) -> Option<[Deadline; N]> {
+    let mut deadlines = [Deadline::None; N];
+    let mut before: Option<&mut Deadline> = None;
+    for (deadline, op) in deadlines.iter_mut().zip(ops) {
+        if op.kind() == SyscallOpKind::LinkTimeout {
+            *before.take()? = Deadline::Linked;
+        } else {
+            before = Some(deadline);
+        }
+    }
+    Some(deadlines)
 }
 
 /// The cookies a chain's operations get in the slots `keys`.
@@ -1631,6 +1680,7 @@ fn describe<'a, S: MemorySource>(
             Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
         }
         SyscallOp::Timeout { duration } => Request::Timeout { duration },
+        SyscallOp::LinkTimeout { duration } => Request::LinkTimeout { duration },
     })
 }
 
@@ -1843,6 +1893,7 @@ mod tests {
     };
     use crate::path::MetadataBuf;
     use crate::state::Unsubmitted;
+    use crate::sys::{Start, Wait};
 
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
     const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
@@ -2095,6 +2146,7 @@ mod tests {
                     K::CopyFileRange,
                     K::MemAdvise,
                     K::Timeout,
+                    K::LinkTimeout,
                     K::AsyncCancel,
                 ],
             ),
@@ -3357,6 +3409,307 @@ mod tests {
         });
     }
 
+    /// Waits for every completion and returns the outcomes in ticket
+    /// order.
+    fn outcomes<const N: usize>(
+        engine: &mut Engine<'_, Heap>,
+        tickets: &[Ticket<Running>; N],
+    ) -> [Option<TerminalOutcome>; N] {
+        let mut outcomes = [None; N];
+        while let Some(done) = engine.wait().expect("wait") {
+            let (_, slot) = tickets
+                .iter()
+                .zip(outcomes.iter_mut())
+                .find(|(ticket, _)| ticket.cookie() == done.cookie)
+                .expect("a ticket of the chain");
+            *slot = Some(done.outcome);
+        }
+        outcomes
+    }
+
+    #[test]
+    fn a_link_timeout_cancels_a_slow_operation() {
+        each(&[URING], |engine| {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let started = std::time::Instant::now();
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: None,
+                    },
+                    SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
+                ])
+                .expect("chain");
+            assert_eq!(
+                outcomes(engine, &tickets),
+                [
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                    Some(TerminalOutcome::Completed(0)),
+                ]
+            );
+            assert!(started.elapsed() >= Duration::from_millis(20), "not before the deadline");
+        });
+    }
+
+    #[test]
+    fn a_link_timeout_is_cancelled_when_its_operation_finishes_first() {
+        each(&[URING], |engine| {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            std::io::Write::write_all(&mut writer, b"obol").expect("fill");
+            let id = engine.register(reader.into()).expect("register");
+            let started = std::time::Instant::now();
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: None,
+                    },
+                    SyscallOp::LinkTimeout { duration: Duration::from_secs(10) },
+                ])
+                .expect("chain");
+            assert_eq!(
+                outcomes(engine, &tickets),
+                [
+                    Some(TerminalOutcome::Completed(4)),
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                ]
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "the deadline was not waited out");
+        });
+    }
+
+    /// The kernel arms a link timeout only once its operation's first
+    /// attempt returns. A splice makes that attempt in a worker and waits
+    /// there on its empty pipe, so the deadline never fires. Driven below
+    /// the engine, which refuses this chain, and ended by cancelling the
+    /// splice.
+    #[test]
+    fn a_link_timeout_cannot_bound_a_worker() {
+        each(&[URING], |engine| {
+            let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
+            let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
+            let ops = [
+                splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None),
+                SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
+            ];
+            let requests = describe_all(&ops, &engine.files, &engine.primary).expect("describe");
+            let keys = engine.slots.next_keys::<2>().expect("room");
+            let [splicing, deadline] = chain_cookies(&ops, keys).expect("cookies");
+            let started =
+                engine.primary.start_chain([splicing, deadline].into_iter().zip(&requests));
+            assert!(matches!(started, Start::Accepted));
+            thread::sleep(Duration::from_millis(200));
+            let mut events = VecDeque::new();
+            engine.primary.poll(&mut events, Wait::No).expect("poll");
+            assert!(events.is_empty(), "the deadline never fired: {events:?}");
+
+            engine.primary.cancel(splicing);
+            while events.len() < 2 {
+                engine.primary.poll(&mut events, Wait::Yes).expect("poll");
+            }
+            let outcome = |cookie| {
+                let event = events.iter().find(|event| event.cookie == cookie).expect("event");
+                event.result.as_ref().map_err(Error::kind).copied()
+            };
+            // The splice was interrupted in its worker; the deadline never ran.
+            assert_eq!(outcome(splicing), Err(ErrorKind::Interrupted));
+            assert_eq!(outcome(deadline), Err(ErrorKind::Canceled));
+        });
+    }
+
+    /// A link timeout right after an operation the kernel always runs in
+    /// a worker is refused: its deadline would never fire.
+    #[test]
+    fn a_link_timeout_after_worker_only_work_is_refused() {
+        each(&[URING], |engine| {
+            let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
+            let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
+            let from = engine.register(a_reader.into()).expect("register");
+            let to = engine.register(b_writer.into()).expect("register");
+            let file = engine.register(memfd()).expect("register");
+            let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_millis(1) };
+
+            // fsync first: should the check be missing, it ends by itself.
+            let rejected = engine
+                .submit_chain([
+                    SyscallOp::FsSync { target: file.into(), data_only: false },
+                    timeout(),
+                ])
+                .expect_err("fsync");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let rejected = engine
+                .submit_chain([splice(from.into(), None, to.into(), None), timeout()])
+                .expect_err("splice");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.ops, [SyscallOp::Splice { .. }, _]), "returned intact");
+            let rejected = engine
+                .submit_chain([
+                    SyscallOp::Tee { from: from.into(), to: to.into(), len: 16 },
+                    timeout(),
+                ])
+                .expect_err("tee");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(engine.reap().is_none(), "nothing reached the kernel");
+            assert_eq!(engine.in_flight(), 0);
+
+            // Unbounded, the same work runs.
+            let _tickets = engine
+                .submit_chain([SyscallOp::FsSync { target: file.into(), data_only: false }])
+                .expect("fsync alone");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        });
+    }
+
+    #[test]
+    fn the_chain_goes_on_after_a_bounded_operation_in_time() {
+        each(&[URING], |engine| {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            // Enough to fill the read: a short read ends a chain by itself.
+            std::io::Write::write_all(&mut writer, b"abcdefgh").expect("fill");
+            let id = engine.register(reader.into()).expect("register");
+            let file = memfd();
+            let out = engine.register(file.try_clone().expect("dup")).expect("register");
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: None,
+                    },
+                    SyscallOp::LinkTimeout { duration: Duration::from_secs(10) },
+                    SyscallOp::Write { target: out.into(), buf: filled(b"obol"), offset: Some(0) },
+                ])
+                .expect("chain");
+            assert_eq!(
+                outcomes(engine, &tickets),
+                [
+                    Some(TerminalOutcome::Completed(8)),
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                    Some(TerminalOutcome::Completed(4)),
+                ]
+            );
+            assert_eq!(file_contents(&file, 4), b"obol", "the write ran");
+        });
+    }
+
+    #[test]
+    fn an_expired_link_timeout_ends_the_chain() {
+        each(&[URING], |engine| {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let file = memfd();
+            let out = engine.register(file.try_clone().expect("dup")).expect("register");
+            let tickets = engine
+                .submit_chain([
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: None,
+                    },
+                    SyscallOp::LinkTimeout { duration: Duration::from_millis(10) },
+                    SyscallOp::Write { target: out.into(), buf: filled(b"obol"), offset: Some(0) },
+                ])
+                .expect("chain");
+            assert_eq!(
+                outcomes(engine, &tickets),
+                [
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                    Some(TerminalOutcome::Completed(0)),
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                ]
+            );
+            assert!(file_contents(&file, 4).is_empty(), "the write never ran");
+        });
+    }
+
+    /// A link timeout needs an operation directly before it in a chain;
+    /// anything else comes back intact, before the kernel sees it.
+    #[test]
+    fn a_link_timeout_must_follow_an_operation() {
+        each(&[URING], |engine| {
+            let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_millis(1) };
+            let alone = engine.submit(timeout()).expect_err("alone");
+            assert_eq!(alone.error.kind(), ErrorKind::InvalidInput);
+            assert!(matches!(alone.op, SyscallOp::LinkTimeout { .. }));
+            let staged = engine.queue(timeout()).expect_err("staged");
+            assert_eq!(staged.error.kind(), ErrorKind::InvalidInput);
+
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let read = || SyscallOp::Read {
+                target: id.into(),
+                buf: IoBuf::new(Heap::new(8)),
+                offset: None,
+            };
+            let first = engine.submit_chain([timeout(), read()]).expect_err("first");
+            assert_eq!(first.error.kind(), ErrorKind::InvalidInput);
+            let twice = engine.submit_chain([read(), timeout(), timeout()]).expect_err("twice");
+            assert_eq!(twice.error.kind(), ErrorKind::InvalidInput);
+            assert!(matches!(twice.ops, [SyscallOp::Read { .. }, _, _]), "returned intact");
+            assert!(engine.reap().is_none(), "nothing reached the kernel");
+            assert_eq!(engine.in_flight(), 0);
+        });
+        // Without a linking primary there is no route at all.
+        each(&[EPOLL, POOL], |engine| {
+            let rejected = engine
+                .submit(SyscallOp::LinkTimeout { duration: Duration::from_millis(1) })
+                .expect_err("no route");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        });
+    }
+
+    #[test]
+    fn cancelling_either_end_of_a_bounded_operation() {
+        each(&[URING], |engine| {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let id = engine.register(reader.into()).expect("register");
+            let read = || SyscallOp::Read {
+                target: id.into(),
+                buf: IoBuf::new(Heap::new(8)),
+                offset: None,
+            };
+            let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_secs(10) };
+
+            // Cancelling the operation cancels its link timeout as well.
+            let [operation, deadline] = engine.submit_chain([read(), timeout()]).expect("chain");
+            let deadline_cookie = deadline.cookie();
+            let operation = engine.cancel(operation);
+            let found =
+                outcomes(engine, &[Ticket::new(operation.cookie()), Ticket::new(deadline_cookie)]);
+            assert_eq!(
+                found,
+                [
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                ]
+            );
+
+            // Cancelling the link timeout does nothing: the kernel cannot
+            // find it by its ticket, so the deadline still ends the read.
+            let started = Instant::now();
+            let [operation, deadline] = engine
+                .submit_chain([
+                    read(),
+                    SyscallOp::LinkTimeout { duration: Duration::from_millis(50) },
+                ])
+                .expect("chain");
+            let deadline = engine.cancel(deadline);
+            let found = outcomes(engine, &[operation, Ticket::new(deadline.cookie())]);
+            assert_eq!(
+                found,
+                [
+                    Some(TerminalOutcome::Canceled(CancelEffect::NoEffect)),
+                    Some(TerminalOutcome::Completed(0)),
+                ]
+            );
+            assert!(started.elapsed() >= Duration::from_millis(50), "only at the deadline");
+        });
+    }
+
     /// Without `MSG_WAITALL` a short receive is a success to the kernel,
     /// so it does not end the chain the way a short file transfer does.
     #[test]
@@ -3591,7 +3944,8 @@ mod tests {
                     | Done::Splice
                     | Done::Tee
                     | Done::CopyFileRange
-                    | Done::Timeout) => panic!("unexpected {other:?}"),
+                    | Done::Timeout
+                    | Done::LinkTimeout) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -3674,7 +4028,8 @@ mod tests {
             | Done::Splice
             | Done::Tee
             | Done::CopyFileRange
-            | Done::Timeout => None,
+            | Done::Timeout
+            | Done::LinkTimeout => None,
         };
         let fd = fd.expect("a created descriptor");
         assert_socket_flags(&fd);

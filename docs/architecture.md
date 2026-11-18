@@ -202,7 +202,7 @@ Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
 
 | Backend | Cancel request | Outcome |
 |---|---|---|
-| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)`, or the real result if it finished first. An operation blocked in an io-wq worker is interrupted and ends with `-EINTR`, which the engine reports as `Canceled(NoEffect)` for an operation it asked to cancel whose failure means no effect (`cancelled_splice_moves_nothing`, cancelling at once and after 50 ms); one whose failure is uncertain (`FsSync`, `Fallocate`, modifying path operations) stays `Failed { Interrupted, Uncertain }`. A zero-copy send whose result has arrived cannot be cancelled (`docs/quirks.md` Q1). *Unverified:* that `-ECANCELED` comes only before any transfer for every opcode |
+| io_uring | `IORING_OP_ASYNC_CANCEL` | `Canceled(NoEffect)`, or the real result if it finished first. An operation blocked in an io-wq worker is interrupted and ends with `-EINTR`, which the engine reports as `Canceled(NoEffect)` for an operation it asked to cancel whose failure means no effect (`cancelled_splice_moves_nothing`, cancelling at once and after 50 ms); one whose failure is uncertain (`FsSync`, `Fallocate`, modifying path operations) stays `Failed { Interrupted, Uncertain }`. A zero-copy send whose result has arrived cannot be cancelled (`docs/quirks.md` Q1). A `LinkTimeout` cannot be cancelled by its own ticket: `IORING_OP_ASYNC_CANCEL` does not search link timeouts, so it runs to its deadline (`cancelling_either_end_of_a_bounded_operation`); cancelling the operation it bounds cancels both. *Unverified:* that `-ECANCELED` comes only before any transfer for every opcode |
 | epoll, kqueue | Deregister the readiness wait | `Canceled(NoEffect)` at once if no transfer happened yet |
 | IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
 | Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
@@ -622,6 +622,22 @@ reserved up front but can grow while cancelled timers wait to surface.
   (`an_expired_timeout_ends_the_chain`). A short read or write ends it too,
   but a short receive does not: without `MSG_WAITALL` the kernel counts it
   as a success (`a_short_receive_does_not_end_the_chain`).
+  A `LinkTimeout` (`IORING_OP_LINK_TIMEOUT`) bounds the operation directly
+  before it: at the deadline the kernel cancels that operation, which
+  reports `Canceled(NoEffect)`, and the link timeout completes with zero
+  (`ETIME`); the rest of the chain is cancelled
+  (`an_expired_link_timeout_ends_the_chain`). If the operation finishes
+  first, the link timeout reports `Canceled(NoEffect)` and the chain goes
+  on (`the_chain_goes_on_after_a_bounded_operation_in_time`). A link
+  timeout alone, first in a chain or after another one is rejected with
+  `InvalidInput` before the kernel sees it
+  (`a_link_timeout_must_follow_an_operation`). The kernel arms it only
+  once the bounded operation's first attempt returns, so it never fires
+  on an opcode io_uring always runs in a worker (`REQ_F_FORCE_ASYNC`): a
+  splice from an empty pipe waits there for ever
+  (`a_link_timeout_cannot_bound_a_worker`). Such a chain is rejected with
+  `Unsupported` (`uring::bounds`, `docs/quirks.md`, "Link timeouts on
+  worker-only operations").
   Pool wakeups come through an eventfd watched by a single-shot
   `IORING_OP_POLL_ADD`, re-armed after each wakeup; it references no user
   memory, so tearing down the ring with it pending is harmless.
@@ -1007,8 +1023,10 @@ Each phase unlocks the next without breaking earlier invariants:
       there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`;
       `CopyFileRange` on the Linux pool, with `ErrorKind::CrossesDevices`,
       *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
-      *open there:* `MADV_COLLAPSE`, other systems):
-      `RecvZeroCopy`, `ResolveDns`, `LinkTimeout`, `VmReserve`/`VmCommit`/
+      *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
+      io_uring, *open there:* a deadline for worker-only operations, timers
+      on the other primaries):
+      `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`, and `SignalWait`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,

@@ -509,6 +509,10 @@ pub(crate) enum Request<'a> {
     Timeout {
         duration: Duration,
     },
+    LinkTimeout {
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
+        duration: Duration,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -545,7 +549,8 @@ impl<'a> Request<'a> {
             | Self::Tee { .. }
             | Self::CopyFileRange { .. }
             | Self::MemAdvise { .. }
-            | Self::Timeout { .. } => return None,
+            | Self::Timeout { .. }
+            | Self::LinkTimeout { .. } => return None,
         };
         Some((target, attempt))
     }
@@ -578,6 +583,7 @@ impl<'a> Request<'a> {
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
+            Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
         }
     }
 }
@@ -936,6 +942,20 @@ impl<'env> Primary<'env> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Uring(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a link timeout right after `request` can end it at the
+    /// deadline. Only io_uring links operations.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_variables, reason = "only io_uring reads the request")
+    )]
+    pub(crate) const fn bounds(&self, request: &Request<'_>) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(_) => uring::bounds(request),
             _ => false,
         }
     }

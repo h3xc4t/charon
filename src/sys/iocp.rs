@@ -274,7 +274,9 @@ impl DriverTrait for Driver<'_> {
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
-            | Request::RenameAt { .. } => return Start::Declined,
+            | Request::RenameAt { .. }
+            // Only io_uring links operations.
+            | Request::LinkTimeout { .. } => return Start::Declined,
         };
         let Some(registered) =
             target.registered.filter(|registered| registered.attachment == Attachment::Associated)

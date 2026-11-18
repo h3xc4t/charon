@@ -176,6 +176,7 @@ pub(crate) fn perform_blocking(
         // The pool takes no sockets, paths, pipes or allocations here, and
         // timeouts never reach it.
         Request::Timeout { .. }
+        | Request::LinkTimeout { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

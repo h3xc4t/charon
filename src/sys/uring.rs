@@ -794,14 +794,24 @@ impl<'env> Driver<'env> {
                 dirs = set_kernel_copy(&mut sqe, request)?;
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
-            Request::Timeout { duration } => self.set_timeout(&mut sqe, cookie, duration)?,
+            Request::Timeout { duration } => {
+                self.set_timeout(&mut sqe, cookie, duration)?;
+                sqe.opcode = IoringOp::Timeout;
+            }
+            // Bounds the entry before it in the chain, which `submit_chain`
+            // checks is there.
+            Request::LinkTimeout { duration } => {
+                self.set_timeout(&mut sqe, cookie, duration)?;
+                sqe.opcode = IoringOp::LinkTimeout;
+            }
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
         Ok(Prepared { sqe, dirs })
     }
 
-    /// Fills a timeout's entry, keeping its duration in the slot's
-    /// timespec, where the kernel reads it.
+    /// Fills a timeout's or a link timeout's entry, keeping its duration in
+    /// the slot's timespec, where the kernel reads it; the caller sets the
+    /// opcode.
     fn set_timeout(
         &self,
         sqe: &mut io_uring_sqe,
@@ -819,7 +829,6 @@ impl<'env> Driver<'env> {
         // the previous occupant's value only while preparing its entry,
         // which has happened: that operation completed.
         unsafe { cell.get().write(timespec) };
-        sqe.opcode = IoringOp::Timeout;
         sqe.fd = -1;
         sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
         sqe.len.len = 1;
@@ -1176,8 +1185,12 @@ fn result_of(cookie: CompletionCookie, res: i32) -> Result<u32, Error> {
         return Ok(transferred);
     }
     let errno = Errno::from_raw_os_error(res.checked_neg().unwrap_or(i32::MAX));
-    // A timeout that ran its full course reports ETIME.
-    if cookie.kind() == Some(SyscallOpKind::Timeout) && errno == Errno::TIME {
+    // A timeout, or a link timeout, that ran its full course reports
+    // `ETIME`. A link timeout never fires on an operation that is running
+    // in a worker (`bounds`), so its `EALREADY` cannot reach here.
+    if errno == Errno::TIME
+        && let Some(SyscallOpKind::Timeout | SyscallOpKind::LinkTimeout) = cookie.kind()
+    {
         return Ok(0);
     }
     Err(errno.into())
@@ -1207,6 +1220,46 @@ const _: () = {
     }
 };
 
+/// Whether a link timeout right after `request` can end it at the
+/// deadline. The kernel arms a link timeout only once the operation's
+/// first attempt returns (`__io_issue_sqe`). An opcode the kernel always
+/// sends to a worker (`REQ_F_FORCE_ASYNC` in its `prep`) makes that first
+/// attempt in the worker, where it blocks until done, so its deadline is
+/// armed after the operation ended and never fires. Splice and tee wait
+/// on a pipe for ever (`a_link_timeout_cannot_bound_a_worker`); the rest
+/// of the forced list is read from the kernel source (`io_uring/fs.c`,
+/// `sync.c`, `statx.c`, `advise.c`, `net.c`, `openclose.c`), not pinned.
+pub(crate) const fn bounds(request: &Request<'_>) -> bool {
+    match request {
+        // Polled or retried from a worker after `EAGAIN`: armed at once.
+        Request::Read { .. }
+        | Request::Write { .. }
+        | Request::Recv { .. }
+        | Request::Send { .. }
+        | Request::SendZeroCopy { .. }
+        | Request::Socket { .. }
+        | Request::Accept { .. }
+        | Request::Connect { .. }
+        | Request::Close { .. }
+        | Request::Timeout { .. } => true,
+        // `io_openat_force_async`: creating or truncating forces a worker.
+        Request::OpenAt { disposition, .. } => !disposition.modifies(),
+        Request::Shutdown { .. }
+        | Request::Statx { .. }
+        | Request::MkdirAt { .. }
+        | Request::UnlinkAt { .. }
+        | Request::RenameAt { .. }
+        | Request::FsSync { .. }
+        | Request::Fallocate { .. }
+        | Request::Splice { .. }
+        | Request::Tee { .. }
+        | Request::MemAdvise { .. }
+        // Not io_uring work, or nothing to bound.
+        | Request::CopyFileRange { .. }
+        | Request::LinkTimeout { .. } => false,
+    }
+}
+
 /// The `io_uring` opcode that implements `kind`, for the kinds this driver
 /// submits. Listed exhaustively, so a new operation kind must decide here.
 const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
@@ -1232,6 +1285,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Splice => Some(IoringOp::Splice),
         K::Tee => Some(IoringOp::Tee),
         K::Timeout => Some(IoringOp::Timeout),
+        K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
@@ -1241,7 +1295,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::WatchVnode
         | K::RecvZeroCopy
         | K::MsgRing
-        | K::LinkTimeout
         | K::SignalWait
         | K::FutexWait
         | K::FutexWake
@@ -1320,7 +1373,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
-        | Request::Timeout { .. } => return Err(Start::Declined),
+        | Request::Timeout { .. }
+        | Request::LinkTimeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }
@@ -1379,7 +1433,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::FsSync { .. }
         | Request::CopyFileRange { .. }
         | Request::MemAdvise { .. }
-        | Request::Timeout { .. } => return Err(Start::Declined),
+        | Request::Timeout { .. }
+        | Request::LinkTimeout { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }

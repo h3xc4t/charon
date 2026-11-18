@@ -193,6 +193,7 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             K::Splice,
             K::Tee,
             K::Timeout,
+            K::LinkTimeout,
             K::MemAdvise,
             K::AsyncCancel,
         ]),
@@ -517,10 +518,7 @@ mod tests {
             at(K::MemAdvise, B::BlockingPool),
             Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
         );
-        assert_eq!(
-            at(K::LinkTimeout, B::LinuxIoUring),
-            Cell { route: Route::Planned, opt_in: None }
-        );
+        assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
     }
 }

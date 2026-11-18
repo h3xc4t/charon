@@ -613,6 +613,39 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         /// How long to wait.
         duration: Duration,
     },
+    /// Bound the operation before it in a chain by `duration`
+    /// (`IORING_OP_LINK_TIMEOUT`): if that operation has not finished when
+    /// the time is up, it is cancelled and reports
+    /// [`TerminalOutcome::Canceled`], as if its ticket had been cancelled.
+    /// This operation then completes with zero; if the bounded operation
+    /// finishes first, this one is cancelled instead.
+    ///
+    /// Only valid in [`Engine::submit_chain`](crate::engine::Engine::submit_chain),
+    /// directly after the operation it bounds; anywhere else it is
+    /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput).
+    /// The operations after it in the chain start once the bounded one
+    /// succeeds in time. io_uring only.
+    ///
+    /// Cancelling this operation's own ticket has no effect: the kernel
+    /// cannot find a link timeout by its ticket. Cancel the bounded
+    /// operation instead, which cancels both.
+    ///
+    /// The kernel arms the deadline only once the bounded operation's
+    /// first attempt returns, so it never fires on an operation that io_uring
+    /// always runs in a worker thread, which makes that attempt there and
+    /// blocks in it. Such a chain is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported):
+    /// a link timeout may follow neither [`Shutdown`](Self::Shutdown),
+    /// [`Statx`](Self::Statx), [`MkdirAt`](Self::MkdirAt),
+    /// [`UnlinkAt`](Self::UnlinkAt), [`RenameAt`](Self::RenameAt),
+    /// [`FsSync`](Self::FsSync), [`Fallocate`](Self::Fallocate),
+    /// [`Splice`](Self::Splice), [`Tee`](Self::Tee),
+    /// [`MemAdvise`](Self::MemAdvise), nor an [`OpenAt`](Self::OpenAt)
+    /// that may create or empty a file.
+    LinkTimeout {
+        /// How long the operation before it may take.
+        duration: Duration,
+    },
 }
 
 impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
@@ -644,7 +677,8 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::Socket { .. }
             | Self::Close { .. }
             | Self::MemAdvise { .. }
-            | Self::Timeout { .. } => None,
+            | Self::Timeout { .. }
+            | Self::LinkTimeout { .. } => None,
         }
     }
 
@@ -674,6 +708,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Timeout { .. } => SyscallOpKind::Timeout,
+            Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
         }
     }
 }
@@ -749,6 +784,10 @@ pub enum Done<S: MemorySource> {
     MemAdvise(IoBuf<S, Completed>),
     /// Nothing to return.
     Timeout,
+    /// Nothing to return. `Completed(0)`: the time ran out, and the
+    /// operation before it was cancelled; `Canceled`: that operation
+    /// finished first.
+    LinkTimeout,
 }
 
 /// What a cancelled operation did before it stopped.

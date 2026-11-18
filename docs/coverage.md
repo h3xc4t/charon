@@ -69,7 +69,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
 | `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
-| `LinkTimeout` | – | P | – | – | – | – | – | – | – |
+| `LinkTimeout` | – | N | – | – | – | – | – | – | – |
 | `SignalWait` | – | P | P | – | P | P | – | P | – |
 | `FutexWait` | – | P | – | P | – | – | P | – | P |
 | `FutexWake` | – | P | – | P | – | – | P | – | P |
