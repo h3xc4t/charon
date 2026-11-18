@@ -1573,6 +1573,12 @@ The questions previously open here are settled by Design decisions 6,
     (none, read, read-write) will be a typestate parameter on the
     mapping's owner and the slices it hands out, not on `IoBuf`: a
     parameter there could disagree with the memory, and a buffer set is
-    one `S`. It lands with `MemMap` (stage 2b). Ruled by the user: "We
+    one `S`. It lands with `MemMap` (stage 2b). An operation the kernel
+    writes into (`Read`, `Recv`) is rejected at submit for a read-only
+    buffer (`InvalidInput`, the operation returned intact) instead of
+    failing with `BadAddress`, which is `Uncertain` and can lose a
+    datagram; a per-value answer on `KernelSource`, defaulted like
+    `page_size`, will carry it (planned, with the sealed view; ruled by
+    the user: "Rejection seems reasonable"). Ruled by the user: "We
     take the read-only shared view approach, but we encode the
     readable/writable state as a new typestate parameter".
