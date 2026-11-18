@@ -1247,7 +1247,10 @@ pub enum FailureEffect {
     /// returned buffer.
     Partial(NonZeroU32),
     /// Some of the effect may have taken place. A failed `FsSync` is always
-    /// uncertain: some data may have reached storage and some not.
+    /// uncertain: some data may have reached storage and some not. So is
+    /// every [`BadAddress`](crate::error::ErrorKind::BadAddress) failure
+    /// that moved no byte: the kernel may have consumed the input (a
+    /// datagram) before the copy into the buffer faulted.
     Uncertain,
 }
 

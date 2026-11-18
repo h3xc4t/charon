@@ -569,6 +569,10 @@ const fn outcome(
         });
     }
     let effect = match event.moved {
+        // A fault copying out can come after the kernel took the data off
+        // its queue (`udp_recvmsg` frees the datagram), so no kind can
+        // promise that a faulted operation did nothing.
+        Moved::Nothing if matches!(error.kind(), ErrorKind::BadAddress) => FailureEffect::Uncertain,
         Moved::Nothing => quiet_failure,
         Moved::Bytes(bytes) => FailureEffect::Partial(bytes),
         Moved::Unknown => FailureEffect::Uncertain,
@@ -2081,6 +2085,14 @@ mod outcome_tests {
             TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::Partial(SEVEN) };
         assert_eq!(partial, expected);
         assert_eq!(partial.transferred(), 7);
+        // A fault may come after the kernel consumed the input.
+        let fault = Error::new(ErrorKind::BadAddress);
+        let got = outcome(
+            event(Err(fault), Moved::Nothing),
+            FailureEffect::NoEffect,
+            CancelEffect::NoEffect,
+        );
+        assert_eq!(got, TerminalOutcome::Failed { error: fault, effect: FailureEffect::Uncertain });
         let unknown = failed(Moved::Unknown, FailureEffect::NoEffect);
         assert_eq!(
             unknown,
@@ -3571,22 +3583,76 @@ mod tests {
                         TerminalOutcome::Completed(u32::try_from(len).expect("len"))
                     );
                 }
+                // Half the window still backed: the transfer stops at the
+                // fault and reports what it moved.
+                rustix::fs::ftruncate(&file, size.checked_div(2).expect("half")).expect("half");
+                for read in [false, true] {
+                    let outcome = window_transfer(engine, &window, other.as_fd(), read);
+                    let half = u32::try_from(len.checked_div(2).expect("half")).expect("len");
+                    assert_eq!(
+                        outcome,
+                        TerminalOutcome::Completed(half),
+                        "read {read} {backends:?}"
+                    );
+                }
                 rustix::fs::ftruncate(&file, 0).expect("truncate");
                 for read in [false, true] {
                     let outcome = window_transfer(engine, &window, other.as_fd(), read);
-                    let TerminalOutcome::Failed { error, .. } = outcome else {
+                    let TerminalOutcome::Failed { error, effect } = outcome else {
                         panic!(
                             "read {read} through a truncated mapping: {outcome:?} ({backends:?})"
                         );
                     };
+                    assert_eq!(error.kind(), ErrorKind::BadAddress, "read {read} {backends:?}");
                     assert_eq!(
                         error.os_code(),
                         rustix::io::Errno::FAULT.raw_os_error(),
                         "read {read} {backends:?}"
                     );
+                    assert_eq!(effect, FailureEffect::Uncertain, "read {read} {backends:?}");
                 }
             })
             .expect("engine");
+        }
+    }
+
+    /// A fault while copying a datagram out loses it: the kernel took it
+    /// off the queue before copying (`udp_recvmsg`). So a `BadAddress`
+    /// failure is uncertain even for `Recv`, whose other failures do
+    /// nothing (control: the same datagram into a backed window arrives).
+    #[test]
+    fn faulted_receives_lose_the_datagram() {
+        let len = rustix::param::page_size();
+        for &backends in &POLLERS {
+            let file = memfd();
+            rustix::fs::ftruncate(&file, u64::try_from(len).expect("size")).expect("size");
+            let window = FileWindow::new(&file, len);
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            sender.connect(receiver.local_addr().expect("addr")).expect("connect");
+            Engine::<View<'_>>::scope(&PCB, &config(backends), |engine| {
+                let mut receive = || {
+                    let buf = IoBuf::new(View(&window));
+                    let op = SyscallOp::Recv { target: receiver.as_fd().into(), buf };
+                    let _ticket = engine.submit(op).expect("submit");
+                    only(engine).outcome
+                };
+                assert_eq!(sender.send(b"styx").expect("send"), 4);
+                assert_eq!(receive(), TerminalOutcome::Completed(4), "{backends:?}");
+
+                rustix::fs::ftruncate(&file, 0).expect("truncate");
+                assert_eq!(sender.send(b"styx").expect("send"), 4);
+                let outcome = receive();
+                let TerminalOutcome::Failed { error, effect } = outcome else {
+                    panic!("receive into a truncated mapping: {outcome:?} ({backends:?})");
+                };
+                assert_eq!(error.kind(), ErrorKind::BadAddress, "{backends:?}");
+                assert_eq!(effect, FailureEffect::Uncertain, "{backends:?}");
+            })
+            .expect("engine");
+            receiver.set_nonblocking(true).expect("nonblocking");
+            let gone = receiver.recv(&mut [0_u8; 8]).expect_err("the datagram is gone");
+            assert_eq!(gone.kind(), std::io::ErrorKind::WouldBlock, "{backends:?}");
         }
     }
 

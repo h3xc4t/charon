@@ -54,6 +54,11 @@ pub enum ErrorKind {
     /// The system has not enough memory for the request (`ENOMEM`; a
     /// commit past the commit limit on Windows).
     OutOfMemory,
+    /// The kernel could not reach a byte of a buffer (`EFAULT`): memory
+    /// unmapped, or a file mapping truncated under it. A failure of this
+    /// kind is always uncertain: a fault while copying out may already
+    /// have consumed what was read (a datagram, an eventfd count).
+    BadAddress,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -140,6 +145,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::ISDIR => ErrorKind::IsADirectory,
             Errno::NOTEMPTY => ErrorKind::DirectoryNotEmpty,
             Errno::XDEV => ErrorKind::CrossesDevices,
+            Errno::FAULT => ErrorKind::BadAddress,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -162,6 +168,7 @@ impl Error {
         const WSAECANCELLED: u32 = W::WSAECANCELLED.cast_unsigned();
         const WSAEAFNOSUPPORT: u32 = W::WSAEAFNOSUPPORT.cast_unsigned();
         const WSAEINVAL: u32 = W::WSAEINVAL.cast_unsigned();
+        const WSAEFAULT: u32 = W::WSAEFAULT.cast_unsigned();
 
         let kind = match code {
             // Winsock's two for a cancelled name lookup (`GetAddrInfoExW`).
@@ -188,6 +195,7 @@ impl Error {
             F::ERROR_DIRECTORY => ErrorKind::NotADirectory,
             F::ERROR_DIR_NOT_EMPTY => ErrorKind::DirectoryNotEmpty,
             F::ERROR_NOT_SAME_DEVICE => ErrorKind::CrossesDevices,
+            F::ERROR_NOACCESS | F::ERROR_INVALID_USER_BUFFER | WSAEFAULT => ErrorKind::BadAddress,
             // A name server failed for now.
             WSATRY_AGAIN => ErrorKind::TryAgain,
             _ => ErrorKind::Other,

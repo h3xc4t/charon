@@ -539,7 +539,13 @@ twice is ambiguous to narrow to, a compile error
   instead), and a failed `fsync`, `fallocate` or `connect` is `Uncertain`. It also
   decides a cancel that reported no bytes: a cancelled `connect` is
   `Uncertain` (the handshake goes on), every other one `NoEffect`. Work
-  that panicked in the pool is `Uncertain`.
+  that panicked in the pool is `Uncertain`. One error overrides the kind:
+  `BadAddress` (`EFAULT`, a byte of the buffer unreachable) with no bytes
+  moved is `Uncertain` for every operation, because the kernel may have
+  taken the input before the copy faulted: Linux frees a UDP datagram
+  whose copy-out faults (`faulted_receives_lose_the_datagram`). A fault
+  after some bytes is a short count, `Completed` (a window truncated to
+  half, in `truncated_mappings_fail_transfers`).
 
 ### Routing (`src/backend.rs`)
 
@@ -1452,7 +1458,8 @@ The questions previously open here are settled by Design decisions 6,
     slice over an in-flight buffer; the Unix transfers go through
     `libc` with a raw address, and the kernel answers `EFAULT` for a
     byte it cannot reach, also for a file mapping truncated under it
-    (`truncated_mappings_fail_transfers`, every Linux primary).
+    (`truncated_mappings_fail_transfers`, every Linux primary), reported
+    as `BadAddress` and always `Uncertain`.
     `MemorySource` (mapped, initialised, exclusive) and `CpuAccessible`
     (byte accessors) build on it. For `MemMap`/`MemUnmap` (planned):
     anonymous mappings, at an address the kernel chooses or inside the
