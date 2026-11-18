@@ -479,17 +479,32 @@ Unsubmitted --accepted--> InFlight<Running> --cancel--> InFlight<Canceling>
      +----------------- reset ------------- Completed
 ```
 
-`IoBuf<S: KernelSource, St: BufState>` exposes its bytes only when
+`IoBuf<S: OpaqueSource, St: BufState>` exposes its bytes only when
 `St: UserOwned` and `S: CpuAccessible`. The in-flight states have no
 accessors and are only ever held by the engine.
 
-Four `unsafe trait`s, each adding to the one before (decisions 31, 33):
+Five `unsafe trait`s. All start from `OpaqueSource` and then fork: one
+branch reaches the memory through an address, the other through a
+descriptor (decisions 31, 33, 34):
+
+```text
+OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible
+               +-- HandleSource
+```
+
 
 - `OpaqueSource`: memory of a fixed size that the value holds, which
   this process may have no address for (device memory reached through a
   handle). It carries `capacity`; `IoBuf` needs only this, so a buffer
   set may hold such a member. No operation takes one: the engine and
   every operation need `KernelSource` (`compile_fail` in `buf.rs`).
+- `HandleSource`: also a descriptor (`BorrowedDescriptor`) the value
+  keeps open, naming the same object for its whole life, and an
+  `offset`: the `capacity` bytes from there in that object are the
+  memory (a `memfd`, a `dma-buf`, a file). Nothing about the contents or
+  who else reaches the object; code adding `capacity` to `offset`
+  checks the sum. No address, so no accessor, and no operation takes it
+  yet; mapping one (stage 2b) is the first planned.
 - `KernelSource`: a stable address across moves, address space the value
   holds, no Rust reference into it, usable from any thread. Nothing about
   the bytes: they may be changed from outside (a shared file mapping) or
@@ -505,9 +520,10 @@ Four `unsafe trait`s, each adding to the one before (decisions 31, 33):
 One engine takes one buffer type `S`; a *buffer set* lets that type be
 one of several (decision 32). `buffer_set![A, B]` is
 `Cons<A, Cons<B, Nil>>`, an enum that answers with its member's address,
-capacity and page size, and holds each of the three contracts its
-members all hold, so one member without `CpuAccessible` takes the
-accessors from the set. `IoBuf::widen` puts a user-owned buffer in,
+capacity and page size (or descriptor and offset), and holds each
+contract its members all hold, so one member without `CpuAccessible`
+takes the accessors from the set, and a set of a `Heap` and a
+`HandleSource` is neither branch, only `OpaqueSource`. `IoBuf::widen` puts a user-owned buffer in,
 `IoBuf::narrow` takes it back out as its member type (or returns it
 unchanged), keeping `len`. The set is an ordered list: a type listed
 twice is ambiguous to narrow to, a compile error
@@ -903,9 +919,10 @@ allocator metadata from backing memory:
   mapped, initialised, exclusive memory; `CpuAccessible: MemorySource`
   adds plain loads and stores, and gates `as_slice`, `as_mut_slice`,
   `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`, one
-  per level). Still to come for device-local `dma-buf` and Vulkan
-  `VkDeviceMemory`: *handle-backed* storage (`MemoryRegion` /
-  `BufferSlice`) with no address at all, `OpaqueSource` only (decision 33):
+  per level). Memory reached through a descriptor (`memfd`, exported
+  `dma-buf`) is a `HandleSource` (decision 34); device memory with no
+  descriptor (an unexported Vulkan `VkDeviceMemory`) stays
+  `OpaqueSource` only (decision 33):
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
@@ -1505,10 +1522,29 @@ The questions previously open here are settled by Design decisions 6,
     `OpaqueSource`, so a buffer set carries device memory (Vulkan,
     unmapped `dma-buf`) beside host memory; the engine, `SyscallOp` and
     the drivers keep `KernelSource`, so a set with such a member cannot
-    be submitted (`compile_fail` in `buf.rs`). No handle accessor yet:
-    it comes with the first operation that takes a handle, so its shape
-    (descriptor, `VkDeviceMemory`, offset) is set by a real user. Asked
+    be submitted (`compile_fail` in `buf.rs`). The handle accessor is
+    decision 34. Asked
     by the user: "add a contract "RemoteSource"", then renamed: "Let's
     go with your suggestion" (`OpaqueSource`: the bytes are opaque to
     this process; "remote" suggested another machine, and
     `engine::Remote` exists).
+34. **Memory in an object a descriptor names is `HandleSource`, a
+    sibling of `KernelSource`, not below it.** `HandleSource:
+    OpaqueSource` adds `descriptor() -> BorrowedDescriptor<'_>` and
+    `offset() -> u64`: for the value's whole life, across moves and
+    threads, the descriptor is open, names the same object and may be
+    passed to the kernel from any thread, and the `capacity` bytes at
+    `offset` in it are the memory. Nothing is promised about the
+    contents (another process may map the same `memfd`), and the
+    contract does not bound `offset + capacity`; code that adds them
+    uses `checked_add`. A fork, not a chain: memory may have an address,
+    a descriptor, both or neither, so neither trait implies the other,
+    and a buffer type with both implements both. Buffer sets derive it
+    by delegation, so a set of a `Heap` and a `HandleSource` is neither
+    branch (`compile_fail` in `buf.rs`). Device memory with no exported
+    descriptor (`VkDeviceMemory`) stays `OpaqueSource`; a buffer the
+    backend registered is an engine id (index and generation, like
+    `FileId`), not a trait. Taken before its first operation, which
+    supersedes decision 33's "with the first operation that takes a
+    handle": mapping one (`MemMap`, stage 2b) needs only descriptor,
+    offset and length. Asked by the user: "then add the handle source".

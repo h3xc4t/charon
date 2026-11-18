@@ -24,7 +24,7 @@ completions, with buffer ownership tracked in the type system.
 | Path | Holds |
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern |
-| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address), `MemorySource` (mapped, initialised, exclusive), `CpuAccessible` (byte accessors); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
+| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, exclusive), `CpuAccessible` (byte accessors); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
@@ -430,7 +430,7 @@ states why it cannot lose information.
   on, and holds one unsafe operation; every `unsafe fn` and `unsafe trait`
   has a `# Safety` section stating the caller's obligation.
 - **Contain it:** one unsafe constructor or contract, safe methods on top.
-  An `unsafe trait` contract (`OpaqueSource`, `KernelSource`, `MemorySource`) lists every property the safe
+  An `unsafe trait` contract (`OpaqueSource`, `KernelSource`, `HandleSource`, `MemorySource`) lists every property the safe
   code assumes, including behaviour across moves and threads.
 - Try type tricks before `unsafe`: `#[repr(transparent)]` newtypes, niches
   (`NonNull`, `NonZero`), `MaybeUninit` through `core::array::from_fn`, tokens

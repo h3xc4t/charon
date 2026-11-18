@@ -38,15 +38,25 @@
 //! }
 //! ```
 //!
-//! The memory behind a buffer makes one of four promises, each adding
-//! to the one before:
+//! The memory behind a buffer makes one of five promises. All start
+//! from the first, then fork: one branch reaches the memory through an
+//! address, the other through a descriptor.
+//!
+//! ```text
+//! OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible
+//!                +-- HandleSource
+//! ```
 //!
 //! * [`OpaqueSource`]: the value holds memory of a fixed size, which this
 //!   process may have no address for (device memory reached through a
 //!   handle). An [`IoBuf`] and a buffer set carry it; no operation takes
 //!   it yet.
+//! * [`HandleSource`]: the memory is a range of an object an open
+//!   descriptor names (a `memfd`, a `dma-buf`, a file), which an
+//!   operation can reach through the descriptor. It promises nothing
+//!   about an address, so it has no accessor either.
 //! * [`KernelSource`]: the kernel may transfer through its address, which
-//!   every operation needs. The engine passes only the address to the
+//!   every operation today needs. The engine passes only the address to the
 //!   kernel, so it may be memory that something outside the engine
 //!   changes (a shared file mapping) or that is not backed at all. No
 //!   accessor in any state:
@@ -72,8 +82,8 @@
 //! }
 //! ```
 //!
-//! * [`MemorySource`]: the memory is mapped, initialised and changed by
-//!   nothing else. Memory where plain loads are slow or have side effects
+//! * [`MemorySource`], above [`KernelSource`]: the memory is mapped,
+//!   initialised and changed by nothing else. Memory where plain loads are slow or have side effects
 //!   (write-combined or uncached mappings) stops here, with no accessor:
 //!
 //! ```compile_fail,E0599
@@ -99,17 +109,19 @@
 //! }
 //! ```
 //!
-//! * [`CpuAccessible`]: user code may load and store the bytes, through
+//! * [`CpuAccessible`], above [`MemorySource`]: user code may load and
+//!   store the bytes, through
 //!   [`IoBuf::as_slice`] and [`IoBuf::fill_from`].
 #![allow(
     unsafe_code,
-    reason = "KernelSource, MemorySource and CpuAccessible contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
+    reason = "OpaqueSource, KernelSource, HandleSource, MemorySource and CpuAccessible contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
 )]
 
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
+use crate::op::BorrowedDescriptor;
 use crate::slab::PageSize;
 use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
@@ -272,6 +284,123 @@ pub unsafe trait MemorySource: KernelSource {}
 /// view them as plain slices.
 pub unsafe trait CpuAccessible: MemorySource {}
 
+/// Memory that is a range of an object an open descriptor names: a
+/// `memfd`, a `dma-buf`, a file. The sibling of [`KernelSource`] on the
+/// branch that reaches memory through a descriptor instead of an
+/// address.
+///
+/// The value lends the descriptor; it keeps it open and owns it. An
+/// operation that takes such a buffer (none does yet; mapping it is
+/// planned) gives the kernel the descriptor, the
+/// [`offset`](Self::offset) and the
+/// [`capacity`](OpaqueSource::capacity). Nothing is promised about the
+/// object's contents or who else reaches it: another process may map
+/// the same `memfd`. Code that adds the capacity to the offset checks
+/// the sum (`checked_add`); the contract does not bound it.
+///
+/// ```
+/// # #[cfg(unix)] {
+/// use std::fs::File;
+/// use std::os::fd::AsFd;
+/// use charon::buf::{HandleSource, IoBuf, OpaqueSource};
+/// use charon::op::BorrowedDescriptor;
+///
+/// /// A window of a file this value keeps open.
+/// struct FileRange { file: File, offset: u64, len: usize }
+/// // SAFETY: (sketch) the value owns the file, so the descriptor stays
+/// // open and names the same file; the range never changes.
+/// unsafe impl OpaqueSource for FileRange {
+///     fn capacity(&self) -> usize { self.len }
+/// }
+/// // SAFETY: as above.
+/// unsafe impl HandleSource for FileRange {
+///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.file.as_fd() }
+///     fn offset(&self) -> u64 { self.offset }
+/// }
+/// # }
+/// ```
+///
+/// It has no address, so no accessor:
+///
+/// ```compile_fail,E0599
+/// # #[cfg(unix)] {
+/// use std::fs::File;
+/// use std::os::fd::AsFd;
+/// use charon::buf::{HandleSource, IoBuf, OpaqueSource};
+/// use charon::op::BorrowedDescriptor;
+///
+/// struct FileRange(File, usize);
+/// // SAFETY: (sketch) as above.
+/// unsafe impl OpaqueSource for FileRange {
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl HandleSource for FileRange {
+///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
+///     fn offset(&self) -> u64 { 0 }
+/// }
+///
+/// fn peek(buf: &IoBuf<FileRange, charon::state::Completed>) -> &[u8] {
+///     buf.as_slice() // the bytes are in the file, not at an address
+/// }
+/// # }
+/// ```
+///
+/// and no engine takes it, since every operation needs an address:
+///
+/// ```compile_fail,E0277
+/// # #[cfg(unix)] {
+/// use std::fs::File;
+/// use std::os::fd::AsFd;
+/// use charon::buf::{HandleSource, OpaqueSource};
+/// use charon::op::BorrowedDescriptor;
+///
+/// struct FileRange(File, usize);
+/// // SAFETY: (sketch) as above.
+/// unsafe impl OpaqueSource for FileRange {
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl HandleSource for FileRange {
+///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
+///     fn offset(&self) -> u64 { 0 }
+/// }
+///
+/// fn run(engine: &charon::engine::Engine<'_, FileRange>) {}
+/// # }
+/// ```
+///
+/// Memory with an address is not reached through a descriptor:
+///
+/// ```compile_fail,E0277
+/// use charon::buf::{HandleSource, Heap};
+///
+/// fn by_descriptor<S: HandleSource>(_: &S) {}
+/// by_descriptor(&Heap::new(8));
+/// ```
+///
+/// # Safety
+///
+/// In addition to the [`OpaqueSource`] contract, for as long as the value
+/// exists, **including across moves of the value** and on any thread:
+///
+/// * [`descriptor`](Self::descriptor) returns a descriptor that is open
+///   and names the same open object (file description, on Windows the
+///   same handle's object) every time; the value keeps it open;
+/// * [`offset`](Self::offset) returns the same offset, and the
+///   [`capacity`](OpaqueSource::capacity) bytes from there in that object
+///   are the memory the value holds;
+/// * the descriptor may be passed to the kernel from any thread, as a
+///   blocking-pool worker does.
+pub unsafe trait HandleSource: OpaqueSource {
+    /// The descriptor naming the object that holds the memory, borrowed
+    /// from the value.
+    fn descriptor(&self) -> BorrowedDescriptor<'_>;
+
+    /// Where the memory starts in that object, in bytes.
+    fn offset(&self) -> u64;
+}
+
 /// Zero-initialised heap memory.
 pub struct Heap {
     // A raw pointer rather than a `Box`, because moving a `Box` invalidates
@@ -415,6 +544,33 @@ mod sealed {
 ///     buf.as_slice() // the buffer may be a `FileWindow`
 /// }
 /// ```
+///
+/// The two branches do not meet: a set of a [`Heap`] and a
+/// [`HandleSource`] is neither a [`KernelSource`] nor a [`HandleSource`],
+/// since the buffer may be either, and only [`OpaqueSource`] is left:
+///
+/// ```compile_fail,E0277
+/// # #[cfg(unix)] {
+/// use std::fs::File;
+/// use std::os::fd::AsFd;
+/// use charon::buf::{HandleSource, Heap, OpaqueSource};
+/// use charon::op::BorrowedDescriptor;
+///
+/// struct FileRange(File, usize);
+/// // SAFETY: (sketch) the value owns the file; the range never changes.
+/// unsafe impl OpaqueSource for FileRange {
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl HandleSource for FileRange {
+///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
+///     fn offset(&self) -> u64 { 0 }
+/// }
+///
+/// fn by_descriptor<S: HandleSource>() {}
+/// by_descriptor::<charon::buffer_set![Heap, FileRange]>(); // may be a `Heap`
+/// # }
+/// ```
 #[derive(Debug)]
 pub enum Cons<H, T> {
     /// A buffer of the first type.
@@ -536,6 +692,25 @@ unsafe impl<H: OpaqueSource, T: OpaqueSource> OpaqueSource for Cons<H, T> {
     }
 }
 
+// SAFETY: a set holds exactly one member for its whole life and answers
+// with that member's descriptor and offset, so the member's contract,
+// which holds across moves and threads, is the set's.
+unsafe impl<H: HandleSource, T: HandleSource> HandleSource for Cons<H, T> {
+    fn descriptor(&self) -> BorrowedDescriptor<'_> {
+        match self {
+            Self::Head(head) => head.descriptor(),
+            Self::Tail(tail) => tail.descriptor(),
+        }
+    }
+
+    fn offset(&self) -> u64 {
+        match self {
+            Self::Head(head) => head.offset(),
+            Self::Tail(tail) => tail.offset(),
+        }
+    }
+}
+
 // SAFETY: the member is a `MemorySource`, whichever it is, and the set
 // answers with its address and capacity.
 unsafe impl<H: MemorySource, T: MemorySource> MemorySource for Cons<H, T> {}
@@ -555,6 +730,17 @@ unsafe impl KernelSource for Nil {
 // SAFETY: as for `KernelSource`: there is no value to break it.
 unsafe impl OpaqueSource for Nil {
     fn capacity(&self) -> usize {
+        match *self {}
+    }
+}
+
+// SAFETY: as for `KernelSource`: there is no value to break it.
+unsafe impl HandleSource for Nil {
+    fn descriptor(&self) -> BorrowedDescriptor<'_> {
+        match *self {}
+    }
+
+    fn offset(&self) -> u64 {
         match *self {}
     }
 }
@@ -970,6 +1156,79 @@ mod tests {
             panic!("a `Heap` is a `Heap`")
         };
         assert_eq!(heap.as_slice(), b"obol");
+    }
+
+    /// A range of an object a borrowed descriptor names.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Window<'fd>(BorrowedDescriptor<'fd>, u64, usize);
+
+    // SAFETY: test-only; the borrow keeps the descriptor open for the
+    // value's life, and the answers never change.
+    #[cfg(unix)]
+    unsafe impl OpaqueSource for Window<'_> {
+        fn capacity(&self) -> usize {
+            self.2
+        }
+    }
+
+    // SAFETY: as above.
+    #[cfg(unix)]
+    unsafe impl HandleSource for Window<'_> {
+        fn descriptor(&self) -> BorrowedDescriptor<'_> {
+            self.0
+        }
+
+        fn offset(&self) -> u64 {
+            self.1
+        }
+    }
+
+    /// A second type for the same contract, so a set can hold both.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Other<'fd>(Window<'fd>);
+
+    // SAFETY: every answer is the owned `Window`'s.
+    #[cfg(unix)]
+    unsafe impl OpaqueSource for Other<'_> {
+        fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+    }
+
+    // SAFETY: as above.
+    #[cfg(unix)]
+    unsafe impl HandleSource for Other<'_> {
+        fn descriptor(&self) -> BorrowedDescriptor<'_> {
+            self.0.descriptor()
+        }
+
+        fn offset(&self) -> u64 {
+            self.0.offset()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sets_forward_descriptor_and_offset() {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        type Windows<'fd> = crate::buffer_set![Window<'fd>, Other<'fd>];
+        let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+        let (out, err) = (stdout.as_fd(), stderr.as_fd());
+        assert_ne!(out.as_raw_fd(), err.as_raw_fd());
+
+        let head = IoBuf::new(Window(out, 4096, 512)).widen::<Windows<'_>, _>();
+        assert_eq!(head.source.descriptor().as_raw_fd(), out.as_raw_fd());
+        assert_eq!((head.source.offset(), head.capacity()), (4096, 512));
+
+        let tail = IoBuf::new(Other(Window(err, 8192, 64))).widen::<Windows<'_>, _>();
+        assert_eq!(tail.source.descriptor().as_raw_fd(), err.as_raw_fd());
+        assert_eq!((tail.source.offset(), tail.capacity()), (8192, 64));
+
+        let Err(tail) = tail.narrow::<Window<'_>, _>() else { panic!("an `Other` is no `Window`") };
+        let Ok(tail) = tail.narrow::<Other<'_>, _>() else { panic!("an `Other` is an `Other`") };
+        assert_eq!(tail.into_source().offset(), 8192);
     }
 
     #[test]
