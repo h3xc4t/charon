@@ -14,8 +14,9 @@
 //!
 //! Ctrl-C and Ctrl-Break are taken: once blocked, the handler reports them
 //! handled, so they no longer end the process, and one stays pending until
-//! a wait takes it. Closing, logging off and shutting down end the process
-//! whatever a handler does; their signals are only notified, behind
+//! a wait takes it. Closing and shutting down end the process whatever a
+//! handler does, and log-off reaches only services, which outlive it;
+//! their signals are only notified, behind
 //! [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY)
 //! (Q3, `docs/quirks.md`).
 //!
@@ -121,7 +122,7 @@ mod process {
     use windows_sys::Win32::System::Threading::{INFINITE, Sleep};
     use windows_sys::core::BOOL;
 
-    use super::{CONSOLE, ENDING, signal_of, supported};
+    use super::{CONSOLE, CTRL_LOGOFF, ENDING, signal_of, supported};
     use crate::error::{Error, ErrorKind};
     use crate::op::{AnySignal, Signal, SignalSet};
     use crate::sys::iocp::SIGNAL_KEY;
@@ -195,11 +196,13 @@ mod process {
     /// The console control handler, called by Windows on a thread of its
     /// own. Records the signal as pending and wakes every listening
     /// engine. For Ctrl-C and Ctrl-Break it then reports the event handled;
-    /// for an event that ends the process it parks the thread instead,
-    /// since returning lets the system end the process at once, and the
-    /// process ends when it exits or when the system's grace runs out.
-    /// `FALSE` leaves an event it does not want to the next handler and
-    /// the default.
+    /// for close and shutdown, which end the process, it parks the thread
+    /// instead, since returning lets the system end the process at once,
+    /// and the process ends when it exits or when the system's grace runs
+    /// out. Log-off, which only services get and which they outlive
+    /// (Microsoft's `HandlerRoutine` documentation), it reports and then
+    /// leaves to the default handler. `FALSE` leaves an event to the next
+    /// handler and the default.
     unsafe extern "system" fn handler(event: u32) -> BOOL {
         let Some(signal) = signal_of(event) else {
             return FALSE;
@@ -221,6 +224,12 @@ mod process {
                 // engine's own wait reports that.
                 crate::sys::windows::check(posted).ok();
             }
+        }
+        if event == CTRL_LOGOFF {
+            // Only services get log-off, and a service outlives it: the
+            // default handler decides, without parking a thread per
+            // log-off (ruled by the user).
+            return FALSE;
         }
         if ENDING.contains(AnySignal::Standard(signal)) {
             park();

@@ -979,8 +979,9 @@ allocator metadata from backing memory:
   marks a signal pending and posts to the port of each engine with a
   wait in flight, under one lock the engine also takes to remove its
   port before it closes; the IOCP driver takes the signal on the engine
-  thread. Close, log-off and shutdown end the process anyway, so a wait
-  for them needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10). kqueue and IOCP
+  thread. Close and shutdown end the process anyway (log-off, which only
+  services get, is reported and left to the default), so a wait for them
+  needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10). kqueue and IOCP
   are type-checked only.
 - **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
   `SyscallOpKind` (build order item 7).

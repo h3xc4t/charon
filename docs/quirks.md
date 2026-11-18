@@ -185,22 +185,29 @@ thread the system starts. Charon maps them: `CTRL_C_EVENT` to
 `Hangup`, and `CTRL_LOGOFF_EVENT` and `CTRL_SHUTDOWN_EVENT` to
 `Terminate`. A handler that reports Ctrl-C or Ctrl-Break handled stops
 it from ending the process, so those two are taken like a blocked
-signal: pending until a wait takes it. Close, log-off and shutdown end
-the process whatever the handler does: once a handler returns, the
-system ends the process, and a handler that does not return is cut off
-after the system's grace (documented as 5 seconds for close; log-off and
-shutdown follow the system's shutdown timeouts).
+signal: pending until a wait takes it. Close and shutdown end the
+process whatever the handler does: once a handler returns, the system
+ends the process, and a handler that does not return is cut off after
+the system's grace (Microsoft's `HandlerRoutine` documentation:
+`SPI_GETHUNGAPPTIMEOUT`, 5000 ms, for close; for shutdown
+`SPI_GETWAITTOKILLTIMEOUT`, 5000 ms, or in a service
+`SPI_GETWAITTOKILLSERVICETIMEOUT`, 20000 ms). Log-off and shutdown
+reach only services, since interactive programs are gone by then, and a
+service outlives a log-off: its default handler does not end it.
 
 **What it threatens.** P10: a `SignalWait` takes the signal it reports,
-so the process goes on. For these three events nothing can take it; a
-wait can only report it, with the process ending soon after.
+so the process goes on. For close and shutdown nothing can take it; a
+wait can only report it, with the process ending soon after. Log-off is
+reported and then left to the default handler (ruled by the user,
+"Notify, don't park"), which keeps a service running; it shares
+`Terminate` with shutdown, so a wait cannot tell them apart.
 
 **Options.**
 
 | Choice | Behaviour | Cost |
 |---|---|---|
 | Refuse (default) | A wait whose set has `Hangup` or `Terminate` is `Unsupported` on Windows (the coverage matrix shows `N T1`: the other console signals are native), and charon's handler leaves these events to the default | No notice of close, log-off or shutdown |
-| `Quirks::CONSOLE_END_NOTIFY_ONLY` | The wait is accepted. While one is in flight, charon's handler marks the signal pending, wakes the engines, and parks its thread, so the process has until the grace runs out, or until it exits by itself, to act on it | The signal is reported, not taken: the process ends regardless; the handler's thread never returns |
+| `Quirks::CONSOLE_END_NOTIFY_ONLY` | The wait is accepted. While one is in flight, charon's handler marks the signal pending and wakes the engines. For close and shutdown it then parks its thread, so the process has until the grace runs out, or until it exits by itself, to act on it; for log-off it returns `FALSE` to the default handler | Close and shutdown are reported, not taken: the process ends regardless, and the handler's thread never returns. One engine's armed wait arms the handler for the whole process |
 
 **Why refusing is the default.** A wait that completes reads as "the
 signal was taken, carry on"; here it means "the process is about to
@@ -216,7 +223,7 @@ needs the flag as a whole; no signal is dropped from it silently.
 `x86_64-pc-windows-msvc`; neither side has run, including the claims
 that a handler returning `TRUE` for Ctrl-C keeps the process alive, that
 the system ends the process once a close handler returns, and its grace
-periods.
+periods (read in the documentation, not measured).
 
 ## Limits
 
@@ -371,7 +378,8 @@ the port closes; the engine's thread takes the signal and writes the
 record. Standard signals do not queue here either: Ctrl-C pressed twice
 before a wait takes it is pending once. `SignalInfo::origin` is `None`.
 Limits charon cannot see, so a wait can go on until cancelled: a process
-with no console (a service, a GUI program) gets no events; a process
+with no console (a GUI program) gets no events, and a service gets only
+log-off and shutdown; a process
 started with Ctrl-C disabled (`CREATE_NEW_PROCESS_GROUP`, or
 `SetConsoleCtrlHandler(NULL, TRUE)`) gets no Ctrl-C, the Windows
 counterpart of an ignored signal, which kqueue refuses at submit but
