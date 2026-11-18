@@ -38,12 +38,12 @@
 //! }
 //! ```
 //!
-//! The memory behind a buffer makes one of five promises. All start
+//! The memory behind a buffer makes one of six promises. All start
 //! from the first, then fork: one branch reaches the memory through an
 //! address, the other through a descriptor.
 //!
 //! ```text
-//! OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible
+//! OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible -- CpuWritable
 //!                +-- HandleSource
 //! ```
 //!
@@ -83,8 +83,9 @@
 //! ```
 //!
 //! * [`MemorySource`], above [`KernelSource`]: the memory is mapped,
-//!   initialised and changed by nothing else. Memory where plain loads are slow or have side effects
-//!   (write-combined or uncached mappings) stops here, with no accessor:
+//!   initialised and written by nothing else. Memory where plain loads
+//!   are slow or have side effects (write-combined or uncached mappings)
+//!   stops here, with no accessor:
 //!
 //! ```compile_fail,E0599
 //! use core::ptr::NonNull;
@@ -109,12 +110,14 @@
 //! }
 //! ```
 //!
-//! * [`CpuAccessible`], above [`MemorySource`]: user code may load and
-//!   store the bytes, through
-//!   [`IoBuf::as_slice`] and [`IoBuf::fill_from`].
+//! * [`CpuAccessible`], above [`MemorySource`]: user code may load the
+//!   bytes, through [`IoBuf::as_slice`].
+//! * [`CpuWritable`], above [`CpuAccessible`]: user code may also store
+//!   them, through [`IoBuf::as_mut_slice`] and [`IoBuf::fill_from`]. A
+//!   read-only view (a sealed `memfd`) stops below it.
 #![allow(
     unsafe_code,
-    reason = "OpaqueSource, KernelSource, HandleSource, MemorySource and CpuAccessible contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
+    reason = "OpaqueSource, KernelSource, HandleSource, MemorySource, CpuAccessible and CpuWritable contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
 )]
 
 use core::fmt;
@@ -252,8 +255,8 @@ pub unsafe trait KernelSource: OpaqueSource {
     }
 }
 
-/// Memory that is this value's alone: mapped, initialised, and changed by
-/// nothing but its owner and the operations it is submitted to.
+/// Memory that only its owner changes: mapped, initialised, and changed
+/// by nothing but its owner and the operations it is submitted to.
 ///
 /// # Safety
 ///
@@ -261,28 +264,99 @@ pub unsafe trait KernelSource: OpaqueSource {
 /// exists, including across moves:
 ///
 /// * the [`capacity`](OpaqueSource::capacity) bytes at
-///   [`as_ptr`](KernelSource::as_ptr) are mapped readable and writable in
-///   this process, and all of them are initialised;
-/// * nothing else reads or writes that memory: no other process, device or
-///   mapping of the same pages;
-/// * the memory may be read and written from any thread.
+///   [`as_ptr`](KernelSource::as_ptr) are mapped readable in this
+///   process, and all of them are initialised;
+/// * nothing else writes that memory: no other process, device or
+///   mapping of the same pages (others may read it, as from a sealed
+///   `memfd`);
+/// * the memory may be read from any thread.
 ///
-/// Whether user code may load and store it directly is a further promise,
-/// [`CpuAccessible`]; memory where plain loads are slow or have side
-/// effects (an uncached device window) stops here.
+/// Whether user code may load it directly is a further promise,
+/// [`CpuAccessible`], and store to it another, [`CpuWritable`]; memory
+/// where plain loads are slow or have side effects (an uncached device
+/// window) stops here.
 pub unsafe trait MemorySource: KernelSource {}
 
-/// Backing memory the CPU may read and write directly, which unlocks the
-/// byte accessors of [`IoBuf`].
+/// Backing memory the CPU may read directly, which unlocks
+/// [`IoBuf::as_slice`].
 ///
 /// # Safety
 ///
 /// In addition to the [`MemorySource`] contract, for as long as the value
-/// exists: ordinary loads and stores to the
-/// [`capacity`](OpaqueSource::capacity) bytes at
-/// [`as_ptr`](KernelSource::as_ptr) have no side effects, so user code may
-/// view them as plain slices.
+/// exists: ordinary loads from the [`capacity`](OpaqueSource::capacity)
+/// bytes at [`as_ptr`](KernelSource::as_ptr) have no side effects, so user
+/// code may view them as a plain slice.
 pub unsafe trait CpuAccessible: MemorySource {}
+
+/// Backing memory the CPU may also write directly, which unlocks
+/// [`IoBuf::as_mut_slice`], [`IoBuf::capacity_mut`] and
+/// [`IoBuf::fill_from`].
+///
+/// Memory mapped read-only (a view of a `memfd` sealed against writes)
+/// is [`CpuAccessible`] without this, so it can be read but not filled:
+///
+/// ```compile_fail,E0599
+/// use core::ptr::NonNull;
+/// use charon::buf::{CpuAccessible, IoBuf, KernelSource, MemorySource, OpaqueSource};
+/// use charon::state::Unsubmitted;
+///
+/// struct Sealed(NonNull<u8>, usize);
+/// // SAFETY: (sketch) a read-only view of a write-sealed memfd.
+/// unsafe impl KernelSource for Sealed {
+///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl OpaqueSource for Sealed {
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl MemorySource for Sealed {}
+/// // SAFETY: (sketch) as above.
+/// unsafe impl CpuAccessible for Sealed {}
+///
+/// fn refill(buf: &mut IoBuf<Sealed, Unsubmitted>) {
+///     buf.fill_from(b"no"); // the pages are mapped read-only
+/// }
+/// ```
+///
+/// and a set with such a member loses the store accessors too:
+///
+/// ```compile_fail,E0599
+/// use core::ptr::NonNull;
+/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
+/// use charon::state::Completed;
+///
+/// struct Sealed(NonNull<u8>, usize);
+/// // SAFETY: (sketch) a read-only view of a write-sealed memfd.
+/// unsafe impl KernelSource for Sealed {
+///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl OpaqueSource for Sealed {
+///     fn capacity(&self) -> usize { self.1 }
+/// }
+/// // SAFETY: (sketch) as above.
+/// unsafe impl MemorySource for Sealed {}
+/// // SAFETY: (sketch) as above.
+/// unsafe impl CpuAccessible for Sealed {}
+///
+/// fn scribble(buf: &mut IoBuf<charon::buffer_set![Heap, Sealed], Completed>) {
+///     let _ = buf.as_slice(); // fine: every member may be read
+///     buf.as_mut_slice().fill(0); // the buffer may be `Sealed`
+/// }
+/// ```
+///
+/// # Safety
+///
+/// In addition to the [`CpuAccessible`] contract, for as long as the value
+/// exists, including across moves and on any thread:
+///
+/// * the [`capacity`](OpaqueSource::capacity) bytes at
+///   [`as_ptr`](KernelSource::as_ptr) are mapped writable in this process,
+///   and ordinary stores to them have no side effects;
+/// * nothing else reads that memory either: no other process, device or
+///   mapping of the same pages.
+pub unsafe trait CpuWritable: CpuAccessible {}
 
 /// Memory that is a range of an object an open descriptor names: a
 /// `memfd`, a `dma-buf`, a file. The sibling of [`KernelSource`] on the
@@ -460,6 +534,10 @@ unsafe impl MemorySource for Heap {}
 // life of the value.
 unsafe impl CpuAccessible for Heap {}
 
+// SAFETY: the heap allocation is writable, plain stores have no side
+// effects, and only this value reaches it.
+unsafe impl CpuWritable for Heap {}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -477,7 +555,9 @@ mod sealed {
 ///
 /// ```
 /// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
+/// use charon::buf::{
+///     CpuAccessible, CpuWritable, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource,
+/// };
 ///
 /// /// Heap memory a pool hands out.
 /// struct Pooled(Heap);
@@ -494,6 +574,8 @@ mod sealed {
 /// unsafe impl MemorySource for Pooled {}
 /// // SAFETY: as above.
 /// unsafe impl CpuAccessible for Pooled {}
+/// // SAFETY: as above.
+/// unsafe impl CpuWritable for Pooled {}
 ///
 /// type Buffers = charon::buffer_set![Heap, Pooled];
 ///
@@ -600,7 +682,9 @@ pub struct There<I>(PhantomData<fn() -> I>);
 ///
 /// ```compile_fail,E0277
 /// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
+/// use charon::buf::{
+///     CpuAccessible, CpuWritable, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource,
+/// };
 ///
 /// /// Heap memory a pool hands out.
 /// struct Pooled(Heap);
@@ -617,6 +701,8 @@ pub struct There<I>(PhantomData<fn() -> I>);
 /// unsafe impl MemorySource for Pooled {}
 /// // SAFETY: as above.
 /// unsafe impl CpuAccessible for Pooled {}
+/// // SAFETY: as above.
+/// unsafe impl CpuWritable for Pooled {}
 ///
 /// type Buffers = charon::buffer_set![Pooled];
 ///
@@ -719,6 +805,10 @@ unsafe impl<H: MemorySource, T: MemorySource> MemorySource for Cons<H, T> {}
 // answers with its address and capacity.
 unsafe impl<H: CpuAccessible, T: CpuAccessible> CpuAccessible for Cons<H, T> {}
 
+// SAFETY: the member is `CpuWritable`, whichever it is, and the set
+// answers with its address and capacity.
+unsafe impl<H: CpuWritable, T: CpuWritable> CpuWritable for Cons<H, T> {}
+
 // SAFETY: `Nil` has no values, so no method can be called and the
 // contract holds vacuously.
 unsafe impl KernelSource for Nil {
@@ -750,6 +840,9 @@ unsafe impl MemorySource for Nil {}
 
 // SAFETY: as for `KernelSource`: there is no value to break it.
 unsafe impl CpuAccessible for Nil {}
+
+// SAFETY: as for `KernelSource`: there is no value to break it.
+unsafe impl CpuWritable for Nil {}
 
 /// The [`Cons`] list of a buffer set:
 /// `buffer_set![A, B, C]` is `Cons<A, Cons<B, Cons<C, Nil>>>`, and
@@ -880,17 +973,23 @@ impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
     /// The meaningful bytes.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `MemorySource` guarantees `capacity` mapped, initialised
-        // bytes that nothing else touches, `CpuAccessible` that plain loads
+        // SAFETY: `MemorySource` guarantees `capacity` readable, initialised
+        // bytes that nothing else writes, `CpuAccessible` that plain loads
         // are fine, `len <= capacity`, and `St: UserOwned` means the kernel
         // holds no pointer into them.
         unsafe { core::slice::from_raw_parts(self.source.as_ptr().as_ptr(), self.len) }
     }
+}
 
+/// Changing the bytes, in every state where the user owns them, for
+/// memory the CPU may store to.
+impl<S: CpuWritable, St: UserOwned> IoBuf<S, St> {
     /// The meaningful bytes, mutably.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: as in `as_slice`, and `&mut self` makes the borrow unique.
+        // SAFETY: as in `as_slice`; `CpuWritable` adds that the bytes are
+        // writable and nothing else reads them, and `&mut self` makes the
+        // borrow unique.
         unsafe { core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.len) }
     }
 }
@@ -920,8 +1019,8 @@ impl<S: KernelSource> IoBuf<S, Unsubmitted> {
     }
 }
 
-/// Filling, for memory the CPU may touch.
-impl<S: CpuAccessible> IoBuf<S, Unsubmitted> {
+/// Filling, for memory the CPU may store to.
+impl<S: CpuWritable> IoBuf<S, Unsubmitted> {
     /// The whole backing memory, regardless of `len`.
     #[must_use]
     pub fn capacity_mut(&mut self) -> &mut [u8] {
@@ -1060,6 +1159,9 @@ mod tests {
     // SAFETY: as above.
     unsafe impl CpuAccessible for Huge {}
 
+    // SAFETY: as above.
+    unsafe impl CpuWritable for Huge {}
+
     /// A buffer of no bytes, the third member.
     #[derive(Debug)]
     struct Empty;
@@ -1086,6 +1188,9 @@ mod tests {
 
     // SAFETY: as above.
     unsafe impl CpuAccessible for Empty {}
+
+    // SAFETY: as above.
+    unsafe impl CpuWritable for Empty {}
 
     #[test]
     fn sets_forward_to_their_member() {

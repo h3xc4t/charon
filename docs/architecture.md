@@ -480,15 +480,16 @@ Unsubmitted --accepted--> InFlight<Running> --cancel--> InFlight<Canceling>
 ```
 
 `IoBuf<S: OpaqueSource, St: BufState>` exposes its bytes only when
-`St: UserOwned` and `S: CpuAccessible`. The in-flight states have no
+`St: UserOwned` and `S: CpuAccessible` (reading) or `S: CpuWritable`
+(writing). The in-flight states have no
 accessors and are only ever held by the engine.
 
-Five `unsafe trait`s. All start from `OpaqueSource` and then fork: one
+Six `unsafe trait`s. All start from `OpaqueSource` and then fork: one
 branch reaches the memory through an address, the other through a
-descriptor (decisions 31, 33, 34):
+descriptor (decisions 31, 33, 34, 35):
 
 ```text
-OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible
+OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible -- CpuWritable
                +-- HandleSource
 ```
 
@@ -511,11 +512,15 @@ OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible
   unbacked. The engine and every backend pass only the address to the
   kernel, which answers `EFAULT` for a byte it cannot reach
   (`truncated_mappings_fail_transfers`).
-- `MemorySource`: also mapped, initialised, and changed by nothing else.
-- `CpuAccessible`: also plain loads and stores without side effects;
-  gates the byte accessors.
+- `MemorySource`: also mapped readable, initialised, and written by
+  nothing else (others may read it, as from a sealed `memfd`).
+- `CpuAccessible`: also plain loads without side effects; gates
+  `as_slice`.
+- `CpuWritable`: also mapped writable, plain stores without side
+  effects, and read by nothing else; gates `as_mut_slice`,
+  `capacity_mut` and `fill_from`. A read-only view stops below it.
 
-`Heap`, `SlabSlice` and `VmSlice` are all three.
+`Heap`, `SlabSlice` and `VmSlice` are all four.
 
 One engine takes one buffer type `S`; a *buffer set* lets that type be
 one of several (decision 32). `buffer_set![A, B]` is
@@ -1090,7 +1095,8 @@ allocator metadata from backing memory:
   (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue systems, and
   `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`, built on `KernelSource`
   (decision 31: anonymous mappings and kernel-only file mappings Native,
-  a CPU view of a sealed memfd Native, of any other file T2).
+  a read-only CPU view of a sealed memfd Native (decision 35), a CPU
+  view of any other file T2).
 
 ## Build order
 
@@ -1488,7 +1494,9 @@ The questions previously open here are settled by Design decisions 6,
     engine's own reservation, are Native, owned with `Busy` checks as
     reservations are; a file mapping used only as a kernel buffer is
     Native; a CPU view of a memfd sealed against writes and shrinking
-    (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, checked at submit) is Native; a
+    (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, checked at submit) is Native,
+    read-only and shared (decision 35: the kernel refuses a shared
+    writable mapping of a write-sealed memfd); a
     CPU view of any other file is T2, an `unsafe fn` whose caller keeps
     "nothing writes or truncates the file while the view lives";
     `MAP_FIXED` over memory charon does not own is refused. Ruled by
@@ -1548,3 +1556,23 @@ The questions previously open here are settled by Design decisions 6,
     supersedes decision 33's "with the first operation that takes a
     handle": mapping one (`MemMap`, stage 2b) needs only descriptor,
     offset and length. Asked by the user: "then add the handle source".
+35. **Readable and writable are separate promises (`CpuWritable`), and
+    a mapping's access is a type parameter of its owner.**
+    `MemorySource` promises memory mapped readable, initialised and
+    written by nothing else; `CpuAccessible` plain loads (`as_slice`);
+    `CpuWritable: CpuAccessible` adds mapped writable, plain stores and
+    read by nothing else (`as_mut_slice`, `capacity_mut`, `fill_from`).
+    `Heap`, `SlabSlice` and `VmSlice` hold all of them, so nothing they
+    allow changes; buffer sets derive `CpuWritable` by delegation, so a
+    read-only member takes the store accessors from the set
+    (`compile_fail` in `buf.rs`). The reason is the view of a sealed
+    `memfd` (decision 31): on Linux 7.3 a `MAP_SHARED` writable mapping
+    of a write-sealed memfd fails `EPERM`, a read-only one succeeds and
+    cannot be `mprotect`ed writable (`EACCES`). The view is that
+    read-only shared mapping, not a private copy. The access itself
+    (none, read, read-write) will be a typestate parameter on the
+    mapping's owner and the slices it hands out, not on `IoBuf`: a
+    parameter there could disagree with the memory, and a buffer set is
+    one `S`. It lands with `MemMap` (stage 2b). Ruled by the user: "We
+    take the read-only shared view approach, but we encode the
+    readable/writable state as a new typestate parameter".

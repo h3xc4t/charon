@@ -44,7 +44,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, KernelSource, MemorySource, OpaqueSource};
+use crate::buf::{CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource};
 use crate::error::{Error, ErrorKind};
 use crate::slab::{GranuleOrder, PageSize};
 use crate::sys;
@@ -387,6 +387,10 @@ unsafe impl MemorySource for VmSlice<'_> {}
 // SAFETY: ordinary loads and stores to committed anonymous memory have no
 // side effects.
 unsafe impl CpuAccessible for VmSlice<'_> {}
+
+// SAFETY: committed anonymous memory is mapped writable, ordinary stores to it have no side
+// effects, and only this value reaches it.
+unsafe impl CpuWritable for VmSlice<'_> {}
 
 #[cfg(test)]
 mod tests {

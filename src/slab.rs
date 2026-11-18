@@ -37,7 +37,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, KernelSource, MemorySource, OpaqueSource};
+use crate::buf::{CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource};
 use crate::error::{Error, ErrorKind};
 use crate::slots::Slots;
 use crate::sys;
@@ -314,6 +314,10 @@ unsafe impl MemorySource for SlabSlice<'_> {}
 // SAFETY: ordinary loads and stores to an anonymous mapping have no side
 // effects.
 unsafe impl CpuAccessible for SlabSlice<'_> {}
+
+// SAFETY: an anonymous mapping is mapped writable, ordinary stores to it have no side
+// effects, and only this value reaches it.
+unsafe impl CpuWritable for SlabSlice<'_> {}
 
 #[cfg(test)]
 mod tests {
