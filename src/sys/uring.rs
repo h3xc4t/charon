@@ -45,6 +45,7 @@ use super::{
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::error::Error;
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
@@ -1190,6 +1191,21 @@ fn region<T>(offset: u32, count: u32) -> Result<usize, Errno> {
         .and_then(|bytes| bytes.checked_add(usize_from(offset)))
         .ok_or(Errno::OVERFLOW)
 }
+
+// The kinds with an opcode are the ones `docs/coverage.md` shows as native.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation: an out-of-bounds index is a build error"
+)]
+const _: () = {
+    let native = coverage::native(Backend::LinuxIoUring, Os::Linux);
+    let mut i = 0;
+    while i < SyscallOpKind::COUNT {
+        let kind = SyscallOpKind::ALL[i];
+        assert!(opcode(kind).is_some() == native.contains(kind), "opcode and coverage disagree");
+        i += 1;
+    }
+};
 
 /// The `io_uring` opcode that implements `kind`, for the kinds this driver
 /// submits. Listed exhaustively, so a new operation kind must decide here.

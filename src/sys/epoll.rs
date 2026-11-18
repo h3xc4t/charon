@@ -25,6 +25,7 @@ use super::{
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::op::SyscallOpKind;
 use crate::slots::BySlot;
@@ -158,17 +159,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        matches!(
-            kind,
-            SyscallOpKind::Read
-                | SyscallOpKind::Write
-                | SyscallOpKind::Recv
-                | SyscallOpKind::Send
-                | SyscallOpKind::Accept
-                | SyscallOpKind::Connect
-                | SyscallOpKind::Timeout
-                | SyscallOpKind::AsyncCancel
-        )
+        coverage::native(Backend::LinuxEpoll, Os::Linux).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {

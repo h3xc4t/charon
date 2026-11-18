@@ -528,6 +528,12 @@ loop and checked at compile time to have no empty row. `candidates(kind,
 active)` yields the viable backends best first; the engine offers the
 operation to each until one accepts.
 
+`src/coverage.rs` classifies the same pairs (decision 27): which kinds a
+driver runs natively (`native`, the set each driver's `supports` reads),
+which are planned or absent, and the worst opt-in tier of each. `const`
+assertions keep it inside the routing table: a native kind must be routed
+to a backend that has a driver and the mechanism.
+
 ### Engine (`src/engine.rs`)
 
 ```text
@@ -1238,9 +1244,12 @@ None. The questions previously open here are settled by Design decisions 6,
     route behind an opt-in not taken is a new `ErrorKind`, `NeedsOptIn`,
     naming the tier and the way in; `Unsupported` remains for no route
     (not built yet, or the OS has no mechanism) and for the kernel's own
-    answer. Coverage becomes a `const` per-operation table of Native,
-    T1–T4, Planned or Absent per backend, with the inventory in
-    `docs/coverage.md`. Today's Limits keep their refusal as the default
+    answer. Coverage is a `const` table (`charon::coverage`) with a cell
+    per operation and backend: the route without an opt-in (Native,
+    Planned or Absent) and the worst opt-in tier, built or planned. The
+    drivers' `supports` read its native sets, and `docs/coverage.md` shows
+    it as a matrix kept current by a test; the inventory against each
+    system's full interface follows. Today's Limits keep their refusal as the default
     and gain an opt-in each (`docs/quirks.md`, "Opt-ins"). The rules are
     `AGENTS.md` §18; only T1 exists in code so far, and the other names are
     planned. Ruled by the user: "cover 100% of the various OS async/syscall

@@ -16,6 +16,8 @@ completions, with buffer ownership tracked in the type system.
 - **`docs/quirks.md`** holds the operating-system quirks and the opt-ins
   (§18): kernel behaviour that conflicts with a promise charon makes, the
   choices the user has, the defaults, and the tier of each opt-in.
+- **`docs/coverage.md`** shows `src/coverage.rs` as a matrix: what each
+  backend does with each operation, with and without an opt-in.
 
 ## Layout
 
@@ -27,6 +29,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath` and `MetadataBuf`: a path the kernel reads, and metadata it writes, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
+| `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
@@ -700,8 +703,10 @@ gives up and why, instead of refusing it as policy. Ruled by the user:
 the caveat of letting the user opt-in to breakage and document why it
 breaks". The design is decision 27 in `docs/architecture.md`.
 
-*Status:* this section is the policy. Today only T1 exists in code (the
-`Quirks` flags). `NeedsOptIn`, `IoBuf<S, Unchecked>`, the `charon::hazmat`
+*Status:* the policy and the classification exist: `charon::coverage`
+(`src/coverage.rs`) holds a `Cell` for every operation kind and backend,
+shown as the matrix in `docs/coverage.md`. Of the opt-ins only T1 exists
+in code (the `Quirks` flags). `NeedsOptIn`, `IoBuf<S, Unchecked>`, the `charon::hazmat`
 and `charon::unsound` modules and their `cfg`s are planned names; until
 they land, every route this section describes is refused as it is today.
 
@@ -716,7 +721,7 @@ behaviour. An opt-in never changes what code that does not take it does.
 | Tier | What it gives up | Gate | Proof of the route |
 |---|---|---|---|
 | T1 | One or more named promises (P2–P10), never memory safety (P1) | A `Quirks` flag (with a typed `Config` value if needed) | Both sides tested against the real kernel |
-| T2 | Memory safety, unless the caller keeps a stated obligation | An `unsafe fn` and, where the buffer leaves the engine's ownership, its own state `IoBuf<S, Unchecked>` | The obligation proven sufficient (Kani, or Lean for the input predicate); sound inputs proven where possible |
+| T2 | Memory safety, or a state the caller set up through the types (a pinned slab), unless the caller keeps a stated obligation | An `unsafe fn` and, where the buffer leaves the engine's ownership, its own state `IoBuf<S, Unchecked>` | The obligation proven sufficient (Kani, or Lean for the input predicate); sound inputs proven where possible |
 | T3 | Soundness rests on a claim no type, proof or test here can establish (hazmat) | `unsafe` plus `--cfg charon_hazmat`, items in `charon::hazmat` | Reported as unverified; the unverifiable claim is named |
 | T4 | Provably unsound for some input it accepts, because of an OS bug or design defect | `unsafe` plus `--cfg charon_unsound`, items in `charon::unsound` | A proof of the unsoundness and a reproducer, kept for reporting to the OS maintainers |
 
@@ -725,8 +730,11 @@ visible in code review (a flag, then `unsafe`, then a build `cfg`).
 
 Two further states complete a coverage cell; neither is an opt-in:
 
-- **Planned:** charon could run the operation but has not built it yet.
-- **Absent:** the operating system has no mechanism for it.
+- **Planned:** the backend has a mechanism; charon has not built it yet.
+- **Absent:** no route keeps the contract: the backend has no mechanism,
+  or only an opt-in reaches one (the pool and sockets). A cell's opt-in
+  tier is recorded beside its route, so `Absent` with a T1 opt-in is a
+  route that only that opt-in opens.
 
 Native routes keep every promise and need nothing.
 
@@ -738,8 +746,9 @@ Ask in order and stop at the first yes:
 2. Does its soundness rest on behaviour that no test, proof or type can
    pin here (foreign code, an unverifiable kernel claim)? **T3.**
 3. Can it cause undefined behaviour (memory changing under a live
-   reference, freed while the kernel can reach it) unless the caller
-   keeps a condition? **T2.**
+   reference, freed while the kernel can reach it), or does it contradict
+   a state the caller set up through the types (`DontNeed` on a slab it
+   pinned), unless the caller keeps a condition? **T2.**
 4. Does it break a numbered promise? **T1**, naming each P-id.
 5. Otherwise it is **Native**.
 

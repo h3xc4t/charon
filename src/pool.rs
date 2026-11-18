@@ -30,6 +30,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(target_os = "linux")]
@@ -458,31 +459,7 @@ impl Driver for Pool<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        matches!(
-            kind,
-            SyscallOpKind::Read
-                | SyscallOpKind::Write
-                | SyscallOpKind::FsSync
-                | SyscallOpKind::AsyncCancel
-        ) || (cfg!(target_os = "linux")
-            && matches!(
-                kind,
-                SyscallOpKind::Statx
-                    | SyscallOpKind::Fallocate
-                    | SyscallOpKind::CopyFileRange
-                    | SyscallOpKind::MemAdvise
-            ))
-            || (cfg!(unix)
-                && matches!(
-                    kind,
-                    SyscallOpKind::Socket
-                        | SyscallOpKind::Shutdown
-                        | SyscallOpKind::OpenAt
-                        | SyscallOpKind::Close
-                        | SyscallOpKind::MkdirAt
-                        | SyscallOpKind::UnlinkAt
-                        | SyscallOpKind::RenameAt
-                ))
+        coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {

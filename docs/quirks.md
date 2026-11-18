@@ -54,14 +54,15 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
-| `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T1 | P10 (fixed transfers use the old pages, not what the buffer shows) | Planned |
+| `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 
-The pinned-slab case is T1, not T2: the old pages stay pinned by the
-buffer table and the new ones belong to the slab, so no memory is freed
-early and nothing changes under a reference charon handed out; what
-breaks is that fixed transfers no longer see the buffer's bytes. The
-partial-page `DontNeed` case is T2 because it zeroes memory charon does
-not own, which may be a live Rust value.
+The partial-page `DontNeed` case is T2 because it zeroes memory charon
+does not own, which may be a live Rust value. The pinned-slab case is T2
+as well, although no memory is freed early: pinning says the pages are
+needed, and `DontNeed` says they are not, so the request contradicts a
+state the caller set up through the type system, and only the caller can
+say which one holds (ruled by the user: "Pinning basically says 'I need
+this' while the Madvise goes against it, so I will put that into T2").
 
 ## Q1: a zero-copy send's buffer is released by the peer
 

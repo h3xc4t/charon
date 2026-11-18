@@ -34,6 +34,7 @@ use super::{
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
@@ -226,16 +227,8 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        matches!(
-            kind,
-            SyscallOpKind::Read
-                | SyscallOpKind::Write
-                | SyscallOpKind::Recv
-                | SyscallOpKind::Accept
-                | SyscallOpKind::Connect
-                | SyscallOpKind::Timeout
-                | SyscallOpKind::AsyncCancel
-        ) || (kind == SyscallOpKind::Send && !cfg!(target_vendor = "apple"))
+        // Apple's set leaves out `Send`, which could raise `SIGPIPE` there.
+        coverage::native(self.backend(), Os::CURRENT).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {

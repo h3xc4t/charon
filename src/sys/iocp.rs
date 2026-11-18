@@ -41,6 +41,7 @@ use super::windows::{check, eof_as_zero, last_error, split_offset};
 use super::{Attachment, Driver as DriverTrait, Event, Moved, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::op::SyscallOpKind;
@@ -243,15 +244,7 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        matches!(
-            kind,
-            SyscallOpKind::Read
-                | SyscallOpKind::Write
-                | SyscallOpKind::Recv
-                | SyscallOpKind::Send
-                | SyscallOpKind::Timeout
-                | SyscallOpKind::AsyncCancel
-        )
+        coverage::native(Backend::WinIocp, Os::Windows).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {

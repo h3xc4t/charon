@@ -13,6 +13,7 @@ use alloc::collections::VecDeque;
 
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
+use crate::coverage::{self, Os};
 use crate::op::SyscallOpKind;
 use crate::sys::{self, Driver, Event, Request, Start, Wait};
 
@@ -41,7 +42,7 @@ impl Driver for Inline {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        matches!(kind, SyscallOpKind::Read | SyscallOpKind::Write | SyscallOpKind::Timeout)
+        coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
