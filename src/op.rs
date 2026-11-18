@@ -901,8 +901,8 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     ///
     /// By default the commit maps every page before it completes, so a
     /// shortage of memory fails it ([`ErrorKind::OutOfMemory`]) instead of
-    /// a later touch: `MADV_POPULATE_WRITE` on Linux (5.14; before, it is
-    /// [`ErrorKind::Unsupported`]), and `MEM_COMMIT`, which charges the
+    /// a later touch: `MADV_POPULATE_WRITE` on Linux (5.14, probed at start-up;
+    /// before, the commit is [`ErrorKind::Unsupported`]), and `MEM_COMMIT`, which charges the
     /// memory, on Windows. Elsewhere it needs
     /// [`Quirks::LAZY_COMMIT`](crate::quirks::Quirks::LAZY_COMMIT) (Q6),
     /// which only allows access: pages come on first touch, and a
@@ -910,8 +910,10 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     ///
     /// The granules must all be reserved, not committed
     /// ([`ErrorKind::InvalidInput`] otherwise), and none may be changing
-    /// ([`ErrorKind::Busy`]). A failed or cancelled commit leaves them
-    /// reserved; the system may hold part of the memory until the
+    /// ([`ErrorKind::Busy`]). A failed commit leaves them reserved, its
+    /// effect uncertain (taking the access back can itself fail); a
+    /// cancelled one, which never started, leaves them reserved. The
+    /// system may hold part of the memory until the
     /// reservation is dropped. On the blocking pool, which runs the
     /// system calls; cancelling has an effect only before a worker starts
     /// it.
@@ -928,9 +930,9 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// otherwise), and none may be changing or held by a
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failed
     /// decommit leaves them reserved, its effect uncertain; a cancelled
-    /// one, which never started, leaves them committed. Linux keeps the
-    /// commit charge until the reservation is dropped, though the pages
-    /// are freed. On the blocking pool of Linux and Windows; elsewhere
+    /// one, which never started, leaves them committed. Linux appears to keep
+    /// the commit charge until the reservation is dropped, though the
+    /// pages are freed (read from the kernel source, not tested; Q6). On the blocking pool of Linux and Windows; elsewhere
     /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
     /// may keep the pages.
     VmDecommit {

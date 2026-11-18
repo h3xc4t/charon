@@ -356,7 +356,7 @@ If memory is short at that touch, the fault cannot fail: Linux's OOM
 killer ends a process, possibly this one. Under strict overcommit
 (`vm.overcommit_memory = 2`), `mprotect` itself charges the memory and
 fails with `ENOMEM` instead; the reservation is not `MAP_NORESERVE`, so
-that this charge happens.
+that this charge happens (unverified; see below).
 
 **What it threatens.** P10: an operation does what it names. A commit
 names memory the caller can use; access alone is not that.
@@ -365,7 +365,7 @@ names memory the caller can use; access alone is not that.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped. Before 5.14 the advice is unknown (`EINVAL`) and the commit is `Unsupported`. macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit tries to take the access back and free what it mapped, so its effect is uncertain. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
 | `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
 
 **Why populating is the default.** It is the commit Windows gives, and
@@ -386,9 +386,15 @@ hint that may keep the pages, so `VmDecommit` is planned there.
 **Pinned by** `commits_populate_unless_lazy` (pages resident after a
 default commit and not after a lazy one, on every Linux primary,
 through `/proc/self/pagemap`; controls: a pool that ignores the flag,
-and a commit that skips populating, each fail it). **Not pinned:** a
+and a commit that skips populating, each fail it), and
+`zero_length_advice_is_still_checked` (the start-up probe's claim;
+control: an unknown advice for zero bytes is refused). **Not pinned:** a
 commit that runs out of memory (no test can exhaust memory safely), and
-the kqueue targets (type-checked only).
+the kqueue targets (type-checked only). **Unverified,** read from the
+kernel source (`mm/mprotect.c`, `mprotect_fixup`) and not tested, since
+no test here can switch the system to strict overcommit: that
+`mprotect` charges the memory under strict overcommit, and that a
+decommit keeps the charge once the pages have been touched.
 
 ## Limits
 

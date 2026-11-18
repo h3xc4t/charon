@@ -393,9 +393,6 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
             | Self::Tee
             | Self::Timeout
             | Self::LinkTimeout
-            // A failed commit takes the access back and frees what it
-            // mapped (`sys::os::commit`).
-            | Self::VmCommit(_)
             // A failed read of a signalfd took no signal; a failed
             // lookup changed nothing.
             | Self::SignalWait(_)
@@ -407,8 +404,10 @@ impl<S: MemorySource, P: Phase> Held<S, P> {
                 FailureEffect::NoEffect
             }
             // A decommit may fail after taking the access away, before the
-            // pages are freed.
+            // pages are freed; a failed commit undoes what it did, but the
+            // undo can fail too (`sys::os::commit`).
             Self::MemAdvise { .. }
+            | Self::VmCommit(_)
             | Self::VmDecommit(_)
             | Self::FsSync
             | Self::Fallocate
@@ -2131,6 +2130,20 @@ mod outcome_tests {
         }
     }
 
+    /// Both changes may fail after part of their work (a commit's undo
+    /// can fail too); neither has started when a cancel stops it.
+    #[test]
+    fn reservation_changes_fail_uncertainly() {
+        use crate::buf::Heap;
+        use crate::vm::{VmId, VmRange};
+        let region = VmId { index: 0, generation: 0 };
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        for held in [Held::<Heap, Running>::VmCommit(range), Held::VmDecommit(range)] {
+            assert_eq!(held.quiet_failure(), FailureEffect::Uncertain);
+            assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
+        }
+    }
+
     #[test]
     fn only_fsync_fails_uncertainly() {
         use crate::buf::Heap;
@@ -3584,8 +3597,30 @@ mod tests {
 
     #[test]
     fn reservations_refuse_changes_that_cannot_start() {
+        for &backends in &ALL {
+            refuses_changes_that_cannot_start(backends);
+        }
+        // Without workers nothing commits; the pool is then off, so only
+        // the pollers remain.
+        for &backends in &POLLERS {
+            let idle = reservation();
+            let config = config(backends).with_workers(0);
+            Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+                let id = engine.register_reservation(&idle).expect("register");
+                let op = SyscallOp::VmCommit { range: granules(id, 0, 1) };
+                assert_eq!(
+                    engine.submit(op).expect_err("no pool").error.kind(),
+                    ErrorKind::Unsupported
+                );
+                assert!(!idle.is_committed(0), "a rejected commit changes nothing");
+            })
+            .expect("engine");
+        }
+    }
+
+    fn refuses_changes_that_cannot_start(backends: BackendMask) {
         let reservation = reservation();
-        Engine::<VmSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
             let id = engine.register_reservation(&reservation).expect("register");
             let cases = [
                 (SyscallOp::VmDecommit { range: granules(id, 0, 1) }, ErrorKind::InvalidInput),
@@ -3615,33 +3650,22 @@ mod tests {
                 engine.submit(again).expect_err("committed").error.kind(),
                 ErrorKind::InvalidInput
             );
-            // Without workers nothing commits.
-        })
-        .expect("engine");
-        let idle = self::reservation();
-        let config = config(URING).with_workers(0);
-        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
-            let id = engine.register_reservation(&idle).expect("register");
-            let op = SyscallOp::VmCommit { range: granules(id, 0, 1) };
-            assert_eq!(
-                engine.submit(op).expect_err("no pool").error.kind(),
-                ErrorKind::Unsupported
-            );
-            assert!(!idle.is_committed(0), "a rejected commit changes nothing");
         })
         .expect("engine");
     }
 
     #[test]
     fn reservation_tables_fill_up() {
-        let (first, second) = (reservation(), reservation());
-        let config = config(POOL).with_registered_reservations(1);
-        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
-            engine.register_reservation(&first).expect("room for one");
-            let full = engine.register_reservation(&second).expect_err("full");
-            assert_eq!(full.kind(), ErrorKind::Busy);
-        })
-        .expect("engine");
+        for &backends in &ALL {
+            let (first, second) = (reservation(), reservation());
+            let config = config(backends).with_registered_reservations(1);
+            Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+                engine.register_reservation(&first).expect("room for one");
+                let full = engine.register_reservation(&second).expect_err("full");
+                assert_eq!(full.kind(), ErrorKind::Busy);
+            })
+            .expect("engine");
+        }
     }
 
     /// Q6, both sides against the kernel: by default a commit maps every
@@ -3666,6 +3690,79 @@ mod tests {
                     }
                 })
                 .expect("engine");
+            }
+        }
+    }
+
+    /// Committed granules carry real transfers, committed both ways: a
+    /// write from one granule and a read back into another.
+    #[test]
+    fn committed_granules_carry_transfers() {
+        let pattern: Vec<u8> = (0..1_u32 << 16).map(|i| (i % 251).to_le_bytes()[0]).collect();
+        for quirks in [Quirks::empty(), Quirks::LAZY_COMMIT] {
+            for &backends in &ALL {
+                let reservation = reservation();
+                let file = memfd();
+                let config = config(backends).with_quirks(quirks);
+                Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+                    let id = engine.register_reservation(&reservation).expect("register");
+                    let outcome = change(engine, granules(id, 0, 2), Change::Commit);
+                    assert_eq!(outcome, TerminalOutcome::Completed(0));
+                    let mut source = IoBuf::new(reservation.take(0).expect("committed"));
+                    source.fill_from(&pattern);
+                    let write = SyscallOp::Write {
+                        target: file.as_fd().into(),
+                        buf: source,
+                        offset: Some(0),
+                    };
+                    let _ticket = engine.submit(write).expect("submit");
+                    let done = only(engine);
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16), "{quirks:?}");
+                    drop(done);
+
+                    let sink = IoBuf::new(reservation.take(1).expect("committed"));
+                    let read =
+                        SyscallOp::Read { target: file.as_fd().into(), buf: sink, offset: Some(0) };
+                    let _ticket = engine.submit(read).expect("submit");
+                    let done = only(engine);
+                    assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16), "{quirks:?}");
+                    let Done::Read(sink) = done.done else { panic!("not a read") };
+                    assert!(sink.as_slice() == pattern.as_slice(), "{quirks:?} {backends:?}");
+                })
+                .expect("engine");
+            }
+        }
+    }
+
+    /// Leaving the scope with changes in flight cancels them and waits for
+    /// each to end: no granule stays changing.
+    #[test]
+    fn teardown_ends_changes_in_flight() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let outcome = change(engine, granules(id, 2, 2), Change::Commit);
+                assert_eq!(outcome, TerminalOutcome::Completed(0));
+                let commit = SyscallOp::VmCommit { range: granules(id, 0, 2) };
+                let decommit = SyscallOp::VmDecommit { range: granules(id, 2, 2) };
+                let _first = engine.submit(commit).expect("submit");
+                let _second = engine.submit(decommit).expect("submit");
+                assert_eq!(engine.in_flight(), 2);
+            })
+            .expect("engine");
+            let two = NonZeroU32::new(2).expect("two");
+            for change in [Change::Commit, Change::Decommit] {
+                for first in [0, 2] {
+                    let state = reservation.check(first, two, change);
+                    let busy = state.as_ref().is_err_and(|error| error.kind() == ErrorKind::Busy);
+                    assert!(!busy, "granules {first}.. still changing ({backends:?})");
+                }
+            }
+            // Teardown cancels both, so each either ran or not, as a whole.
+            for first in [0, 2] {
+                let second = first + 1;
+                assert_eq!(reservation.is_committed(first), reservation.is_committed(second));
             }
         }
     }

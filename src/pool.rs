@@ -421,6 +421,9 @@ pub(crate) struct Pool<'env> {
     shared: &'env Shared,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
+    /// Whether a commit can map its pages so that a shortage fails it:
+    /// Linux 5.14 and later, probed once.
+    populates: bool,
 }
 
 impl<'env> Pool<'env> {
@@ -450,7 +453,12 @@ impl<'env> Pool<'env> {
                 Err(_) => break,
             }
         }
-        Ok(Self { jobs, results, shared, quirks })
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let populates = sys::os::populates();
+        // Miri runs no `madvise`; no test under it commits.
+        #[cfg(any(not(target_os = "linux"), miri))]
+        let populates = false;
+        Ok(Self { jobs, results, shared, quirks, populates })
     }
 
     /// Whether the pool takes name lookups: where it can run one, and
@@ -460,8 +468,8 @@ impl<'env> Pool<'env> {
         cfg!(any(target_os = "linux", kqueue)) && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
     }
 
-    /// How the pool commits: populating where the system can (Linux, and
-    /// Windows, whose commit charges the memory); only allowing access
+    /// How the pool commits: populating where the system can (Linux 5.14,
+    /// and Windows, whose commit charges the memory); only allowing access
     /// with [`Quirks::LAZY_COMMIT`] (Q6), on Linux too; `None` where it
     /// cannot keep the promise and the flag is not set.
     const fn commit(&self) -> Option<crate::vm::Commit> {
@@ -470,7 +478,7 @@ impl<'env> Pool<'env> {
             Some(Commit::Populate)
         } else if self.quirks.contains(Quirks::LAZY_COMMIT) {
             Some(Commit::Lazy)
-        } else if cfg!(target_os = "linux") {
+        } else if self.populates {
             Some(Commit::Populate)
         } else {
             None

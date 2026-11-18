@@ -50,10 +50,21 @@ pub(crate) fn page_size() -> usize {
     rustix::param::page_size()
 }
 
+/// Whether the kernel knows `MADV_POPULATE_WRITE` (Linux 5.14). The
+/// kernel checks the advice before the range, so a call for zero bytes
+/// answers without touching memory
+/// (`zero_length_advice_is_still_checked`).
+#[cfg(target_os = "linux")]
+pub(crate) fn populates() -> bool {
+    let address = core::ptr::without_provenance_mut(page_size());
+    // SAFETY: a range of zero bytes covers no memory.
+    unsafe { rustix::mm::madvise(address, 0, rustix::mm::Advice::LinuxPopulateWrite) }.is_ok()
+}
+
 /// Reserves `len` bytes of private address space with no access, for a
 /// [`Reservation`](crate::vm::Reservation). Not `MAP_NORESERVE`: under
 /// strict overcommit, making it writable then charges the memory, so a
-/// commit fails up front.
+/// commit fails up front (read from the kernel source, not tested; Q6).
 pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
     use rustix::mm::{MapFlags, ProtFlags};
     // SAFETY: a new anonymous mapping at an address the kernel chooses
@@ -980,5 +991,24 @@ mod tests {
         // SAFETY: written in full above.
         let metadata = unsafe { decode_metadata(&buf) }.expect("metadata");
         assert_eq!(metadata.modified, None);
+    }
+
+    /// `populates` rests on Linux checking the advice before the range: a
+    /// call for zero bytes still refuses an advice it does not know
+    /// (control: an unknown advice), and accepts a known one.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not run madvise")]
+    fn zero_length_advice_is_still_checked() {
+        let address = core::ptr::without_provenance_mut::<libc::c_void>(page_size());
+        // SAFETY: a range of zero bytes covers no memory.
+        let unknown = unsafe { libc::madvise(address, 0, 9999) };
+        let errno = Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().expect("errno"),
+        );
+        assert_eq!((unknown, errno), (-1, Errno::INVAL));
+        // SAFETY: as above.
+        let known = unsafe { libc::madvise(address, 0, libc::MADV_POPULATE_WRITE) };
+        assert_eq!(known, 0, "this kernel has MADV_POPULATE_WRITE (5.14)");
+        assert!(populates());
     }
 }
