@@ -44,7 +44,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, KernelSource, MemorySource};
+use crate::buf::{CpuAccessible, KernelSource, MemorySource, RemoteSource};
 use crate::error::{Error, ErrorKind};
 use crate::slab::{GranuleOrder, PageSize};
 use crate::sys;
@@ -368,12 +368,15 @@ unsafe impl KernelSource for VmSlice<'_> {
         self.address
     }
 
-    fn capacity(&self) -> usize {
-        self.reservation.granule()
-    }
-
     fn page_size(&self) -> PageSize {
         PageSize::Base
+    }
+}
+
+// SAFETY: as for `KernelSource` above.
+unsafe impl RemoteSource for VmSlice<'_> {
+    fn capacity(&self) -> usize {
+        self.reservation.granule()
     }
 }
 

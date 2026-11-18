@@ -37,7 +37,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, KernelSource, MemorySource};
+use crate::buf::{CpuAccessible, KernelSource, MemorySource, RemoteSource};
 use crate::error::{Error, ErrorKind};
 use crate::slots::Slots;
 use crate::sys;
@@ -295,12 +295,15 @@ unsafe impl KernelSource for SlabSlice<'_> {
         self.address
     }
 
-    fn capacity(&self) -> usize {
-        self.slab.granule()
-    }
-
     fn page_size(&self) -> PageSize {
         self.slab.page_size()
+    }
+}
+
+// SAFETY: as for `KernelSource` above.
+unsafe impl RemoteSource for SlabSlice<'_> {
+    fn capacity(&self) -> usize {
+        self.slab.granule()
     }
 }
 

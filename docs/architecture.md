@@ -483,8 +483,13 @@ Unsubmitted --accepted--> InFlight<Running> --cancel--> InFlight<Canceling>
 `St: UserOwned` and `S: CpuAccessible`. The in-flight states have no
 accessors and are only ever held by the engine.
 
-Three `unsafe trait`s, each adding to the one before (decision 31):
+Four `unsafe trait`s, each adding to the one before (decisions 31, 33):
 
+- `RemoteSource`: memory of a fixed size that the value holds, which
+  this process may have no address for (device memory reached through a
+  handle). It carries `capacity`; `IoBuf` needs only this, so a buffer
+  set may hold such a member. No operation takes one: the engine and
+  every operation need `KernelSource` (`compile_fail` in `buf.rs`).
 - `KernelSource`: a stable address across moves, address space the value
   holds, no Rust reference into it, usable from any thread. Nothing about
   the bytes: they may be changed from outside (a shared file mapping) or
@@ -900,7 +905,7 @@ allocator metadata from backing memory:
   `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`, one
   per level). Still to come for device-local `dma-buf` and Vulkan
   `VkDeviceMemory`: *handle-backed* storage (`MemoryRegion` /
-  `BufferSlice`) with no address at all, separate from both:
+  `BufferSlice`) with no address at all, `RemoteSource` only (decision 33):
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
@@ -1485,10 +1490,23 @@ The questions previously open here are settled by Design decisions 6,
     Rust has no type inequality on stable, so a set is ordered and keeps
     duplicates; a duplicate only makes narrowing ambiguous. Purpose: the
     way to hand external buffers (Vulkan) to the engine and back. Still
-    to come: embedding one set into a larger one, and handle-backed
-    members (`MemoryRegion`/`BufferSlice`, no address), which a set can
-    hold only once a contract below `KernelSource` exists for them; the
+    to come: embedding one set into a larger one; handle-backed
+    members (`MemoryRegion`/`BufferSlice`, no address) are
+    `RemoteSource` (decision 33); the
     handoff itself is an engine operation waiting on the exported fence
     (`sync_file`), not a type. Asked by the user: "evaluate if rust's
     type system is capable of forming unions sets of buffer types",
     then "continue with the Recommendation".
+33. **Memory with no address is a contract of its own (`RemoteSource`),
+    below `KernelSource`.** It holds only `capacity` (moved down from
+    `KernelSource`) and the promise that the value holds that much
+    memory, fixed across moves and threads; `KernelSource: RemoteSource`
+    adds the address. `IoBuf` and `widen`/`narrow` need only
+    `RemoteSource`, so a buffer set carries device memory (Vulkan,
+    unmapped `dma-buf`) beside host memory; the engine, `SyscallOp` and
+    the drivers keep `KernelSource`, so a set with such a member cannot
+    be submitted (`compile_fail` in `buf.rs`). No handle accessor yet:
+    it comes with the first operation that takes a handle, so its shape
+    (descriptor, `VkDeviceMemory`, offset) is set by a real user. Unrelated
+    to `engine::Remote`. Asked by the user: "add a contract
+    "RemoteSource"".

@@ -2176,7 +2176,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::buf::Heap;
+    use crate::buf::{Heap, RemoteSource};
     use core::num::NonZeroU64;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
@@ -3414,12 +3414,15 @@ mod tests {
             self.0.as_ptr()
         }
 
-        fn capacity(&self) -> usize {
-            self.0.capacity()
-        }
-
         fn page_size(&self) -> crate::slab::PageSize {
             crate::slab::PageSize::Huge
+        }
+    }
+
+    // SAFETY: as for `KernelSource` above.
+    unsafe impl RemoteSource for ClaimsHuge<'_> {
+        fn capacity(&self) -> usize {
+            self.0.capacity()
         }
     }
 
@@ -3486,7 +3489,10 @@ mod tests {
         fn as_ptr(&self) -> core::ptr::NonNull<u8> {
             self.base
         }
+    }
 
+    // SAFETY: as for `KernelSource` above.
+    unsafe impl RemoteSource for Mapping {
         fn capacity(&self) -> usize {
             self.len
         }
@@ -3535,7 +3541,10 @@ mod tests {
         fn as_ptr(&self) -> core::ptr::NonNull<u8> {
             self.0.base
         }
+    }
 
+    // SAFETY: as for `KernelSource` above.
+    unsafe impl RemoteSource for View<'_> {
         fn capacity(&self) -> usize {
             self.0.len
         }
