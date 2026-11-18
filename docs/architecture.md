@@ -1011,7 +1011,9 @@ allocator metadata from backing memory:
   can run between the check and the call. Windows documents
   `WSA_INVALID_HANDLE` for a completed lookup, but not whether the
   handle's value can meanwhile be reused by another lookup, which the
-  late cancel would then end. Winsock is started on the
+  late cancel would then end; whether that keeps the route native is
+  an open decision, deferred until charon runs on Windows. Winsock is
+  started on the
   first lookup and never cleaned up, a flag in the `ProcessControlBlock`.
   Hosts go to Windows as UTF-16 of at most 255 units (a DNS name has 253
   characters); longer, or not UTF-8, is `InvalidInput`. `NS_ALL` asks
@@ -1086,7 +1088,7 @@ Each phase unlocks the next without breaking earlier invariants:
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue
       (Apple behind Q2) and IOCP (console close, log-off and shutdown
       behind Q3, Ctrl-C behind Q4); `ResolveDns` on the Unix pool (behind
-      Q5), *open there:* IOCP):
+      Q5) and IOCP (type-checked only; its tier is an open decision)):
       `RecvZeroCopy`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**
@@ -1122,7 +1124,14 @@ Each phase unlocks the next without breaking earlier invariants:
 
 ## Open decisions
 
-None. The questions previously open here are settled by Design decisions 6,
+- **The tier of `ResolveDns` on IOCP.** It is recorded as native, with no
+  flag, but rests on the unverified cancel residual in "Name lookups"
+  (a late `GetAddrInfoExCancel` could end another lookup if Windows
+  reuses the handle's value). The alternative is an opt-in. Deferred by
+  the user until charon runs on Windows, where the residual can be
+  probed; until then the cell stays native.
+
+The questions previously open here are settled by Design decisions 6,
 14–17 and 21–23.
 
 ## Design decisions
