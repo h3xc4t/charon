@@ -171,7 +171,10 @@ impl<T> BySlot<T> {
     }
 
     /// How many slots it has room for.
-    #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue visits every slot"))]
+    #[cfg_attr(
+        not(any(kqueue, windows)),
+        expect(dead_code, reason = "only the kqueue and IOCP drivers visit every slot")
+    )]
     pub(crate) const fn capacity(&self) -> usize {
         self.entries.len()
     }

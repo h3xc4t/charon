@@ -1736,15 +1736,32 @@ fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
     Ok(Request::SignalWait { signals: buf.signals(), out })
 }
 
-#[cfg(not(any(target_os = "linux", kqueue)))]
+/// A signal wait's request. Its signals must be blocked, or the console
+/// handler would leave their events to the default, which ends the
+/// process (process-wide on Windows, which has no per-thread mask).
+#[cfg(windows)]
+fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
+    if !crate::sys::signal::blocked(buf.signals()) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    // SAFETY: as on Linux: the buffer lives in the slot until the terminal
+    // event, and a rejected operation's request is dropped first.
+    let out = RawBuf::new(unsafe { buf.raw() }, crate::sys::signal::RECORD_LEN);
+    Ok(Request::SignalWait { signals: buf.signals(), out })
+}
+
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 const fn signal_wait<'a>(buf: &SignalBuf) -> Result<Request<'a>, Error> {
     buf.unreachable()
 }
 
 /// The signal a finished wait took: the record the kernel or the driver
 /// wrote, if it wrote a whole one.
-#[cfg(any(target_os = "linux", kqueue))]
-#[cfg_attr(kqueue, expect(clippy::missing_const_for_fn, reason = "decodes bytes on Linux"))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
+#[cfg_attr(
+    any(kqueue, windows),
+    expect(clippy::missing_const_for_fn, reason = "decodes bytes on Linux")
+)]
 fn signal_info(buf: &SignalBuf, outcome: TerminalOutcome) -> Option<SignalInfo> {
     let TerminalOutcome::Completed(len) = outcome else {
         return None;
@@ -1758,7 +1775,7 @@ fn signal_info(buf: &SignalBuf, outcome: TerminalOutcome) -> Option<SignalInfo> 
     crate::sys::signal::decode(&record)
 }
 
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<SignalInfo> {
     buf.unreachable()
 }

@@ -17,6 +17,12 @@
 //! Timers are a queue of deadlines driving the wait timeout; wakeups are
 //! posted packets. Neither uses a handle.
 //!
+//! Signal waits are console control events (`sys::console`): the process's
+//! console handler records the event as pending and posts a packet to the
+//! port of every engine with a wait in flight; the driver then lets each
+//! wait take a pending signal of its set, on its own thread, and writes
+//! the wait's record there.
+//!
 //! Type-checked for Windows; not executed by the test suite, which runs on
 //! Linux.
 #![allow(unsafe_code, reason = "completion-port system calls and the OVERLAPPED array")]
@@ -37,14 +43,16 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::console;
 use super::windows::{check, eof_as_zero, last_error, split_offset};
-use super::{Attachment, Driver as DriverTrait, Event, Moved, Request, Start, Wait};
+use super::{Attachment, Driver as DriverTrait, Event, Moved, RawBuf, Request, Start, Wait};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::SyscallOpKind;
+use crate::op::{SignalInfo, SignalSet, SyscallOpKind};
+use crate::quirks::Quirks;
 use crate::slots::BySlot;
 use crate::timers::Timers;
 
@@ -52,6 +60,10 @@ use crate::timers::Timers;
 const IO_KEY: usize = 1;
 /// Completion key of wakeup packets.
 const WAKE_KEY: usize = 2;
+/// Completion key of the console handler's wakeups (`sys::console`). The
+/// driver needs no packet to find a signal (it checks the pending set on
+/// every poll while it has waits); the packet only ends a blocking wait.
+pub(crate) const SIGNAL_KEY: usize = 3;
 
 /// Most packets taken from the port per wait.
 const ENTRIES: u32 = 64;
@@ -127,6 +139,24 @@ impl OverlappedArray {
     }
 }
 
+/// A signal wait: the signals it takes, and the room for the record of the
+/// one it takes, which the engine keeps until the terminal event.
+#[derive(Debug)]
+struct Waiter {
+    signals: SignalSet,
+    out: RawBuf,
+}
+
+/// Writes the record of `info` to `out` and returns its length.
+fn write_record(out: RawBuf, info: SignalInfo) -> u32 {
+    // SAFETY: `out` is a `SignalBuf`'s record, allocated for one
+    // `console::Record` (`SignalInfo`) and so aligned for it, which the
+    // engine keeps alive and nothing else touches while the wait is in
+    // flight.
+    unsafe { out.ptr.cast::<console::Record>().write(info) };
+    u32::try_from(console::RECORD_LEN).unwrap_or(0)
+}
+
 /// The completion-port driver.
 pub(crate) struct Driver<'env> {
     port: BorrowedHandle<'env>,
@@ -134,6 +164,13 @@ pub(crate) struct Driver<'env> {
     /// Handles kept open for operations in flight, by engine slot.
     pending: BySlot<Arc<OwnedHandle>>,
     timers: Timers,
+    /// Signal waits, by engine slot.
+    waiters: BySlot<Waiter>,
+    /// How many there are; while any is, the console handler wakes
+    /// `port` (`console::listen`).
+    waits: usize,
+    /// From [`Config::quirks`](crate::engine::Config::quirks).
+    quirks: Quirks,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
     entries: Vec<OVERLAPPED_ENTRY>,
@@ -144,17 +181,21 @@ impl core::fmt::Debug for Driver<'_> {
         f.debug_struct("iocp::Driver")
             .field("port", &self.port)
             .field("pending", &self.pending)
+            .field("waiters", &self.waiters)
             .finish_non_exhaustive()
     }
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(port: BorrowedHandle<'env>, capacity: usize) -> Self {
+    pub(crate) fn new(port: BorrowedHandle<'env>, capacity: usize, quirks: Quirks) -> Self {
         Self {
             port,
             overlapped: OverlappedArray::new(capacity),
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
+            waiters: BySlot::new(capacity),
+            waits: 0,
+            quirks,
             ready: VecDeque::with_capacity(capacity),
             entries: (0..ENTRIES).map(|_| OVERLAPPED_ENTRY::default()).collect(),
         }
@@ -183,6 +224,75 @@ impl<'env> Driver<'env> {
             Start::Accepted
         } else {
             Start::Rejected(Error::new(ErrorKind::Busy))
+        }
+    }
+
+    /// Starts a signal wait: has the console handler wake this port (and
+    /// act on the ending events, under Q3), then takes a signal already
+    /// pending, which no packet would report.
+    fn start_signal_wait(
+        &mut self,
+        cookie: CompletionCookie,
+        signals: SignalSet,
+        out: RawBuf,
+    ) -> Start {
+        let ending = console::needs_opt_in(signals);
+        if ending && !self.quirks.contains(Quirks::CONSOLE_END_NOTIFY_ONLY) {
+            return Start::Declined;
+        }
+        if self.waiters.insert(cookie, Waiter { signals, out }).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        if self.waits == 0
+            && let Err(error) = console::listen(self.port)
+        {
+            self.waiters.remove(cookie);
+            return Start::Rejected(error);
+        }
+        self.waits = self.waits.saturating_add(1);
+        if ending {
+            console::arm(signals);
+        }
+        if let Some(event) = self.take(cookie) {
+            self.ready.push_back(event);
+        }
+        Start::Accepted
+    }
+
+    /// Ends a wait's hold on the console handler, for its `signals`.
+    fn release(&mut self, signals: SignalSet) {
+        if console::needs_opt_in(signals) {
+            console::disarm(signals);
+        }
+        self.waits = self.waits.saturating_sub(1);
+        if self.waits == 0 {
+            console::unlisten(self.port);
+        }
+    }
+
+    /// Ends the wait `cookie` with a pending signal of its set, if there
+    /// is one.
+    fn take(&mut self, cookie: CompletionCookie) -> Option<Event> {
+        let waiter = self.waiters.get(cookie)?;
+        let signal = console::take_pending(waiter.signals)?;
+        let len = write_record(waiter.out, SignalInfo { signal, origin: None });
+        let waiter = self.waiters.remove(cookie)?;
+        self.release(waiter.signals);
+        Some(Event::new(cookie, Ok(len)))
+    }
+
+    /// Lets every signal wait take a pending signal of its set.
+    fn on_signals(&mut self, out: &mut VecDeque<Event>) {
+        for index in 0..self.waiters.capacity() {
+            if self.waits == 0 {
+                return;
+            }
+            let Some((cookie, _)) = self.waiters.get_slot(index) else {
+                continue;
+            };
+            if let Some(event) = self.take(cookie) {
+                out.push_back(event);
+            }
         }
     }
 
@@ -229,6 +339,13 @@ impl<'env> Driver<'env> {
 
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
+        // Signal waits still in flight hold nothing of the kernel's; only
+        // the handler's hold on the port, which must end before it closes.
+        for index in 0..self.waiters.capacity() {
+            if let Some((_, waiter)) = self.waiters.remove_slot(index) {
+                self.release(waiter.signals);
+            }
+        }
         // With an operation still in flight the kernel may yet write into
         // the array: leak it rather than free it.
         if (0..self.overlapped.len).all(|index| self.pending.get_slot(index).is_none()) {
@@ -276,8 +393,10 @@ impl DriverTrait for Driver<'_> {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             // Only io_uring links operations.
-            | Request::LinkTimeout { .. }
-            | Request::SignalWait { .. } => return Start::Declined,
+            | Request::LinkTimeout { .. } => return Start::Declined,
+            Request::SignalWait { signals, out } => {
+                return self.start_signal_wait(cookie, signals, out);
+            }
         };
         let Some(registered) =
             target.registered.filter(|registered| registered.attachment == Attachment::Associated)
@@ -339,6 +458,9 @@ impl DriverTrait for Driver<'_> {
             check(canceled).ok();
         } else if self.timers.cancel(cookie) {
             self.ready.push_back(Event::canceled(cookie));
+        } else if let Some(waiter) = self.waiters.remove(cookie) {
+            self.release(waiter.signals);
+            self.ready.push_back(Event::canceled(cookie));
         }
     }
 
@@ -371,6 +493,11 @@ impl DriverTrait for Driver<'_> {
             self.on_packet(entry, out);
         }
         self.entries = entries;
+        // The handler's packets only end the wait above: a signal that came
+        // is in the pending set, checked whether or not a packet was seen.
+        if self.waits > 0 {
+            self.on_signals(out);
+        }
         self.timers.expire(out);
         Ok(())
     }

@@ -33,6 +33,8 @@ pub(crate) type RawDescriptor = std::os::fd::RawFd;
 pub(crate) type RawDescriptor = std::os::windows::io::RawHandle;
 pub(crate) use crate::path::{RawMetadata, RawPath};
 
+#[cfg(any(windows, test, kani))]
+pub(crate) mod console;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 #[cfg(windows)]
@@ -52,6 +54,11 @@ pub(crate) mod windows;
 pub(crate) use unix as os;
 #[cfg(windows)]
 pub(crate) use windows as os;
+
+/// Console control events stand for signals on Windows, with the same
+/// record shape as on kqueue.
+#[cfg(windows)]
+pub(crate) use console as signal;
 
 /// Memory an operation reads from or writes into. Owned by the engine's
 /// slot table for as long as the operation is in flight.
@@ -518,10 +525,10 @@ pub(crate) enum Request<'a> {
     /// A wait for one of `signals`, writing its record to `out`, room the
     /// engine owns (in the operation's [`SignalBuf`](crate::path::SignalBuf))
     /// until the terminal event. On Linux a read of one record from the
-    /// buffer's signalfd, `target`; the kqueue driver takes the signal
-    /// itself and writes a [`SignalInfo`](crate::op::SignalInfo).
+    /// buffer's signalfd, `target`; the kqueue and IOCP drivers take the
+    /// signal themselves and write a [`SignalInfo`](crate::op::SignalInfo).
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, windows)),
         expect(dead_code, reason = "no `SignalBuf` exists on this system")
     )]
     SignalWait {
@@ -559,7 +566,7 @@ impl<'a> Request<'a> {
             Self::SignalWait { target, out, .. } => {
                 (target, Attempt::Transfer(Transfer::Read { offset: None }, out))
             }
-            // The kqueue driver waits for signals itself.
+            // The kqueue and IOCP drivers wait for signals themselves.
             #[cfg(not(target_os = "linux"))]
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
@@ -833,8 +840,8 @@ impl<'env> Primary<'env> {
     /// engine can use.
     pub(crate) fn open(
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
-            expect(unused_variables, reason = "only Linux and kqueue read it")
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "every driver but the pool reads it")
         )]
         config: &crate::engine::Config,
         capacity: usize,
@@ -855,7 +862,7 @@ impl<'env> Primary<'env> {
             #[cfg(windows)]
             Notifier::Port(port) => {
                 use std::os::windows::io::AsHandle as _;
-                Self::Iocp(iocp::Driver::new(port.as_handle(), capacity))
+                Self::Iocp(iocp::Driver::new(port.as_handle(), capacity, config.quirks))
             }
         }
     }

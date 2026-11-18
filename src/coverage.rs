@@ -202,9 +202,17 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
         }
         (Backend::DarwinKqueue, Os::Apple) => READINESS,
-        (Backend::WinIocp, Os::Windows) => {
-            KindSet::of(&[K::Read, K::Write, K::Recv, K::Send, K::Timeout, K::AsyncCancel])
-        }
+        // `SignalWait` for the console events that can be taken (Ctrl-C,
+        // Ctrl-Break); the ending ones need Q3.
+        (Backend::WinIocp, Os::Windows) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::Recv,
+            K::Send,
+            K::Timeout,
+            K::SignalWait,
+            K::AsyncCancel,
+        ]),
         (Backend::BlockingPool, _) => {
             let mut set = KindSet::of(&[K::Read, K::Write, K::FsSync, K::AsyncCancel]);
             if matches!(os, Os::Linux) {
@@ -288,8 +296,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend) -> Option<OptIn> {
     match (kind, backend) {
         // Q1: leak zero-copy buffers a stalled peer never releases. Q2:
         // take a signal with `sigpending` and `sigwait`, which can block
-        // (P6).
-        (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue) => {
+        // (P6). Q3: report console close, log-off and shutdown, which end
+        // the process anyway (P10).
+        (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
             Some(built(OptInTier::T1))
         }
         // A copying send where `SEND_ZC` is missing (P10); work that can
@@ -540,6 +549,10 @@ mod tests {
         assert_eq!(
             cell(K::SignalWait, B::BsdKqueue, Os::Bsd),
             Cell { route: Route::Native, opt_in: None }
+        );
+        assert_eq!(
+            cell(K::SignalWait, B::WinIocp, Os::Windows),
+            Cell { route: Route::Native, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(at(K::ResolveDns, B::LinuxIoUring), Cell { route: Route::Absent, opt_in: None });
     }

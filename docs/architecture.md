@@ -955,8 +955,8 @@ allocator metadata from backing memory:
   while they are pending, and the kernel keeps the file they started with
   (`a_pending_operation_keeps_its_file_when_the_slot_is_reused`). Other
   primaries keep using the engine's descriptor.
-- **Signals as completions:** `SignalWait` on io_uring, epoll and kqueue
-  is done. On Linux
+- **Signals as completions:** `SignalWait` on io_uring, epoll, kqueue
+  and IOCP is done. On Linux
   a `SignalBuf` holds a non-blocking signalfd for a `SignalSet` and the
   128-byte record, read through charon's own integer layout. The caller
   blocks the signals on the main thread before any other thread starts
@@ -972,8 +972,16 @@ allocator metadata from backing memory:
   `sigtimedwait` (FreeBSD, DragonFly), checked again at submit for one
   already pending. Apple systems lack `sigtimedwait`; the
   `SIGNAL_WAIT_MAY_BLOCK` opt-in (Q2, T1, P6) takes it with `sigpending`
-  and `sigwait`, and the wait is refused without it. Type-checked only.
-  *Open:* console events on Windows.
+  and `sigwait`, and the wait is refused without it. On Windows console
+  control events stand for signals (Ctrl-C `Interrupt`, Ctrl-Break
+  `Quit`, close `Hangup`, log-off and shutdown `Terminate`): one
+  process-wide console handler, installed by `block_on_this_thread`,
+  marks a signal pending and posts to the port of each engine with a
+  wait in flight, under one lock the engine also takes to remove its
+  port before it closes; the IOCP driver takes the signal on the engine
+  thread. Close, log-off and shutdown end the process anyway, so a wait
+  for them needs `CONSOLE_END_NOTIFY_ONLY` (Q3, T1, P10). kqueue and IOCP
+  are type-checked only.
 - **More operations:** DNS (pool), `RecvZeroCopy`, and the rest of
   `SyscallOpKind` (build order item 7).
 - **More drivers:** RIO and IoRing on Windows, FreeBSD kernel AIO, `libaio`,
@@ -1039,8 +1047,9 @@ Each phase unlocks the next without breaking earlier invariants:
       *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
       *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
       io_uring, *open there:* a deadline for worker-only operations, timers
-      on the other primaries; `SignalWait` on io_uring, epoll and kqueue
-      (Apple behind Q2), *open there:* Windows):
+      on the other primaries; `SignalWait` on io_uring, epoll, kqueue
+      (Apple behind Q2) and IOCP (console close, log-off and shutdown
+      behind Q3)):
       `RecvZeroCopy`, `ResolveDns`, `VmReserve`/`VmCommit`/
       `VmDecommit`/`MemMap`/`MemUnmap`.
 3. **Compute backend & hardware probing:**

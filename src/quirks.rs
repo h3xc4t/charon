@@ -47,6 +47,25 @@ bitflags! {
         /// reported: [`SignalInfo::origin`](crate::op::SignalInfo::origin)
         /// is `None`. No effect on other systems.
         const SIGNAL_WAIT_MAY_BLOCK = 1 << 1;
+
+        /// **Q3, console close, log-off and shutdown (Windows).** These
+        /// console events end the process whatever its handler does:
+        /// returning from the handler lets the system end it at once, and
+        /// a handler that does not return is cut off after the system's
+        /// grace period. A wait cannot take them, only report them. By
+        /// default a
+        /// [`SyscallOp::SignalWait`](crate::op::SyscallOp::SignalWait)
+        /// whose set has [`Signal::Hangup`](crate::op::Signal::Hangup)
+        /// (console closed) or [`Signal::Terminate`](crate::op::Signal::Terminate)
+        /// (log-off, shutdown) is therefore refused there.
+        ///
+        /// With this flag such a wait is accepted. While one is in flight,
+        /// charon's console handler reports the event to it and then parks
+        /// its thread, so the process has until the grace runs out (or
+        /// until it exits by itself) to act on it. The signal is notified,
+        /// not taken: the process still ends (P10). No effect on other
+        /// systems.
+        const CONSOLE_END_NOTIFY_ONLY = 1 << 2;
     }
 }
 

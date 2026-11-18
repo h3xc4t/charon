@@ -48,6 +48,7 @@ pinning tests yet; until it lands, its route is refused as described.
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
+| `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
@@ -171,6 +172,51 @@ The other thread can be a second charon engine waiting for the same
 signal: both kqueues report it, both see it pending, and one engine's
 `sigwait` blocks. Opt in only where a single engine waits for each
 signal and no other code takes them.
+
+## Q3: console close, log-off and shutdown on Windows
+
+**Backend:** the I/O completion port on Windows (`SignalWait` whose set
+has `Signal::Hangup` or `Signal::Terminate`).
+
+**What the system does.** Windows has no signals; a console process gets
+control events, delivered to its handlers (`SetConsoleCtrlHandler`) on a
+thread the system starts. Charon maps them: `CTRL_C_EVENT` to
+`Interrupt`, `CTRL_BREAK_EVENT` to `Quit`, `CTRL_CLOSE_EVENT` to
+`Hangup`, and `CTRL_LOGOFF_EVENT` and `CTRL_SHUTDOWN_EVENT` to
+`Terminate`. A handler that reports Ctrl-C or Ctrl-Break handled stops
+it from ending the process, so those two are taken like a blocked
+signal: pending until a wait takes it. Close, log-off and shutdown end
+the process whatever the handler does: once a handler returns, the
+system ends the process, and a handler that does not return is cut off
+after the system's grace (documented as 5 seconds for close; log-off and
+shutdown follow the system's shutdown timeouts).
+
+**What it threatens.** P10: a `SignalWait` takes the signal it reports,
+so the process goes on. For these three events nothing can take it; a
+wait can only report it, with the process ending soon after.
+
+**Options.**
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | A wait whose set has `Hangup` or `Terminate` is `Unsupported` on Windows (the coverage matrix shows `N T1`: the other console signals are native), and charon's handler leaves these events to the default | No notice of close, log-off or shutdown |
+| `Quirks::CONSOLE_END_NOTIFY_ONLY` | The wait is accepted. While one is in flight, charon's handler marks the signal pending, wakes the engines, and parks its thread, so the process has until the grace runs out, or until it exits by itself, to act on it | The signal is reported, not taken: the process ends regardless; the handler's thread never returns |
+
+**Why refusing is the default.** A wait that completes reads as "the
+signal was taken, carry on"; here it means "the process is about to
+end". The flag says the caller knows the difference.
+
+`SignalSet::block_on_this_thread` accepts `Hangup` and `Terminate`, as
+it must for a wait to be submitted, but blocking them changes nothing:
+only an armed wait (one in flight under the flag) makes the handler act
+on their events. A wait for a set mixing them with `Interrupt` or `Quit`
+needs the flag as a whole; no signal is dropped from it silently.
+
+**Not pinned:** no test runs on Windows. The code is type-checked for
+`x86_64-pc-windows-msvc`; neither side has run, including the claims
+that a handler returning `TRUE` for Ctrl-C keeps the process alive, that
+the system ends the process once a close handler returns, and its grace
+periods.
 
 ## Limits
 
@@ -310,6 +356,28 @@ is in flight can leave it waiting until cancelled. Apple systems are
 assumed to discard the same way; not checked. Not pinned, since no kqueue test runs here: that
 `EVFILT_SIGNAL` fires for a blocked signal sent to the process or to a
 thread; that `sigtimedwait` takes either; and FreeBSD's range.
+
+On Windows the signals are console control events (Q3 has the mapping).
+Charon installs one console handler for the process, the first time
+`block_on_this_thread` is called; "blocked" is then process-wide, since
+Windows has no per-thread mask, and a wait for a signal not blocked is
+rejected with `InvalidInput`. Signals no console event stands for, the
+real-time ones included, are refused with `InvalidInput` by
+`SignalBuf::new` and `block_on_this_thread`. The handler runs on a
+thread of the system's: it only marks the signal pending and posts a
+packet to the completion port of every engine with a wait in flight,
+under one lock that each engine also takes to remove its port before
+the port closes; the engine's thread takes the signal and writes the
+record. Standard signals do not queue here either: Ctrl-C pressed twice
+before a wait takes it is pending once. `SignalInfo::origin` is `None`.
+Limits charon cannot see, so a wait can go on until cancelled: a process
+with no console (a service, a GUI program) gets no events; a process
+started with Ctrl-C disabled (`CREATE_NEW_PROCESS_GROUP`, or
+`SetConsoleCtrlHandler(NULL, TRUE)`) gets no Ctrl-C, the Windows
+counterpart of an ignored signal, which kqueue refuses at submit but
+which Windows offers no way to read; and a handler other code registers
+later is called before charon's and can end the event there. Not
+pinned, since no Windows test runs here.
 
 ### Signal waits in chains
 

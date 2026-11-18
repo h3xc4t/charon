@@ -344,6 +344,21 @@ impl SignalSet {
         self.standard == 0 && self.realtime == 0
     }
 
+    /// This set without the signals of `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self {
+            standard: self.standard & !other.standard,
+            realtime: self.realtime & !other.realtime,
+        }
+    }
+
+    /// Whether every signal of this set is in `other`.
+    #[must_use]
+    pub const fn is_subset(self, other: Self) -> bool {
+        self.difference(other).is_empty()
+    }
+
     /// The signals in the set: the standard ones in [`Signal`] order, then
     /// the real-time ones by offset.
     pub fn iter(self) -> impl Iterator<Item = AnySignal> {
@@ -359,20 +374,32 @@ impl SignalSet {
     /// on every thread of the process; threads started afterwards inherit
     /// the mask, so block them on the main thread before starting any.
     ///
+    /// On Windows, which has no signal mask, it installs charon's console
+    /// control handler (once per process) and has it take the console
+    /// events of the set, for the whole process: Ctrl-C ([`Signal::Interrupt`])
+    /// and Ctrl-Break ([`Signal::Quit`]) then no longer end the process,
+    /// but stay pending until a wait takes them. [`Signal::Hangup`] (the
+    /// console closed) and [`Signal::Terminate`] (log-off, shutdown) are
+    /// accepted, but their events end the process anyway: they are only
+    /// reported, to a wait under
+    /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY).
+    ///
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`] for a real-time signal past this
-    /// system's `SIGRTMAX` (Apple systems have none), the C library's error
-    /// if it refuses, and [`ErrorKind::Unsupported`] outside Linux, macOS,
-    /// FreeBSD and DragonFly, so far. Nothing is blocked on an error.
+    /// system's `SIGRTMAX` (Apple systems have none) or, on Windows, for a
+    /// signal no console event stands for; the C library's or the
+    /// system's error if it refuses; and [`ErrorKind::Unsupported`]
+    /// outside Linux, macOS, FreeBSD, DragonFly and Windows, so far.
+    /// Nothing is blocked on an error.
     #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
+        not(any(target_os = "linux", kqueue, windows)),
         expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
     )]
     pub fn block_on_this_thread(self) -> Result<(), Error> {
-        #[cfg(any(target_os = "linux", kqueue))]
+        #[cfg(any(target_os = "linux", kqueue, windows))]
         return crate::sys::signal::block(self);
-        #[cfg(not(any(target_os = "linux", kqueue)))]
+        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
         return Err(Error::new(ErrorKind::Unsupported));
     }
 
@@ -930,8 +957,9 @@ pub enum SyscallOp<'fd, S: MemorySource> {
         duration: Duration,
     },
     /// Wait for one of the signals in `buf` and take it, as an ordinary
-    /// completion (`signalfd(2)`). Completes with the size of the kernel's
-    /// record (128 bytes); [`Done::SignalWait`] says which signal came.
+    /// completion (`signalfd(2)` on Linux). Completes with the size of the
+    /// record written (the kernel's 128 bytes on Linux, a [`SignalInfo`]
+    /// elsewhere); [`Done::SignalWait`] says which signal came.
     ///
     /// The signals must be blocked on every thread of the process, or the
     /// kernel delivers them the usual way and this operation never sees
@@ -947,8 +975,15 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// arrives once, so a wait counts no signals.
     ///
     /// Not in [`Engine::submit_chain`](crate::engine::Engine::submit_chain)
-    /// ([`ErrorKind::Unsupported`]). Linux only so far, on io_uring and
-    /// epoll; the blocking pool cannot wait for a signal.
+    /// ([`ErrorKind::Unsupported`]). On io_uring and epoll (Linux), kqueue
+    /// (FreeBSD and DragonFly; Apple systems only with
+    /// [`Quirks::SIGNAL_WAIT_MAY_BLOCK`](crate::quirks::Quirks::SIGNAL_WAIT_MAY_BLOCK))
+    /// and Windows, where console control events stand for signals (see
+    /// [`SignalSet::block_on_this_thread`]; a set with [`Signal::Hangup`]
+    /// or [`Signal::Terminate`] needs
+    /// [`Quirks::CONSOLE_END_NOTIFY_ONLY`](crate::quirks::Quirks::CONSOLE_END_NOTIFY_ONLY),
+    /// and is [`ErrorKind::Unsupported`] without it). The blocking pool
+    /// cannot wait for a signal.
     SignalWait {
         /// The signals, and where the kernel's record of the one taken
         /// is written. Comes back in [`Done::SignalWait`].
@@ -1272,5 +1307,20 @@ mod tests {
         assert!(!rt.intersects(SignalSet::of_realtime(realtime(1))));
         assert!(!term.intersects(SignalSet::EMPTY));
         assert!(!SignalSet::EMPTY.intersects(SignalSet::EMPTY));
+    }
+
+    #[test]
+    fn difference_removes_only_the_other_sets_signals() {
+        let both = SignalSet::of(Signal::Terminate).with_realtime(realtime(0));
+        let term = SignalSet::of(Signal::Terminate);
+        assert_eq!(both.difference(term), SignalSet::of_realtime(realtime(0)));
+        assert_eq!(both.difference(both), SignalSet::EMPTY);
+        // Controls: a disjoint or empty other set removes nothing.
+        assert_eq!(both.difference(SignalSet::of(Signal::Hangup)), both);
+        assert_eq!(both.difference(SignalSet::EMPTY), both);
+        assert!(term.is_subset(both));
+        assert!(SignalSet::EMPTY.is_subset(term));
+        assert!(!both.is_subset(term), "control: a larger set");
+        assert!(!term.is_subset(SignalSet::of(Signal::Hangup)), "control: disjoint");
     }
 }
