@@ -44,7 +44,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, MemorySource};
+use crate::buf::{CpuAccessible, KernelSource, MemorySource};
 use crate::error::{Error, ErrorKind};
 use crate::slab::{GranuleOrder, PageSize};
 use crate::sys;
@@ -363,7 +363,7 @@ impl fmt::Debug for VmSlice<'_> {
 // `take`, so moves do not change it; each granule is held by one slice at a
 // time; committed anonymous memory is zero-filled or holds what was
 // written to it, so it is initialised, and usable from any thread.
-unsafe impl MemorySource for VmSlice<'_> {
+unsafe impl KernelSource for VmSlice<'_> {
     fn as_ptr(&self) -> NonNull<u8> {
         self.address
     }
@@ -376,6 +376,10 @@ unsafe impl MemorySource for VmSlice<'_> {
         PageSize::Base
     }
 }
+
+// SAFETY: the facts above cover this contract too: the memory is
+// mapped, initialised, and reached only through this value.
+unsafe impl MemorySource for VmSlice<'_> {}
 
 // SAFETY: ordinary loads and stores to committed anonymous memory have no
 // side effects.

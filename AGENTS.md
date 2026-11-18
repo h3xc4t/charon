@@ -24,7 +24,7 @@ completions, with buffer ownership tracked in the type system.
 | Path | Holds |
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern |
-| `src/buf.rs` | `IoBuf<S, St>`, `MemorySource`, `CpuAccessible`, `Heap` |
+| `src/buf.rs` | `IoBuf<S, St>`; `KernelSource` (the kernel may use it), `MemorySource` (mapped, initialised, exclusive), `CpuAccessible` (byte accessors); `Heap` |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
@@ -417,8 +417,8 @@ states why it cannot lose information.
 
 ## 9. `unsafe`
 
-- Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`MemorySource`
-  for slices, unmapping), `vm.rs` (`MemorySource` for committed granules,
+- Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`KernelSource`
+  and `MemorySource` for slices, unmapping), `vm.rs` (the same for committed granules,
   releasing the reservation, the engine's borrow of it), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions and its registration of
   reservations (`engine.rs`).
@@ -430,7 +430,7 @@ states why it cannot lose information.
   on, and holds one unsafe operation; every `unsafe fn` and `unsafe trait`
   has a `# Safety` section stating the caller's obligation.
 - **Contain it:** one unsafe constructor or contract, safe methods on top.
-  An `unsafe trait` contract (`MemorySource`) lists every property the safe
+  An `unsafe trait` contract (`KernelSource`, `MemorySource`) lists every property the safe
   code assumes, including behaviour across moves and threads.
 - Try type tricks before `unsafe`: `#[repr(transparent)]` newtypes, niches
   (`NonNull`, `NonZero`), `MaybeUninit` through `core::array::from_fn`, tokens
@@ -449,7 +449,9 @@ states why it cannot lose information.
 - Extern declarations come from `rustix` and `windows-sys`, and from `libc`
   on Linux and the kqueue targets only where `rustix` has no call
   (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`,
-  `getaddrinfo`, `freeaddrinfo`);
+  `getaddrinfo`, `freeaddrinfo`, and `read`, `pread`, `write`, `pwrite`,
+  `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices
+  and a `KernelSource` must never become one);
   wrap each call in a safe function that converts return codes to `Error`
   and ties lifetimes to the borrowed arguments. `#[repr(C)]` types only on that boundary.
 
@@ -589,7 +591,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
 | `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
-| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`) |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,

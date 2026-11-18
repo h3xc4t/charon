@@ -389,7 +389,7 @@ out to whole pages, so a buffer that does not start on a page and span
 whole pages is rejected with `InvalidInput` before any backend sees it
 (`mem_advise_rejects_buffers_that_are_not_whole_pages`, with half-page
 slab granules and heap memory). The page is the one mapping the buffer,
-`MemorySource::page_size` (base pages unless a source says otherwise; a
+`KernelSource::page_size` (base pages unless a source says otherwise; a
 `SlabSlice` reports its slab's `PageSize`): on hugetlb the kernel fails
 `DontNeed` from an unaligned start and rounds the end down to a whole huge
 page (`mm/madvise.c`), so a 4 KiB granule of a `Huge` slab would complete
@@ -479,13 +479,23 @@ Unsubmitted --accepted--> InFlight<Running> --cancel--> InFlight<Canceling>
      +----------------- reset ------------- Completed
 ```
 
-`IoBuf<S: MemorySource, St: BufState>` exposes its bytes only when
-`St: UserOwned`. The in-flight states have no accessors and are only ever held
-by the engine.
+`IoBuf<S: KernelSource, St: BufState>` exposes its bytes only when
+`St: UserOwned` and `S: CpuAccessible`. The in-flight states have no
+accessors and are only ever held by the engine.
 
-`MemorySource` is an `unsafe trait`: stable address across moves, fully
-initialised, exclusively owned, and accessible from any thread while in
-flight. `Heap` is the only implementation so far.
+Three `unsafe trait`s, each adding to the one before (decision 31):
+
+- `KernelSource`: a stable address across moves, address space the value
+  holds, no Rust reference into it, usable from any thread. Nothing about
+  the bytes: they may be changed from outside (a shared file mapping) or
+  unbacked. The engine and every backend pass only the address to the
+  kernel, which answers `EFAULT` for a byte it cannot reach
+  (`truncated_mappings_fail_transfers`).
+- `MemorySource`: also mapped, initialised, and changed by nothing else.
+- `CpuAccessible`: also plain loads and stores without side effects;
+  gates the byte accessors.
+
+`Heap`, `SlabSlice` and `VmSlice` are all three.
 
 ### Operations (`src/op.rs`)
 
@@ -862,19 +872,18 @@ allocator metadata from backing memory:
   inside the managed memory. Sub-allocating or returning a disjoint slice
   `(RegionId, offset, len)` is O(1) CPU work (`Inline`) and never faults on
   uncommitted or device-local memory.
-- **CPU access as a compile-time capability (`CpuAccessible`):** *(split
-  done; unmapped memory open.)* `MemorySource` still promises mapped,
-  initialised memory, because readiness drivers, the pool and `Inline`
-  form slices over in-flight buffers. The unsafe marker
-  `CpuAccessible: MemorySource` adds that plain loads and stores by user
-  code have no side effects, and gates `as_slice`, `as_mut_slice`,
-  `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`); an
-  uncached device window can be a `MemorySource` without it. `Heap` and
-  `SlabSlice` are both. Still to come for device-local, unmapped
-  `dma-buf`, Vulkan `VkDeviceMemory` or `PROT_NONE` virtual reservations:
-  *addressable/handle-backed* storage (`MemoryRegion` / `BufferSlice`),
-  which needs a contract below `MemorySource` and backends that never
-  dereference it, separate from `CpuAccessible` storage:
+- **CPU access as a compile-time capability (`CpuAccessible`):** *(done:
+  `KernelSource` below `MemorySource`, decision 31.)* No backend forms a
+  slice over an in-flight buffer: the Unix transfers pass the address to
+  `libc` (`read`, `pread`, `write`, `pwrite`, `preadv2`, `pwritev2`,
+  `recv`, `send`), io_uring and IOCP to the kernel. So `IoBuf` and the
+  engine need only `KernelSource`. `MemorySource: KernelSource` adds
+  mapped, initialised, exclusive memory; `CpuAccessible: MemorySource`
+  adds plain loads and stores, and gates `as_slice`, `as_mut_slice`,
+  `capacity_mut` and `fill_from` (`compile_fail,E0599` in `buf.rs`, one
+  per level). Still to come for device-local `dma-buf` and Vulkan
+  `VkDeviceMemory`: *handle-backed* storage (`MemoryRegion` /
+  `BufferSlice`) with no address at all, separate from both:
   buffers backed by non-CPU-accessible or currently `Unmapped` / `Unbound`
   memory expose **no** `as_slice`/`as_mut_slice` methods at compile time,
   preventing CPU faults on VRAM, unmapped DMA slabs or uncommitted ranges.
@@ -1040,8 +1049,9 @@ allocator metadata from backing memory:
 - **Asynchronous virtual/device memory ops** (`MemAdvise`, `VmCommit`
   and `VmDecommit` are done): Vulkan-style decoupled allocator state
   (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue systems, and
-  `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`, which need a contract
-  below `MemorySource` for memory that is not mapped.
+  `MemMap`/`MemUnmap`/`MemFlush`/`MemInvalidate`, built on `KernelSource`
+  (decision 31: anonymous mappings and kernel-only file mappings Native,
+  a CPU view of a sealed memfd Native, of any other file T2).
 
 ## Build order
 
@@ -1066,7 +1076,8 @@ Each phase unlocks the next without breaking earlier invariants:
       (sparse fixed-file table).
    6. Registered memory, in parts:
       - *(Done.)* Split `CpuAccessible` from `MemorySource` (user access
-        only; `MemorySource` still requires mapped, initialised memory).
+        only), and `KernelSource` below both (decision 31): no backend
+        forms a reference to in-flight memory.
       - *(Done.)* Slabs (`slab.rs`): base or `MAP_HUGETLB` pages, granules
         handed out as `SlabSlice`s with host-side, generation-checked
         metadata (`RegionId`), pinned per engine with
@@ -1075,7 +1086,7 @@ Each phase unlocks the next without breaking earlier invariants:
         (Design decision 24).
       - *Open:* DMA-heap slabs (`/dev/dma_heap`; not accessible to the
         test user here, so not built untested), opaque/device regions that
-        are a `MemorySource` without `CpuAccessible`, and variable-size
+        are a `KernelSource` or `MemorySource` without `CpuAccessible`, and variable-size
         sub-allocation within a slab.
       - *Moved to item 15:* `RIORegisterBuffer` and
         `BuildIoRingRegisterBuffers`, which need the RIO and IoRing drivers.
@@ -1423,3 +1434,23 @@ The questions previously open here are settled by Design decisions 6,
     completes, failing with `OutOfMemory` as Windows' `MEM_COMMIT` does;
     access alone is the T1 opt-in Q6. Ruled by the user: "Slab-shaped
     owner" and "Populate by default".
+31. **Memory the kernel may use is a contract of its own (`KernelSource`);
+    mappings are tiered by what reaches their bytes.** `IoBuf` and the
+    engine need only `KernelSource`: an address this value holds, no
+    Rust reference into it, usable from any thread. No backend forms a
+    slice over an in-flight buffer; the Unix transfers go through
+    `libc` with a raw address, and the kernel answers `EFAULT` for a
+    byte it cannot reach, also for a file mapping truncated under it
+    (`truncated_mappings_fail_transfers`, every Linux primary).
+    `MemorySource` (mapped, initialised, exclusive) and `CpuAccessible`
+    (byte accessors) build on it. For `MemMap`/`MemUnmap` (planned):
+    anonymous mappings, at an address the kernel chooses or inside the
+    engine's own reservation, are Native, owned with `Busy` checks as
+    reservations are; a file mapping used only as a kernel buffer is
+    Native; a CPU view of a memfd sealed against writes and shrinking
+    (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, checked at submit) is Native; a
+    CPU view of any other file is T2, an `unsafe fn` whose caller keeps
+    "nothing writes or truncates the file while the view lives";
+    `MAP_FIXED` over memory charon does not own is refused. Ruled by
+    the user: "Lets make the T2/Native split, with the addition of
+    KernelSource".

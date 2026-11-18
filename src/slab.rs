@@ -37,7 +37,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, MemorySource};
+use crate::buf::{CpuAccessible, KernelSource, MemorySource};
 use crate::error::{Error, ErrorKind};
 use crate::slots::Slots;
 use crate::sys;
@@ -290,7 +290,7 @@ impl fmt::Debug for SlabSlice<'_> {
 // address is fixed at `take`, so moves do not change it; granules are
 // disjoint and each is held by one slice at a time; the mapping is plain,
 // zero-filled (so initialised) process memory, usable from any thread.
-unsafe impl MemorySource for SlabSlice<'_> {
+unsafe impl KernelSource for SlabSlice<'_> {
     fn as_ptr(&self) -> NonNull<u8> {
         self.address
     }
@@ -303,6 +303,10 @@ unsafe impl MemorySource for SlabSlice<'_> {
         self.slab.page_size()
     }
 }
+
+// SAFETY: the facts above cover this contract too: the memory is
+// mapped, initialised, and reached only through this value.
+unsafe impl MemorySource for SlabSlice<'_> {}
 
 // SAFETY: ordinary loads and stores to an anonymous mapping have no side
 // effects.

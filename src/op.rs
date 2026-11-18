@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
-use crate::buf::{IoBuf, MemorySource};
+use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
@@ -627,7 +627,7 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
 /// Buffers are passed by value in the [`Unsubmitted`] state and come back in
 /// the matching [`Done`] variant.
 #[derive(Debug)]
-pub enum SyscallOp<'fd, S: MemorySource> {
+pub enum SyscallOp<'fd, S: KernelSource> {
     /// Read up to `buf.capacity()` bytes.
     Read {
         /// Where to read from.
@@ -871,7 +871,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     /// Tell the kernel how `buf`'s memory will be used (`madvise(2)`),
     /// for its whole capacity. The memory must start on a page boundary
     /// and span whole pages of the size mapping it
-    /// ([`MemorySource::page_size`]),
+    /// ([`KernelSource::page_size`]),
     /// at most `u32::MAX` bytes, or the operation is rejected with
     /// [`ErrorKind::InvalidInput`]: the kernel would otherwise round the
     /// range out to memory the buffer does not own (base pages) or down to
@@ -1053,7 +1053,7 @@ pub enum SyscallOp<'fd, S: MemorySource> {
     },
 }
 
-impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
+impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
     /// What the operation acts on, if anything: for a path operation, the
     /// directory its (first) path is resolved in.
     #[must_use]
@@ -1128,7 +1128,7 @@ impl<'fd, S: MemorySource> SyscallOp<'fd, S> {
 
 /// What an operation hands back once the kernel is done with it.
 #[derive(Debug)]
-pub enum Done<S: MemorySource> {
+pub enum Done<S: KernelSource> {
     /// The read buffer; its `len` is the number of bytes received (zero on
     /// failure).
     Read(IoBuf<S, Completed>),
@@ -1306,7 +1306,7 @@ impl TerminalOutcome {
 
 /// The terminal result of one submitted operation.
 #[derive(Debug)]
-pub struct Completion<S: MemorySource> {
+pub struct Completion<S: KernelSource> {
     /// Identifies the operation; equal to its ticket's cookie.
     pub cookie: CompletionCookie,
     /// How the operation ended, and what it did.

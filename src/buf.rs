@@ -38,34 +38,59 @@
 //! }
 //! ```
 //!
-//! Bytes are reachable from user code only if the memory says so
-//! ([`CpuAccessible`]). Memory the engine may transfer through but that
-//! user code should not load from or store to directly (write-combined or
-//! uncached mappings, where plain loads are slow or have side effects) is
-//! a [`MemorySource`] alone and has no accessor in any state. Memory that
-//! is not mapped and initialised at all (uncommitted reservations,
-//! device-local memory) cannot be a `MemorySource` yet: the engine's own
-//! backends form slices over it.
+//! The memory behind a buffer makes one of three promises, each adding
+//! to the one before:
+//!
+//! * [`KernelSource`]: the kernel may transfer through it. The engine
+//!   passes only its address to the kernel, so it may be memory that
+//!   something outside the engine changes (a shared file mapping) or that
+//!   is not backed at all. No accessor in any state:
 //!
 //! ```compile_fail,E0599
 //! use core::ptr::NonNull;
-//! use charon::buf::{IoBuf, MemorySource};
+//! use charon::buf::{IoBuf, KernelSource};
+//! use charon::state::Completed;
+//!
+//! struct FileWindow(NonNull<u8>, usize);
+//! // SAFETY: (sketch) a shared file mapping this value holds.
+//! unsafe impl KernelSource for FileWindow {
+//!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
+//!     fn capacity(&self) -> usize { self.1 }
+//! }
+//!
+//! fn peek(buf: &IoBuf<FileWindow, Completed>) -> &[u8] {
+//!     buf.as_slice() // another process may change these bytes
+//! }
+//! ```
+//!
+//! * [`MemorySource`]: the memory is mapped, initialised and changed by
+//!   nothing else. Memory where plain loads are slow or have side effects
+//!   (write-combined or uncached mappings) stops here, with no accessor:
+//!
+//! ```compile_fail,E0599
+//! use core::ptr::NonNull;
+//! use charon::buf::{IoBuf, KernelSource, MemorySource};
 //! use charon::state::Completed;
 //!
 //! struct Device(NonNull<u8>, usize);
 //! // SAFETY: (sketch) a mapped, initialised, uncached device window.
-//! unsafe impl MemorySource for Device {
+//! unsafe impl KernelSource for Device {
 //!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
 //!     fn capacity(&self) -> usize { self.1 }
 //! }
+//! // SAFETY: (sketch) as above.
+//! unsafe impl MemorySource for Device {}
 //!
 //! fn peek(buf: &IoBuf<Device, Completed>) -> &[u8] {
 //!     buf.as_slice() // `Device` is not `CpuAccessible`
 //! }
 //! ```
+//!
+//! * [`CpuAccessible`]: user code may load and store the bytes, through
+//!   [`IoBuf::as_slice`] and [`IoBuf::fill_from`].
 #![allow(
     unsafe_code,
-    reason = "MemorySource contract and raw access to in-flight memory; every block carries a SAFETY comment"
+    reason = "KernelSource, MemorySource and CpuAccessible contracts, and raw access to in-flight memory; every block carries a SAFETY comment"
 )]
 
 use core::fmt;
@@ -77,25 +102,31 @@ use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
 
-/// Backing memory for an [`IoBuf`].
+/// Memory the kernel may transfer into or out of: the least an [`IoBuf`]
+/// needs.
+///
+/// The engine never forms a Rust reference to a `KernelSource`: its
+/// backends hand the address and length to the kernel (or to a blocking
+/// pool worker's system call), which checks each byte it reaches and
+/// reports `EFAULT` for one it cannot. So the memory need not be mapped,
+/// readable, initialised or unchanging: a shared file mapping that
+/// another process writes, or that a truncation leaves partly unbacked,
+/// qualifies. Reaching the bytes from Rust needs [`MemorySource`] and
+/// [`CpuAccessible`].
 ///
 /// # Safety
 ///
 /// For as long as the value exists, **including across moves of the value**:
 ///
-/// * [`as_ptr`](Self::as_ptr) returns the same address, valid for reads and
-///   writes of [`capacity`](Self::capacity) bytes: mapped readable and
-///   writable in this process;
-/// * all of those bytes are initialised;
-/// * nothing else reads or writes that memory;
-/// * the memory may be read and written from any thread while the buffer is
-///   in flight, as a kernel or a blocking-pool worker does.
-///
-/// The engine's backends rely on all of this: readiness drivers, the
-/// blocking pool and `Inline` form `&[u8]`/`&mut [u8]` over the memory
-/// while the operation is in flight. Whether *user code* may load and
-/// store it directly is a separate promise, [`CpuAccessible`].
-pub unsafe trait MemorySource {
+/// * [`as_ptr`](Self::as_ptr) returns the same address, and the
+///   [`capacity`](Self::capacity) bytes there are address space this value
+///   holds: no other allocation of this process lies in them, and nothing
+///   maps over or unmaps them;
+/// * no Rust reference to any of those bytes exists in this process, other
+///   than one an [`IoBuf`] accessor forms under [`CpuAccessible`];
+/// * the address may be passed to the kernel from any thread, as a
+///   blocking-pool worker does.
+pub unsafe trait KernelSource {
     /// Start of the memory region.
     fn as_ptr(&self) -> NonNull<u8>;
 
@@ -114,6 +145,26 @@ pub unsafe trait MemorySource {
     }
 }
 
+/// Memory that is this value's alone: mapped, initialised, and changed by
+/// nothing but its owner and the operations it is submitted to.
+///
+/// # Safety
+///
+/// In addition to the [`KernelSource`] contract, for as long as the value
+/// exists, including across moves:
+///
+/// * the [`capacity`](KernelSource::capacity) bytes at
+///   [`as_ptr`](KernelSource::as_ptr) are mapped readable and writable in
+///   this process, and all of them are initialised;
+/// * nothing else reads or writes that memory: no other process, device or
+///   mapping of the same pages;
+/// * the memory may be read and written from any thread.
+///
+/// Whether user code may load and store it directly is a further promise,
+/// [`CpuAccessible`]; memory where plain loads are slow or have side
+/// effects (an uncached device window) stops here.
+pub unsafe trait MemorySource: KernelSource {}
+
 /// Backing memory the CPU may read and write directly, which unlocks the
 /// byte accessors of [`IoBuf`].
 ///
@@ -121,8 +172,8 @@ pub unsafe trait MemorySource {
 ///
 /// In addition to the [`MemorySource`] contract, for as long as the value
 /// exists: ordinary loads and stores to the
-/// [`capacity`](MemorySource::capacity) bytes at
-/// [`as_ptr`](MemorySource::as_ptr) have no side effects, so user code may
+/// [`capacity`](KernelSource::capacity) bytes at
+/// [`as_ptr`](KernelSource::as_ptr) have no side effects, so user code may
 /// view them as plain slices.
 pub unsafe trait CpuAccessible: MemorySource {}
 
@@ -164,7 +215,7 @@ unsafe impl Sync for Heap {}
 
 // SAFETY: the allocation is a zeroed boxed slice that lives, unmoved, until
 // `Drop`, and nothing but this value points at it.
-unsafe impl MemorySource for Heap {
+unsafe impl KernelSource for Heap {
     fn as_ptr(&self) -> NonNull<u8> {
         self.memory.cast()
     }
@@ -174,6 +225,10 @@ unsafe impl MemorySource for Heap {
     }
 }
 
+// SAFETY: the facts above cover this contract too: the memory is
+// mapped, initialised, and reached only through this value.
+unsafe impl MemorySource for Heap {}
+
 // SAFETY: ordinary zero-initialised heap memory, mapped for the whole
 // life of the value.
 unsafe impl CpuAccessible for Heap {}
@@ -182,20 +237,20 @@ unsafe impl CpuAccessible for Heap {}
 ///
 /// `len` is the number of meaningful bytes: what a write sends, and what a
 /// read received.
-pub struct IoBuf<S: MemorySource, St: BufState> {
+pub struct IoBuf<S: KernelSource, St: BufState> {
     source: S,
     len: usize,
     state: PhantomData<fn() -> St>,
 }
 
-impl<S: MemorySource, St: BufState> IoBuf<S, St> {
+impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     /// Address, capacity and `len`, for describing the buffer to a
     /// backend. Reading them never touches the bytes.
     pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
         (self.source.as_ptr(), self.source.capacity(), self.len)
     }
 
-    /// The pages mapping the memory ([`MemorySource::page_size`]); only
+    /// The pages mapping the memory ([`KernelSource::page_size`]); only
     /// Linux advises memory.
     #[cfg(target_os = "linux")]
     pub(crate) fn page_size(&self) -> PageSize {
@@ -213,7 +268,7 @@ impl<S: MemorySource, St: BufState> IoBuf<S, St> {
     }
 }
 
-impl<S: MemorySource, St: BufState> fmt::Debug for IoBuf<S, St> {
+impl<S: KernelSource, St: BufState> fmt::Debug for IoBuf<S, St> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoBuf")
             .field("state", &core::any::type_name::<St>())
@@ -224,7 +279,7 @@ impl<S: MemorySource, St: BufState> fmt::Debug for IoBuf<S, St> {
 }
 
 /// Length and ownership, in every state where the user owns the buffer.
-impl<S: MemorySource, St: UserOwned> IoBuf<S, St> {
+impl<S: KernelSource, St: UserOwned> IoBuf<S, St> {
     /// Number of meaningful bytes.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -265,7 +320,7 @@ impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
     }
 }
 
-impl<S: MemorySource> IoBuf<S, Unsubmitted> {
+impl<S: KernelSource> IoBuf<S, Unsubmitted> {
     /// Wraps `source` as an empty buffer.
     #[must_use]
     pub fn new(source: S) -> Self {
@@ -312,7 +367,7 @@ impl<S: CpuAccessible> IoBuf<S, Unsubmitted> {
     }
 }
 
-impl<S: MemorySource> IoBuf<S, Completed> {
+impl<S: KernelSource> IoBuf<S, Completed> {
     /// Makes the buffer submittable again, keeping its contents and `len`.
     #[must_use]
     pub fn reset(self) -> IoBuf<S, Unsubmitted> {
@@ -320,7 +375,7 @@ impl<S: MemorySource> IoBuf<S, Completed> {
     }
 }
 
-impl<S: MemorySource> IoBuf<S, InFlight<Running>> {
+impl<S: KernelSource> IoBuf<S, InFlight<Running>> {
     /// Records that cancellation was requested. The kernel still owns the
     /// memory.
     pub(crate) fn cancel(self) -> IoBuf<S, InFlight<Canceling>> {
@@ -328,7 +383,7 @@ impl<S: MemorySource> IoBuf<S, InFlight<Running>> {
     }
 }
 
-impl<S: MemorySource, P: Phase> IoBuf<S, InFlight<P>> {
+impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
     /// Takes the memory back from the kernel.
     ///
     /// # Safety

@@ -86,32 +86,11 @@ impl RawBuf {
         Self { ptr, len: u32::try_from(len).unwrap_or(u32::MAX) }
     }
 
-    /// The memory as a slice.
-    ///
-    /// # Safety
-    ///
-    /// The operation must be in flight (the engine keeps the memory alive
-    /// and untouched), and no other slice of it may exist.
+    /// At most `limit` bytes from the front: the whole buffer for `None`.
     #[cfg(unix)]
-    pub(crate) const unsafe fn as_mut_slice<'a>(self) -> &'a mut [u8] {
-        // SAFETY: `ptr` is valid for `len` initialised bytes while the
-        // operation is in flight, and exclusivity is forwarded from the
-        // caller.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.ptr.as_ptr(), crate::num::usize_from(self.len))
-        }
-    }
-
-    /// The memory as a shared slice.
-    ///
-    /// # Safety
-    ///
-    /// As for [`as_mut_slice`](Self::as_mut_slice), except that other
-    /// shared slices may exist.
-    #[cfg(unix)]
-    pub(crate) const unsafe fn as_slice<'a>(self) -> &'a [u8] {
-        // SAFETY: as in `as_mut_slice`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), crate::num::usize_from(self.len)) }
+    pub(crate) fn prefix(self, limit: Option<usize>) -> Self {
+        let len = limit.and_then(|limit| u32::try_from(limit).ok()).unwrap_or(u32::MAX);
+        Self { ptr: self.ptr, len: self.len.min(len) }
     }
 }
 

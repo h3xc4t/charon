@@ -31,7 +31,7 @@ use core::task::{Context, Poll, Waker};
 use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Thread};
 
-use crate::buf::MemorySource;
+use crate::buf::KernelSource;
 use crate::cookie::CompletionCookie;
 use crate::engine::{Engine, Rejected, Remote, Wakeup};
 use crate::error::Error;
@@ -41,7 +41,7 @@ use crate::state::Running;
 
 /// What the driver knows about one submitted operation.
 #[derive(Debug)]
-enum Watch<S: MemorySource> {
+enum Watch<S: KernelSource> {
     /// A future is interested; wake it on completion.
     Pending(Option<Waker>),
     /// Completed, not yet collected by its future.
@@ -51,13 +51,13 @@ enum Watch<S: MemorySource> {
 }
 
 #[derive(Debug)]
-struct Shared<'e, 'env, S: MemorySource> {
+struct Shared<'e, 'env, S: KernelSource> {
     engine: &'e mut Engine<'env, S>,
     /// One watch per engine slot.
     watches: BySlot<Watch<S>>,
 }
 
-impl<S: MemorySource> Shared<'_, '_, S> {
+impl<S: KernelSource> Shared<'_, '_, S> {
     /// Sets the watch for `cookie`, replacing any earlier one.
     fn watch(&mut self, cookie: CompletionCookie, watch: Watch<S>) {
         drop(self.watches.remove(cookie));
@@ -113,17 +113,17 @@ impl<S: MemorySource> Shared<'_, '_, S> {
 /// Borrows an [`Engine`] and resolves [`Operation`] futures from its
 /// completions.
 #[derive(Debug)]
-pub struct Driver<'e, 'env, S: MemorySource> {
+pub struct Driver<'e, 'env, S: KernelSource> {
     shared: Rc<RefCell<Shared<'e, 'env, S>>>,
 }
 
-impl<S: MemorySource> Clone for Driver<'_, '_, S> {
+impl<S: KernelSource> Clone for Driver<'_, '_, S> {
     fn clone(&self) -> Self {
         Self { shared: Rc::clone(&self.shared) }
     }
 }
 
-impl<'e, 'env, S: MemorySource> Driver<'e, 'env, S> {
+impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     /// Wraps `engine`.
     #[must_use]
     pub fn new(engine: &'e mut Engine<'env, S>) -> Self {
@@ -225,7 +225,7 @@ impl Wake for Signal {
 /// See the [module documentation](self) for what dropping it does.
 #[derive(Debug)]
 #[must_use = "dropping an operation requests its cancellation"]
-pub struct Operation<'e, 'env, S: MemorySource> {
+pub struct Operation<'e, 'env, S: KernelSource> {
     shared: Rc<RefCell<Shared<'e, 'env, S>>>,
     /// `None` once the completion has been handed out.
     ticket: Option<Ticket<Running>>,
@@ -239,7 +239,7 @@ fn polled_after_completion() -> ! {
     panic!("operation polled after completion")
 }
 
-impl<S: MemorySource> Future for Operation<'_, '_, S> {
+impl<S: KernelSource> Future for Operation<'_, '_, S> {
     type Output = Completion<S>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -261,7 +261,7 @@ impl<S: MemorySource> Future for Operation<'_, '_, S> {
     }
 }
 
-impl<S: MemorySource> Drop for Operation<'_, '_, S> {
+impl<S: KernelSource> Drop for Operation<'_, '_, S> {
     fn drop(&mut self) {
         let Some(ticket) = self.ticket.take() else {
             return;

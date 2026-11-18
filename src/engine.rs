@@ -46,7 +46,7 @@ use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::{Backend, BackendMask, candidates};
-use crate::buf::{IoBuf, MemorySource};
+use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
@@ -190,7 +190,7 @@ impl Config {
 
 /// An operation parked in the slot table while a backend owns it.
 #[derive(Debug)]
-enum Held<S: MemorySource, P: Phase> {
+enum Held<S: KernelSource, P: Phase> {
     Read(IoBuf<S, InFlight<P>>),
     Write(IoBuf<S, InFlight<P>>),
     Recv(IoBuf<S, InFlight<P>>),
@@ -238,7 +238,7 @@ enum Held<S: MemorySource, P: Phase> {
     },
 }
 
-impl<S: MemorySource> Held<S, Running> {
+impl<S: KernelSource> Held<S, Running> {
     /// Moves an accepted operation's buffer into its in-flight state.
     fn submit(op: SyscallOp<'_, S>) -> Self {
         match op {
@@ -305,7 +305,7 @@ impl<S: MemorySource> Held<S, Running> {
     }
 }
 
-impl<S: MemorySource, P: Phase> Held<S, P> {
+impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read(_) => SyscallOpKind::Read,
@@ -579,7 +579,7 @@ const fn outcome(
 /// A slot's content: which backend runs it, and whether it is running or in
 /// limbo after a cancellation request.
 #[derive(Debug)]
-struct Flight<S: MemorySource> {
+struct Flight<S: KernelSource> {
     backend: Backend,
     phase: FlightPhase<S>,
     /// The registered descriptor a linked operation acts on, held until its
@@ -597,12 +597,12 @@ enum Deadline {
 }
 
 #[derive(Debug)]
-enum FlightPhase<S: MemorySource> {
+enum FlightPhase<S: KernelSource> {
     Running(Held<S, Running>),
     Canceling(Held<S, Canceling>),
 }
 
-impl<S: MemorySource> FlightPhase<S> {
+impl<S: KernelSource> FlightPhase<S> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             Self::Running(held) => held.quiet_failure(),
@@ -647,7 +647,7 @@ impl<S: MemorySource> FlightPhase<S> {
 
 /// An operation the engine did not accept, handed back intact.
 #[derive(Debug)]
-pub struct Rejected<'fd, S: MemorySource> {
+pub struct Rejected<'fd, S: KernelSource> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
     /// backend takes it, [`ErrorKind::Busy`] if the engine is full.
     pub error: Error,
@@ -657,7 +657,7 @@ pub struct Rejected<'fd, S: MemorySource> {
 
 /// A chain the engine did not accept, handed back intact.
 #[derive(Debug)]
-pub struct RejectedChain<S: MemorySource, const N: usize> {
+pub struct RejectedChain<S: KernelSource, const N: usize> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if the primary
     /// cannot link operations or run one of them, [`ErrorKind::Busy`] if
     /// fewer than `N` slots are free.
@@ -672,7 +672,7 @@ pub struct RejectedChain<S: MemorySource, const N: usize> {
 ///
 /// Not `Send` or `Sync`: one engine belongs to one thread.
 #[derive(Debug)]
-pub struct Engine<'env, S: MemorySource> {
+pub struct Engine<'env, S: KernelSource> {
     slots: Slots<Flight<S>>,
     files: Slots<Registered>,
     /// Reservations registered for the engine's life; never removed.
@@ -701,7 +701,7 @@ pub struct Engine<'env, S: MemorySource> {
 /// What [`Engine::wait_or_wake`] returned for.
 #[derive(Debug)]
 #[must_use = "a completion carries the operation's buffer"]
-pub enum Wakeup<S: MemorySource> {
+pub enum Wakeup<S: KernelSource> {
     /// An operation finished.
     Completion(Completion<S>),
     /// A [`Remote`] asked the engine to return.
@@ -757,7 +757,7 @@ const _: () = {
     assert_remote::<Remote>();
 };
 
-impl<S: MemorySource> Engine<'_, S> {
+impl<S: KernelSource> Engine<'_, S> {
     /// Creates an engine, runs `f` with it, and tears it down.
     ///
     /// Teardown cancels every operation still in flight and waits for each
@@ -819,7 +819,7 @@ struct Parts<'env> {
 }
 
 impl<'env> Parts<'env> {
-    fn run<'scope, S: MemorySource, R>(
+    fn run<'scope, S: KernelSource, R>(
         self,
         scope: &'scope Scope<'scope, 'env>,
         primary: Primary<'env>,
@@ -866,7 +866,7 @@ impl<'env> Parts<'env> {
     }
 }
 
-impl<S: MemorySource> Engine<'_, S> {
+impl<S: KernelSource> Engine<'_, S> {
     /// Maximum number of operations in flight at once.
     /// [`submit`](Self::submit) rejects with [`ErrorKind::Busy`] beyond it.
     #[must_use]
@@ -1499,7 +1499,7 @@ impl<'r> Engine<'_, VmSlice<'r>> {
     }
 }
 
-impl<S: MemorySource> Engine<'_, S> {
+impl<S: KernelSource> Engine<'_, S> {
     /// Marks the granules a finished commit or decommit changed: committed
     /// after a commit that completed or a decommit cancelled before it
     /// started, reserved otherwise.
@@ -1519,7 +1519,7 @@ impl<S: MemorySource> Engine<'_, S> {
     }
 }
 
-impl<S: MemorySource> Drop for Engine<'_, S> {
+impl<S: KernelSource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
         if self.drain().is_err() {
             // A backend may still write into these buffers; never free
@@ -1624,17 +1624,17 @@ fn resolve_dir<'a>(
 }
 
 /// The raw parts of an unsubmitted buffer, for a request.
-fn raw<S: MemorySource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
+fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
     let (address, capacity, len) = buf.raw_parts();
     RawBuf::new(address, if whole { capacity } else { len })
 }
 
 /// What the backends are told about an operation that is still
 /// unsubmitted. The buffer's address is stable across moves (the
-/// `MemorySource` contract), so it stays valid once the operation is
+/// `KernelSource` contract), so it stays valid once the operation is
 /// parked.
 /// [`describe`] for every operation of a chain.
-fn describe_all<'a, S: MemorySource, const N: usize>(
+fn describe_all<'a, S: KernelSource, const N: usize>(
     ops: &[SyscallOp<'a, S>; N],
     files: &'a Slots<Registered>,
     reservations: &Slots<Registration>,
@@ -1690,7 +1690,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
 /// Which of a chain's operations a link timeout bounds: the one directly
 /// before each [`SyscallOp::LinkTimeout`]. `None` if a link timeout comes
 /// first or follows another, with nothing to bound.
-fn deadlines<S: MemorySource, const N: usize>(
+fn deadlines<S: KernelSource, const N: usize>(
     ops: &[SyscallOp<'_, S>; N],
 ) -> Option<[Deadline; N]> {
     let mut deadlines = [Deadline::None; N];
@@ -1706,7 +1706,7 @@ fn deadlines<S: MemorySource, const N: usize>(
 }
 
 /// The cookies a chain's operations get in the slots `keys`.
-fn chain_cookies<S: MemorySource, const N: usize>(
+fn chain_cookies<S: KernelSource, const N: usize>(
     ops: &[SyscallOp<'_, S>; N],
     keys: [(u32, u16); N],
 ) -> Option<[CompletionCookie; N]> {
@@ -1717,7 +1717,7 @@ fn chain_cookies<S: MemorySource, const N: usize>(
     Some(cookies)
 }
 
-fn describe<'a, S: MemorySource>(
+fn describe<'a, S: KernelSource>(
     op: &SyscallOp<'a, S>,
     files: &'a Slots<Registered>,
     reservations: &Slots<Registration>,
@@ -1828,7 +1828,7 @@ fn describe<'a, S: MemorySource>(
 }
 
 /// Marks the granules an accepted commit or decommit changes.
-fn begin_change<S: MemorySource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, S>) {
+fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, S>) {
     let (SyscallOp::VmCommit { range } | SyscallOp::VmDecommit { range }) = *op else {
         return;
     };
@@ -1954,7 +1954,7 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
 /// kernel would map fresh pages for the buffer while fixed transfers go on
 /// using the pinned ones.
 #[cfg(target_os = "linux")]
-fn advised<S: MemorySource>(
+fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
     primary: &Primary<'_>,
@@ -1979,7 +1979,7 @@ fn advised<S: MemorySource>(
 
 /// Only Linux backends advise memory.
 #[cfg(not(target_os = "linux"))]
-const fn advised<S: MemorySource>(
+const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,
     _primary: &Primary<'_>,
@@ -1988,7 +1988,7 @@ const fn advised<S: MemorySource>(
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
-impl<S: MemorySource> Engine<'_, S> {
+impl<S: KernelSource> Engine<'_, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
         self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
@@ -2210,7 +2210,7 @@ mod tests {
         buf
     }
 
-    fn only<S: MemorySource>(engine: &mut Engine<'_, S>) -> Completion<S> {
+    fn only<S: KernelSource>(engine: &mut Engine<'_, S>) -> Completion<S> {
         engine.wait().expect("wait").expect("an operation is in flight")
     }
 
@@ -2234,7 +2234,7 @@ mod tests {
     }
 
     /// `path`, registered: only registered devices are classified inline.
-    fn registered_device<S: MemorySource>(engine: &mut Engine<'_, S>, path: &str) -> FileId {
+    fn registered_device<S: KernelSource>(engine: &mut Engine<'_, S>, path: &str) -> FileId {
         engine.register(device(path).into()).expect("register")
     }
 
@@ -3164,7 +3164,7 @@ mod tests {
 
     /// Submits `MemAdvise` for `buf`, checks it ran on the expected
     /// backend, and returns the buffer.
-    fn advise<S: MemorySource + core::fmt::Debug>(
+    fn advise<S: KernelSource + core::fmt::Debug>(
         engine: &mut Engine<'_, S>,
         buf: IoBuf<S, Unsubmitted>,
         advice: Advice,
@@ -3397,7 +3397,7 @@ mod tests {
 
     // SAFETY: address, capacity and access are the inner slice's, which
     // upholds the contract; `page_size` is not part of it.
-    unsafe impl MemorySource for ClaimsHuge<'_> {
+    unsafe impl KernelSource for ClaimsHuge<'_> {
         fn as_ptr(&self) -> core::ptr::NonNull<u8> {
             self.0.as_ptr()
         }
@@ -3410,6 +3410,10 @@ mod tests {
             crate::slab::PageSize::Huge
         }
     }
+
+    // SAFETY: the facts above cover this contract too: the memory is
+    // mapped, initialised, and reached only through this value.
+    unsafe impl crate::buf::MemorySource for ClaimsHuge<'_> {}
 
     /// On huge pages the kernel fails `DontNeed` from an unaligned start
     /// and rounds the end down to a whole huge page (`mm/madvise.c`), so a
@@ -3466,13 +3470,123 @@ mod tests {
     // SAFETY: the private anonymous mapping is readable, writable and
     // zeroed for `len` bytes, used only through this value, and stays put
     // until `drop` unmaps it.
-    unsafe impl MemorySource for Mapping {
+    unsafe impl KernelSource for Mapping {
         fn as_ptr(&self) -> core::ptr::NonNull<u8> {
             self.base
         }
 
         fn capacity(&self) -> usize {
             self.len
+        }
+    }
+
+    // SAFETY: the facts above cover this contract too: the memory is
+    // mapped, initialised, and reached only through this value.
+    unsafe impl crate::buf::MemorySource for Mapping {}
+
+    /// A shared mapping of a file: memory another descriptor can change
+    /// or truncate away, so only a [`KernelSource`].
+    #[derive(Debug)]
+    struct FileWindow {
+        base: core::ptr::NonNull<u8>,
+        len: usize,
+    }
+
+    impl FileWindow {
+        fn new(file: &OwnedFd, len: usize) -> Self {
+            use rustix::mm::{MapFlags, ProtFlags};
+            let access = ProtFlags::READ | ProtFlags::WRITE;
+            // SAFETY: a new mapping at an address the kernel chooses
+            // replaces nothing that exists.
+            let base = unsafe {
+                rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, file, 0)
+            }
+            .expect("map");
+            Self { base: core::ptr::NonNull::new(base.cast()).expect("mapped"), len }
+        }
+    }
+
+    impl Drop for FileWindow {
+        fn drop(&mut self) {
+            // SAFETY: this value mapped the range and is its only user.
+            unsafe { crate::sys::os::unmap(self.base, self.len) }.expect("unmap");
+        }
+    }
+
+    /// The whole of a [`FileWindow`], as a buffer.
+    #[derive(Debug)]
+    struct View<'w>(&'w FileWindow);
+
+    // SAFETY: the window holds the mapping while the view borrows it, and
+    // no Rust reference into the mapping is formed.
+    unsafe impl KernelSource for View<'_> {
+        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+            self.0.base
+        }
+
+        fn capacity(&self) -> usize {
+            self.0.len
+        }
+    }
+
+    /// Reads into (`read`) or writes from the whole of `window`, at the
+    /// start of `target`.
+    fn window_transfer<'w>(
+        engine: &mut Engine<'_, View<'w>>,
+        window: &'w FileWindow,
+        target: std::os::fd::BorrowedFd<'_>,
+        read: bool,
+    ) -> TerminalOutcome {
+        let mut buf = IoBuf::new(View(window));
+        buf.set_len(window.len);
+        let target = target.into();
+        let op = if read {
+            SyscallOp::Read { target, buf, offset: Some(0) }
+        } else {
+            SyscallOp::Write { target, buf, offset: Some(0) }
+        };
+        let _ticket = engine.submit(op).expect("submit");
+        only(engine).outcome
+    }
+
+    /// The Native row for file mappings rests on this: a transfer through
+    /// a shared mapping whose file was truncated under it fails with
+    /// `EFAULT` instead of raising `SIGBUS`, both ways and on every
+    /// primary (control: before the truncation the same transfers move the
+    /// bytes).
+    #[test]
+    fn truncated_mappings_fail_transfers() {
+        let len = rustix::param::page_size().checked_mul(2).expect("len");
+        let size = u64::try_from(len).expect("size");
+        for &backends in &ALL {
+            let (file, other) = (memfd(), memfd());
+            rustix::fs::ftruncate(&file, size).expect("size");
+            rustix::fs::ftruncate(&other, size).expect("size");
+            let window = FileWindow::new(&file, len);
+            Engine::<View<'_>>::scope(&PCB, &config(backends), |engine| {
+                for read in [false, true] {
+                    let outcome = window_transfer(engine, &window, other.as_fd(), read);
+                    assert_eq!(
+                        outcome,
+                        TerminalOutcome::Completed(u32::try_from(len).expect("len"))
+                    );
+                }
+                rustix::fs::ftruncate(&file, 0).expect("truncate");
+                for read in [false, true] {
+                    let outcome = window_transfer(engine, &window, other.as_fd(), read);
+                    let TerminalOutcome::Failed { error, .. } = outcome else {
+                        panic!(
+                            "read {read} through a truncated mapping: {outcome:?} ({backends:?})"
+                        );
+                    };
+                    assert_eq!(
+                        error.os_code(),
+                        rustix::io::Errno::FAULT.raw_os_error(),
+                        "read {read} {backends:?}"
+                    );
+                }
+            })
+            .expect("engine");
         }
     }
 

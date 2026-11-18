@@ -707,34 +707,68 @@ fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
 }
 
 fn read(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
-    // SAFETY: the operation is in flight, so the engine keeps the memory
-    // alive and untouched, and only this call accesses it.
-    let slice = unsafe { buf.as_mut_slice() };
+    retry(|| read_once(fd, buf, offset))
+}
+
+fn write(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    retry(|| write_once(fd, buf, offset))
+}
+
+/// Repeats `call` while a signal interrupts it.
+fn retry(mut call: impl FnMut() -> Result<usize, Errno>) -> Result<usize, Errno> {
     loop {
-        let result = match offset {
-            Some(offset) => rustix::io::pread(fd, &mut *slice, offset),
-            None => rustix::io::read(fd, &mut *slice),
-        };
-        match result {
+        match call() {
             Err(Errno::INTR) => {}
             other => return other,
         }
     }
 }
 
-fn write(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
-    // SAFETY: as in `read`; the memory is only read.
-    let slice = unsafe { buf.as_slice() };
-    loop {
-        let result = match offset {
-            Some(offset) => rustix::io::pwrite(fd, slice, offset),
-            None => rustix::io::write(fd, slice),
-        };
-        match result {
-            Err(Errno::INTR) => {}
-            other => return other,
-        }
-    }
+/// The count a `libc` transfer returned, or the thread's `errno` for -1.
+fn counted(result: libc::ssize_t) -> Result<usize, Errno> {
+    usize::try_from(result).map_err(|_| {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        Errno::from_raw_os_error(code.unwrap_or(libc::EIO))
+    })
+}
+
+/// `offset` as the system's file offset; `EINVAL` past its range, as the
+/// kernel answers for a negative one.
+fn file_offset(offset: u64) -> Result<libc::off_t, Errno> {
+    libc::off_t::try_from(offset).map_err(|_| Errno::INVAL)
+}
+
+// The transfers below pass the buffer to the kernel as an address and a
+// length and never form a Rust reference to it: a `KernelSource` may be
+// memory that something outside the engine changes (a shared file
+// mapping), and that only the kernel may touch. The kernel checks every
+// byte it reaches and answers `EFAULT` for one it cannot.
+
+/// One `read(2)` or `pread(2)` into `buf`.
+fn read_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let (ptr, len) = (buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len));
+    let result = match offset {
+        // SAFETY: the operation is in flight, so the engine keeps the range
+        // owned by its source; only the kernel writes it.
+        Some(offset) => unsafe { libc::pread(fd.as_raw_fd(), ptr, len, file_offset(offset)?) },
+        // SAFETY: as above.
+        None => unsafe { libc::read(fd.as_raw_fd(), ptr, len) },
+    };
+    counted(result)
+}
+
+/// One `write(2)` or `pwrite(2)` from `buf`.
+fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
+    let result = match offset {
+        // SAFETY: as in `read_once`; only the kernel reads the range.
+        Some(offset) => unsafe { libc::pwrite(fd.as_raw_fd(), ptr, len, file_offset(offset)?) },
+        // SAFETY: as above.
+        None => unsafe { libc::write(fd.as_raw_fd(), ptr, len) },
+    };
+    counted(result)
 }
 
 fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
@@ -764,26 +798,10 @@ pub(crate) fn perform_ready(
     limit: Option<usize>,
 ) -> Result<u32, Errno> {
     let transferred = match *request {
-        Request::Read { buf, offset, .. } => {
-            // SAFETY: as in `read`.
-            let slice = unsafe { buf.as_mut_slice() };
-            read_nowait(fd, prefix_mut(slice, limit), offset)?
-        }
-        Request::Write { buf, offset, .. } => {
-            // SAFETY: as in `write`.
-            let slice = unsafe { buf.as_slice() };
-            write_nowait(fd, prefix(slice, limit), offset)?
-        }
-        Request::Recv { buf, .. } => {
-            // SAFETY: as in `read`.
-            let slice = unsafe { buf.as_mut_slice() };
-            recv_nowait(fd, prefix_mut(slice, limit))?
-        }
-        Request::Send { buf, .. } => {
-            // SAFETY: as in `write`.
-            let slice = unsafe { buf.as_slice() };
-            send_nowait(fd, prefix(slice, limit))?
-        }
+        Request::Read { buf, offset, .. } => read_nowait(fd, buf.prefix(limit), offset)?,
+        Request::Write { buf, offset, .. } => write_nowait(fd, buf.prefix(limit), offset)?,
+        Request::Recv { buf, .. } => recv_nowait(fd, buf.prefix(limit))?,
+        Request::Send { buf, .. } => send_nowait(fd, buf.prefix(limit))?,
         Request::FsSync { .. }
         | Request::SendZeroCopy { .. }
         | Request::Fallocate { .. }
@@ -815,129 +833,89 @@ pub(crate) fn perform_ready(
     not(any(target_os = "linux", kqueue)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-fn recv_nowait(fd: BorrowedFd<'_>, slice: &mut [u8]) -> Result<usize, Errno> {
-    use rustix::net::RecvFlags;
-    loop {
-        match rustix::net::recv(fd, &mut *slice, RecvFlags::DONTWAIT) {
-            Err(Errno::INTR) => {}
-            other => return other.map(|(received, _)| received),
-        }
-    }
+fn recv_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let (ptr, len) = (buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len));
+    retry(|| {
+        // SAFETY: as in `read_once`.
+        counted(unsafe { libc::recv(fd.as_raw_fd(), ptr, len, libc::MSG_DONTWAIT) })
+    })
 }
 
 /// Sends without waiting and without `SIGPIPE` (`MSG_NOSIGNAL`).
 #[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
-fn send_nowait(fd: BorrowedFd<'_>, slice: &[u8]) -> Result<usize, Errno> {
-    use rustix::net::SendFlags;
-    loop {
-        match rustix::net::send(fd, slice, SendFlags::DONTWAIT | SendFlags::NOSIGNAL) {
-            Err(Errno::INTR) => {}
-            other => return other,
-        }
-    }
+fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    retry(|| {
+        // SAFETY: as in `write_once`.
+        counted(unsafe { libc::send(fd.as_raw_fd(), ptr, len, flags) })
+    })
 }
 
 /// No `MSG_NOSIGNAL` here, so no send: the drivers decline `Send` before
 /// this could run.
 #[cfg(not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")))))]
-const fn send_nowait(_fd: BorrowedFd<'_>, _slice: &[u8]) -> Result<usize, Errno> {
+const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
     Err(Errno::NOTSUP)
 }
 
-/// At most `limit` bytes from the front of `slice`.
-fn prefix(slice: &[u8], limit: Option<usize>) -> &[u8] {
-    match limit {
-        Some(limit) => slice.get(..limit).unwrap_or(slice),
-        None => slice,
-    }
-}
-
-/// At most `limit` bytes from the front of `slice`.
-fn prefix_mut(slice: &mut [u8], limit: Option<usize>) -> &mut [u8] {
-    let len = limit.map_or(slice.len(), |limit| limit.min(slice.len()));
-    match slice.split_at_mut_checked(len) {
-        Some((head, _)) => head,
-        None => &mut [],
-    }
+/// One `preadv2(2)` or `pwritev2(2)` with `RWF_NOWAIT`, at `offset` or at
+/// the file position (-1).
+#[cfg(target_os = "linux")]
+fn transfer_nowait(
+    fd: BorrowedFd<'_>,
+    buf: RawBuf,
+    offset: Option<u64>,
+    direction: Direction,
+) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let position = offset.map_or(Ok(-1), file_offset)?;
+    let vector =
+        libc::iovec { iov_base: buf.ptr.as_ptr().cast(), iov_len: crate::num::usize_from(buf.len) };
+    let result = match direction {
+        // SAFETY: as in `read_once`; the vector lives across the call.
+        Direction::Read => unsafe {
+            libc::preadv2(fd.as_raw_fd(), &raw const vector, 1, position, libc::RWF_NOWAIT)
+        },
+        // SAFETY: as in `write_once`.
+        Direction::Write => unsafe {
+            libc::pwritev2(fd.as_raw_fd(), &raw const vector, 1, position, libc::RWF_NOWAIT)
+        },
+    };
+    counted(result)
 }
 
 /// Linux: the kernel refuses to wait (`RWF_NOWAIT`). Where a file does not
 /// support that flag, a read is still safe after readiness, and a write is
 /// limited to `PIPE_BUF`, the amount a writable pipe always accepts.
 #[cfg(target_os = "linux")]
-fn read_nowait(fd: BorrowedFd<'_>, slice: &mut [u8], offset: Option<u64>) -> Result<usize, Errno> {
-    use rustix::io::{IoSliceMut, ReadWriteFlags};
-    // -1 selects the current file position, as with `read`.
-    let position = offset.unwrap_or(u64::MAX);
-    loop {
-        let result = rustix::io::preadv2(
-            fd,
-            &mut [IoSliceMut::new(&mut *slice)],
-            position,
-            ReadWriteFlags::NOWAIT,
-        );
-        match result {
-            Err(Errno::INTR) => {}
-            Err(Errno::OPNOTSUPP) => {
-                return match offset {
-                    Some(offset) => rustix::io::pread(fd, slice, offset),
-                    None => rustix::io::read(fd, slice),
-                };
-            }
-            other => return other,
-        }
+fn read_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    match retry(|| transfer_nowait(fd, buf, offset, Direction::Read)) {
+        Err(Errno::OPNOTSUPP) => read_once(fd, buf, offset),
+        other => other,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result<usize, Errno> {
-    use rustix::io::{IoSlice, ReadWriteFlags};
+fn write_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     const PIPE_BUF: usize = 4096;
-    let position = offset.unwrap_or(u64::MAX);
-    loop {
-        let result =
-            rustix::io::pwritev2(fd, &[IoSlice::new(slice)], position, ReadWriteFlags::NOWAIT);
-        match result {
-            Err(Errno::INTR) => {}
-            Err(Errno::OPNOTSUPP) => {
-                let slice = prefix(slice, Some(PIPE_BUF));
-                return match offset {
-                    Some(offset) => rustix::io::pwrite(fd, slice, offset),
-                    None => rustix::io::write(fd, slice),
-                };
-            }
-            other => return other,
-        }
+    match retry(|| transfer_nowait(fd, buf, offset, Direction::Write)) {
+        Err(Errno::OPNOTSUPP) => write_once(fd, buf.prefix(Some(PIPE_BUF)), offset),
+        other => other,
     }
 }
 
 /// Elsewhere the caller bounds the transfer by what the poller reported.
 #[cfg(not(target_os = "linux"))]
-fn read_nowait(fd: BorrowedFd<'_>, slice: &mut [u8], offset: Option<u64>) -> Result<usize, Errno> {
-    loop {
-        let result = match offset {
-            Some(offset) => rustix::io::pread(fd, &mut *slice, offset),
-            None => rustix::io::read(fd, &mut *slice),
-        };
-        match result {
-            Err(Errno::INTR) => {}
-            other => return other,
-        }
-    }
+fn read_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    read(fd, buf, offset)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn write_nowait(fd: BorrowedFd<'_>, slice: &[u8], offset: Option<u64>) -> Result<usize, Errno> {
-    loop {
-        let result = match offset {
-            Some(offset) => rustix::io::pwrite(fd, slice, offset),
-            None => rustix::io::write(fd, slice),
-        };
-        match result {
-            Err(Errno::INTR) => {}
-            other => return other,
-        }
-    }
+fn write_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
+    write(fd, buf, offset)
 }
 
 #[cfg(all(test, target_os = "linux"))]

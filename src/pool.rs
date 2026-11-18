@@ -409,8 +409,8 @@ struct Job {
 
 // SAFETY: the raw buffer and path pointers inside `Work` refer to memory
 // the engine keeps alive and untouched until the job's result is reported.
-// The `MemorySource` contract allows access to a buffer from any thread
-// while in flight, and a `KernelPath` is `Send` and `Sync`.
+// The `KernelSource` contract allows a buffer's address to be passed to
+// the kernel from any thread, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
 
 /// The engine's side of the pool.

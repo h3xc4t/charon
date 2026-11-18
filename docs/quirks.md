@@ -436,7 +436,7 @@ for a buffer that does not start on a page boundary and span whole pages
 would reach the memory beside it; `MADV_DONTNEED` would empty it. On
 hugetlb pages it rounds the other way, down to whole huge pages, so advice
 for part of one would quietly do nothing. The page is the one mapping the
-buffer (`MemorySource::page_size`; 2 MiB for a `PageSize::Huge` slab).
+buffer (`KernelSource::page_size`; 2 MiB for a `PageSize::Huge` slab).
 `MemAdvise` rejects such a buffer with `InvalidInput` instead of advising
 less or more than it. And after `MADV_DONTNEED` on a slab pinned in
 io_uring's buffer table, the process maps fresh pages while the table keeps
