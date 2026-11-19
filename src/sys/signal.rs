@@ -21,6 +21,34 @@ pub(crate) use linux::{RECORD_LEN, Record, decode, open};
 use crate::error::{Error, ErrorKind};
 use crate::op::{AnySignal, RealtimeSignal, Signal, SignalSet};
 
+/// Sets `SIGXFSZ` to `SIG_IGN` if its action is `SIG_DFL`, so that a
+/// transfer past `RLIMIT_FSIZE` fails with `EFBIG`
+/// ([`ErrorKind::LimitReached`], decision 37) instead of ending the
+/// process. A handler the process installed, or `SIG_IGN` already set, is
+/// left in place. The action is read on every call, never cached, so a
+/// `SIG_DFL` set again later is seen. Reading and setting are two calls:
+/// a handler another thread installs between them is replaced.
+pub(crate) fn ignore_file_size() -> Result<(), Error> {
+    let mut current = core::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action only reads the current one into
+    // `current`, writable storage for one `sigaction`.
+    if unsafe { libc::sigaction(libc::SIGXFSZ, core::ptr::null(), current.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `sigaction` succeeded, so it filled `current`.
+    let mut action = unsafe { current.assume_init() };
+    if action.sa_sigaction != libc::SIG_DFL {
+        return Ok(());
+    }
+    action.sa_sigaction = libc::SIG_IGN;
+    // SAFETY: `action` was filled by `sigaction` and its handler replaced
+    // with `SIG_IGN`; no old action is asked for.
+    if unsafe { libc::sigaction(libc::SIGXFSZ, &raw const action, core::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// The C library's number for a standard signal.
 const fn standard_number(signal: Signal) -> libc::c_int {
     match signal {

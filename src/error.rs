@@ -62,7 +62,14 @@ pub enum ErrorKind {
     /// memory (`RLIMIT_MEMLOCK`) for a
     /// [`SendZeroCopy`](crate::op::SyscallOp::SendZeroCopy) and for
     /// [`Engine::register_slab`](crate::engine::Engine::register_slab); of
-    /// descriptors (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
+    /// file size (`RLIMIT_FSIZE`, or the file system's maximum, `EFBIG`)
+    /// for a [`Write`](crate::op::SyscallOp::Write),
+    /// [`Fallocate`](crate::op::SyscallOp::Fallocate),
+    /// [`CopyFileRange`](crate::op::SyscallOp::CopyFileRange) or
+    /// [`Splice`](crate::op::SyscallOp::Splice) (on Unix, the kernel may
+    /// end the process with `SIGXFSZ` instead, unless
+    /// [`ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
+    /// was called); of descriptors (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
     /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
     /// operation would have changed is as it was. At `submit`, where a
     /// backend could not take the reference it needs (a duplicate of the
@@ -151,9 +158,10 @@ impl From<rustix::io::Errno> for Error {
             Errno::INVAL => ErrorKind::InvalidInput,
             Errno::BUSY => ErrorKind::Busy,
             Errno::NOMEM => ErrorKind::OutOfMemory,
-            // The process's descriptors (`RLIMIT_NOFILE`), or the
-            // system's open files (`fs.file-max`).
-            Errno::MFILE | Errno::NFILE => ErrorKind::LimitReached,
+            // The process's descriptors (`RLIMIT_NOFILE`), the system's
+            // open files (`fs.file-max`), or the file-size limit
+            // (`RLIMIT_FSIZE`, the file system's maximum).
+            Errno::MFILE | Errno::NFILE | Errno::FBIG => ErrorKind::LimitReached,
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
             Errno::PIPE => ErrorKind::BrokenPipe,
             Errno::CONNREFUSED => ErrorKind::ConnectionRefused,
@@ -206,7 +214,9 @@ impl Error {
             F::ERROR_NOT_ENOUGH_MEMORY | F::ERROR_OUTOFMEMORY | F::ERROR_COMMITMENT_LIMIT => {
                 ErrorKind::OutOfMemory
             }
-            F::ERROR_TOO_MANY_OPEN_FILES | WSAEMFILE => ErrorKind::LimitReached,
+            F::ERROR_TOO_MANY_OPEN_FILES | F::ERROR_FILE_TOO_LARGE | WSAEMFILE => {
+                ErrorKind::LimitReached
+            }
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             F::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,

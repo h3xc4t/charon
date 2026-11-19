@@ -1024,12 +1024,6 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
-- **Writes past the file-size limit (decision 37 follow-up):** a write
-  that crosses `RLIMIT_FSIZE` is cut short at it, and the next one raises
-  `SIGXFSZ`, whose default action ends the process (seen on 7.3.4; with
-  the signal ignored, `EFBIG`). A limit as damage, against decision 37;
-  the design (map `EFBIG` to `LimitReached`, check against the limit,
-  or refuse by default behind a T1 flag) is open.
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
@@ -1484,7 +1478,8 @@ The questions previously open here are settled by Design decisions 6,
     library keeps no implicit global state (no `static`, `OnceLock` or
     `thread_local!` holding state). What belongs to the process rather
     than to one engine (the Windows console handler's blocked and pending
-    signals, its armed waits and the ports it wakes) is in a
+    signals, its armed waits and the ports it wakes, and whether Winsock
+    is started) is in a
     `ProcessControlBlock` the user allocates (`const fn new()`, so a
     `static` or the stack) and passes by shared reference to every engine
     (`Engine::scope`). Every engine of a process must get the same block;
@@ -1842,6 +1837,22 @@ The questions previously open here are settled by Design decisions 6,
     start, so epoll takes over (routing). Pinned by `tests/limits.rs`
     on io_uring, with the limit at zero (controls: without either
     mapping the error is `OutOfMemory`).
+
+    File size (built): a write, `CopyFileRange` or `Splice` into a
+    file that starts below `RLIMIT_FSIZE` and crosses it completes short
+    at the limit (`Completed(n)`). One starting at or past the limit (or
+    the file system's maximum), or a `Fallocate` reaching past it, fails
+    with `EFBIG` (`ERROR_FILE_TOO_LARGE` on Windows), mapped to
+    `LimitReached` with `NoEffect`, since Linux checks the limit before
+    changing anything (sources in `docs/quirks.md`, "File size"). On
+    Unix the kernel also raises `SIGXFSZ`, whose default action ends the
+    process. Charon leaves the signal alone by default (observed on
+    Linux 7.3: the pool and epoll get the kill, io_uring's own
+    transfers do not); `ProcessControlBlock::ignore_file_size_signal`
+    sets `SIG_IGN`, inherited across `fork` and `exec`, and documented as
+    such. Ruled by the user (journal `COMPLETION-ENGINE:0096`): an
+    explicit call, not something `Engine::scope` does. Pinned on each
+    Linux primary in `tests/limits.rs`, with and without the call.
 38. **Resources from elsewhere are handed to the engine, and named by
     branded, typed ids (planned).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and

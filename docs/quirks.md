@@ -443,6 +443,51 @@ the process has `CAP_IPC_LOCK`) fails with `LimitReached` and
 `LimitReached` with nothing pinned (decision 37). No opt-in: nothing is
 lost. Pinned by `tests/limits.rs` on io_uring.
 
+### File size
+
+At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
+`Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
+completes short at the limit (`Completed(n)`). One starting at or past
+it, or a `Fallocate` reaching past it, fails with `EFBIG`
+(`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
+`NoEffect`. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
+and its default action ends the process.
+
+- **Default:** charon leaves `SIGXFSZ` alone. Where the kernel raises it
+  the process ends. Observed on Linux 7.3: every such transfer on the
+  epoll and pool primaries, and `CopyFileRange` behind io_uring (it runs
+  on the pool); io_uring's own `Write`, `Fallocate` and `Splice` fail with
+  `LimitReached` and nothing ends the process. That split is the kernel's,
+  not a promise.
+- **Opt-in:** `ProcessControlBlock::ignore_file_size_signal(&'static self)`
+  sets `SIGXFSZ` to `SIG_IGN` if its action is `SIG_DFL` (a handler the
+  process installed stays), so every such transfer fails with
+  `LimitReached` and `NoEffect`. The cost: the action belongs to the
+  process and is inherited across `fork` and `exec`, so programs it
+  starts afterwards get `EFBIG` at their limit instead of ending. Not the
+  default because it changes signal state of the process and its
+  children, which code that never asked would see (§18 "The default is
+  the contract"; ruled 2026-11-19, journal `COMPLETION-ENGINE:0096`).
+  The action is read on every call, never cached; reading and setting
+  are two calls, so a handler another thread installs between them is
+  replaced.
+- **Why `NoEffect` holds (Linux):** the limit is checked before anything
+  changes. Writes and splices into a file go through
+  `generic_write_checks` and `generic_write_check_limits`
+  (`fs/read_write.c`), file-range copies through
+  `generic_copy_file_checks`, which calls the same; a splice that fails
+  there leaves its bytes in the pipe (pinned). `Fallocate` relies on the
+  file system: shmem (`mm/shmem.c`, `shmem_fallocate`) calls
+  `inode_newsize_ok` (`fs/attr.c`) before allocating; tested on memfd
+  only, other file systems unverified. kqueue systems: type-checked, not
+  executed. Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
+- **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
+  per transfer without the call (killed or refused as above) and with it
+  (refused, file length and pipe unchanged); in the main process, after
+  the call, `Fallocate`, `Write`, `CopyFileRange` and `Splice` (io_uring)
+  at and across the limit; and a program started with `exec` before the
+  call (`SIGXFSZ` at its default) and after it (in its `SigIgn` mask).
+
 ### io_uring ring size
 
 `IORING_MAX_ENTRIES` is 32768 submission entries and the completion queue

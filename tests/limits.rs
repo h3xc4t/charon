@@ -6,7 +6,11 @@
 //! an open fails with `NoEffect`, creating no file; a `VmCommit` past
 //! the data limit fails with `NoEffect`, the access it gave part of the
 //! range taken back; on io_uring, a zero-copy send and pinning a slab
-//! at the locked-memory limit fail, sending and pinning nothing.
+//! at the locked-memory limit fail, sending and pinning nothing; and
+//! writes, preallocations, copies and splices past the file-size limit
+//! (`RLIMIT_FSIZE`) fail with `LimitReached` and `NoEffect` once
+//! `ProcessControlBlock::ignore_file_size_signal` was called; without it,
+//! forked children show which of them `SIGXFSZ` ends.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
@@ -38,16 +42,18 @@ fn main() {
 )]
 mod linux {
     use alloc::ffi::CString;
+    use core::num::NonZeroU64;
     use std::fs::File;
+    use std::io::{Read as _, Write as _};
     use std::os::fd::{AsFd, FromRawFd};
 
     use charon::backend::BackendMask;
-    use charon::buf::IoBuf;
-    use charon::buf::KernelSource;
+    use charon::buf::{Heap, IoBuf, KernelSource};
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
     use charon::op::{
-        Disposition, Done, FailureEffect, FileAccess, SyscallOp, SyscallOpKind, TerminalOutcome,
+        Allocation, Disposition, Done, FailureEffect, FileAccess, SyscallOp, SyscallOpKind,
+        TerminalOutcome,
     };
     use charon::path::KernelPath;
     use charon::process::ProcessControlBlock;
@@ -75,12 +81,31 @@ mod linux {
 
     pub(super) fn run() {
         for (name, backends) in PRIMARIES {
+            for transfer in Transfer::ALL {
+                let fate = fate_in_child(backends, transfer, false);
+                assert_eq!(fate, default_fate(name, transfer), "{name} {transfer:?} by default");
+                let fate = fate_in_child(backends, transfer, true);
+                let routed = default_fate(name, transfer) != Fate::NotRouted;
+                let expected = if routed { Fate::Refused } else { Fate::NotRouted };
+                assert_eq!(fate, expected, "{name} {transfer:?} with SIGXFSZ ignored");
+            }
+            println!(
+                "limits: SIGXFSZ at the file-size limit on {name}, with and without the call ... ok"
+            );
+        }
+        assert!(!ignored_after_exec(), "SIGXFSZ at its default before the call");
+        PCB.ignore_file_size_signal().expect("ignore SIGXFSZ");
+        assert!(ignored_after_exec(), "SIGXFSZ ignored in an exec'd child after the call");
+        println!("limits: SIGXFSZ ignored in a program started afterwards ... ok");
+        for (name, backends) in PRIMARIES {
             address_space(name, backends);
             println!("limits: map past the address-space limit on {name} ... ok");
             descriptors(name, backends);
             println!("limits: open at the limit of descriptors on {name} ... ok");
             data(name, backends);
             println!("limits: commit past the data limit on {name} ... ok");
+            file_size(name, backends);
+            println!("limits: writes past the file-size limit on {name} ... ok");
         }
         locked();
         println!(
@@ -99,13 +124,296 @@ mod linux {
     }
 
     fn memfd() -> File {
+        memfd_with_len(LEN)
+    }
+
+    fn memfd_with_len(len: u64) -> File {
         // SAFETY: a static nul-terminated name; the call takes no memory.
         let fd = unsafe { libc::memfd_create(c"charon-limits".as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0, "memfd_create");
         // SAFETY: a new descriptor, owned by nothing else.
         let file = unsafe { File::from_raw_fd(fd) };
-        file.set_len(LEN).expect("size");
+        if len > 0 {
+            file.set_len(len).expect("size");
+        }
         file
+    }
+
+    /// The documented cost of `ignore_file_size_signal`: a program this
+    /// process starts afterwards (`fork`, then `exec`) inherits the
+    /// ignored `SIGXFSZ`, shown in its `SigIgn` mask.
+    fn ignored_after_exec() -> bool {
+        let out =
+            std::process::Command::new("cat").arg("/proc/self/status").output().expect("run cat");
+        let status = String::from_utf8(out.stdout).expect("utf-8");
+        let line = status.lines().find(|line| line.starts_with("SigIgn:")).expect("SigIgn");
+        let mask = u64::from_str_radix(line.split_whitespace().nth(1).expect("mask"), 16)
+            .expect("hex mask");
+        mask & (1_u64 << (libc::SIGXFSZ - 1)) != 0
+    }
+
+    /// The transfers that meet the file-size limit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Transfer {
+        Write,
+        Fallocate,
+        CopyFileRange,
+        Splice,
+    }
+
+    impl Transfer {
+        const ALL: [Self; 4] = [Self::Write, Self::Fallocate, Self::CopyFileRange, Self::Splice];
+    }
+
+    /// What became of a child that started `transfer` at `RLIMIT_FSIZE`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fate {
+        /// It failed with `LimitReached` and `NoEffect`.
+        Refused,
+        /// `SIGXFSZ` ended the child.
+        Killed,
+        /// The backend does not take the transfer.
+        NotRouted,
+        /// Any other end: the raw `waitpid` status.
+        Other(i32),
+    }
+
+    /// How a child that did not ignore `SIGXFSZ` ends, observed on Linux
+    /// 7.3: a transfer the blocking pool or a readiness primary runs
+    /// raises the signal, which ends it; io_uring's own `Write`,
+    /// `Fallocate` and `Splice` fail with `EFBIG` and no signal ends it.
+    /// `CopyFileRange` runs on the pool behind io_uring too.
+    fn default_fate(primary: &str, transfer: Transfer) -> Fate {
+        match (primary, transfer) {
+            ("io_uring", Transfer::Write | Transfer::Fallocate | Transfer::Splice) => Fate::Refused,
+            ("epoll" | "pool", Transfer::Splice) => Fate::NotRouted,
+            _ => Fate::Killed,
+        }
+    }
+
+    /// Exit codes of the child in `fate_in_child`.
+    const REFUSED: i32 = 0;
+    const NOT_ROUTED: i32 = 4;
+
+    /// Starts `transfer` at `RLIMIT_FSIZE` on `backends` in a forked
+    /// child, after `PCB.ignore_file_size_signal()` if `ignore`, and
+    /// reports how the child ended. Called before this process starts any
+    /// thread or ignores `SIGXFSZ` itself, so the child inherits neither.
+    fn fate_in_child(backends: BackendMask, transfer: Transfer, ignore: bool) -> Fate {
+        // SAFETY: `run` calls this before any engine or thread starts, so
+        // the child is a copy of a single-threaded process.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let code =
+                std::panic::catch_unwind(|| at_limit(backends, transfer, ignore)).unwrap_or(3);
+            // SAFETY: ends the forked child without running the parent's
+            // remaining checks or its exit handlers.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0_i32;
+        // SAFETY: `pid` is the child forked above; `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid, "waitpid");
+        if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGXFSZ {
+            Fate::Killed
+        } else if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == REFUSED {
+            Fate::Refused
+        } else if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NOT_ROUTED {
+            Fate::NotRouted
+        } else {
+            Fate::Other(status)
+        }
+    }
+
+    /// The child's half of `fate_in_child`: its exit code.
+    fn at_limit(backends: BackendMask, transfer: Transfer, ignore: bool) -> i32 {
+        if ignore {
+            PCB.ignore_file_size_signal().expect("ignore SIGXFSZ");
+        }
+        let mut src = memfd_with_len(0);
+        src.write_all(b"abcdefgh").expect("seed source");
+        let target = memfd_with_len(4);
+        let (rx, mut tx) = std::io::pipe().expect("pipe");
+        tx.write_all(b"abcd").expect("seed pipe");
+        let config = Config::default().with_capacity(4).with_backends(backends);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            if !engine.supports(match transfer {
+                Transfer::Write => SyscallOpKind::Write,
+                Transfer::Fallocate => SyscallOpKind::Fallocate,
+                Transfer::CopyFileRange => SyscallOpKind::CopyFileRange,
+                Transfer::Splice => SyscallOpKind::Splice,
+            }) {
+                return NOT_ROUTED;
+            }
+            set_limit(libc::RLIMIT_FSIZE, 4);
+            let to = target.as_fd().into();
+            let op = match transfer {
+                Transfer::Write => {
+                    let mut buf = IoBuf::new(Heap::new(4));
+                    buf.fill_from(b"abcd");
+                    SyscallOp::Write { target: to, buf, offset: Some(4) }
+                }
+                Transfer::Fallocate => SyscallOp::Fallocate {
+                    target: to,
+                    offset: 4,
+                    len: NonZeroU64::new(4).expect("4"),
+                    mode: Allocation::Reserve,
+                },
+                Transfer::CopyFileRange => SyscallOp::CopyFileRange {
+                    from: src.as_fd().into(),
+                    from_offset: Some(0),
+                    to,
+                    to_offset: Some(4),
+                    len: 4,
+                },
+                Transfer::Splice => SyscallOp::Splice {
+                    from: rx.as_fd().into(),
+                    from_offset: None,
+                    to,
+                    to_offset: Some(4),
+                    len: 4,
+                },
+            };
+            let _ticket = engine.submit(op).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            let unchanged = target.metadata().expect("meta").len() == 4;
+            drop(tx);
+            let mut left = Vec::new();
+            (&rx).read_to_end(&mut left).expect("read pipe");
+            let kept = left == b"abcd";
+            if limited(done.outcome) && unchanged && kept { REFUSED } else { 1 }
+        })
+        .unwrap_or(2)
+    }
+
+    /// At `RLIMIT_FSIZE`, `Fallocate` refuses up front with `LimitReached`
+    /// and `NoEffect`; a `Write`, `CopyFileRange` or `Splice` crossing the
+    /// limit completes short at the limit, and a transfer starting at or
+    /// past it fails with `LimitReached` and `NoEffect` instead of killing
+    /// the process.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks Fallocate, Write, CopyFileRange and Splice against RLIMIT_FSIZE"
+    )]
+    fn file_size(name: &str, backends: BackendMask) {
+        let mut src = memfd_with_len(0);
+        src.write_all(b"abcdefgh").expect("seed source");
+        let target = memfd_with_len(0);
+        let copy_dst = memfd_with_len(0);
+        let splice_dst = memfd_with_len(0);
+        let config = Config::default().with_capacity(4).with_backends(backends);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+            let old = set_limit(libc::RLIMIT_FSIZE, 4);
+
+            let _ticket = engine
+                .submit(SyscallOp::Fallocate {
+                    target: target.as_fd().into(),
+                    offset: 0,
+                    len: NonZeroU64::new(8).expect("8"),
+                    mode: Allocation::Reserve,
+                })
+                .expect("submit fallocate");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert!(limited(done.outcome), "{name} fallocate: {:?}", done.outcome);
+            assert_eq!(target.metadata().expect("meta").len(), 0, "{name} fallocate");
+
+            let mut buf = IoBuf::new(Heap::new(8));
+            buf.fill_from(b"abcdefgh");
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })
+                .expect("submit crossing write");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing write");
+            assert_eq!(target.metadata().expect("meta").len(), 4, "{name} crossing write len");
+            let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+            let mut buf = buf.reset();
+            buf.fill_from(b"abcdefgh");
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
+                .expect("submit limited write");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert!(limited(done.outcome), "{name} write at limit: {:?}", done.outcome);
+            assert_eq!(target.metadata().expect("meta").len(), 4, "{name} limited write len");
+            let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+
+            let _ticket = engine
+                .submit(SyscallOp::CopyFileRange {
+                    from: src.as_fd().into(),
+                    from_offset: Some(0),
+                    to: copy_dst.as_fd().into(),
+                    to_offset: Some(0),
+                    len: 8,
+                })
+                .expect("submit crossing copy");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing copy");
+            assert_eq!(copy_dst.metadata().expect("meta").len(), 4, "{name} crossing copy len");
+            let _ticket = engine
+                .submit(SyscallOp::CopyFileRange {
+                    from: src.as_fd().into(),
+                    from_offset: Some(0),
+                    to: copy_dst.as_fd().into(),
+                    to_offset: Some(4),
+                    len: 8,
+                })
+                .expect("submit limited copy");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert!(limited(done.outcome), "{name} copy at limit: {:?}", done.outcome);
+            assert_eq!(copy_dst.metadata().expect("meta").len(), 4, "{name} limited copy len");
+
+            if engine.supports(SyscallOpKind::Splice) {
+                let (rx, mut tx) = std::io::pipe().expect("pipe");
+                tx.write_all(b"abcdefgh").expect("seed pipe");
+                let _ticket = engine
+                    .submit(SyscallOp::Splice {
+                        from: rx.as_fd().into(),
+                        from_offset: None,
+                        to: splice_dst.as_fd().into(),
+                        to_offset: Some(0),
+                        len: 8,
+                    })
+                    .expect("submit crossing splice");
+                let done = engine.wait().expect("wait").expect("in flight");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing splice");
+                assert_eq!(
+                    splice_dst.metadata().expect("meta").len(),
+                    4,
+                    "{name} crossing splice len"
+                );
+                let _ticket = engine
+                    .submit(SyscallOp::Splice {
+                        from: rx.as_fd().into(),
+                        from_offset: None,
+                        to: splice_dst.as_fd().into(),
+                        to_offset: Some(4),
+                        len: 4,
+                    })
+                    .expect("submit limited splice");
+                let done = engine.wait().expect("wait").expect("in flight");
+                assert!(limited(done.outcome), "{name} splice at limit: {:?}", done.outcome);
+                assert_eq!(
+                    splice_dst.metadata().expect("meta").len(),
+                    4,
+                    "{name} limited splice len"
+                );
+                drop(tx);
+                let mut left = Vec::new();
+                (&rx).read_to_end(&mut left).expect("read pipe");
+                assert_eq!(left, b"efgh", "{name} limited splice took nothing from the pipe");
+            }
+
+            set_limit(libc::RLIMIT_FSIZE, old);
+            let mut buf = buf.reset();
+            buf.fill_from(b"abcdefgh");
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
+                .expect("submit raised write");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(8), "{name} write once allowed");
+            assert_eq!(target.metadata().expect("meta").len(), 12, "{name} final size");
+        })
+        .expect("engine");
     }
 
     fn reservation() -> Reservation<KernelOnly> {

@@ -156,4 +156,53 @@ impl ProcessControlBlock {
     pub(crate) const fn winsock(&self) -> &crate::sys::lookup::Winsock {
         &self.winsock
     }
+
+    /// Lets transfers past the file-size limit fail instead of ending the
+    /// process: sets `SIGXFSZ` to `SIG_IGN` if its action is the default
+    /// (`SIG_DFL`).
+    ///
+    /// By default a `Write`, `Fallocate`, `CopyFileRange` or `Splice` into
+    /// a file that starts at or past `RLIMIT_FSIZE` raises `SIGXFSZ`,
+    /// whose default action ends the process (`docs/quirks.md`,
+    /// "Limits"). After this call it fails with
+    /// [`ErrorKind::LimitReached`](crate::error::ErrorKind::LimitReached)
+    /// and [`NoEffect`](crate::op::FailureEffect::NoEffect) instead
+    /// (decision 37). A transfer that crosses the limit completes short
+    /// at it either way.
+    ///
+    /// **The change is the whole process's, and outlives it:** the
+    /// ignored action is inherited by children started with `fork` and
+    /// kept across `exec`, so a program the process starts afterwards gets
+    /// `EFBIG` at its limit instead of being ended, unless it sets
+    /// `SIG_DFL` again. Charon never makes this call for you.
+    ///
+    /// A handler the process installed is left in place: it runs, and the
+    /// transfer then fails with `LimitReached` as above. The action is
+    /// read on every call, so calling again after something set `SIG_DFL`
+    /// ignores the signal again. Reading and setting are two calls, not
+    /// one atomic step: a handler another thread installs between them is
+    /// replaced. Hence `&'static self`, as for
+    /// [`block_signals`](Self::block_signals): a change for the rest of
+    /// the process, made through the block every engine shares.
+    ///
+    /// Windows has no such signal: a write past the file system's
+    /// maximum fails, and the call does nothing there.
+    ///
+    /// # Errors
+    ///
+    /// The C library's error if `sigaction` refuses; nothing is changed
+    /// then. [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+    /// outside Linux, macOS, FreeBSD, DragonFly and Windows, so far.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
+    )]
+    pub fn ignore_file_size_signal(&'static self) -> Result<(), Error> {
+        #[cfg(any(target_os = "linux", kqueue))]
+        return crate::sys::signal::ignore_file_size();
+        #[cfg(windows)]
+        return Ok(());
+        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+        return Err(Error::new(crate::error::ErrorKind::Unsupported));
+    }
 }

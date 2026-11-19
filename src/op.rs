@@ -646,7 +646,13 @@ pub enum SyscallOp<'fd, S: KernelSource> {
         /// rejects the operation rather than pick an offset.
         offset: Option<u64>,
     },
-    /// Write the first `buf.len()` bytes.
+    /// Write the first `buf.len()` bytes. A write that crosses the
+    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit; one
+    /// starting at or past it fails with [`ErrorKind::LimitReached`] and
+    /// [`FailureEffect::NoEffect`], or on Unix may end the process with
+    /// `SIGXFSZ` unless
+    /// [`ProcessControlBlock::ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
+    /// was called.
     Write {
         /// Where to write to.
         target: TargetDescriptor<'fd>,
@@ -816,8 +822,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     },
     /// Allocate, zero or free storage for `len` bytes of `target` from
     /// `offset` (`fallocate(2)`). A failure may have allocated part of the
-    /// range, so its effect is `Uncertain`. `offset + len` must not exceed
-    /// `i64::MAX`. Linux only so far.
+    /// range, so its effect is `Uncertain`, except at the file-size limit
+    /// (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]), which refuses before
+    /// changing storage ([`FailureEffect::NoEffect`]) or may end the
+    /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
+    /// not exceed `i64::MAX`. Linux only so far.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'fd>,
@@ -832,7 +841,12 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// (`splice(2)`); at least one of them must be a pipe. An offset is
     /// where to read or write in a file, or `None` to use and advance its
     /// position; a pipe's must be `None`. Completes with the bytes moved,
-    /// which is zero at end of input. Waits while the input is empty or
+    /// which is zero at end of input. A splice into a file that crosses
+    /// `RLIMIT_FSIZE` completes short at the limit; one starting at or
+    /// past it fails with [`ErrorKind::LimitReached`] and
+    /// [`FailureEffect::NoEffect`], its bytes left in the pipe, or may end
+    /// the process with `SIGXFSZ`, as for [`Write`](Self::Write). Waits
+    /// while the input is empty or
     /// the output full. Linux only so far.
     Splice {
         /// The input.
@@ -866,7 +880,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// file systems fail with [`ErrorKind::CrossesDevices`] unless the file
     /// system type supports copying between them. A failure may
     /// have written part of the range (a server-side copy on a network
-    /// file system reports no count), so its effect is `Uncertain`.
+    /// file system reports no count), so its effect is `Uncertain`, except
+    /// at the file-size limit (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]):
+    /// a copy crossing it completes short, and one starting at or past it
+    /// fails with [`FailureEffect::NoEffect`] or may end the process with
+    /// `SIGXFSZ`, as for [`Write`](Self::Write).
     /// Offsets must not exceed `i64::MAX`. Linux only so far, through the
     /// blocking pool: io_uring has no such operation.
     CopyFileRange {
