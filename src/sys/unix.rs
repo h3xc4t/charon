@@ -584,9 +584,13 @@ pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::RegularFile | FileType::BlockDevice => Ok(ResourceKind::Seekable),
         FileType::Directory => Ok(ResourceKind::Directory),
-        FileType::Fifo | FileType::CharacterDevice => Ok(ResourceKind::Sequential),
+        // `Unknown` is an anonymous inode (eventfd, epoll, timerfd,
+        // signalfd, pidfd on Linux): no offset, so sequential.
+        FileType::Fifo | FileType::CharacterDevice | FileType::Unknown => {
+            Ok(ResourceKind::Sequential)
+        }
         FileType::Socket => classify_socket(fd),
-        FileType::Symlink | FileType::Unknown => Err(Error::new(ErrorKind::InvalidInput)),
+        FileType::Symlink => Err(Error::new(ErrorKind::InvalidInput)),
     }
 }
 

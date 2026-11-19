@@ -959,8 +959,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Hands `descriptor` to the engine, which owns it from now on, and
     /// returns its id, typed by what the descriptor is (decision 38): a
     /// regular file or block device is [`Seekable`](Resource::Seekable),
-    /// a stream socket, pipe, FIFO or character device
-    /// [`Sequential`](Resource::Sequential), a datagram or
+    /// a stream socket, pipe, FIFO, character device or other descriptor
+    /// with no offset (an eventfd) [`Sequential`](Resource::Sequential), a datagram or
     /// sequenced-packet socket [`Datagram`](Resource::Datagram), a
     /// listening socket [`Listener`](Resource::Listener) and a directory
     /// [`Directory`](Resource::Directory). The id is branded with this
@@ -5759,7 +5759,11 @@ mod tests {
                 None,
             )
             .expect("seqpacket pair");
-            let cases: [(OwnedFd, ResourceKind); 8] = [
+            let events =
+                rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
+            let interest = rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .expect("epoll");
+            let cases: [(OwnedFd, ResourceKind); 10] = [
                 (memfd(), ResourceKind::Seekable),
                 (scratch.dir.try_clone().expect("dup"), ResourceKind::Directory),
                 (reader.into(), ResourceKind::Sequential),
@@ -5768,6 +5772,9 @@ mod tests {
                 (packets, ResourceKind::Datagram),
                 (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
                 (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
+                // Anonymous inodes: `fstat` names no file type.
+                (events, ResourceKind::Sequential),
+                (interest, ResourceKind::Sequential),
             ];
             for (descriptor, kind) in cases {
                 let resource = engine.register(descriptor).expect("register");

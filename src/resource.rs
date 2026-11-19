@@ -77,7 +77,8 @@ flat_enum! {
     pub enum ResourceKind {
         /// A regular file or a block device: positional offsets.
         Seekable,
-        /// A stream socket, pipe, FIFO or character device: no offset.
+        /// A stream socket, pipe, FIFO, character device, or another
+        /// descriptor with no offset (an eventfd, say).
         Sequential,
         /// A datagram or sequenced-packet socket: messages keep their
         /// boundaries.

@@ -1926,7 +1926,8 @@ The questions previously open here are settled by Design decisions 6,
     with a kind `K` fixed once at registration from `fstat` and
     `SO_TYPE`: `Seekable` (regular file, block device; positional
     offsets), `Sequential` (stream socket, pipe, FIFO, character
-    device; no offset), `Datagram` (also sequenced-packet sockets,
+    device, and what `fstat` names no type for, such as eventfd and
+    epoll descriptors; no offset), `Datagram` (also sequenced-packet sockets,
     which keep message boundaries), `Listener` and `Directory` (the
     only kind a path operation may start from: `DirectoryDescriptor`).
     `register` returns `Resource<'e>`, an enum of the typed ids;
