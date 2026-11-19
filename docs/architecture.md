@@ -1035,7 +1035,9 @@ parallel (journal `COMPLETION-ENGINE:0096`, overriding 0078). Each says
 so in its `dead_code` reasons and its row in `AGENTS.md`.
 
 - **The rest of decision 38:** offsets only on `Seekable`, by type
-  (with `Transfer`, decision 39); copying adapters behind features.
+  (with `Transfer`, decision 39); copying adapters behind features;
+  registering Windows sockets (a descriptor type that closes with
+  `closesocket`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
@@ -1932,8 +1934,9 @@ The questions previously open here are settled by Design decisions 6,
     back with `InvalidInput` on a mismatch. Apple systems lack
     `SO_ACCEPTCONN`: a stream socket is `Sequential` there, and
     `register_as::<Listener>` takes one with no peer. Windows sockets
-    have no route into `OwnedHandle`, so they go through
-    `register_socket`. Ruled by the user ("Both", "Fifth kind",
+    have no route into `OwnedHandle` and close with `closesocket`,
+    not `CloseHandle`, so they cannot be registered yet: that needs a
+    descriptor type that owns a socket and closes it as one. Ruled by the user ("Both", "Fifth kind",
     journal `COMPLETION-ENGINE:0104`). Operations will take an offset
     only on `Seekable`, by type; ruled for a later branch, with
     `Transfer` (decision 39); borrowed targets keep `Option<u64>`. "Stream" stays the name of a

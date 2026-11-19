@@ -7,8 +7,7 @@
 
 use core::ptr::{self, NonNull};
 use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, IntoRawSocket,
-    OwnedHandle, OwnedSocket, RawHandle,
+    AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle, RawHandle,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -146,16 +145,6 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
     // SAFETY: a socket is a valid file handle for as long as the socket
     // borrow lives, and the returned borrow carries that lifetime.
     unsafe { BorrowedHandle::borrow_raw(raw) }
-}
-
-/// A socket handed over for registration, as the handle it is.
-pub(crate) fn socket_into_handle(socket: OwnedSocket) -> OwnedHandle {
-    let raw: RawHandle = ptr::without_provenance_mut(
-        usize::try_from(socket.into_raw_socket()).unwrap_or(usize::MAX),
-    );
-    // SAFETY: a socket is a valid file handle, and `into_raw_socket` gave
-    // up the only owner, so the handle owns it now.
-    unsafe { OwnedHandle::from_raw_handle(raw) }
 }
 
 /// What `handle` is, for registration (decision 38): `GetFileType`, the

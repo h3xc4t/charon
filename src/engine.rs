@@ -968,8 +968,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Anything with a route into `OwnedFd` (`OwnedHandle` on Windows) is
     /// accepted: `std`'s files, sockets and pipes, and through them
-    /// socket2, mio and tokio (`into_std`). On Windows sockets go through
-    /// `register_socket` (Windows only). Apple systems cannot
+    /// socket2, mio and tokio (`into_std`). Windows sockets cannot be
+    /// registered yet: they have no route into `OwnedHandle`, and closing
+    /// one needs `closesocket`, not `CloseHandle`. Apple systems cannot
     /// tell a listening socket from another stream socket; one is
     /// `Sequential` here, and [`register_as`](Self::register_as) takes it
     /// as a [`Listener`](crate::resource::Listener) if it has no peer.
@@ -1012,22 +1013,6 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
         self.register_owned(descriptor.into(), Some(K::KIND)).map(|(id, _)| Registered::new(id))
-    }
-
-    /// [`register`](Self::register) for a socket on Windows, where a
-    /// socket has no route into `OwnedHandle`. [`unregister`](Self::unregister)
-    /// hands it back as the handle it is; `OwnedSocket::from_raw_socket`
-    /// of its raw handle turns it back.
-    ///
-    /// # Errors
-    ///
-    /// As for [`register`](Self::register).
-    #[cfg(windows)]
-    pub fn register_socket(
-        &mut self,
-        socket: impl Into<std::os::windows::io::OwnedSocket>,
-    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register(crate::sys::os::socket_into_handle(socket.into()))
     }
 
     /// Classifies `descriptor`, checks it is `expected` if one is given,
