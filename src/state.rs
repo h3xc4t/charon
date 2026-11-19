@@ -48,12 +48,30 @@ mod sealed {
     /// What the crate reads from an [`Access`](super::Access), unnameable
     /// downstream.
     pub trait AccessRule {
-        /// Whether a reservation of this access may map a file: only if
-        /// its slices make no promise a file's pages could break (another
-        /// mapping writes them, a truncation leaves them unbacked).
-        const ADMITS_FILES: bool;
+        /// What may back a reservation of this access.
+        const BACKS: Backs;
+    }
+
+    /// What may back a reservation's granules, by its access: only memory
+    /// that keeps every promise its slices make.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Backs {
+        /// Anonymous memory the reservation commits, readable and
+        /// writable; no file.
+        Anonymous,
+        /// Any file, mapped readable and writable, whose pages another
+        /// mapping may write or a truncation may take away, or committed
+        /// anonymous memory.
+        AnyFile,
+        /// Only a `memfd` sealed against writing and shrinking
+        /// (`F_SEAL_WRITE`, `F_SEAL_SHRINK`), mapped read-only, and only
+        /// as far as it reaches: nothing writes its pages or takes them
+        /// away. No anonymous memory.
+        SealedFile,
     }
 }
+
+pub(crate) use sealed::Backs;
 
 /// A lifecycle state of an [`IoBuf`](crate::buf::IoBuf).
 pub trait BufState: sealed::Sealed {}
@@ -120,6 +138,24 @@ pub enum KernelOnly {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadWrite {}
 
+/// A sealed `memfd` only, mapped read-only, which user code reads but
+/// does not write; nor does the kernel, so an operation that would write
+/// it (a read or a receive into it) is rejected at submit.
+///
+/// It is not writable:
+///
+/// ```compile_fail,E0599
+/// use charon::buf::IoBuf;
+/// use charon::state::{ReadOnly, Unsubmitted};
+/// use charon::vm::VmSlice;
+///
+/// fn fill(buf: &mut IoBuf<VmSlice<'_, ReadOnly>, Unsubmitted>) {
+///     buf.as_mut_slice(); // the pages are mapped read-only
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadOnly {}
+
 /// Not handed to the kernel; the user fills or inspects the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unsubmitted {}
@@ -150,17 +186,23 @@ impl<P: Phase> sealed::Sealed for InFlight<P> {}
 
 impl sealed::Sealed for KernelOnly {}
 impl sealed::Sealed for ReadWrite {}
+impl sealed::Sealed for ReadOnly {}
 
 impl sealed::AccessRule for KernelOnly {
-    const ADMITS_FILES: bool = true;
+    const BACKS: Backs = Backs::AnyFile;
 }
 impl sealed::AccessRule for ReadWrite {
-    const ADMITS_FILES: bool = false;
+    const BACKS: Backs = Backs::Anonymous;
+}
+impl sealed::AccessRule for ReadOnly {
+    const BACKS: Backs = Backs::SealedFile;
 }
 
 impl Access for KernelOnly {}
 impl Access for ReadWrite {}
+impl Access for ReadOnly {}
 impl Readable for ReadWrite {}
+impl Readable for ReadOnly {}
 impl Writable for ReadWrite {}
 
 impl BufState for Unsubmitted {}
@@ -173,9 +215,20 @@ impl UserOwned for Completed {}
 impl Phase for Running {}
 impl Phase for Canceling {}
 
-// A `Readable` access maps no file: `VmSlice`'s `MemorySource` rests on
-// it. One line per `Readable` marker; the set is sealed.
-const _: () = assert!(!<ReadWrite as sealed::AccessRule>::ADMITS_FILES);
+// What `VmSlice`'s `MemorySource` and `CpuWritable` rest on, one line per
+// marker (the set is sealed): a `Readable` access never maps just any
+// file, and a `Writable` one only anonymous memory.
+const _: () = {
+    const fn readable<A: Readable>() -> bool {
+        !matches!(A::BACKS, Backs::AnyFile)
+    }
+    const fn writable<A: Writable>() -> bool {
+        matches!(A::BACKS, Backs::Anonymous)
+    }
+    assert!(readable::<ReadWrite>());
+    assert!(readable::<ReadOnly>());
+    assert!(writable::<ReadWrite>());
+};
 
 // The trait set every marker must keep.
 const _: () = {
@@ -189,4 +242,5 @@ const _: () = {
     assert_marker::<InFlight<Canceling>>();
     assert_marker::<KernelOnly>();
     assert_marker::<ReadWrite>();
+    assert_marker::<ReadOnly>();
 };

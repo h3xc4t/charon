@@ -991,9 +991,9 @@ allocator metadata from backing memory:
     `IORING_REGISTER_BUFFERS`, `O_DIRECT`, `SendZeroCopy`/`RecvZeroCopy`,
     `IORING_REGISTER_PBUF_RING`, RDMA MRs and `splice`/`sendfile` pipelines.
   - *Host mapping & non-coherent cache sync:* `MemMap` / `MemUnmap`
-    (file mappings into a reservation are done, decision 36; *open:*
-    the read-only view of a sealed memfd, `HostVisible` / `dma-buf`
-    memory) and
+    (file mappings into a reservation and the read-only view of a
+    sealed memfd are done, decisions 36 and 35; *open:* `HostVisible` /
+    `dma-buf` memory) and
     `MemFlush` / `MemInvalidate` for non-coherent device memory.
 - **DAG composition:** memory ops sit directly inside `OpGraph` alongside I/O
   and compute nodes—for example `[VmCommit / VmBindSparse -> MemAdvise(prefault)
@@ -1134,11 +1134,12 @@ allocator metadata from backing memory:
   adapters for common runtimes (`tokio`, `async-io`/`smol`).
 - **Asynchronous virtual/device memory ops** (`MemAdvise`, `VmCommit`,
   `VmDecommit`, and `MemMap`/`MemUnmap` of a file into a `KernelOnly`
-  reservation on Linux are done): Vulkan-style decoupled allocator
+  reservation, or of a sealed memfd into a `ReadOnly` one, on Linux are
+  done): Vulkan-style decoupled allocator
   state (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue
   systems, `MemMap`/`MemUnmap` elsewhere, and `MemFlush`/`MemInvalidate`,
   built on `KernelSource` (decision 31: a read-only CPU view of a sealed
-  memfd Native (decision 35, next), a CPU view of any other file T2).
+  memfd Native, done (decision 35); a CPU view of any other file T2).
 
 ## Build order
 
@@ -1202,8 +1203,9 @@ Each phase unlocks the next without breaking earlier invariants:
       populate by default; lazy behind Q6, the only commit on the kqueue
       pools), with `ErrorKind::OutOfMemory`, *open there:* decommit on
       the kqueue systems); `MemMap`/`MemUnmap` of a file into a
-      `KernelOnly` reservation on the Linux pool (decision 36), *open
-      there:* the sealed memfd view, other systems: `RecvZeroCopy`.
+      `KernelOnly` reservation, and of a sealed memfd into a `ReadOnly`
+      one, on the Linux pool (decisions 36, 35), *open there:* other
+      systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
       RDMA).
@@ -1625,9 +1627,11 @@ The questions previously open here are settled by Design decisions 6,
     writes into (`Read`, `Recv`) is rejected at submit for a read-only
     buffer (`InvalidInput`, the operation returned intact) instead of
     failing with `BadAddress`, which is `Uncertain` and can lose a
-    datagram; a per-value answer on `KernelSource`, defaulted like
-    `page_size`, will carry it (planned, with the sealed view; ruled by
-    the user: "Rejection seems reasonable"). Ruled by the user: "We
+    datagram; `KernelSource::protection`, defaulted to `ReadWrite`
+    like `page_size` and forwarded by buffer sets, carries it, and
+    `describe`, which every submission path runs, refuses it (ruled by
+    the user: "Rejection seems reasonable"). The view landed as the
+    `ReadOnly` access (decision 36). Ruled by the user: "We
     take the read-only shared view approach, but we encode the
     readable/writable state as a new typestate parameter".
 36. **A reservation's access is a typestate parameter; how a change
@@ -1635,11 +1639,31 @@ The questions previously open here are settled by Design decisions 6,
     and `VmSlice<'r, A>` carry a sealed `Access`: `ReadWrite`
     (anonymous memory only; slices are `MemorySource`, `CpuAccessible`
     and `CpuWritable` through the capability traits `Readable` and
-    `Writable`) or `KernelOnly` (granules may map a file, so slices are
+    `Writable`), `KernelOnly` (granules may map a file, so slices are
     `KernelSource` only: another mapping may write the pages, a
     truncation take them away, and the kernel answers `EFAULT` where a
-    load would raise `SIGBUS`). Whether an access admits files is a
-    sealed constant, asserted false for every `Readable` one. The
+    load would raise `SIGBUS`) or `ReadOnly` (granules map only a
+    memfd sealed against writing and shrinking, read-only, so slices
+    are `MemorySource` and `CpuAccessible` through `Readable`, never
+    `CpuWritable`; no anonymous memory). What may back an access is a
+    sealed constant (`Backs`: `Anonymous`, `AnyFile`, `SealedFile`),
+    asserted per marker: a `Readable` access never `AnyFile`, a
+    `Writable` one only `Anonymous`. Which changes each admits is one
+    pure function (`admits`), proven with Kani to leave a granule
+    backed only as its access allows. For `ReadOnly`, `MemMap` checks
+    at submit that the file is sealed with `F_SEAL_WRITE` and
+    `F_SEAL_SHRINK` (`F_SEAL_FUTURE_WRITE` alone leaves earlier
+    writable mappings) and reaches the whole range, seals first, then
+    size; seals are never removed and a shrink-sealed file only grows,
+    so the check stays true, and the pool maps `PROT_READ` and populates
+    the mapping (`MADV_POPULATE_READ`, Linux 5.14) before moving it onto
+    the granules, so a hole in the file gets its page then and a
+    shortage fails the map with no effect, never a later read. An older
+    kernel may refuse even a read-only shared mapping of a write-sealed
+    memfd; the map then fails with no effect, and there is no
+    workaround (verified to work on Linux 7.3 only). An engine of `VmSlice<ReadOnly>` only sends from its
+    buffers: an engine over a buffer set registers no reservations.
+    The
     engine's registration points at the reservation's untyped core, so
     its table stays one type; an engine registers reservations of the
     access its buffer type names, one per engine. Each granule is

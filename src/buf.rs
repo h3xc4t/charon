@@ -253,6 +253,30 @@ pub unsafe trait KernelSource: OpaqueSource {
     fn page_size(&self) -> PageSize {
         PageSize::Base
     }
+
+    /// Whether the kernel may write the memory. An operation that would
+    /// (a [`Read`](crate::op::SyscallOp::Read) or
+    /// [`Recv`](crate::op::SyscallOp::Recv) into it) is rejected with
+    /// [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// at submit for [`Protection::ReadOnly`], rather than failing with
+    /// `EFAULT` once accepted. Read-write unless a source says otherwise.
+    /// Not part of the safety contract: the kernel checks each byte it
+    /// writes, so an answer too permissive only turns the rejection into
+    /// that failure.
+    fn protection(&self) -> Protection {
+        Protection::ReadWrite
+    }
+}
+
+/// Whether the kernel may write a [`KernelSource`]'s memory
+/// ([`KernelSource::protection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Protection {
+    /// Mapped readable and writable.
+    ReadWrite,
+    /// Mapped read-only (a view of a sealed `memfd`): nothing may be
+    /// transferred into it.
+    ReadOnly,
 }
 
 /// Memory that only its owner changes: mapped, initialised, and changed
@@ -765,6 +789,13 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
             Self::Tail(tail) => tail.page_size(),
         }
     }
+
+    fn protection(&self) -> Protection {
+        match self {
+            Self::Head(head) => head.protection(),
+            Self::Tail(tail) => tail.protection(),
+        }
+    }
 }
 
 // SAFETY: a set holds exactly one member for its whole life and answers
@@ -877,6 +908,12 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     #[cfg(target_os = "linux")]
     pub(crate) fn page_size(&self) -> PageSize {
         self.source.page_size()
+    }
+
+    /// Whether the kernel may write the memory
+    /// ([`KernelSource::protection`]).
+    pub(crate) fn protection(&self) -> Protection {
+        self.source.protection()
     }
 }
 
@@ -1174,6 +1211,11 @@ mod tests {
         fn as_ptr(&self) -> NonNull<u8> {
             NonNull::dangling()
         }
+
+        // Nothing fits in zero bytes; outside the contract either way.
+        fn protection(&self) -> Protection {
+            Protection::ReadOnly
+        }
     }
 
     // SAFETY: as for `KernelSource` above.
@@ -1202,6 +1244,7 @@ mod tests {
         assert_eq!(head.as_slice(), b"head");
         assert_eq!(head.as_slice().as_ptr(), address);
         assert_eq!(head.source.page_size(), PageSize::Base);
+        assert_eq!(head.protection(), Protection::ReadWrite);
 
         let mut middle = IoBuf::new(Huge(Heap::new(16)));
         middle.fill_from(b"middle");
@@ -1211,6 +1254,7 @@ mod tests {
 
         let tail = IoBuf::new(Empty).widen::<Three, _>();
         assert_eq!(tail.capacity(), 0);
+        assert_eq!(tail.protection(), Protection::ReadOnly);
         assert!(matches!(tail.source, Cons::Tail(Cons::Tail(Cons::Head(_)))));
     }
 

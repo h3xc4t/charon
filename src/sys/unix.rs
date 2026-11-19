@@ -158,11 +158,14 @@ pub(crate) enum Left {
     Unknown,
 }
 
-/// Maps `range.len` bytes of `fd` from `offset`, shared, readable and
-/// writable, over `range` of a reservation. The file is mapped where the
+/// Maps `range.len` bytes of `fd` from `offset`, shared, with
+/// `protection`, over `range` of a reservation. The file is mapped where the
 /// kernel chooses first, so every refusal of the file (`EACCES` for one
 /// opened read-only, `ENODEV` for one that cannot be mapped) leaves the
-/// range untouched; then the mapping is moved onto the range
+/// range untouched; a read-only mapping is populated there too
+/// (`MADV_POPULATE_READ`, Linux 5.14; [`ErrorKind::Unsupported`] before),
+/// so a hole in the file cannot fail a later read; then the mapping is
+/// moved onto the range
 /// (`mremap(2)` with `MREMAP_FIXED`). If the move fails, the range may
 /// have been unmapped, so it is reserved again ([`reserve_again`]).
 ///
@@ -180,16 +183,40 @@ pub(crate) unsafe fn map_file(
     range: RawRange,
     fd: BorrowedFd<'_>,
     offset: u64,
+    protection: crate::buf::Protection,
 ) -> Result<u32, (Error, Left)> {
     use rustix::mm::{MapFlags, MremapFlags, ProtFlags};
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
-    let access = ProtFlags::READ | ProtFlags::WRITE;
+    let access = match protection {
+        crate::buf::Protection::ReadWrite => ProtFlags::READ | ProtFlags::WRITE,
+        crate::buf::Protection::ReadOnly => ProtFlags::READ,
+    };
     // SAFETY: a new mapping at an address the kernel chooses replaces
     // nothing that exists.
     let mapped = unsafe {
         rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, fd, offset)
     };
     let temporary = mapped.map_err(|errno| (Error::from(errno), Left::Reserved))?;
+    if matches!(protection, crate::buf::Protection::ReadOnly) {
+        // A read-only view promises reads that never fault for want of
+        // memory: a hole in the file gets its page now, so a shortage
+        // fails here, while the range is still untouched.
+        // SAFETY: `temporary` is the mapping just made, which nothing
+        // refers to; populating writes no byte.
+        let populated =
+            unsafe { rustix::mm::madvise(temporary, len, rustix::mm::Advice::LinuxPopulateRead) };
+        if let Err(errno) = populated {
+            // SAFETY: as above.
+            unsafe { rustix::mm::munmap(temporary, len) }.ok();
+            // `EINVAL` for an advice the kernel does not know (before 5.14).
+            let error = if errno == Errno::INVAL {
+                Error::with_os_code(ErrorKind::Unsupported, errno.raw_os_error())
+            } else {
+                errno.into()
+            };
+            return Err((error, Left::Reserved));
+        }
+    }
     // SAFETY: `temporary` is the mapping just made, which nothing refers
     // to; the range is the reservation's own and nothing refers to it
     // (the caller's contract). `MREMAP_FIXED` moves the mapping exactly
@@ -284,6 +311,40 @@ pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error
 pub(crate) fn is_regular_file(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
     Ok(file_type == FileType::RegularFile)
+}
+
+/// Checks that `fd` is a `memfd` a read-only view may map up to `end`:
+/// sealed against writing and shrinking (`F_SEAL_WRITE`,
+/// `F_SEAL_SHRINK`; `F_SEAL_FUTURE_WRITE` alone leaves writable mappings
+/// made before it), and at least `end` bytes long. Seals are never
+/// removed and a file sealed against shrinking only grows, so what this
+/// checks stays true. The seals are read first, so the size read after
+/// them cannot shrink in between.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `fd` is not a `memfd` (`EINVAL`), lacks
+/// either seal, or is shorter than `end`; otherwise the system's error.
+#[cfg(target_os = "linux")]
+pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
+    use rustix::fs::SealFlags;
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    let seals = match rustix::fs::fcntl_get_seals(fd) {
+        Ok(seals) => seals,
+        Err(Errno::INVAL) => return Err(invalid()),
+        Err(errno) => return Err(errno.into()),
+    };
+    if !seals.contains(SealFlags::WRITE | SealFlags::SHRINK) {
+        return Err(invalid());
+    }
+    let size = rustix::fs::fstat(fd)?.st_size;
+    if u64::try_from(size).is_ok_and(|size| size >= end) { Ok(()) } else { Err(invalid()) }
+}
+
+/// See the Linux version: nothing is mapped here (planned).
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn sealed_for_reading(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// Whether `fd` refers to storage, where a read or write ends in bounded

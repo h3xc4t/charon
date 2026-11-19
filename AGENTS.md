@@ -23,8 +23,8 @@ completions, with buffer ownership tracked in the type system.
 
 | Path | Holds |
 |---|---|
-| `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`) with `Readable`, `Writable`: what user code may do with a reservation's memory |
-| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
+| `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`, `ReadOnly`) with `Readable`, `Writable`: what user code may do with a reservation's memory, and what may back it (`Backs`) |
+| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
 | `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
@@ -33,7 +33,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
-| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; the proven transition function (`settle`) |
+| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |

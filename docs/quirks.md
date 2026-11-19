@@ -472,10 +472,14 @@ a character device calls its driver, which may wait, so the pool
 declines them and no backend takes the operation (`Unsupported`). It
 maps only into a `KernelOnly` reservation, whose slices the CPU never
 loads from: another mapping may write a file's pages and a truncation
-may take them away (`SIGBUS` on a load, `EFAULT` for the kernel). A CPU
-view of a file is planned behind T2, and a read-only one of a sealed
-memfd as Native (decision 35); until then a `ReadWrite` reservation
-refuses a file with `InvalidInput`.
+may take them away (`SIGBUS` on a load, `EFAULT` for the kernel). A
+read-only CPU view of a memfd sealed against writing and shrinking is
+Native: a `ReadOnly` reservation maps it `PROT_READ` after checking the
+seals and size at submit (decision 35; pinned by
+`sealed_memfds_refuse_writes_and_shrinking`, refusals by
+`read_only_views_refuse_unsealed_files`). A CPU view of any other file
+is planned behind T2; a `ReadWrite` reservation refuses a file with
+`InvalidInput`.
 
 A failed `mmap(2)` with `MAP_FIXED` can leave a hole where the old
 mapping was (seen for a socket on Linux 7.3), and a hole in a

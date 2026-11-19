@@ -49,11 +49,13 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource};
+use crate::buf::{
+    CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource, Protection,
+};
 use crate::error::{Error, ErrorKind};
 use crate::op::{CancelEffect, FailureEffect, TerminalOutcome};
 use crate::slab::{GranuleOrder, PageSize};
-use crate::state::{Access, ReadWrite, Readable, Writable};
+use crate::state::{Access, Backs, ReadWrite, Readable, Writable};
 use crate::sys;
 
 /// A reservation registered with an engine
@@ -187,6 +189,19 @@ const fn refusal(change: Change, state: Granule) -> Option<ErrorKind> {
     }
 }
 
+/// Whether a reservation backed by `backs` admits `change` at all,
+/// whatever its granules' states: a file is mapped or unmapped only where
+/// the access allows one, and anonymous memory committed or decommitted
+/// only where it allows that.
+const fn admits(backs: Backs, change: Change) -> bool {
+    match (backs, change) {
+        (Backs::Anonymous | Backs::AnyFile, Change::Commit | Change::Decommit)
+        | (Backs::AnyFile | Backs::SealedFile, Change::Map | Change::Unmap) => true,
+        (Backs::Anonymous, Change::Map | Change::Unmap)
+        | (Backs::SealedFile, Change::Commit | Change::Decommit) => false,
+    }
+}
+
 /// What a granule `change` started on becomes when it ends as `ended`. A
 /// commit that may have done part of its work leaves the granule
 /// reserved: committing again makes it accessible whatever the failure
@@ -226,8 +241,8 @@ pub(crate) enum Commit {
 /// A reservation's address space and its granule table, whatever its
 /// [`Access`]: what an engine's registration points at.
 pub(crate) struct Granules {
-    /// Whether a file may be mapped into it (`Access`'s `ADMITS_FILES`).
-    admits_files: bool,
+    /// What may back it (its `Access`'s rule).
+    backs: Backs,
     base: NonNull<u8>,
     granule: GranuleOrder,
     count: u32,
@@ -300,7 +315,7 @@ impl<A: Access> Reservation<A> {
         let slots = usize::try_from(count).map_err(|_| invalid())?;
         let base = reserve(len)?;
         let table = RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice());
-        let core = Granules { admits_files: A::ADMITS_FILES, base, granule: order, count, table };
+        let core = Granules { backs: A::BACKS, base, granule: order, count, table };
         Ok(Self { core, access: PhantomData })
     }
 
@@ -376,6 +391,11 @@ impl Granules {
         self.granule.bytes()
     }
 
+    /// What may back the reservation.
+    pub(crate) const fn backs(&self) -> Backs {
+        self.backs
+    }
+
     /// Where granules `first..first + count` lie, if `change` can start on
     /// every one of them: the address and the length in bytes.
     ///
@@ -383,8 +403,9 @@ impl Granules {
     ///
     /// [`ErrorKind::InvalidInput`] if the range leaves the reservation,
     /// a granule is in neither the state the change starts from nor in
-    /// use, or a file is mapped into a reservation whose access does not
-    /// admit one; [`ErrorKind::Busy`] if one is changing, or taken by a
+    /// use, or the reservation's access does not admit the change
+    /// (a file mapped where only anonymous memory may be, or anonymous
+    /// memory committed where only a sealed file may be); [`ErrorKind::Busy`] if one is changing, or taken by a
     /// slice.
     pub(crate) fn check(
         &self,
@@ -393,7 +414,7 @@ impl Granules {
         change: Change,
     ) -> Result<(NonNull<u8>, usize), Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if matches!(change, Change::Map) && !self.admits_files {
+        if !admits(self.backs, change) {
             return Err(invalid());
         }
         let (offset, len) =
@@ -571,6 +592,13 @@ unsafe impl<A: Access> KernelSource for VmSlice<'_, A> {
     fn page_size(&self) -> PageSize {
         PageSize::Base
     }
+
+    fn protection(&self) -> Protection {
+        match A::BACKS {
+            Backs::SealedFile => Protection::ReadOnly,
+            Backs::Anonymous | Backs::AnyFile => Protection::ReadWrite,
+        }
+    }
 }
 
 // SAFETY: as for `KernelSource` above: the granule is the slice's alone.
@@ -580,15 +608,24 @@ unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
     }
 }
 
-// SAFETY: a `Readable` reservation maps no file (`ADMITS_FILES` is false),
-// so the granule is the reservation's own anonymous memory, committed
-// readable and writable: zero-filled or holding what was written to it,
-// so initialised; private, so nothing else writes it; usable from any
-// thread.
+// SAFETY: a slice holds a granule that is backed (`take`), and a
+// `Readable` reservation is backed by one of two things (its `BACKS`,
+// asserted per marker in `state.rs`; `admits` refuses every other change):
+// * `Anonymous`: the reservation's own anonymous memory, committed
+//   readable and writable: zero-filled or holding what was written to it,
+//   so initialised; private, so nothing else writes it;
+// * `SealedFile`: a `memfd` mapped shared and read-only, after the engine
+//   checked at submit that it is sealed against writing and shrinking
+//   (`F_SEAL_WRITE`, `F_SEAL_SHRINK`; seals are never removed) and long
+//   enough to back the whole range: the kernel refuses every write to the
+//   file and every writable shared mapping of it, and the pages stay
+//   (pinned by `sealed_memfds_refuse_writes_and_shrinking`), so the bytes
+//   are initialised file contents nothing writes.
+// Either way, readable from any thread.
 unsafe impl<A: Readable> MemorySource for VmSlice<'_, A> {}
 
-// SAFETY: ordinary loads from committed anonymous memory have no side
-// effects.
+// SAFETY: ordinary loads from committed anonymous memory or from a mapped
+// regular file's pages have no side effects.
 unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 
 // SAFETY: a `Writable` reservation commits its anonymous memory writable,
@@ -602,6 +639,19 @@ mod tests {
 
     fn one() -> NonZeroU32 {
         NonZeroU32::MIN
+    }
+
+    /// Each access admits the changes its backing allows: anonymous
+    /// memory only commits and decommits, a sealed file's view only maps
+    /// and unmaps, and a
+    /// kernel-only reservation does both.
+    #[test]
+    fn accesses_admit_only_their_backing() {
+        let changes = [Change::Commit, Change::Decommit, Change::Map, Change::Unmap];
+        let admitted = |backs| changes.map(|change| admits(backs, change));
+        assert_eq!(admitted(Backs::Anonymous), [true, true, false, false]);
+        assert_eq!(admitted(Backs::AnyFile), [true; 4]);
+        assert_eq!(admitted(Backs::SealedFile), [false, false, true, true]);
     }
 
     #[test]
@@ -768,6 +818,29 @@ mod proofs {
             1 => Change::Decommit,
             2 => Change::Map,
             _ => Change::Unmap,
+        }
+    }
+
+    fn any_backs() -> Backs {
+        match kani::any::<u8>() {
+            0 => Backs::Anonymous,
+            1 => Backs::AnyFile,
+            _ => Backs::SealedFile,
+        }
+    }
+
+    /// For every access rule, change and ending: a change the rule
+    /// admits leaves a granule backed only by what the rule allows, so
+    /// anonymous memory never lies in a sealed file's reservation and a
+    /// file never in an anonymous one.
+    #[kani::proof]
+    fn granules_are_backed_only_as_their_access_allows() {
+        let (backs, change, ended) = (any_backs(), any_change(), any_ended());
+        kani::assume(admits(backs, change));
+        match settle(change, ended) {
+            Granule::Backed(Backing::Anonymous) => assert!(backs != Backs::SealedFile),
+            Granule::Backed(Backing::File) => assert!(backs != Backs::Anonymous),
+            Granule::Reserved | Granule::Changing | Granule::Taken(_) | Granule::Poisoned => {}
         }
     }
 

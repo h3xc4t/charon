@@ -46,7 +46,7 @@ use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::{Backend, BackendMask, candidates};
-use crate::buf::{IoBuf, KernelSource};
+use crate::buf::{IoBuf, KernelSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
@@ -62,7 +62,7 @@ use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
-use crate::state::{Canceling, InFlight, Phase, Running, Unsubmitted};
+use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
     Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, Registered, Request, Start,
     Target, Wait,
@@ -1665,10 +1665,29 @@ fn resolve_dir<'a>(
     dir.map(|dir| resolve(files, dir)).transpose()
 }
 
-/// The raw parts of an unsubmitted buffer, for a request.
-fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, whole: bool) -> RawBuf {
+/// Which way an operation moves bytes through its buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// The kernel reads the buffer's `len` bytes.
+    Out,
+    /// The kernel writes up to the buffer's capacity.
+    In,
+}
+
+/// The raw parts of an unsubmitted buffer, for a request moving bytes
+/// `flow`.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if the kernel would write memory mapped
+/// read-only ([`KernelSource::protection`]).
+fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, flow: Flow) -> Result<RawBuf, Error> {
     let (address, capacity, len) = buf.raw_parts();
-    RawBuf::new(address, if whole { capacity } else { len })
+    Ok(match (flow, buf.protection()) {
+        (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => RawBuf::new(address, len),
+        (Flow::In, Protection::ReadWrite) => RawBuf::new(address, capacity),
+        (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
+    })
 }
 
 /// What the backends are told about an operation that is still
@@ -1768,19 +1787,19 @@ fn describe<'a, S: KernelSource>(
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
-            Request::Read { target: resolve(files, target)?, buf: raw(buf, true), offset }
+            Request::Read { target: resolve(files, target)?, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
-            Request::Write { target: resolve(files, target)?, buf: raw(buf, false), offset }
+            Request::Write { target: resolve(files, target)?, buf: raw(buf, Flow::Out)?, offset }
         }
         SyscallOp::Recv { target, ref buf } => {
-            Request::Recv { target: resolve(files, target)?, buf: raw(buf, true) }
+            Request::Recv { target: resolve(files, target)?, buf: raw(buf, Flow::In)? }
         }
         SyscallOp::Send { target, ref buf } => {
-            Request::Send { target: resolve(files, target)?, buf: raw(buf, false) }
+            Request::Send { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
         SyscallOp::SendZeroCopy { target, ref buf } => {
-            Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, false) }
+            Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
         SyscallOp::Socket { domain, kind } => Request::Socket { domain, kind },
         SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
@@ -1925,7 +1944,9 @@ fn vm_request<'a, S: KernelSource>(
 /// [`ErrorKind::InvalidInput`] if `offset` is not a multiple of the
 /// system's page or the mapping would reach past `i64::MAX` in the file;
 /// [`ErrorKind::BadDescriptor`] if `range` names no reservation of this
-/// engine; otherwise as [`Granules::check`](crate::vm::Granules::check).
+/// engine; otherwise as [`Granules::check`](crate::vm::Granules::check),
+/// and, for a [`ReadOnly`](crate::state::ReadOnly) reservation, as
+/// `sealed_for_reading` (a `memfd` sealed and long enough).
 fn map_request<'a>(
     target: Target<'a>,
     offset: u64,
@@ -1940,13 +1961,22 @@ fn map_request<'a>(
     let VmId { index, generation } = range.region;
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
-    let (ptr, len) = registration.get().check(range.first, range.count, Change::Map)?;
+    let granules = registration.get();
+    let (ptr, len) = granules.check(range.first, range.count, Change::Map)?;
     // `off_t`, as for `Fallocate`.
-    let end = u64::try_from(len).ok().and_then(|len| offset.checked_add(len));
-    if end.is_none_or(|end| i64::try_from(end).is_err()) {
-        return Err(invalid());
-    }
-    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len } })
+    let end = u64::try_from(len)
+        .ok()
+        .and_then(|len| offset.checked_add(len))
+        .filter(|&end| i64::try_from(end).is_ok())
+        .ok_or_else(invalid)?;
+    let protection = match granules.backs() {
+        Backs::SealedFile => {
+            crate::sys::os::sealed_for_reading(target.descriptor, end)?;
+            Protection::ReadOnly
+        }
+        Backs::AnyFile | Backs::Anonymous => Protection::ReadWrite,
+    };
+    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len }, protection })
 }
 
 /// An open's request. `O_TRUNC` without write access is unspecified
@@ -2062,6 +2092,11 @@ fn advised<S: KernelSource>(
     let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
     let len = u32::try_from(capacity).map_err(|_| invalid())?;
     if !aligned || len == 0 {
+        return Err(invalid());
+    }
+    // A read-only view cannot be made writable: the kernel would refuse
+    // with `EFAULT` after the fact, so the request is refused before it.
+    if matches!((advice, buf.protection()), (Advice::PopulateWrite, Protection::ReadOnly)) {
         return Err(invalid());
     }
     let raw = RawBuf::new(address, capacity);
@@ -2294,7 +2329,7 @@ mod tests {
         Symlinks, UnlinkKind,
     };
     use crate::path::MetadataBuf;
-    use crate::state::{KernelOnly, Unsubmitted};
+    use crate::state::{KernelOnly, ReadOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
 
     /// The process's state, shared by every test engine as the
@@ -4178,8 +4213,8 @@ mod tests {
     }
 
     /// Maps `file` from `offset` into `range` and returns the outcome.
-    fn map(
-        engine: &mut Engine<'_, VmSlice<'_, KernelOnly>>,
+    fn map<A: crate::state::Access>(
+        engine: &mut Engine<'_, VmSlice<'_, A>>,
         file: &impl AsFd,
         offset: u64,
         range: VmRange,
@@ -4271,6 +4306,209 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    /// Write and shrink seals: what a read-only view needs.
+    const SEALED: rustix::fs::SealFlags =
+        rustix::fs::SealFlags::WRITE.union(rustix::fs::SealFlags::SHRINK);
+
+    /// A memfd of two granules, the first all `0x5a`, then sealed with
+    /// `seals`.
+    fn sealed(seals: rustix::fs::SealFlags) -> File {
+        let flags = rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING;
+        let file = File::from(rustix::fs::memfd_create("charon-test", flags).expect("memfd"));
+        file.set_len(u64::try_from(2 * GRANULE).expect("len")).expect("size");
+        file.write_all_at(&vec![0x5a; GRANULE], 0).expect("fill");
+        rustix::fs::fcntl_add_seals(&file, seals).expect("seal");
+        file
+    }
+
+    /// A reservation of four 64 KiB granules that maps sealed memfds
+    /// read-only.
+    fn read_only() -> Reservation<ReadOnly> {
+        let order = crate::slab::GranuleOrder::new(16).expect("order");
+        Reservation::with_access(order, 4).expect("reserve")
+    }
+
+    /// A read-only view maps a sealed memfd: user code reads it and the
+    /// kernel sends from it, but nothing that would write it starts: a
+    /// read or receive into it, submitted, staged or chained, or a commit
+    /// of anonymous memory. Each comes back intact.
+    #[test]
+    fn read_only_views_map_sealed_memfds() {
+        for &backends in &ALL {
+            let (reservation, file, sink) = (read_only(), sealed(SEALED), memfd());
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                let target = engine.register(sink.try_clone().expect("dup")).expect("register");
+
+                let mut first = IoBuf::new(reservation.take(0).expect("mapped"));
+                first.set_len(GRANULE);
+                assert!(first.as_slice().iter().all(|&byte| byte == 0x5a), "the file's bytes");
+                let write = SyscallOp::Write { target: target.into(), buf: first, offset: Some(0) };
+                let _ticket = engine.submit(write).expect("submit");
+                let done = only(engine);
+                let whole = u32::try_from(GRANULE).expect("granule");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(whole));
+                assert!(file_contents(&sink, GRANULE).iter().all(|&byte| byte == 0x5a));
+                let Done::Write(first) = done.done else { panic!("a write") };
+
+                // Advice that would make the view writable is refused;
+                // dropping the pages only drops the mapping.
+                let advise =
+                    SyscallOp::MemAdvise { buf: first.reset(), advice: Advice::PopulateWrite };
+                let refused = engine.submit(advise).expect_err("a read-only view");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::MemAdvise { buf, .. } = refused.op else { panic!("the advice") };
+                let ticket = engine
+                    .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                    .expect("submit");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+                let Done::MemAdvise(first) = done.done else { panic!("the advice") };
+                drop(ticket);
+                let first = first.reset();
+                assert!(first.as_slice().iter().all(|&byte| byte == 0x5a), "the file keeps them");
+
+                let buf = IoBuf::new(reservation.take(1).expect("mapped"));
+                let read = SyscallOp::Read { target: target.into(), buf, offset: Some(0) };
+                let refused = engine.submit(read).expect_err("the kernel would write it");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::Read { buf, .. } = refused.op else { panic!("the read") };
+                let read = SyscallOp::Read { target: target.into(), buf, offset: Some(0) };
+                let refused = engine.queue(read).expect_err("staged too");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::Read { buf, .. } = refused.op else { panic!("the read") };
+                let buf = if backends == URING {
+                    let read = SyscallOp::Read { target: target.into(), buf, offset: Some(0) };
+                    let refused = engine.submit_chain([read]).expect_err("chained too");
+                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                    let [SyscallOp::Read { buf, .. }] = refused.ops else { panic!("the read") };
+                    buf
+                } else {
+                    buf
+                };
+                let recv = SyscallOp::Recv { target: socket.as_fd().into(), buf };
+                let received = engine.submit(recv).expect_err("a receive writes it too");
+                // The pool takes no socket, which routing finds first.
+                let kind =
+                    if backends == POOL { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
+                assert_eq!(received.error.kind(), kind);
+                assert_eq!(engine.in_flight(), 0);
+                assert!(file_contents(&sink, GRANULE).iter().all(|&byte| byte == 0x5a));
+
+                let commit = SyscallOp::VmCommit { range: granules(id, 2, 1) };
+                let refused = engine.submit(commit).expect_err("no anonymous memory");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                assert!(!reservation.is_committed(2));
+                drop((first, received));
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A read-only view maps only a memfd sealed against writing and
+    /// shrinking that reaches the whole range; anything else is refused
+    /// with the operation back, and the granules stay reserved.
+    #[test]
+    fn read_only_views_refuse_unsealed_files() {
+        use rustix::fs::SealFlags;
+        let short = sealed(SealFlags::empty());
+        short.set_len(u64::try_from(GRANULE).expect("len")).expect("shrink");
+        rustix::fs::fcntl_add_seals(&short, SEALED).expect("seal");
+        // Not a memfd: `F_GET_SEALS` is `EINVAL`.
+        let regular = File::open(std::env::current_exe().expect("exe")).expect("open");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let files = [
+            sealed(SealFlags::empty()),
+            sealed(SealFlags::WRITE),
+            sealed(SealFlags::SHRINK),
+            // Writable mappings made before it stay writable.
+            sealed(SealFlags::FUTURE_WRITE | SealFlags::SHRINK),
+            short,
+            regular,
+        ];
+        for &backends in &ALL {
+            let reservation = read_only();
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                let targets = files.iter().map(AsFd::as_fd).chain([socket.as_fd()]);
+                for (case, target) in targets.enumerate() {
+                    let op = SyscallOp::MemMap { target: target.into(), offset: 0, range };
+                    let refused = engine.submit(op).expect_err("refused");
+                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput, "case {case}");
+                    assert!(matches!(refused.op, SyscallOp::MemMap { .. }));
+                }
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+                let ok = sealed(SEALED);
+                assert_eq!(map(engine, &ok, 0, range), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// The kernel behaviour a read-only view's `MemorySource` rests on: a
+    /// memfd sealed against writing refuses writes and writable shared
+    /// mappings, and one sealed against shrinking keeps its size; a
+    /// read-only shared mapping of it cannot be made writable; and the
+    /// write seal cannot be added while a writable shared mapping exists.
+    #[test]
+    fn sealed_memfds_refuse_writes_and_shrinking() {
+        use rustix::io::Errno;
+        use rustix::mm::{MapFlags, MprotectFlags, ProtFlags};
+        let file = sealed(SEALED);
+        let len = 2 * GRANULE;
+        let write = ProtFlags::READ | ProtFlags::WRITE;
+        // SAFETY: a new mapping where the kernel chooses replaces nothing.
+        let writable = unsafe {
+            rustix::mm::mmap(core::ptr::null_mut(), len, write, MapFlags::SHARED, &file, 0)
+        };
+        assert_eq!(writable.expect_err("sealed"), Errno::PERM);
+        assert_eq!(
+            file.write_at(b"x", 0).expect_err("sealed").raw_os_error(),
+            Some(Errno::PERM.raw_os_error())
+        );
+        let shorter = u64::try_from(GRANULE).expect("len");
+        assert_eq!(
+            file.set_len(shorter).expect_err("sealed").raw_os_error(),
+            Some(Errno::PERM.raw_os_error())
+        );
+        // Punching a hole would take pages away as a shrink does.
+        let punch = rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE;
+        let punched = rustix::fs::fallocate(&file, punch, 0, shorter);
+        assert_eq!(punched.expect_err("sealed"), Errno::PERM);
+        let open = sealed(rustix::fs::SealFlags::empty());
+        rustix::fs::fallocate(&open, punch, 0, shorter).expect("unsealed, it punches");
+        let read = ProtFlags::READ;
+        // SAFETY: as above.
+        let view = unsafe {
+            rustix::mm::mmap(core::ptr::null_mut(), len, read, MapFlags::SHARED, &file, 0)
+        }
+        .expect("a read-only view");
+        // SAFETY: `view` is the mapping just made, which nothing refers to.
+        let upgrade =
+            unsafe { rustix::mm::mprotect(view, len, MprotectFlags::READ | MprotectFlags::WRITE) };
+        assert_eq!(upgrade.expect_err("stays read-only"), Errno::ACCESS);
+        // SAFETY: as above; nothing refers to it.
+        unsafe { rustix::mm::munmap(view, len) }.expect("unmap");
+
+        let open = sealed(rustix::fs::SealFlags::empty());
+        // SAFETY: as above.
+        let mapped = unsafe {
+            rustix::mm::mmap(core::ptr::null_mut(), len, write, MapFlags::SHARED, &open, 0)
+        }
+        .expect("writable while unsealed");
+        let busy = rustix::fs::fcntl_add_seals(&open, rustix::fs::SealFlags::WRITE);
+        assert_eq!(busy.expect_err("mapped writable"), Errno::BUSY);
+        // SAFETY: as above.
+        unsafe { rustix::mm::munmap(mapped, len) }.expect("unmap");
+        rustix::fs::fcntl_add_seals(&open, rustix::fs::SealFlags::WRITE).expect("unmapped");
     }
 
     /// A reservation user code reads and writes maps no file.

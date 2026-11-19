@@ -142,6 +142,14 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
     unsafe { BorrowedHandle::borrow_raw(raw) }
 }
 
+/// Nothing is mapped on Windows (planned), so no view is sealed.
+pub(crate) const fn sealed_for_reading(
+    _handle: BorrowedHandle<'_>,
+    _end: u64,
+) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
+}
+
 /// Whether `handle` refers to storage, where an operation ends in bounded
 /// time. Pipes, sockets and consoles can block indefinitely.
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]

@@ -632,7 +632,9 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
 /// the matching [`Done`] variant.
 #[derive(Debug)]
 pub enum SyscallOp<'fd, S: KernelSource> {
-    /// Read up to `buf.capacity()` bytes.
+    /// Read up to `buf.capacity()` bytes. A buffer mapped read-only
+    /// ([`KernelSource::protection`]) is rejected at submit with
+    /// [`ErrorKind::InvalidInput`].
     Read {
         /// Where to read from.
         target: TargetDescriptor<'fd>,
@@ -654,7 +656,8 @@ pub enum SyscallOp<'fd, S: KernelSource> {
         offset: Option<u64>,
     },
     /// Receive up to `buf.capacity()` bytes from a socket. A stream whose
-    /// peer has shut down completes with zero bytes.
+    /// peer has shut down completes with zero bytes. A read-only buffer is
+    /// rejected as for [`Read`](Self::Read).
     Recv {
         /// The socket.
         target: TargetDescriptor<'fd>,
@@ -888,7 +891,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// pinned is rejected with [`ErrorKind::InvalidInput`]: the kernel would
     /// keep the pinned pages for fixed transfers and give the buffer new
     /// ones; for the same reason `register_slab` reports
-    /// [`ErrorKind::Busy`] while a `DontNeed` on the slab is in flight. A
+    /// [`ErrorKind::Busy`] while a `DontNeed` on the slab is in flight.
+    /// [`Advice::PopulateWrite`] on a read-only buffer
+    /// ([`Protection::ReadOnly`](crate::buf::Protection::ReadOnly)) is
+    /// rejected with [`ErrorKind::InvalidInput`]; `DontNeed` on one drops
+    /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
     /// effect is `Uncertain`; every other advice changes no byte. Linux
     /// only so far, on io_uring (`IORING_OP_MADVISE`) or the blocking pool.
@@ -945,19 +952,36 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     },
     /// Map `range.count` granules of `target`, from `offset`, into
     /// reserved granules of a
-    /// [`Reservation<KernelOnly>`](crate::vm::Reservation) registered with
-    /// this engine. The mapping is shared and readable and writable: what
-    /// the kernel writes through it reaches the file, and what others
-    /// write to the file shows through it, which is why only a
-    /// [`KernelOnly`](crate::state::KernelOnly) reservation takes one
-    /// ([`ErrorKind::InvalidInput`] for any other). Afterwards
-    /// [`Reservation::take`](crate::vm::Reservation::take) hands each
-    /// granule out as a buffer the kernel transfers through; past the
-    /// end of the file it reports [`ErrorKind::BadAddress`].
+    /// [`Reservation<KernelOnly>`](crate::vm::Reservation) or
+    /// [`Reservation<ReadOnly>`](crate::vm::Reservation) registered with
+    /// this engine; a [`ReadWrite`](crate::state::ReadWrite) one takes
+    /// none ([`ErrorKind::InvalidInput`]).
+    ///
+    /// Into a [`KernelOnly`](crate::state::KernelOnly) reservation the
+    /// mapping is shared and readable and writable: what the kernel
+    /// writes through it reaches the file, and what others write to the
+    /// file shows through it, which is why user code never loads from
+    /// it. Afterwards [`Reservation::take`](crate::vm::Reservation::take)
+    /// hands each granule out as a buffer the kernel transfers through;
+    /// past the end of the file it reports [`ErrorKind::BadAddress`].
+    ///
+    /// Into a [`ReadOnly`](crate::state::ReadOnly) reservation the
+    /// mapping is shared and read-only, and `target` must be a `memfd`
+    /// sealed against writing and shrinking (`F_SEAL_WRITE`,
+    /// `F_SEAL_SHRINK`) that reaches past the whole range, checked at
+    /// submit ([`ErrorKind::InvalidInput`] otherwise): nothing can write
+    /// or truncate it, so its granules are buffers user code reads
+    /// ([`IoBuf::as_slice`](crate::buf::IoBuf::as_slice)) and the kernel
+    /// sends from, but nothing writes into (a `Read` or `Recv` into one
+    /// is rejected at submit). Every page is mapped before the granules
+    /// change (`MADV_POPULATE_READ`, Linux 5.14; earlier kernels report
+    /// [`ErrorKind::Unsupported`]), so a hole in the file that finds no
+    /// memory fails the map with no effect, never a later read.
     ///
     /// `target` must be a regular file or a block device, opened for
-    /// reading and writing, whose mapping ends in bounded time; any other
-    /// is [`ErrorKind::Unsupported`]. `offset` must be a multiple of the
+    /// reading (and writing, unless the reservation is `ReadOnly`), whose
+    /// mapping ends in bounded time; any other is
+    /// [`ErrorKind::Unsupported`]. `offset` must be a multiple of the
     /// system's page and leave the range below `i64::MAX`, the granules
     /// must all be reserved ([`ErrorKind::InvalidInput`] otherwise), and
     /// none may be changing ([`ErrorKind::Busy`]).
@@ -987,7 +1011,9 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     },
     /// Take a file's mapping out of granules that
     /// [`MemMap`](Self::MemMap) mapped, reserving them again. The granules
-    /// must all map a file ([`ErrorKind::InvalidInput`] otherwise), and
+    /// must all map a file ([`ErrorKind::InvalidInput`] otherwise, so
+    /// always on a [`ReadWrite`](crate::state::ReadWrite) reservation,
+    /// which maps none), and
     /// none may be changing or held by a
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
     /// is `Uncertain` and poisons the granules, as for `MemMap`; a
