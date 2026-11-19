@@ -3,9 +3,12 @@
 Typed setup charon applies to resources **it creates** (decision 43 in
 `docs/architecture.md`, amending decision 42): sockets first, then the
 other areas below. On a descriptor the caller owns, options stay the
-caller's (`std`, rustix, socket2). Nothing here is built yet; this file
-is the catalogue the types will be written from, and the research behind
-it.
+caller's (`std`, rustix, socket2). The socket types and Linux reuseport
+steering exist in `src/options.rs`, unwired: no operation applies them
+until `Bind` and `Listen` land (`docs/architecture.md`, "Order from
+here", step 4). The raw `fcntl` table and its guards exist in
+`src/sys/fcntl.rs`, also unwired. This file is the catalogue the types
+are written from, and the research behind it.
 
 ## Tiers
 

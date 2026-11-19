@@ -1024,6 +1024,11 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
+Four leaf modules exist but nothing calls them yet: the user allows
+unwired modules where they let agents work on separate leaves in
+parallel (journal `COMPLETION-ENGINE:0096`, overriding 0078). Each says
+so in its `dead_code` reasons and its row in `AGENTS.md`.
+
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
@@ -1036,11 +1041,23 @@ allocator metadata from backing memory:
   unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
   userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
   unparallelizable copies or when Rayon is disabled.
-- **Hardware & offload probing (`HardwareCaps`):** startup probe for CPU
-  SIMD/crypto ISAs, Linux KTLS (SW/HW), DMA-heap and RDMA.
-- **Graph / DAG execution layer:** `OpGraph` data representation, topological
-  validation (`src < dst`), atomic slot reservation, internal buffer handoff,
-  long-running / multishot stages and kernel/userspace lowering.
+- **Hardware & offload probing (`HardwareCaps`):** the probe exists
+  (`src/caps.rs`, unwired): CPU SIMD/crypto ISAs, Linux kTLS (a
+  `TCP_ULP "tls"` attempt), DMA heaps (a heap opens) and RDMA. Still to
+  come: calling it from `Engine::scope` with its first consumer
+  (build order, "Order from here", step 7). Hardware kTLS offload is
+  per socket and has no start-up flag.
+- **Graph / DAG execution layer:** the planning model exists
+  (`src/graph.rs`, unwired): branded builder, sealed ports, the `const`
+  rewrite table with Kani proofs, kTLS per descriptor, fused outcomes per
+  role. Its nodes carry no operands yet, so nothing runs. Still to come:
+  operands (`Transfer`, decision 39), atomic slot reservation, internal
+  buffer handoff, long-running / multishot stages and lowering.
+- **Socket setup and listener steering (decision 43):** the types exist
+  (`src/options.rs`, unwired); `Bind`, `Listen` and `Socket` do not yet
+  take them.
+- **`RawFcntl` (decision 44):** the closed command table and its guards
+  exist (`src/sys/fcntl.rs`, unwired); the operation does not.
 - **Unified crypto, zero-copy and protocol ops:** `Tls*` (KTLS offload with
   userspace AEAD DAG fallback), `buf -> fd` / `fd -> fd` / `buf -> buf`
   zero-copy transfers, and protocol-dispatched `NetOp` (`Tcp`, `Udp` with
@@ -1212,13 +1229,15 @@ Each phase unlocks the next without breaking earlier invariants:
       *open there:* other
       systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
-   8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,
-      RDMA).
+   8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, kTLS,
+      DMA heaps, RDMA). *Probe written, unwired:* `Engine::scope` calls it
+      with its first consumer (9 or 12).
    9. Add `Backend::CpuBound` (scoped/barriered Rayon pool + `BlockingPool`
       fallback for unparallelizable work) and size-threshold routing between
       `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
-   10. Build `OpGraph` data structures (`src < dst` topological invariant),
+   10. *(Planning model written, unwired: `src/graph.rs`.)* Build `OpGraph`
+       data structures (`src < dst` topological invariant),
        atomic slot reservation, internal buffer handoff, fan-out/fan-in
        dispatch, DAG cancellation, `Inline` / `IOSQE_IO_LINK` lowering, and
        device-memory / sparse-binding sequences (`VmBindSparse`, `MemFlush`,
@@ -1243,6 +1262,34 @@ Each phase unlocks the next without breaking earlier invariants:
    15. Add Windows `IoRing`/`RIO` (with `RIORegisterBuffer` and
        `BuildIoRingRegisterBuffers` for slabs), FreeBSD `BsdKernelAio` and
        `libaio` drivers.
+
+### Order from here
+
+Adopted by the user on 2026-11-19 (journal `COMPLETION-ENGINE:0096`).
+It places decisions 37–45 among the items above, each step after what
+it needs:
+
+1. *(Done.)* Decision 37, limits as refusals, including `SIGXFSZ`
+   through `ProcessControlBlock::ignore_file_size_signal`.
+2. *(Done.)* The leaf modules fixed and committed unwired: `caps`
+   (item 8), the `graph` model (10, decisions 40 and 41), `options`
+   (decision 43) and the `fcntl` table (decision 44).
+3. Decision 38, registered resources (`Registered<'e, K>`, ownership
+   taken at registration). It comes first because graph edges that hand
+   descriptors along (40), listener steering (the listener's descriptor)
+   and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
+4. `Bind`, `Listen` and `SocketSetup` (the front of item 11, decisions
+   42 and 43), which wire `options.rs`. No new option types before
+   these consume the existing ones.
+5. `Transfer` (decision 39): the operands graph nodes need.
+6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
+   per descriptor as modelled.
+7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
+   and 9).
+8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
+9. kTLS and protocols (items 12 and 13), then items 14 and 15.
+
+Decisions 35, 36 and 45 are built (see item 7).
 
 ## Open decisions
 
