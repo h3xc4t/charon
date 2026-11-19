@@ -486,6 +486,8 @@ states why it cannot lose information.
   (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`,
   `getaddrinfo`, `freeaddrinfo`, `fcntl(F_KINFO)` on FreeBSD (a socket's
   identity, `sys/user.h`'s `kinfo_file` mirrored in `unix.rs`),
+  `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` on macOS (the same, XNU's
+  `socket_fdinfo` mirrored in `unix.rs`),
   `prctl(PR_SET_VMA_ANON_NAME)`, whose
   `rustix` wrapper takes the range as a slice, and `read`, `pread`, `write`, `pwrite`,
   `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices
@@ -630,7 +632,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
 | `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
-| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); `fcntl(F_KINFO)` on FreeBSD, a socket's identity, which `rustix` lacks (decision 38, Q8); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); `fcntl(F_KINFO)` on FreeBSD and `proc_pidfdinfo(3)` on macOS, a socket's identity, which `rustix` lacks (decision 38, Q8); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,

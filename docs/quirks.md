@@ -799,11 +799,20 @@ socket's protocol control block, which `fcntl(F_KINFO)` reports as
 `kf_sock_pcb`. Where `F_KINFO` is missing (`EINVAL`) or refused
 (`ECAPMODE`, in Capsicum's capability mode), registering a blocking
 socket on kqueue fails; an `Accept` or `Connect` on a socket the caller
-made non-blocking still runs. **Open:** Apple's systems also report 0
-for internet sockets (XNU's `soo_stat` zeroes the record; only
-unix-domain sockets get an inode, in `uipc_sense`), so there they all
-share one key; a candidate identity is `proc_pidfdinfo`'s
-`PROC_PIDFDSOCKETINFO`, which `libc` does not describe. On kqueue
+made non-blocking still runs (ruled: keep, no fallback, journal
+`COMPLETION-ENGINE:0117`). macOS also reports 0 for internet sockets
+(XNU's `soo_stat` zeroes the record; only unix-domain sockets get an
+inode, in `uipc_sense`), so there the key is the socket's handle,
+`soi_so`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` reports
+(XNU's `struct socket_fdinfo`, which `libc` does not describe,
+mirrored by hand). XNU fills it with `VM_KERNEL_ADDRHASH`: the first
+64 bits of a SHA-256 of the socket's address under a salt fixed at
+boot. A socket keeps it while open; two open sockets share one only by
+a hash collision, about `n² / 2⁶⁵` among `n` sockets, which no test
+can rule out. Where a sandbox refuses process information (`EPERM`),
+registering a blocking socket fails, as on FreeBSD. Apple's other
+systems (iOS and the rest) have no `proc_pidfdinfo` in `libc`: there
+registering a blocking socket on kqueue is `Unsupported`. On kqueue
 systems the identity is **unverified** by test: if two open sockets
 share a key, one's mode can stay non-blocking after its last
 registration, or be cleared while the other is registered.
@@ -823,6 +832,9 @@ controls: not counting the accept, and not releasing it, each fail it),
 with the Kani proof
 `join_and_leave_count` and unit tests of the count under Miri.
 **Not pinned:** kqueue, including its accept and connect holds and
-FreeBSD's `F_KINFO` key (type-checked only; the `kinfo_file` mirror's
-size is checked against `libc`'s, its offset only against the header
-as read).
+FreeBSD's `F_KINFO` key and macOS's `proc_pidfdinfo` key
+(type-checked only; the `kinfo_file` mirror's size is checked against
+`libc`'s, its offset only against the header as read; the
+`socket_fdinfo` mirror's size and offset only against XNU's header as
+read, with `vinfo_stat` from `libc`; Apple's other systems are not
+type-checked).

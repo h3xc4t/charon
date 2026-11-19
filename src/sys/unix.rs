@@ -1240,28 +1240,126 @@ pub(crate) fn restore_blocking(
 
 /// A socket's identity: the device and inode of its `fstat`, which Linux
 /// (a `sockfs` inode per socket) and DragonFly (`so_inum`, numbered per
-/// socket in `soalloc`) fill. Apple's systems do not: XNU's `soo_stat`
-/// zeroes the record and only unix-domain sockets get an inode
-/// (`uipc_sense`), so there internet sockets all share one key (open).
+/// socket in `soalloc`) fill.
 ///
 /// # Errors
 ///
-/// None here; the signature is FreeBSD's.
-#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "freebsd"))))]
-#[expect(
-    clippy::useless_conversion,
-    reason = "`u64` on most systems; `dev_t` is `i32` on Apple's, `u32` on DragonFly"
-)]
-#[expect(clippy::unnecessary_wraps, reason = "FreeBSD's version can fail")]
+/// None here; the signature is FreeBSD's and Apple's.
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(any(target_os = "freebsd", target_vendor = "apple")))
+))]
+#[expect(clippy::useless_conversion, reason = "`u64` on Linux; `dev_t` is `u32` on DragonFly")]
+#[expect(clippy::unnecessary_wraps, reason = "FreeBSD's and Apple's versions can fail")]
 fn socket_key(
     _fd: BorrowedFd<'_>,
     stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
-    #[cfg(target_vendor = "apple")]
-    let device = u64::from(stat.st_dev.cast_unsigned());
-    #[cfg(not(target_vendor = "apple"))]
-    let device = u64::from(stat.st_dev);
-    Ok(super::modes::SocketKey { device, inode: u64::from(stat.st_ino) })
+    Ok(super::modes::SocketKey { device: u64::from(stat.st_dev), inode: u64::from(stat.st_ino) })
+}
+
+/// A socket's identity on Apple's systems, whose `fstat` reports device
+/// and inode 0 for internet sockets (XNU's `soo_stat` zeroes the record;
+/// only unix-domain sockets get an inode, in `uipc_sense`): the handle of
+/// its `struct socket`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`
+/// reports as `soi_so`. XNU fills it with `VM_KERNEL_ADDRHASH(so)`, the
+/// first 64 bits of a SHA-256 of the address under a salt fixed at boot
+/// (`vm_kernel_addrhash_internal`), so a socket keeps its handle while it
+/// is open and two open sockets share one only by a hash collision, about
+/// `n² / 2⁶⁵` among `n` of them; no test can pin that. Type-checked only:
+/// not run on macOS here.
+///
+/// # Errors
+///
+/// If `proc_pidfdinfo` fails (`EPERM` where a sandbox refuses process
+/// information) or reports a short record or no handle
+/// ([`ErrorKind::Unsupported`]).
+#[cfg(target_os = "macos")]
+fn socket_key(
+    fd: BorrowedFd<'_>,
+    _stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut info = SocketFdinfo::new();
+    // 792: fits.
+    let size = libc::c_int::try_from(size_of::<SocketFdinfo>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fd` is open for the call, and `info` is a writable
+    // `struct socket_fdinfo` of `size` bytes, as `PROC_PIDFDSOCKETINFO`
+    // requires.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            rustix::process::getpid().as_raw_pid(),
+            fd.as_raw_fd(),
+            PROC_PIDFDSOCKETINFO,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written <= 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    if written != size || info.so == 0 {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+}
+
+/// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
+/// visionOS): none, since `libc` declares `proc_pidfdinfo` for macOS only
+/// and `fstat` reports 0 for internet sockets, so registering a blocking
+/// socket on kqueue fails there.
+///
+/// # Errors
+///
+/// Always [`ErrorKind::Unsupported`].
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+fn socket_key(
+    _fd: BorrowedFd<'_>,
+    _stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    Err(Error::new(ErrorKind::Unsupported))
+}
+
+/// `PROC_PIDFDSOCKETINFO` in XNU's `sys/proc_info.h`, which `libc` lacks.
+#[cfg(target_os = "macos")]
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+
+/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the field
+/// read named: `libc` describes neither it nor `struct socket_info`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SocketFdinfo {
+    /// `pfi`, a `struct proc_fileinfo`: `fi_openflags`, `fi_status`,
+    /// `fi_offset`, `fi_type`, `fi_guardflags`.
+    file: [u64; 3],
+    /// `psi.soi_stat`.
+    stat: libc::vinfo_stat,
+    /// `psi.soi_so`: the socket's handle.
+    so: u64,
+    /// The rest of `psi`, `soi_pcb` to the end of `soi_proto`, whose
+    /// largest member is `un_sockinfo` (two `SOCK_MAXADDRLEN` addresses).
+    tail: [u64; 78],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    // `struct vinfo_stat`, as the header lays it out.
+    assert!(size_of::<libc::vinfo_stat>() == 136);
+    assert!(core::mem::offset_of!(SocketFdinfo, so) == 160);
+    // `PROC_PIDFDSOCKETINFO_SIZE`: the kernel refuses a smaller buffer
+    // (`ENOMEM`). 24 for the file, 768 for `socket_info`: 240 to the
+    // union, 528 for `un_sockinfo` (16 + 2 × 255, aligned to 8).
+    assert!(size_of::<SocketFdinfo>() == 792);
+};
+
+#[cfg(target_os = "macos")]
+impl SocketFdinfo {
+    const fn new() -> Self {
+        // SAFETY: `vinfo_stat` is integers only, for which zero is valid.
+        let stat = unsafe { core::mem::zeroed::<libc::vinfo_stat>() };
+        Self { file: [0; 3], stat, so: 0, tail: [0; 78] }
+    }
 }
 
 /// A socket's identity on FreeBSD, whose `fstat` reports device and inode

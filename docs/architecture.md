@@ -1976,8 +1976,10 @@ The questions previously open here are settled by Design decisions 6,
     meanwhile cannot make its socket block under it. A socket is
     identified by its `fstat` device and inode, except on FreeBSD, whose
     `fstat` reports 0 for both: there by its protocol control block's
-    address (`fcntl(F_KINFO)`). Apple's systems report 0 for internet
-    sockets too and have no identity yet (open, Q8). On Windows a handle of a
+    address (`fcntl(F_KINFO)`), and on macOS, which reports 0 for
+    internet sockets, by the socket's handle, a salted hash of its
+    address (`proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`, Q8; ruled
+    "choices green", journal `COMPLETION-ENGINE:0117`). On Windows a handle of a
     type the system does not know (`FILE_TYPE_UNKNOWN`: a device such as
     a TAP adapter) registers as `Sequential`, as on Unix. Adapters to borrowed-buffer traits (`AsyncRead`,
     `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
