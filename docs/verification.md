@@ -97,7 +97,7 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 28 harnesses, about 100 seconds on the
+Run with `cargo kani --lib`: 32 harnesses, about 100 seconds on the
 development machine (x86-64 Linux), most of it the four `slots.rs`
 operation proofs at 15–25 seconds each.
 
@@ -121,6 +121,7 @@ operation proofs at 15–25 seconds each.
 | `path.rs` | `addresses_are_kept_in_order_and_all_counted` | For up to `CAPACITY + 1` addresses, `Addrs::collect` counts every one and keeps the first `CAPACITY` in order, so an `AddrBuf` reports truncation; a worker's write reads back through the buffer |
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
+| `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved (decision 37) |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |
 | | `events_stand_for_exactly_the_console_signals` | The bits of the process-wide blocked set round-trip, and a set keeps exactly its console signals through them |
 | | `take_removes_exactly_what_it_returns` | Taking a pending console signal returns one of both sets and removes only it; a miss changes nothing |

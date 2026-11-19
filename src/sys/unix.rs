@@ -77,7 +77,110 @@ pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
             MapFlags::PRIVATE,
         )
     }?;
-    NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))
+    let base = NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))?;
+    // Named after itself, so a failed map can tell its granules intact
+    // (decision 37). `EINVAL`: a kernel that names no mapping, where
+    // the pool maps only with Q7 (`names`).
+    #[cfg(target_os = "linux")]
+    if let Err(errno) = name(RawRange { ptr: base, len, tag: super::Tag::of(base) })
+        && errno != Errno::INVAL
+    {
+        // SAFETY: the mapping just made, which nothing refers to.
+        unsafe { unmap(base, len) }.ok();
+        return Err(errno.into());
+    }
+    Ok(base)
+}
+
+/// Names the mappings in `range` after its reservation
+/// (`PR_SET_VMA_ANON_NAME`, Linux 5.17 with `CONFIG_ANON_VMA_NAME`;
+/// `EINVAL` without), through `libc`, since `rustix` takes the range as a
+/// slice, which no-access memory must never become. Names are copied when
+/// a mapping splits, so commits keep them; a mapping made over the range
+/// later (`MAP_FIXED`) has none until named again.
+#[cfg(target_os = "linux")]
+fn name(range: RawRange) -> Result<(), Errno> {
+    let name = range.tag.name();
+    let option = libc::c_ulong::from(libc::PR_SET_VMA_ANON_NAME.cast_unsigned());
+    // SAFETY: the kernel reads the nul-terminated name, which lives
+    // across the call, and changes only what the mappings in the range
+    // are called: no byte, access or mapping.
+    let named = unsafe {
+        libc::prctl(
+            libc::PR_SET_VMA,
+            option,
+            range.ptr.as_ptr().cast::<core::ffi::c_void>(),
+            range.len,
+            name.as_ptr(),
+        )
+    };
+    if named == 0 {
+        return Ok(());
+    }
+    let code = std::io::Error::last_os_error().raw_os_error();
+    Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)))
+}
+
+/// Whether reservations can be named and their names read back: a page
+/// is reserved, named, and found intact in `/proc/self/maps`, so a
+/// kernel without names, or a `/proc` that is missing or reads
+/// otherwise, says no. Probed once per pool.
+#[cfg(target_os = "linux")]
+pub(crate) fn names() -> bool {
+    let page = page_size();
+    let Ok(base) = reserve(page) else { return false };
+    let range = RawRange { ptr: base, len: page, tag: super::Tag::of(base) };
+    let named = name(range).is_ok() && intact(range);
+    // SAFETY: the page just reserved, which nothing refers to.
+    unsafe { unmap(base, page) }.ok();
+    named
+}
+
+/// Whether `range` is still wholly reserved by its own reservation, as
+/// `/proc/self/maps` shows it ([`Cover`](super::maps::Cover)). Called
+/// where a limit may have refused new mappings, so it allocates nothing:
+/// the file is read through a buffer on the stack, a line at a time.
+/// `false` for anything it cannot read.
+#[cfg(target_os = "linux")]
+fn intact(range: RawRange) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    /// Longer than any line: a path (`PATH_MAX`, 4096) and the fields.
+    const ROOM: usize = 8192;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let Ok(maps) = rustix::fs::open(c"/proc/self/maps", flags, Mode::empty()) else {
+        return false;
+    };
+    let start = range.ptr.addr().get();
+    let Some(end) = start.checked_add(range.len) else { return false };
+    let mut cover = super::maps::Cover::new(start, end, range.tag);
+    let mut buffer = [0_u8; ROOM];
+    // Bytes of an unfinished line at the start of `buffer`.
+    let mut held = 0_usize;
+    loop {
+        let Some(free) = buffer.get_mut(held..).filter(|free| !free.is_empty()) else {
+            return false;
+        };
+        let read = match rustix::io::read(&maps, free) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(Errno::INTR) => continue,
+            Err(_) => return false,
+        };
+        let Some(filled) = held.checked_add(read) else { return false };
+        let Some(data) = buffer.get(..filled) else { return false };
+        let mut done = 0_usize;
+        for line in data.split_inclusive(|&byte| byte == b'\n') {
+            let Some(line) = line.strip_suffix(b"\n") else { break };
+            cover.line(line);
+            done = done.saturating_add(line.len()).saturating_add(1);
+        }
+        buffer.copy_within(done..filled, 0);
+        held = filled.saturating_sub(done);
+    }
+    if let Some(last) = buffer.get(..held).filter(|last| !last.is_empty()) {
+        cover.line(last);
+    }
+    cover.intact()
 }
 
 /// Makes `range` of a reservation readable and writable and, for
@@ -198,7 +301,9 @@ pub(crate) unsafe fn map_file(
     let mapped = unsafe {
         rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, fd, offset)
     };
-    let temporary = mapped.map_err(|errno| (Error::from(errno), Left::Reserved))?;
+    // Nothing moved yet. `ENOMEM` here is the limit of mappings (or of
+    // address space), not memory: a shared file mapping charges none.
+    let temporary = mapped.map_err(|errno| (limited(errno), Left::Reserved))?;
     if matches!(view, crate::vm::View::Cpu(_)) {
         // A view for user code promises loads that never fault for want
         // of memory: a hole in the file gets its page now, so a shortage
@@ -229,10 +334,28 @@ pub(crate) unsafe fn map_file(
     let Err(errno) = moved else { return Ok(0) };
     // A failed move leaves the mapping where it was. Failing to unmap it
     // leaks address space the reservation never owned, which is harmless.
+    // Unmapped first, so the check below has a mapping to spare.
     // SAFETY: the temporary mapping is still ours alone.
     unsafe { rustix::mm::munmap(temporary, len) }.ok();
+    // At the limit of mappings, `mremap` refuses before it unmaps the
+    // range; `ENOMEM` also stands for a failure after, so the range is
+    // looked at: still wholly ours, the move changed nothing.
+    if errno == Errno::NOMEM && intact(range) {
+        return Err((limited(errno), Left::Reserved));
+    }
     // SAFETY: the caller's contract.
     Err((errno.into(), unsafe { reserve_again(range) }))
+}
+
+/// The error of a map that changed nothing: `ENOMEM` as
+/// [`ErrorKind::LimitReached`] (decision 37), keeping the code.
+#[cfg(target_os = "linux")]
+fn limited(errno: Errno) -> Error {
+    if errno == Errno::NOMEM {
+        Error::with_os_code(ErrorKind::LimitReached, errno.raw_os_error())
+    } else {
+        errno.into()
+    }
 }
 
 /// Takes the file's mapping out of `range`, reserving it again: an
@@ -258,7 +381,13 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
     // nothing refers to it, and only the file's mapping is replaced.
     // `MAP_FIXED` maps exactly there or fails.
     let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
-    let Err(errno) = replaced else { return Ok(0) };
+    let Err(errno) = replaced else {
+        // A new mapping, so named again. Unnamed, the granules still
+        // work; a later map of them failing at the limit cannot tell
+        // them intact and loses them (`docs/quirks.md`, Q7).
+        name(range).ok();
+        return Ok(0);
+    };
     // SAFETY: the caller's contract.
     match unsafe { reserve_again(range) } {
         Left::Reserved => Ok(0),
@@ -285,6 +414,8 @@ pub(crate) unsafe fn reserve_again(range: RawRange) -> Left {
     let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
     let Ok(address) = mapped else { return Left::Unknown };
     if address == target {
+        // As in `unmap_file`.
+        name(range).ok();
         return Left::Reserved;
     }
     // A kernel without the flag mapped elsewhere: undo that.
@@ -1158,6 +1289,38 @@ mod tests {
     /// Pins what `reserve_again` relies on (`MAP_FIXED_NOREPLACE`,
     /// journal 0071): a hole is reserved again, and a range with anything
     /// mapped in it, whole or in part, is refused and left as it was.
+    /// A reservation is named after itself where the kernel names
+    /// mappings, and found intact until a granule is unmapped or someone
+    /// else maps there; where it cannot (`CONFIG_ANON_VMA_NAME` unset),
+    /// reserving still works and nothing is ever found intact.
+    #[test]
+    #[cfg(not(miri))]
+    fn reservations_are_named_where_the_kernel_can() {
+        let page = page_size();
+        let base = reserve(3 * page).expect("reserve");
+        let tag = super::super::Tag::of(base);
+        let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
+        let whole = RawRange { ptr: base, len: 3 * page, tag };
+        let middle = RawRange { ptr: at(1), len: page, tag };
+        if !names() {
+            assert!(!intact(whole), "unnamed, nothing is ours");
+            // SAFETY: the test's own reservation; nothing refers to it.
+            unsafe { unmap(base, 3 * page) }.expect("release");
+            return;
+        }
+        assert!(intact(whole) && intact(middle), "named at reserve");
+        let other = RawRange { ptr: base, len: 3 * page, tag: super::super::Tag::of(at(1)) };
+        assert!(!intact(other), "another reservation's name");
+        // SAFETY: as above.
+        unsafe { unmap(middle.ptr, page) }.expect("hole");
+        assert!(!intact(middle) && !intact(whole), "a hole");
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved);
+        assert!(intact(whole), "named again when reserved again");
+        // SAFETY: as above.
+        unsafe { unmap(base, 3 * page) }.expect("release");
+    }
+
     #[test]
     #[cfg(not(miri))]
     fn reserving_again_replaces_nothing() {
@@ -1174,7 +1337,8 @@ mod tests {
             .expect("reserve low");
         let base = NonNull::new(base.cast::<u8>()).expect("mapped");
         let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
-        let middle = RawRange { ptr: at(1), len: page };
+        let tag = super::super::Tag::of(base);
+        let middle = RawRange { ptr: at(1), len: page, tag };
         // SAFETY: the test's own reservation; nothing refers to it.
         let intact = unsafe { reserve_again(middle) };
         assert_eq!(intact, Left::Unknown, "untagged, the reservation's own mapping is anyone's");
@@ -1195,7 +1359,7 @@ mod tests {
         assert_eq!(unsafe { reserve_again(middle) }, Left::Unknown, "mapped");
         // SAFETY: the first page, the test's own.
         unsafe { unmap(base, page) }.expect("hole");
-        let both = RawRange { ptr: base, len: 2 * page };
+        let both = RawRange { ptr: base, len: 2 * page, tag };
         // SAFETY: as above.
         assert_eq!(unsafe { reserve_again(both) }, Left::Unknown, "partly mapped");
         // SAFETY: still mapped readable: nothing replaced it.

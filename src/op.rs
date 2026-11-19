@@ -1002,18 +1002,22 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// The file is mapped where the system chooses, then moved onto the
     /// granules, so a file the system refuses to map
     /// (`EACCES` for one opened read-only) fails with no effect and leaves
-    /// them reserved. If the move fails, the address space is reserved
-    /// again without replacing anything. That works only where the move
-    /// had already unmapped the granules; where it failed before touching
-    /// them (at the system's limit of mappings, `vm.max_map_count`), the
-    /// reservation's own mapping cannot yet be told from someone else's
-    /// (a refusal with no effect is planned). Either way, unless the
-    /// granules are reserved again, the
-    /// effect is `Uncertain` and they are lost to the reservation
+    /// them reserved. A map that meets a system limit (the limit of
+    /// mappings, `vm.max_map_count`, or of address space) fails with
+    /// [`ErrorKind::LimitReached`] and no effect, the granules reserved
+    /// and mappable once the limit allows: the reservation's mapping
+    /// carries its own name, so the worker can tell it is still there.
+    /// If the move fails otherwise, the address space is reserved again
+    /// without replacing anything; unless that succeeds, the
+    /// effect is `Uncertain` and the granules are lost to the reservation
     /// (poisoned): nothing starts on them again, and dropping the
-    /// reservation leaves them mapped. On the blocking pool of Linux;
-    /// elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling has an
-    /// effect only before a worker starts it.
+    /// reservation leaves them mapped. On the blocking pool of Linux,
+    /// where the kernel names mappings (`CONFIG_ANON_VMA_NAME`), or with
+    /// [`Quirks::MAP_MAY_LOSE_GRANULES`](crate::quirks::Quirks::MAP_MAY_LOSE_GRANULES)
+    /// (Q7), which maps without names and loses the granules where a
+    /// move refused at the limit cannot be told from one that unmapped
+    /// them; elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling
+    /// has an effect only before a worker starts it.
     MemMap {
         /// The file.
         target: TargetDescriptor<'fd>,

@@ -39,7 +39,7 @@ where it is missing, unless the user opts into the degraded route.
   keeps memory safety (P1), an `unsafe` call (T2) for one that does not,
   and a build `cfg` for hazmat (T3) and provably unsound (T4) routes.
 - **A limit is a refusal, never damage.** An accepted operation that meets
-  a system limit fails with `LimitReached` (planned) and `NoEffect`, its
+  a system limit fails with `LimitReached` and `NoEffect`, its
   state unchanged. Where charon cannot make that failure `NoEffect`, the
   route is refused by default and a T1 flag may accept the damage
   (`docs/architecture.md`, decision 37).
@@ -64,7 +64,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` (decision 35) |
-| `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | Planned (decision 37); today's behaviour on every kernel |
+| `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit (Q7) | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | `Quirks::MAP_MAY_LOSE_GRANULES`; built (decision 37); both sides tested on Linux 7.3 without names (`maps_need_names_or_q7`); the named path untested here |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 | `RawFcntl` with a command in charon's per-system table, on a registered socket or file | T2 | P1 (the argument memory is the caller's to keep valid for the call; sizes checked against the table) | Planned (decision 44) |
@@ -497,12 +497,13 @@ when the reservation is dropped. Today it fails also when the move was
 refused before touching the granules (the map-count limit,
 `vm.max_map_count`, is checked before the destination is unmapped): the
 reservation's own mapping is still there, and from outside it looks
-like anyone's, so those granules are poisoned too. Planned (decision
-37): the reservation's mapping carries a unique name, checked on
-`ENOMEM`, so a refusal at the limit fails with `LimitReached` and
-`NoEffect` and the granules stay reserved; without names `MemMap` is
-`Unsupported` unless the caller opts into today's poisoning (see
-"Opt-ins"). The cost is their address space, until
+like anyone's. So the reservation's mapping carries a unique name
+(decision 37), checked on `ENOMEM`: a refusal at the limit fails with
+`LimitReached` and `NoEffect` and the granules stay reserved. Without
+names `MemMap` is `Unsupported` unless the caller sets Q7 and accepts
+the poisoning. A residual: a mapping remade over granules
+(`MemUnmap`) is named again, and if that naming fails, those granules
+are poisoned by a later refusal at the limit, as without names. The cost is their address space, until
 the process ends; no opt-in trades it back, since replacing what lies
 there could unmap another owner's memory. Pinned by
 `refused_files_leave_granules_reserved` (a read-only file is refused
@@ -641,3 +642,33 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 (control: without the cancel mark the wait is submitted again and the
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
+
+## Q7: a map refused at the limit may lose its granules
+
+**Behaviour.** `mremap(2)` refuses a move at the limit of mappings
+(`vm.max_map_count`) before it unmaps the destination, but its `ENOMEM`
+also stands for a failure after. Charon tells the two apart by the name
+it gives each reservation's mapping (`PR_SET_VMA_ANON_NAME`, Linux 5.17),
+read back from `/proc/self/maps`. A kernel built without
+`CONFIG_ANON_VMA_NAME` (as the 7.3.4 kernel this was built on) names
+nothing.
+
+**Threatened promise.** P10, and decision 37: a limit is a refusal,
+never damage. Without names, a move refused at the limit leaves the
+reservation's own mapping in place, indistinguishable from someone
+else's, so the granules would be poisoned (`Uncertain`, lost).
+
+**Options.** Refuse `MemMap` where the kernel cannot name (default:
+`Unsupported`, at submit, the operation handed back); or map anyway and
+accept the loss at the limit (`Quirks::MAP_MAY_LOSE_GRANULES`). No effect
+where names work.
+
+**Default and why.** Refused: the default keeps every promise, and a
+lost granule is damage the caller cannot undo.
+
+**Pinned by** `maps_need_names_or_q7` (both sides, each primary;
+branches on the probe), `reservations_are_named_where_the_kernel_can`,
+`tests/limits.rs` (`LimitReached` at the address-space limit on each
+primary; the map-count test skips where names or a reachable
+`vm.max_map_count` are missing, as on this host) and the proof
+`intact_means_every_address_is_ours`.

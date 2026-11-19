@@ -54,6 +54,15 @@ pub enum ErrorKind {
     /// The system has not enough memory for the request (`ENOMEM`; a
     /// commit past the commit limit on Windows).
     OutOfMemory,
+    /// A system limit refused the operation (decision 37): the limit of
+    /// mappings (`vm.max_map_count`) for a
+    /// [`MemMap`](crate::op::SyscallOp::MemMap). Always with
+    /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
+    /// operation would have changed is as it was. Apart from
+    /// [`Busy`](Self::Busy), charon's own capacity, and from
+    /// [`OutOfMemory`](Self::OutOfMemory), the system's memory; the
+    /// operation decides which `ENOMEM` means.
+    LimitReached,
     /// The kernel could not reach a byte of a buffer (`EFAULT`): memory
     /// unmapped, or a file mapping truncated under it. A failure of this
     /// kind is always uncertain: a fault while copying out may already

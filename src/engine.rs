@@ -1935,8 +1935,9 @@ fn vm_request<'a, S: KernelSource>(
     let VmId { index, generation } = range.region;
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
-    let (ptr, len) = registration.get().check(range.first, range.count, change)?;
-    Ok(Request::Vm { range: RawRange { ptr, len }, change })
+    let granules = registration.get();
+    let (ptr, len) = granules.check(range.first, range.count, change)?;
+    Ok(Request::Vm { range: RawRange { ptr, len, tag: granules.tag() }, change })
 }
 
 /// The request to map `target` from `offset` into `range`, if it can
@@ -1992,7 +1993,8 @@ fn map_request<'a>(
         // `check_with` refused it already.
         (Backs::Anonymous, Assurance::Checked) => return Err(invalid()),
     };
-    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len }, view })
+    let range = RawRange { ptr, len, tag: granules.tag() };
+    Ok(Request::MemMap { target, offset, range, view })
 }
 
 /// An open's request. `O_TRUNC` without write access is unspecified
@@ -2573,6 +2575,8 @@ mod tests {
         remote.wake(); // reaches a notifier nobody waits on
     }
 
+    /// Maps only where the kernel names mappings, by default
+    /// (`maps_need_names_or_q7`).
     #[test]
     fn supported_kinds_follow_the_active_backends() {
         use SyscallOpKind as K;
@@ -2672,10 +2676,12 @@ mod tests {
             ),
         ];
         for (backends, kinds) in expected {
+            let names = |kind: &K| *kind != K::MemMap || crate::sys::os::names();
             each(&[backends], |engine| {
                 let supported: heapless::Vec<_, { K::COUNT }> =
                     K::ALL.into_iter().filter(|&kind| engine.supports(kind)).collect();
-                assert_eq!(supported, kinds, "{backends:?}");
+                let kinds = kinds.iter().copied().filter(names);
+                assert!(supported.iter().copied().eq(kinds), "{backends:?}: {supported:?}");
             });
         }
     }
@@ -4214,6 +4220,13 @@ mod tests {
     const GRANULE: usize = 1 << 16;
 
     /// A reservation of four 64 KiB granules that may map files.
+    /// [`config`] for maps: with Q7, which changes nothing where the
+    /// kernel names mappings, and lets this one map where it does not
+    /// (`maps_need_names_or_q7` checks the default).
+    fn mapping(backends: BackendMask) -> Config {
+        config(backends).with_quirks(Quirks::MAP_MAY_LOSE_GRANULES)
+    }
+
     fn kernel_only() -> Reservation<KernelOnly> {
         let order = crate::slab::GranuleOrder::new(16).expect("order");
         Reservation::with_access(order, 4).expect("reserve")
@@ -4249,7 +4262,7 @@ mod tests {
     fn files_map_into_kernel_only_granules() {
         for &backends in &ALL {
             let (reservation, file, sink) = (kernel_only(), mappable(), File::from(memfd()));
-            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
@@ -4295,7 +4308,7 @@ mod tests {
         for &backends in &ALL {
             let (reservation, file) = (kernel_only(), mappable());
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 1);
                 let page = u64::try_from(crate::sys::os::page_size()).expect("page");
@@ -4356,7 +4369,7 @@ mod tests {
         for &backends in &ALL {
             let (reservation, file, sink) = (read_only(), sealed(SEALED), memfd());
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
@@ -4441,7 +4454,7 @@ mod tests {
         for &backends in &ALL {
             let (reservation, file) = (read_only(), sealed(SEALED));
             assert_eq!(blocks(&file), granule_blocks, "only the written granule {backends:?}");
-            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 1);
                 let offset = u64::try_from(GRANULE).expect("offset");
@@ -4477,7 +4490,7 @@ mod tests {
         ];
         for &backends in &ALL {
             let reservation = read_only();
-            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 let targets = files.iter().map(AsFd::as_fd).chain([socket.as_fd()]);
@@ -4531,7 +4544,7 @@ mod tests {
     fn vouched_views_read_and_write_files() {
         for &backends in &ALL {
             let (reservation, file, sink) = (read_write(), mappable(), memfd());
-            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 let op = SyscallOp::MemMap {
@@ -4594,7 +4607,7 @@ mod tests {
     fn vouched_read_only_views_map_unsealed_files() {
         for &backends in &ALL {
             let (reservation, file, source) = (read_only(), mappable(), memfd());
-            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 assert_eq!(map_vouched(engine, &file, 0, range), TerminalOutcome::Completed(0));
@@ -4627,7 +4640,7 @@ mod tests {
             let (reservation, file) = (read_write(), mappable());
             let before = stat(&file);
             assert_eq!(before.st_blocks, granule_blocks, "only the written granule {backends:?}");
-            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 1);
                 let offset = u64::try_from(GRANULE).expect("offset");
@@ -4664,7 +4677,7 @@ mod tests {
         );
         for &backends in &ALL {
             let reservation = read_write();
-            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 for (case, target) in [short.as_fd(), socket.as_fd()].into_iter().enumerate() {
@@ -4754,7 +4767,7 @@ mod tests {
     #[test]
     fn read_write_reservations_refuse_files() {
         let (reservation, file) = (reservation(), mappable());
-        Engine::<VmSlice<'_>>::scope(&PCB, &config(POOL), |engine| {
+        Engine::<VmSlice<'_>>::scope(&PCB, &mapping(POOL), |engine| {
             let id = engine.register_reservation(&reservation).expect("register");
             let range = granules(id, 0, 1);
             let op =
@@ -4774,7 +4787,7 @@ mod tests {
             let (reservation, file) = (kernel_only(), mappable());
             let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
             let read_only = File::open(path).expect("reopen read-only");
-            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 let TerminalOutcome::Failed { error, effect } = map(engine, &read_only, 0, range)
@@ -4792,11 +4805,47 @@ mod tests {
 
     /// Cancelling a map or unmap stops it only before it starts, leaving
     /// the granules as they were; either way they end as the outcome says.
+    /// By default the pool maps only where a map refused at the limit of
+    /// mappings can leave its granules reserved: where the reservation's
+    /// mapping can be named. Elsewhere a map is refused at submit, the
+    /// operation intact, unless Q7 accepts losing granules at the limit.
+    #[test]
+    fn maps_need_names_or_q7() {
+        let names = crate::sys::os::names();
+        for &backends in &ALL {
+            for (quirks, maps) in [(Quirks::empty(), names), (Quirks::MAP_MAY_LOSE_GRANULES, true)]
+            {
+                let (reservation, file) = (kernel_only(), mappable());
+                let config = config(backends).with_quirks(quirks);
+                Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config, |engine| {
+                    assert_eq!(engine.supports(SyscallOpKind::MemMap), maps, "{quirks:?}");
+                    let id = engine.register_reservation(&reservation).expect("register");
+                    let range = granules(id, 0, 1);
+                    if maps {
+                        assert_eq!(map(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                        return;
+                    }
+                    let op = SyscallOp::MemMap {
+                        target: file.as_fd().into(),
+                        offset: 0,
+                        range,
+                        vouch: None,
+                    };
+                    let refused = engine.submit(op).expect_err("no names");
+                    assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+                    assert!(matches!(refused.op, SyscallOp::MemMap { .. }), "handed back");
+                    assert!(!reservation.is_committed(0), "untouched");
+                })
+                .expect("engine");
+            }
+        }
+    }
+
     #[test]
     fn cancelled_maps_leave_granules_as_they_were() {
         for &backends in &ALL {
             let (reservation, file) = (kernel_only(), mappable());
-            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &mapping(backends), |engine| {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 for _ in 0..50 {

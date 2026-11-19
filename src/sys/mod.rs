@@ -43,6 +43,8 @@ pub(crate) mod iocp;
 pub(crate) mod kqueue;
 #[cfg(any(windows, test))]
 pub(crate) mod lookup;
+#[cfg(any(target_os = "linux", test, kani))]
+pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -70,6 +72,52 @@ pub(crate) use console as signal;
 pub(crate) struct RawRange {
     pub(crate) ptr: NonNull<u8>,
     pub(crate) len: usize,
+    /// The reservation's own name, for its mapping (decision 37).
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux names mappings"))]
+    pub(crate) tag: Tag,
+}
+
+/// What one reservation's mapping is named (decision 37): its base
+/// address, which no other reservation has while it lives. A range
+/// mapped with the name is the reservation's own, so a failed change
+/// that left it can be told from one that unmapped it, and from a
+/// mapping someone else made in the hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tag(usize);
+
+impl Tag {
+    /// The tag of the reservation that starts at `base`.
+    pub(crate) fn of(base: NonNull<u8>) -> Self {
+        Self(base.addr().get())
+    }
+
+    /// The name, as `prctl(PR_SET_VMA_ANON_NAME)` takes it: `charon:`
+    /// and the base in 16 hexadecimal digits, then a nul (24 bytes of
+    /// the kernel's 80). `/proc/self/maps` shows it as
+    /// `[anon:charon:…]`.
+    #[cfg_attr(
+        not(any(target_os = "linux", test, kani)),
+        expect(dead_code, reason = "only Linux names mappings")
+    )]
+    pub(crate) fn name(self) -> [u8; Self::NAME_LEN] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut name = [0_u8; Self::NAME_LEN];
+        let (prefix, rest) = name.split_at_mut(Self::PREFIX.len());
+        prefix.copy_from_slice(Self::PREFIX);
+        let value = u64::try_from(self.0).unwrap_or(u64::MAX);
+        let mut shift = 64_u32;
+        for digit in rest.iter_mut().take(16) {
+            shift = shift.saturating_sub(4);
+            let nibble = value.checked_shr(shift).unwrap_or(0) & 0xf;
+            let index = usize::try_from(nibble).unwrap_or(0);
+            *digit = DIGITS.get(index).copied().unwrap_or(b'0');
+        }
+        name
+    }
+
+    const PREFIX: &[u8; 7] = b"charon:";
+    /// Prefix, 16 digits, nul.
+    pub(crate) const NAME_LEN: usize = 24;
 }
 
 /// Memory an operation reads from or writes into. Owned by the engine's

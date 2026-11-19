@@ -49,8 +49,10 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
 | `src/sys/lookup.rs` | The pure halves of `ResolveDns` on IOCP: hosts as UTF-16, Windows' socket addresses read at their offsets (tested on every target); `Winsock`, the `ProcessControlBlock`'s start-up flag (Windows) |
+| `src/sys/maps.rs` | Whether `/proc/self/maps` shows a reservation's granules intact after a failed map (`Cover`, proven; decision 37), compiled on every target |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
+| `tests/limits.rs` | `MemMap` refused with `LimitReached` at the address-space limit on each Linux primary, and at `vm.max_map_count` where reachable, in its own process (`harness = false`) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
@@ -476,7 +478,8 @@ states why it cannot lose information.
 - Extern declarations come from `rustix` and `windows-sys`, and from `libc`
   on Linux and the kqueue targets only where `rustix` has no call
   (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`,
-  `getaddrinfo`, `freeaddrinfo`, and `read`, `pread`, `write`, `pwrite`,
+  `getaddrinfo`, `freeaddrinfo`, `prctl(PR_SET_VMA_ANON_NAME)`, whose
+  `rustix` wrapper takes the range as a slice, and `read`, `pread`, `write`, `pwrite`,
   `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices
   and a `KernelSource` must never become one);
   wrap each call in a safe function that converts return codes to `Error`
@@ -618,7 +621,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
 | `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
-| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,

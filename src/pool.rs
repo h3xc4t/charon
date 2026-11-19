@@ -510,6 +510,10 @@ pub(crate) struct Pool<'env> {
     /// Whether a commit can map its pages so that a shortage fails it:
     /// Linux 5.14 and later, probed once.
     populates: bool,
+    /// Whether a reservation's mapping can be named and read back, so a
+    /// map refused at the limit of mappings leaves its granules
+    /// reserved (decision 37): `CONFIG_ANON_VMA_NAME`, probed once.
+    names: bool,
 }
 
 impl<'env> Pool<'env> {
@@ -544,7 +548,12 @@ impl<'env> Pool<'env> {
         // Miri runs no `madvise`; no test under it commits.
         #[cfg(any(not(target_os = "linux"), miri))]
         let populates = false;
-        Ok(Self { jobs, results, shared, quirks, populates })
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let names = sys::os::names();
+        // Nothing is mapped here, or under Miri.
+        #[cfg(any(not(target_os = "linux"), miri))]
+        let names = false;
+        Ok(Self { jobs, results, shared, quirks, populates, names })
     }
 
     /// Whether the pool takes name lookups: where it can run one, and
@@ -569,6 +578,14 @@ impl<'env> Pool<'env> {
         } else {
             None
         }
+    }
+
+    /// Whether the pool maps files into reservations: where a map
+    /// refused at the limit of mappings leaves its granules reserved
+    /// (the mapping can be named), or with
+    /// [`Quirks::MAP_MAY_LOSE_GRANULES`] (Q7), which accepts losing them.
+    const fn maps(&self) -> bool {
+        self.names || self.quirks.contains(Quirks::MAP_MAY_LOSE_GRANULES)
     }
 
     /// The job for a commit or decommit, or `None` where the pool cannot
@@ -677,7 +694,8 @@ impl Driver for Pool<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
+        (coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
+            && (kind != SyscallOpKind::MemMap || self.maps()))
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
     }
@@ -693,6 +711,7 @@ impl Driver for Pool<'_> {
             }
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
+            Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
             #[cfg(target_os = "linux")]
             Request::Fallocate { target, .. } => (target, Some(0)),

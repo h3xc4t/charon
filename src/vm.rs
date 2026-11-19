@@ -420,7 +420,7 @@ impl<A: Access> Reservation<A> {
     #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn at(order: GranuleOrder, count: u32, address: NonNull<u8>) -> Result<Self, Error> {
         Self::reserve_with(order, count, |len| {
-            let range = sys::RawRange { ptr: address, len };
+            let range = sys::RawRange { ptr: address, len, tag: sys::Tag::of(address) };
             // SAFETY: `MAP_FIXED_NOREPLACE` replaces nothing, so no memory
             // anything refers to changes.
             match unsafe { sys::os::reserve_again(range) } {
@@ -482,6 +482,11 @@ impl<A: Access> Reservation<A> {
 }
 
 impl Granules {
+    /// The name of this reservation's mapping (decision 37).
+    pub(crate) fn tag(&self) -> sys::Tag {
+        sys::Tag::of(self.base)
+    }
+
     fn state(&self, index: u32) -> Option<Granule> {
         let table = self.table.try_borrow().ok()?;
         table.get(usize::try_from(index).ok()?).copied()
@@ -899,7 +904,8 @@ mod tests {
         let granule = |index: u32| {
             let (ptr, len) = reservation.core().check(0, one(), Change::Commit).expect("reserved");
             let offset = usize::try_from(index).expect("index") * len;
-            sys::RawRange { ptr: NonNull::new(ptr.as_ptr().wrapping_add(offset)).expect("in"), len }
+            let ptr = NonNull::new(ptr.as_ptr().wrapping_add(offset)).expect("in");
+            sys::RawRange { ptr, len, tag: reservation.core().tag() }
         };
         let (first, poisoned, last) = (granule(0), granule(1), granule(2));
         drop(reservation);

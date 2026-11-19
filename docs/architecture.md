@@ -741,9 +741,10 @@ the caller creates it, before the scope, as a slab's free list is.
 ### Errors (`src/error.rs`)
 
 `Error { kind: ErrorKind, os_code }`, mapped from `errno` on Unix and Win32
-codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows. Planned:
-`LimitReached`, a system limit met by an accepted operation, which then
-had no effect (decision 37).
+codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
+`LimitReached` is a system limit met by an accepted operation, which then
+had no effect (decision 37); built for `MemMap`, the other limits still
+to be audited.
 
 ### Future frontend (`src/task.rs`) and executor integrations
 
@@ -1021,8 +1022,8 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
-- **Limits as refusals (decision 37):** `ErrorKind::LimitReached`; the
-  tagged reservation and the map-count check for `MemMap`; an audit of
+- **Limits as refusals (decision 37):** *(`LimitReached`, the named
+  reservation and the map-count check for `MemMap` are built.)* An audit of
   the other limits an accepted operation can meet (`VmCommit`'s
   `mprotect` splitting mappings, `Target::persist` duplicating
   descriptors, locked memory).
@@ -1712,7 +1713,7 @@ The questions previously open here are settled by Design decisions 6,
     it unmaps the destination) also poisons them: the reservation's
     own `PROT_NONE` mapping is still there, and nothing yet tells it
     from another owner's. Decision 37 replaces that with a refusal
-    (planned). `MemUnmap` maps anonymous memory with
+    where the kernel names mappings (built). `MemUnmap` maps anonymous memory with
     no access over them (`MAP_FIXED`), falling back to the same
     re-reserve; it fails only when that fails too (`Uncertain`,
     poisoned). The fate travels in the event's `Moved`, so no new
@@ -1723,7 +1724,7 @@ The questions previously open here are settled by Design decisions 6,
 37. **A limit is a refusal, never damage.** An accepted operation that
     reaches a system limit (descriptors, `EMFILE`/`ENFILE`; mappings,
     `vm.max_map_count`; locked memory) ends `Failed { error, effect:
-    NoEffect }` with the planned `ErrorKind::LimitReached`, and leaves
+    NoEffect }` with `ErrorKind::LimitReached`, and leaves
     every state it touched as it was. It is a failure, not a
     `Rejected`: the limit is met when the call runs, on a worker or in
     the kernel, after `submit` returned. Limits charon counts itself
@@ -1739,7 +1740,7 @@ The questions previously open here are settled by Design decisions 6,
     rule is about operations a backend has accepted. Limits charon
     refuses are listed in `docs/quirks.md`, "Limits", as before.
 
-    `MemMap` at the map-count limit (planned): `mremap` checks the
+    `MemMap` at the map-count limit (built): `mremap` checks the
     count under the mmap write lock before it unmaps the destination
     (upstream `check_map_count_against_split_early`, headroom of four;
     Linux 6.6 `mremap_to`, `map_count + 2 >= max - 3`), so a refusal
@@ -1764,6 +1765,28 @@ The questions previously open here are settled by Design decisions 6,
     refused with a new type of Refusal/Error"; refusal as a failure
     with `NoEffect`, and the default refusing where that cannot be
     verified, agreed (journal 0073).
+
+    As built: the name is `charon:` and the reservation's base address
+    in hexadecimal, set by `reserve` and again wherever a mapping is
+    remade over granules (`MemUnmap`, reserving again); names survive
+    the splits commits make. Where naming fails after an unmap, the
+    granules keep working, but a later map of them refused at the limit
+    is poisoned as before (a residual, `docs/quirks.md`). The worker
+    unmaps its temporary mapping first, then reads `/proc/self/maps`
+    through a buffer on the stack, allocating nothing at the limit; the
+    reading (`sys::maps::Cover`) says intact only for a range wholly
+    covered by `---p` mappings with the reservation's name, and anything
+    it cannot read says no (Kani: `intact_means_every_address_is_ours`).
+    `ENOMEM` from the first `mmap`, before anything moved, is also
+    `LimitReached`: a shared file mapping charges no memory, so it is
+    the limit of mappings or of address space (`RLIMIT_AS`, pinned on
+    each primary by `tests/limits.rs`); `ENOMEM` from populating stays
+    `OutOfMemory`. The probe (`sys::os::names`, once per pool) names a
+    page and reads it back, so a missing `/proc` refuses too. Q7
+    (`Quirks::MAP_MAY_LOSE_GRANULES`) is the T1 flag. The kernel where
+    this was built (7.3.4, `CONFIG_ANON_VMA_NAME` unset) cannot name, so
+    the named path is written and unit-tested in parts but has run on
+    no kernel; ruled: "Build as ruled" (journal 0089).
 38. **Resources from elsewhere are handed to the engine, and named by
     branded, typed ids (planned).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and

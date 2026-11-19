@@ -123,6 +123,24 @@ bitflags! {
         /// system handles it (on Linux, the OOM killer may end the
         /// process), not the commit (P10). No effect on Windows.
         const LAZY_COMMIT = 1 << 5;
+        /// Q7: a map refused at the limit of mappings may lose its
+        /// granules (`docs/quirks.md`; decision 37).
+        ///
+        /// A [`MemMap`](crate::op::SyscallOp::MemMap) that meets the
+        /// system's limit of mappings (`vm.max_map_count`) fails with
+        /// [`ErrorKind::LimitReached`](crate::error::ErrorKind::LimitReached)
+        /// and leaves its granules reserved. Telling that apart from a
+        /// failure that unmapped them takes a name on the reservation's
+        /// mapping (`PR_SET_VMA_ANON_NAME`), which a kernel built without
+        /// `CONFIG_ANON_VMA_NAME` cannot give; there, by default, the
+        /// pool takes no `MemMap`
+        /// ([`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)).
+        ///
+        /// With this flag such a kernel maps anyway, and a failure there
+        /// that may have unmapped the granules loses them for good:
+        /// [`Uncertain`](crate::op::FailureEffect::Uncertain), never
+        /// mapped again (P10). No effect where the mapping can be named.
+        const MAP_MAY_LOSE_GRANULES = 1 << 6;
     }
 }
 
