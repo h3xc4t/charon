@@ -516,8 +516,9 @@ pub(crate) enum Request<'a> {
     },
     /// Reserved granules of a reservation to map `target` into, from
     /// `offset` (page-aligned, the range below `i64::MAX`), changing as
-    /// for [`Vm`](Self::Vm), with `protection` (read-only only for a
-    /// `memfd` checked sealed and long enough).
+    /// for [`Vm`](Self::Vm), as `view` says (read-only only for a
+    /// `memfd` checked sealed and long enough, or a regular file checked
+    /// long enough on the caller's word; populated for user code).
     MemMap {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
         target: Target<'a>,
@@ -526,7 +527,7 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
         range: RawRange,
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
-        protection: crate::buf::Protection,
+        view: crate::vm::View,
     },
     Timeout {
         duration: Duration,

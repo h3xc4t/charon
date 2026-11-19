@@ -142,6 +142,11 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
     unsafe { BorrowedHandle::borrow_raw(raw) }
 }
 
+/// Nothing is mapped on Windows (planned), so no file reaches a view.
+pub(crate) const fn reaches(_handle: BorrowedHandle<'_>, _end: u64) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
+}
+
 /// Nothing is mapped on Windows (planned), so no view is sealed.
 pub(crate) const fn sealed_for_reading(
     _handle: BorrowedHandle<'_>,

@@ -1144,7 +1144,7 @@ allocator metadata from backing memory:
   state (`RegionId`), `VmBindSparse`, `VmDecommit` on the kqueue
   systems, `MemMap`/`MemUnmap` elsewhere, and `MemFlush`/`MemInvalidate`,
   built on `KernelSource` (decision 31: a read-only CPU view of a sealed
-  memfd Native, done (decision 35); a CPU view of any other file T2).
+  memfd Native, done (decision 35); a CPU view of any other file T2, done: `vm::Vouch`, decision 45).
 
 ## Build order
 
@@ -1443,7 +1443,10 @@ The questions previously open here are settled by Design decisions 6,
     Four tiers, with gates that escalate so each is visible in review: T1
     breaks a promise other than memory safety (a `Quirks` flag, as in
     decision 26); T2 is unsafe by construction (an `unsafe fn`, and
-    `IoBuf<S, Unchecked>` where the buffer leaves the engine's ownership);
+    `IoBuf<S, Unchecked>` where the buffer leaves the engine's ownership;
+    that state is reserved for T3 routes and any T2 route found to need
+    it, ruled by the user: "that state is reserved for the T3 cases and
+    possibly some T2 we encounter in the future");
     T3 is hazmat, resting on a claim nothing here can verify (`unsafe` plus
     `--cfg charon_hazmat`, `charon::hazmat`); T4 is provably unsound
     because of an OS defect and exists to report it (`unsafe` plus
@@ -1551,7 +1554,8 @@ The questions previously open here are settled by Design decisions 6,
     read-only and shared (decision 35: the kernel refuses a shared
     writable mapping of a write-sealed memfd); a
     CPU view of any other file is T2, an `unsafe fn` whose caller keeps
-    "nothing writes or truncates the file while the view lives";
+    "nothing writes or truncates the file while the view lives" (built:
+    `vm::Vouch`, below);
     `MAP_FIXED` over memory charon does not own is refused. Ruled by
     the user: "Lets make the T2/Native split, with the addition of
     KernelSource".
@@ -1643,7 +1647,8 @@ The questions previously open here are settled by Design decisions 6,
 36. **A reservation's access is a typestate parameter; how a change
     ended decides its granules.** `Reservation<A: Access = ReadWrite>`
     and `VmSlice<'r, A>` carry a sealed `Access`: `ReadWrite`
-    (anonymous memory only; slices are `MemorySource`, `CpuAccessible`
+    (anonymous memory only, or a file on the caller's word, decision
+    45; slices are `MemorySource`, `CpuAccessible`
     and `CpuWritable` through the capability traits `Readable` and
     `Writable`), `KernelOnly` (granules may map a file, so slices are
     `KernelSource` only: another mapping may write the pages, a
@@ -1968,3 +1973,51 @@ The questions previously open here are settled by Design decisions 6,
     when built; until then each raw route is `Unsupported`. Agreed by
     the user: the three routes and their tiers, the guarded engine
     state, and typed operations for what several systems share.
+45. **A CPU view of any file is a map on the caller's word
+    (`vm::Vouch`, T2).** Decision 31's T2 route, built. `Vouch` is a
+    token with a private field, made only by `unsafe fn Vouch::new`,
+    neither `Clone` nor `Copy`, and carried by one
+    `SyscallOp::MemMap` (`vouch: Option<Vouch>`), so the word covers
+    one map and comes back with a refused operation. It is
+    per-operation, not an `Access`: the obligation is about one file,
+    and `ReadWrite`'s and `ReadOnly`'s `Backs` stay the checked
+    default. `admits` takes an `Assurance` (`Checked`, `Vouched`):
+    into a `ReadWrite` reservation a map is admitted only on a word
+    and the file is mapped shared, readable and writable; into a
+    `ReadOnly` one a word replaces the seal check and the file is
+    mapped read-only; a `KernelOnly` one ignores it. An unmap is now
+    admitted on every access, and `refusal` turns it away from granules
+    that map no file, so a `ReadWrite` reservation without vouched
+    maps answers `InvalidInput` as before, except on a granule changing
+    or held by a slice, where it now answers `Busy`, as on `KernelOnly`
+    (pinned in `vouched_views_read_and_write_files`). No `Backing` variant was
+    added: the Kani harness `granules_are_backed_only_as_their_access_allows`
+    is inductive, proving that a file comes to lie in an anonymous
+    reservation only by a map on a word or an unmap that left one
+    there (negative control: `admits` ignoring the word). At submit a
+    vouched view needs a regular file reaching the range (`reaches`:
+    `fstat`; a block device reports no length and is refused), opened
+    for writing for a writable view (`EACCES` otherwise, a failure
+    with no effect). The view is populated for reading only
+    (`MADV_POPULATE_READ`), like the sealed view: populating for
+    writing allocates the file's holes and changes its modification
+    time (measured on btrfs and tmpfs, Linux 7.3), which a failed map
+    could not undo, so the failure could not be `NoEffect`. A store
+    into a hole, or into any page on a copy-on-write file system, may
+    then need space; on a full file system it raises `SIGBUS`, which
+    ends the process and touches no memory, so it stays outside the
+    word (stated in `Vouch::new`'s `# Safety`). Device memory behind a
+    regular file (`VM_IO`, `VM_PFNMAP`) cannot be populated and fails
+    the map. The obligation, from submit (the length is checked then)
+    until
+    the granules stop mapping the file (an unmap that completes, the
+    reservation's drop; never for a leaked slice or poisoned granules),
+    nothing shrinks the file below the range, nothing but the
+    reservation's slices writes it (another vouched mapping of the
+    same bytes included), and for a writable view nothing else reads
+    it. The refusal without a word stays `InvalidInput`; `NeedsOptIn`
+    is planned for every built opt-in at once, not this one alone.
+    `IoBuf<S, Unchecked>` is not used: the view's buffers stay in the
+    engine while in flight. Ruled by the user: "continue, that state is
+    reserved for the T3 cases and possibly some T2 we encounter in the
+    future".

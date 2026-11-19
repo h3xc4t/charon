@@ -345,12 +345,15 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
             | K::ResolveDns,
             B::BlockingPool,
         ) => Some(planned(OptInTier::T1)),
+        // A file the CPU loads from and stores to, which another mapping
+        // may write or a truncation take away, on the caller's word
+        // (`vm::Vouch`, T2, decision 35): built on Linux, where the pool
+        // maps, planned elsewhere; granules poisoned at the map-count
+        // limit where the reservation cannot be named (T1, P10, decision
+        // 37), planned.
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
-        // advice beyond the buffer, or on part of a huge page, is T1. A
-        // file the CPU loads from and stores to, which another mapping may
-        // write or a truncation take away (T2, decision 35); granules
-        // poisoned at the map-count limit where the reservation cannot be
-        // named (T1, P10, decision 37).
+        // advice beyond the buffer, or on part of a huge page, is T1.
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
             Some(planned(OptInTier::T2))
         }

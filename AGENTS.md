@@ -36,7 +36,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
-| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; the proven transition function (`settle`) and admission rule (`admits`) |
+| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
@@ -201,7 +201,9 @@ state that changes at run time in response to events (the slot table's
    value inside an owner that outlives the hazard. This is why in-flight
    buffers live in the engine and callers hold a `Ticket`. The one
    exception is a T2 opt-in (§18): an `unsafe fn` may hand such a value to
-   the caller in its own state (`IoBuf<S, Unchecked>`, planned), and its
+   the caller in its own state (`IoBuf<S, Unchecked>`, planned and
+   reserved for T3 routes and any T2 route found to need it; no T2 route
+   built so far does), and its
    `# Safety` section makes keeping it alive the caller's obligation.
 5. **Tokens are not `Clone` or `Copy`** when holding one is what authorises an
    action (`Ticket<Running>` authorises exactly one cancel). Where
@@ -791,10 +793,14 @@ breaks". The design is decision 27 in `docs/architecture.md`.
 
 *Status:* the policy and the classification exist: `charon::coverage`
 (`src/coverage.rs`) holds a `Cell` for every operation kind and backend,
-shown as the matrix in `docs/coverage.md`. Of the opt-ins only T1 exists
-in code (the `Quirks` flags). `NeedsOptIn`, `IoBuf<S, Unchecked>`, the `charon::hazmat`
+shown as the matrix in `docs/coverage.md`. Of the opt-ins, T1 exists
+in code (the `Quirks` flags), and of T2 one route: `vm::Vouch` on
+`MemMap`, a CPU view of any regular file (decision 35). `NeedsOptIn`,
+`IoBuf<S, Unchecked>` (reserved for T3 and for any T2 route that hands
+an in-flight buffer to the caller), the `charon::hazmat`
 and `charon::unsound` modules and their `cfg`s are planned names; until
-they land, every route this section describes is refused as it is today.
+they land, every route this section describes that is not built is
+refused as it is today.
 
 ### The default is the contract
 

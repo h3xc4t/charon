@@ -57,7 +57,8 @@ mod sealed {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Backs {
         /// Anonymous memory the reservation commits, readable and
-        /// writable; no file.
+        /// writable; a file only where the caller vouched for it
+        /// (`vm::Vouch`, an opt-in of tier T2).
         Anonymous,
         /// Any file, mapped readable and writable, whose pages another
         /// mapping may write or a truncation may take away, or committed
@@ -66,7 +67,8 @@ mod sealed {
         /// Only a `memfd` sealed against writing and shrinking
         /// (`F_SEAL_WRITE`, `F_SEAL_SHRINK`), mapped read-only, and only
         /// as far as it reaches: nothing writes its pages or takes them
-        /// away. No anonymous memory.
+        /// away; or any regular file where the caller vouched for it
+        /// (`vm::Vouch`, T2), also mapped read-only. No anonymous memory.
         SealedFile,
     }
 }
@@ -134,13 +136,17 @@ pub trait Writable: Readable {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KernelOnly {}
 
-/// Anonymous memory only, which user code reads and writes.
+/// Anonymous memory, which user code reads and writes; or, on the
+/// caller's word ([`Vouch`](crate::vm::Vouch), an opt-in of tier T2), a
+/// file mapped readable and writable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadWrite {}
 
-/// A sealed `memfd` only, mapped read-only, which user code reads but
-/// does not write; nor does the kernel, so an operation that would write
-/// it (a read or a receive into it) is rejected at submit.
+/// A sealed `memfd`, mapped read-only, which user code reads but does
+/// not write; nor does the kernel, so an operation that would write it
+/// (a read or a receive into it) is rejected at submit. On the caller's
+/// word ([`Vouch`](crate::vm::Vouch), an opt-in of tier T2), any regular
+/// file, mapped read-only the same way.
 ///
 /// It is not writable:
 ///
@@ -217,7 +223,9 @@ impl Phase for Canceling {}
 
 // What `VmSlice`'s `MemorySource` and `CpuWritable` rest on, one line per
 // marker (the set is sealed): a `Readable` access never maps just any
-// file, and a `Writable` one only anonymous memory.
+// file, and a `Writable` one only anonymous memory, unless the caller
+// vouches for a file (`vm::Vouch`, T2), which `admits` in `vm.rs` checks
+// apart from these rules.
 const _: () = {
     const fn readable<A: Readable>() -> bool {
         !matches!(A::BACKS, Backs::AnyFile)

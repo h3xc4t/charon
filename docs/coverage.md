@@ -69,7 +69,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `VmCommit` | – | – | – | N T1 | – | – | R T1 | – | N |
 | `VmDecommit` | – | – | – | N | – | – | P | – | N |
-| `MemMap` | – | – | – | N T2? | – | – | P T2? | – | P T2? |
+| `MemMap` | – | – | – | N T2 | – | – | P T2? | – | P T2? |
 | `MemUnmap` | – | – | – | N | – | – | P | – | P |
 | `MsgRing` | – | P | P | – | P | P | – | P | – |
 | `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |

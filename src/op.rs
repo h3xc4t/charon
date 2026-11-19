@@ -9,7 +9,7 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
-use crate::vm::VmRange;
+use crate::vm::{VmRange, Vouch};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
 /// `BorrowedHandle` on Windows.
@@ -955,7 +955,8 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// [`Reservation<KernelOnly>`](crate::vm::Reservation) or
     /// [`Reservation<ReadOnly>`](crate::vm::Reservation) registered with
     /// this engine; a [`ReadWrite`](crate::state::ReadWrite) one takes
-    /// none ([`ErrorKind::InvalidInput`]).
+    /// one only on the caller's word, `vouch` ([`ErrorKind::InvalidInput`]
+    /// without it).
     ///
     /// Into a [`KernelOnly`](crate::state::KernelOnly) reservation the
     /// mapping is shared and readable and writable: what the kernel
@@ -977,6 +978,18 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// change (`MADV_POPULATE_READ`, Linux 5.14; earlier kernels report
     /// [`ErrorKind::Unsupported`]), so a hole in the file that finds no
     /// memory fails the map with no effect, never a later read.
+    ///
+    /// With `vouch` (an opt-in of tier T2; [`Vouch`]
+    /// states the caller's obligation), `target` may be any regular file
+    /// that reaches past the whole range (checked at submit,
+    /// [`ErrorKind::InvalidInput`] otherwise): mapped shared and
+    /// read-only, as above, into a `ReadOnly` reservation, without the
+    /// seals; shared, readable and writable into a `ReadWrite` one, whose
+    /// granules user code then reads and writes
+    /// ([`IoBuf::as_mut_slice`](crate::buf::IoBuf::as_mut_slice)), the
+    /// stores reaching the file. Populated the same way, never for
+    /// writing: holes in the file stay holes. A `KernelOnly` reservation
+    /// ignores the word.
     ///
     /// `target` must be a regular file or a block device, opened for
     /// reading (and writing, unless the reservation is `ReadOnly`), whose
@@ -1008,12 +1021,17 @@ pub enum SyscallOp<'fd, S: KernelSource> {
         offset: u64,
         /// The granules.
         range: VmRange,
+        /// The caller's word that nothing else changes the file while
+        /// the view lives, for a view user code reads (and writes) where
+        /// charon cannot check it; `None` for the routes that need none.
+        vouch: Option<Vouch>,
     },
     /// Take a file's mapping out of granules that
     /// [`MemMap`](Self::MemMap) mapped, reserving them again. The granules
     /// must all map a file ([`ErrorKind::InvalidInput`] otherwise, so
-    /// always on a [`ReadWrite`](crate::state::ReadWrite) reservation,
-    /// which maps none), and
+    /// always on a [`ReadWrite`](crate::state::ReadWrite) reservation
+    /// whose granules were not mapped on the caller's word, unless one
+    /// is changing or taken: [`ErrorKind::Busy`] first), and
     /// none may be changing or held by a
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
     /// is `Uncertain` and poisons the granules, as for `MemMap`; a

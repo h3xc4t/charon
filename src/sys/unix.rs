@@ -158,13 +158,15 @@ pub(crate) enum Left {
     Unknown,
 }
 
-/// Maps `range.len` bytes of `fd` from `offset`, shared, with
-/// `protection`, over `range` of a reservation. The file is mapped where the
+/// Maps `range.len` bytes of `fd` from `offset`, shared, as `view` says,
+/// over `range` of a reservation. The file is mapped where the
 /// kernel chooses first, so every refusal of the file (`EACCES` for one
 /// opened read-only, `ENODEV` for one that cannot be mapped) leaves the
-/// range untouched; a read-only mapping is populated there too
+/// range untouched; a view for user code is populated there too
 /// (`MADV_POPULATE_READ`, Linux 5.14; [`ErrorKind::Unsupported`] before),
-/// so a hole in the file cannot fail a later read; then the mapping is
+/// so a hole in the file cannot fail a later load. Never for writing:
+/// that would allocate the file's holes and change its modification
+/// time, which a failure could not undo. Then the mapping is
 /// moved onto the range
 /// (`mremap(2)` with `MREMAP_FIXED`). If the move fails, the range may
 /// have been unmapped, so it is reserved again ([`reserve_again`]).
@@ -183,11 +185,11 @@ pub(crate) unsafe fn map_file(
     range: RawRange,
     fd: BorrowedFd<'_>,
     offset: u64,
-    protection: crate::buf::Protection,
+    view: crate::vm::View,
 ) -> Result<u32, (Error, Left)> {
     use rustix::mm::{MapFlags, MremapFlags, ProtFlags};
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
-    let access = match protection {
+    let access = match view.protection() {
         crate::buf::Protection::ReadWrite => ProtFlags::READ | ProtFlags::WRITE,
         crate::buf::Protection::ReadOnly => ProtFlags::READ,
     };
@@ -197,9 +199,9 @@ pub(crate) unsafe fn map_file(
         rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, fd, offset)
     };
     let temporary = mapped.map_err(|errno| (Error::from(errno), Left::Reserved))?;
-    if matches!(protection, crate::buf::Protection::ReadOnly) {
-        // A read-only view promises reads that never fault for want of
-        // memory: a hole in the file gets its page now, so a shortage
+    if matches!(view, crate::vm::View::Cpu(_)) {
+        // A view for user code promises loads that never fault for want
+        // of memory: a hole in the file gets its page now, so a shortage
         // fails here, while the range is still untouched.
         // SAFETY: `temporary` is the mapping just made, which nothing
         // refers to; populating writes no byte.
@@ -208,7 +210,8 @@ pub(crate) unsafe fn map_file(
         if let Err(errno) = populated {
             // SAFETY: as above.
             unsafe { rustix::mm::munmap(temporary, len) }.ok();
-            // `EINVAL` for an advice the kernel does not know (before 5.14).
+            // `EINVAL` for an advice the kernel does not know (before
+            // 5.14), or a mapping of device memory (`VM_IO`, `VM_PFNMAP`).
             let error = if errno == Errno::INVAL {
                 Error::with_os_code(ErrorKind::Unsupported, errno.raw_os_error())
             } else {
@@ -339,6 +342,31 @@ pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Err
     }
     let size = rustix::fs::fstat(fd)?.st_size;
     if u64::try_from(size).is_ok_and(|size| size >= end) { Ok(()) } else { Err(invalid()) }
+}
+
+/// Whether `fd` is a regular file that reaches `end`: the check a view
+/// on the caller's word needs, whose word keeps it so. A block device
+/// reports no length here, so it is refused.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if it is not, or the system's error from
+/// `fstat`.
+#[cfg(target_os = "linux")]
+pub(crate) fn reaches(fd: BorrowedFd<'_>, end: u64) -> Result<(), Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+    if regular && u64::try_from(stat.st_size).is_ok_and(|size| size >= end) {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorKind::InvalidInput))
+    }
+}
+
+/// See the Linux version: nothing is mapped here (planned).
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn reaches(_fd: BorrowedFd<'_>, _end: u64) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// See the Linux version: nothing is mapped here (planned).

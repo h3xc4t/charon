@@ -67,7 +67,9 @@ use crate::sys::{
     Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, Registered, Request, Start,
     Target, Wait,
 };
-use crate::vm::{Change, Ended, Registration, Reservation, VmId, VmRange, VmSlice};
+use crate::vm::{
+    Assurance, Change, Ended, Registration, Reservation, View, VmId, VmRange, VmSlice,
+};
 
 /// How to set up an engine. Start from [`Config::default`].
 #[derive(Debug, Clone)]
@@ -1917,8 +1919,9 @@ fn vm_request<'a, S: KernelSource>(
     files: &'a Slots<Registered>,
     reservations: &Slots<Registration>,
 ) -> Result<Request<'a>, Error> {
-    if let SyscallOp::MemMap { target, offset, range } = *op {
-        return map_request(resolve(files, target)?, offset, reservations, range);
+    if let SyscallOp::MemMap { target, offset, range, ref vouch } = *op {
+        let assurance = Assurance::from(vouch.as_ref());
+        return map_request(resolve(files, target)?, offset, reservations, range, assurance);
     }
     let (range, change) = if let SyscallOp::VmCommit { range } = *op {
         (range, Change::Commit)
@@ -1945,13 +1948,15 @@ fn vm_request<'a, S: KernelSource>(
 /// system's page or the mapping would reach past `i64::MAX` in the file;
 /// [`ErrorKind::BadDescriptor`] if `range` names no reservation of this
 /// engine; otherwise as [`Granules::check`](crate::vm::Granules::check),
-/// and, for a [`ReadOnly`](crate::state::ReadOnly) reservation, as
-/// `sealed_for_reading` (a `memfd` sealed and long enough).
+/// and, for a view user code loads from, as `sealed_for_reading` (a
+/// `memfd` sealed and long enough) or, on the caller's word, as `reaches`
+/// (a regular file long enough).
 fn map_request<'a>(
     target: Target<'a>,
     offset: u64,
     reservations: &Slots<Registration>,
     range: VmRange,
+    assurance: Assurance,
 ) -> Result<Request<'a>, Error> {
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let page = u64::try_from(crate::sys::os::page_size()).map_err(|_| invalid())?;
@@ -1962,21 +1967,32 @@ fn map_request<'a>(
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
-    let (ptr, len) = granules.check(range.first, range.count, Change::Map)?;
+    let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
     // `off_t`, as for `Fallocate`.
     let end = u64::try_from(len)
         .ok()
         .and_then(|len| offset.checked_add(len))
         .filter(|&end| i64::try_from(end).is_ok())
         .ok_or_else(invalid)?;
-    let protection = match granules.backs() {
-        Backs::SealedFile => {
-            crate::sys::os::sealed_for_reading(target.descriptor, end)?;
-            Protection::ReadOnly
+    let fd = target.descriptor;
+    let view = match (granules.backs(), assurance) {
+        (Backs::AnyFile, Assurance::Checked | Assurance::Vouched) => View::Kernel,
+        (Backs::SealedFile, Assurance::Checked) => {
+            crate::sys::os::sealed_for_reading(fd, end)?;
+            View::Cpu(Protection::ReadOnly)
         }
-        Backs::AnyFile | Backs::Anonymous => Protection::ReadWrite,
+        (Backs::SealedFile, Assurance::Vouched) => {
+            crate::sys::os::reaches(fd, end)?;
+            View::Cpu(Protection::ReadOnly)
+        }
+        (Backs::Anonymous, Assurance::Vouched) => {
+            crate::sys::os::reaches(fd, end)?;
+            View::Cpu(Protection::ReadWrite)
+        }
+        // `check_with` refused it already.
+        (Backs::Anonymous, Assurance::Checked) => return Err(invalid()),
     };
-    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len }, protection })
+    Ok(Request::MemMap { target, offset, range: RawRange { ptr, len }, view })
 }
 
 /// An open's request. `O_TRUNC` without write access is unspecified
@@ -4219,7 +4235,7 @@ mod tests {
         offset: u64,
         range: VmRange,
     ) -> TerminalOutcome {
-        let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range };
+        let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
         assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
@@ -4292,7 +4308,8 @@ mod tests {
                     (socket.as_fd(), 0, range, ErrorKind::Unsupported),
                 ];
                 for (target, offset, range, kind) in cases {
-                    let op = SyscallOp::MemMap { target: target.into(), offset, range };
+                    let op =
+                        SyscallOp::MemMap { target: target.into(), offset, range, vouch: None };
                     let refused = engine.submit(op).expect_err("refused");
                     assert_eq!(refused.error.kind(), kind, "{:?}", refused.op);
                 }
@@ -4465,7 +4482,8 @@ mod tests {
                 let range = granules(id, 0, 2);
                 let targets = files.iter().map(AsFd::as_fd).chain([socket.as_fd()]);
                 for (case, target) in targets.enumerate() {
-                    let op = SyscallOp::MemMap { target: target.into(), offset: 0, range };
+                    let op =
+                        SyscallOp::MemMap { target: target.into(), offset: 0, range, vouch: None };
                     let refused = engine.submit(op).expect_err("refused");
                     assert_eq!(refused.error.kind(), ErrorKind::InvalidInput, "case {case}");
                     assert!(matches!(refused.op, SyscallOp::MemMap { .. }));
@@ -4473,6 +4491,202 @@ mod tests {
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
                 let ok = sealed(SEALED);
                 assert_eq!(map(engine, &ok, 0, range), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Maps `file` from `offset` into `range` on the caller's word and
+    /// returns the outcome.
+    fn map_vouched<A: crate::state::Access>(
+        engine: &mut Engine<'_, VmSlice<'_, A>>,
+        file: &impl AsFd,
+        offset: u64,
+        range: VmRange,
+    ) -> TerminalOutcome {
+        // SAFETY: each test's file is its own; nothing but the
+        // reservation's slices reads, writes or shrinks it while the
+        // granules map it.
+        let vouch = Some(unsafe { crate::vm::Vouch::new() });
+        let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch };
+        let _ticket = engine.submit(op).expect("submit");
+        let done = only(engine);
+        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        done.outcome
+    }
+
+    /// A reservation of four 64 KiB granules of anonymous memory, which
+    /// maps a file only on the caller's word.
+    fn read_write() -> Reservation {
+        let order = crate::slab::GranuleOrder::new(16).expect("order");
+        Reservation::new(order, 4).expect("reserve")
+    }
+
+    /// On the caller's word, a `ReadWrite` reservation maps any regular
+    /// file readable and writable: user code reads the file's bytes and
+    /// its stores reach the file; the kernel sends from the view. Without
+    /// the word the map is refused, the operation back intact. Unmapping
+    /// reserves the granules again, so they commit anonymous memory.
+    #[test]
+    fn vouched_views_read_and_write_files() {
+        for &backends in &ALL {
+            let (reservation, file, sink) = (read_write(), mappable(), memfd());
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                let op = SyscallOp::MemMap {
+                    target: file.as_fd().into(),
+                    offset: 0,
+                    range,
+                    vouch: None,
+                };
+                let refused = engine.submit(op).expect_err("no word");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                assert!(matches!(refused.op, SyscallOp::MemMap { vouch: None, .. }));
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+                // An unmap of anonymous memory: busy while a slice holds
+                // it, invalid once given back.
+                let third = granules(id, 2, 1);
+                assert_eq!(change(engine, third, Change::Commit), TerminalOutcome::Completed(0));
+                let held = reservation.take(2).expect("committed");
+                let unmap = SyscallOp::MemUnmap { range: third };
+                assert_eq!(engine.submit(unmap).expect_err("taken").error.kind(), ErrorKind::Busy);
+                drop(held);
+                let unmap = SyscallOp::MemUnmap { range: third };
+                let anonymous = engine.submit(unmap).expect_err("no file");
+                assert_eq!(anonymous.error.kind(), ErrorKind::InvalidInput);
+
+                assert_eq!(map_vouched(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                let mut first = IoBuf::new(reservation.take(0).expect("mapped"));
+                first.set_len(GRANULE);
+                assert!(first.as_slice().iter().all(|&byte| byte == 0x5a), "the file's bytes");
+                let mut second = IoBuf::new(reservation.take(1).expect("mapped"));
+                second.set_len(GRANULE);
+                second.as_mut_slice().fill(0xa5);
+
+                let target = engine.register(sink.try_clone().expect("dup")).expect("register");
+                let write = SyscallOp::Write { target: target.into(), buf: first, offset: Some(0) };
+                let _ticket = engine.submit(write).expect("submit");
+                let done = only(engine);
+                let whole = u32::try_from(GRANULE).expect("granule");
+                assert_eq!(done.outcome, TerminalOutcome::Completed(whole));
+                assert!(file_contents(&sink, GRANULE).iter().all(|&byte| byte == 0x5a));
+
+                let busy = engine.submit(SyscallOp::MemUnmap { range }).expect_err("taken");
+                assert_eq!(busy.error.kind(), ErrorKind::Busy);
+                drop((done, second));
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+                let mut stored = vec![0; GRANULE];
+                let at = u64::try_from(GRANULE).expect("offset");
+                file.read_exact_at(&mut stored, at).expect("read");
+                assert!(stored.iter().all(|&byte| byte == 0xa5), "stores reach the file");
+                assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// On the caller's word, a `ReadOnly` reservation maps a file that is
+    /// not sealed, read-only: user code reads it, and nothing that would
+    /// write it starts.
+    #[test]
+    fn vouched_read_only_views_map_unsealed_files() {
+        for &backends in &ALL {
+            let (reservation, file, source) = (read_only(), mappable(), memfd());
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                assert_eq!(map_vouched(engine, &file, 0, range), TerminalOutcome::Completed(0));
+                let mut first = IoBuf::new(reservation.take(0).expect("mapped"));
+                first.set_len(GRANULE);
+                assert!(first.as_slice().iter().all(|&byte| byte == 0x5a), "the file's bytes");
+                assert_eq!(first.protection(), Protection::ReadOnly);
+                let buf = IoBuf::new(reservation.take(1).expect("mapped"));
+                let read = SyscallOp::Read { target: source.as_fd().into(), buf, offset: Some(0) };
+                let refused = engine.submit(read).expect_err("the kernel would write it");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                drop((first, refused));
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A view on the caller's word populates at map time, for reading
+    /// only: a hole in the file gets its page, so later loads never fault
+    /// for want of memory, and the file's modification time stays as it
+    /// was (populating for writing would change it, and allocate blocks a
+    /// failed map could not give back). Control: before the map the
+    /// file's blocks cover only the written granule.
+    #[test]
+    fn vouched_views_fill_holes_at_map() {
+        let stat = |file: &File| rustix::fs::fstat(file).expect("fstat");
+        let granule_blocks = i64::try_from(GRANULE / 512).expect("blocks");
+        for &backends in &ALL {
+            let (reservation, file) = (read_write(), mappable());
+            let before = stat(&file);
+            assert_eq!(before.st_blocks, granule_blocks, "only the written granule {backends:?}");
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 1);
+                let offset = u64::try_from(GRANULE).expect("offset");
+                assert_eq!(
+                    map_vouched(engine, &file, offset, range),
+                    TerminalOutcome::Completed(0)
+                );
+                let after = stat(&file);
+                let filled = granule_blocks.checked_mul(2).expect("blocks");
+                assert_eq!(after.st_blocks, filled, "the hole got its pages {backends:?}");
+                let times = |s: &rustix::fs::Stat| (s.st_mtime, s.st_mtime_nsec);
+                assert_eq!(times(&after), times(&before), "nothing was written {backends:?}");
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A view on the caller's word still needs a regular file that
+    /// reaches the whole range; a file the system refuses to map writable
+    /// (opened read-only) fails with no effect. The granules stay
+    /// reserved either way.
+    #[test]
+    fn vouched_views_refuse_what_cannot_back_them() {
+        let short = mappable();
+        short.set_len(u64::try_from(GRANULE).expect("len")).expect("shrink");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let exe = std::env::current_exe().expect("exe");
+        let read_only_file = File::open(&exe).expect("open");
+        assert!(
+            read_only_file.metadata().expect("stat").len()
+                >= u64::try_from(2 * GRANULE).expect("len"),
+            "the test binary covers the range"
+        );
+        for &backends in &ALL {
+            let reservation = read_write();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                for (case, target) in [short.as_fd(), socket.as_fd()].into_iter().enumerate() {
+                    // SAFETY: the map is refused before anything is mapped.
+                    let vouch = Some(unsafe { crate::vm::Vouch::new() });
+                    let op = SyscallOp::MemMap { target: target.into(), offset: 0, range, vouch };
+                    let refused = engine.submit(op).expect_err("refused");
+                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput, "case {case}");
+                }
+                let outcome = map_vouched(engine, &read_only_file, 0, range);
+                assert!(
+                    matches!(
+                        outcome,
+                        TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+                    ),
+                    "{outcome:?}"
+                );
+                assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+                assert_eq!(
+                    map_vouched(engine, &mappable(), 0, range),
+                    TerminalOutcome::Completed(0)
+                );
             })
             .expect("engine");
         }
@@ -4543,7 +4757,8 @@ mod tests {
         Engine::<VmSlice<'_>>::scope(&PCB, &config(POOL), |engine| {
             let id = engine.register_reservation(&reservation).expect("register");
             let range = granules(id, 0, 1);
-            let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range };
+            let op =
+                SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range, vouch: None };
             let refused = engine.submit(op).expect_err("refused");
             assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
         })
@@ -4585,7 +4800,12 @@ mod tests {
                 let id = engine.register_reservation(&reservation).expect("register");
                 let range = granules(id, 0, 2);
                 for _ in 0..50 {
-                    let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range };
+                    let op = SyscallOp::MemMap {
+                        target: file.as_fd().into(),
+                        offset: 0,
+                        range,
+                        vouch: None,
+                    };
                     let ticket = engine.submit(op).expect("submit");
                     let _canceling = engine.cancel(ticket);
                     let outcome = only(engine).outcome;

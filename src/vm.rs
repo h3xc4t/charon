@@ -3,8 +3,12 @@
 //! with memory and [`SyscallOp::VmDecommit`](crate::op::SyscallOp::VmDecommit)
 //! returns, and into which [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)
 //! maps a file that [`SyscallOp::MemUnmap`](crate::op::SyscallOp::MemUnmap)
-//! takes out again (a [`KernelOnly`](crate::state::KernelOnly) reservation
-//! only).
+//! takes out again: as a kernel buffer into a
+//! [`KernelOnly`](crate::state::KernelOnly) reservation, as a read-only
+//! view of a sealed `memfd` into a [`ReadOnly`](crate::state::ReadOnly)
+//! one, or, on the caller's word ([`Vouch`], an opt-in of tier T2), as a
+//! view of any file the CPU loads from (and, in a
+//! [`ReadWrite`] reservation, stores to).
 //!
 //! A [`Reservation`] is made before
 //! [`Engine::scope`](crate::engine::Engine::scope) and outlives the engine,
@@ -104,6 +108,127 @@ pub struct VmRange {
     pub count: NonZeroU32,
 }
 
+/// The caller's word for one [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)
+/// that the file it maps stays as the view needs it, for as long as the
+/// view lives: an opt-in of tier T2 (`AGENTS.md` §18; decision 35 in
+/// `docs/architecture.md`), which lets a map give user code loads from
+/// any regular file, and stores to it, where charon could not check that
+/// nothing else changes the pages.
+///
+/// A [`ReadWrite`] reservation then maps the file readable and writable;
+/// a [`ReadOnly`](crate::state::ReadOnly) one maps it read-only without
+/// asking that it be a sealed `memfd`; a
+/// [`KernelOnly`](crate::state::KernelOnly) one, which never hands the
+/// memory to user code, needs no word and ignores it. Either way the file
+/// must be a regular file at least as long as the range
+/// ([`ErrorKind::InvalidInput`] otherwise; a block device reports no
+/// length), and every page is mapped before the granules change
+/// (`MADV_POPULATE_READ`), so a hole cannot fail a later load for want
+/// of memory. A file whose mapping is device memory (`VM_IO`,
+/// `VM_PFNMAP`, as a PCI resource in sysfs) cannot be populated, so the
+/// map fails ([`ErrorKind::Unsupported`]) and nothing is loaded from it.
+/// Nothing is allocated in the file for its holes: populating for writing
+/// would allocate blocks and change the file's modification time, which a
+/// failed map could not undo.
+///
+/// Without a word, a map into a `ReadWrite` reservation is refused with
+/// [`ErrorKind::InvalidInput`], as before.
+///
+/// Not `Clone`: each map takes its own. The word is given only through
+/// `unsafe`:
+///
+/// ```compile_fail,E0133
+/// let _ = charon::vm::Vouch::new(); // the caller's obligation is unstated
+/// ```
+///
+/// ```compile_fail,E0603
+/// let _ = charon::vm::Vouch(()); // the field is private
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn twice(vouch: charon::vm::Vouch) {
+///     let _ = vouch.clone(); // one word, one map
+/// }
+/// ```
+#[derive(Debug)]
+#[expect(
+    missing_copy_implementations,
+    reason = "a word vouches for one map; copying it would vouch for others"
+)]
+pub struct Vouch(());
+
+impl Vouch {
+    /// The word for one map.
+    ///
+    /// # Safety
+    ///
+    /// From the moment the map is submitted until the granules stop mapping
+    /// the file (a [`MemUnmap`](crate::op::SyscallOp::MemUnmap) of them
+    /// that completes, or the reservation's drop; never, if a slice of
+    /// one is leaked or the granules are poisoned), for the range of the
+    /// file the map covers:
+    ///
+    /// * nothing shrinks the file below the range (a truncation, or a
+    ///   range collapsed out of it): a load or store from a page taken
+    ///   away raises `SIGBUS`, and the bytes a slice is reading or
+    ///   writing would change under it;
+    /// * nothing but the reservation's own slices writes the range: no
+    ///   other process, device, `write(2)`, hole punched into it, or
+    ///   mapping of those bytes, including another granule of any
+    ///   reservation mapping the same bytes under another word;
+    /// * if the reservation is [`ReadWrite`], nothing else reads the
+    ///   range either, by the same means: user code may hold a mutable
+    ///   slice of it.
+    ///
+    /// A store into a page the file has no block for (a hole, or any
+    /// page on a copy-on-write filesystem) may need space; if the
+    /// filesystem has none, the store raises `SIGBUS`, which ends the
+    /// process. That is not undefined behaviour, and no word prevents it;
+    /// keeping the filesystem from filling does.
+    #[must_use]
+    pub const unsafe fn new() -> Self {
+        Self(())
+    }
+}
+
+/// Whether a change comes with the caller's word ([`Vouch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Assurance {
+    /// Only what charon checks itself.
+    Checked,
+    /// The caller vouched for the file.
+    Vouched,
+}
+
+impl From<Option<&Vouch>> for Assurance {
+    fn from(vouch: Option<&Vouch>) -> Self {
+        if vouch.is_some() { Self::Vouched } else { Self::Checked }
+    }
+}
+
+/// How a file is mapped into granules: what the reservation's access
+/// and the caller's word allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum View {
+    /// Readable and writable, for the kernel only: nothing is populated,
+    /// since no load from user code can fault.
+    Kernel,
+    /// For user code, with this protection: every page is populated
+    /// before the granules change (`MADV_POPULATE_READ`).
+    Cpu(Protection),
+}
+
+impl View {
+    /// The pages' protection.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+    pub(crate) const fn protection(self) -> Protection {
+        match self {
+            Self::Kernel => Protection::ReadWrite,
+            Self::Cpu(protection) => protection,
+        }
+    }
+}
+
 /// What memory lies behind a granule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Backing {
@@ -190,15 +315,19 @@ const fn refusal(change: Change, state: Granule) -> Option<ErrorKind> {
 }
 
 /// Whether a reservation backed by `backs` admits `change` at all,
-/// whatever its granules' states: a file is mapped or unmapped only where
-/// the access allows one, and anonymous memory committed or decommitted
-/// only where it allows that.
-const fn admits(backs: Backs, change: Change) -> bool {
-    match (backs, change) {
-        (Backs::Anonymous | Backs::AnyFile, Change::Commit | Change::Decommit)
-        | (Backs::AnyFile | Backs::SealedFile, Change::Map | Change::Unmap) => true,
-        (Backs::Anonymous, Change::Map | Change::Unmap)
-        | (Backs::SealedFile, Change::Commit | Change::Decommit) => false,
+/// whatever its granules' states: a file is mapped only where the access
+/// allows one, or into anonymous memory's reservation on the caller's
+/// word, and anonymous memory committed or decommitted only where the
+/// access allows that. An unmap is admitted wherever a file can lie;
+/// [`refusal`] turns it away from granules that map none.
+const fn admits(backs: Backs, change: Change, assurance: Assurance) -> bool {
+    match (backs, change, assurance) {
+        (Backs::Anonymous | Backs::AnyFile, Change::Commit | Change::Decommit, _)
+        | (Backs::AnyFile | Backs::SealedFile, Change::Map, _)
+        | (Backs::Anonymous, Change::Map, Assurance::Vouched)
+        | (_, Change::Unmap, _) => true,
+        (Backs::Anonymous, Change::Map, Assurance::Checked)
+        | (Backs::SealedFile, Change::Commit | Change::Decommit, _) => false,
     }
 }
 
@@ -404,17 +533,34 @@ impl Granules {
     /// [`ErrorKind::InvalidInput`] if the range leaves the reservation,
     /// a granule is in neither the state the change starts from nor in
     /// use, or the reservation's access does not admit the change
-    /// (a file mapped where only anonymous memory may be, or anonymous
-    /// memory committed where only a sealed file may be); [`ErrorKind::Busy`] if one is changing, or taken by a
-    /// slice.
+    /// (a file mapped where only anonymous memory may be, without the
+    /// caller's word, or anonymous memory committed where only a sealed
+    /// file may be); [`ErrorKind::Busy`] if one is changing, or taken by
+    /// a slice.
     pub(crate) fn check(
         &self,
         first: u32,
         count: NonZeroU32,
         change: Change,
     ) -> Result<(NonNull<u8>, usize), Error> {
+        self.check_with(first, count, change, Assurance::Checked)
+    }
+
+    /// As [`check`](Self::check), for a change that may come with the
+    /// caller's word ([`Vouch`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`check`](Self::check).
+    pub(crate) fn check_with(
+        &self,
+        first: u32,
+        count: NonZeroU32,
+        change: Change,
+        assurance: Assurance,
+    ) -> Result<(NonNull<u8>, usize), Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if !admits(self.backs, change) {
+        if !admits(self.backs, change, assurance) {
             return Err(invalid());
         }
         let (offset, len) =
@@ -609,8 +755,9 @@ unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
 }
 
 // SAFETY: a slice holds a granule that is backed (`take`), and a
-// `Readable` reservation is backed by one of two things (its `BACKS`,
-// asserted per marker in `state.rs`; `admits` refuses every other change):
+// `Readable` reservation is backed by one of three things (its `BACKS`,
+// asserted per marker in `state.rs`, and the caller's word; `admits`
+// refuses every other change):
 // * `Anonymous`: the reservation's own anonymous memory, committed
 //   readable and writable: zero-filled or holding what was written to it,
 //   so initialised; private, so nothing else writes it;
@@ -620,11 +767,23 @@ unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
 //   enough to back the whole range: the kernel refuses every write to the
 //   file and every writable shared mapping of it, and the pages stay
 //   (pinned by `sealed_memfds_refuse_writes_and_shrinking`), so the bytes
-//   are initialised file contents nothing writes. The mapping is populated
-//   when it is made (`MADV_POPULATE_READ`; a failure fails the map), so a
-//   hole in the file has its page before any load: no load faults for
-//   want of memory (pinned by `read_only_views_fill_holes_at_map`).
-// Either way, readable from any thread.
+//   are initialised file contents nothing writes;
+// * a file mapped on the caller's word (`Vouch`, into either access),
+//   after the engine checked at submit that it is a regular file long
+//   enough to back the whole range: the word keeps the file from
+//   shrinking below the range and keeps everything but the reservation's
+//   slices from writing it, for as long as the granules map it, which is
+//   at least as long as a slice holds one (no change starts on a taken
+//   granule). The bytes are initialised file contents.
+// A file's mapping is populated when it is made (`MADV_POPULATE_READ`; a
+// failure fails the map), so a hole in the file has its page before any
+// load, and device memory behind a regular file (`VM_IO`, `VM_PFNMAP`)
+// is refused there (`EINVAL`, madvise(2)), so every view is of page
+// cache or shared memory, where plain loads have no side effects (holes
+// pinned by
+// `read_only_views_fill_holes_at_map` and
+// `vouched_views_fill_holes_at_map`). Either way, readable from any
+// thread.
 unsafe impl<A: Readable> MemorySource for VmSlice<'_, A> {}
 
 // SAFETY: ordinary loads from committed anonymous memory or from a mapped
@@ -632,8 +791,12 @@ unsafe impl<A: Readable> MemorySource for VmSlice<'_, A> {}
 unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 
 // SAFETY: a `Writable` reservation commits its anonymous memory writable,
-// ordinary stores to it have no side effects, and only this value reaches
-// it.
+// and maps a file only on the caller's word, readable and writable; the
+// word keeps everything but the reservation's slices from reading or
+// writing the file's range, and each granule is held by one slice at a
+// time, so only this value reaches it. Ordinary stores to either have no
+// side effects (a store that finds the filesystem full raises `SIGBUS`,
+// which ends the process: no memory is touched).
 unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 
 #[cfg(test)]
@@ -645,16 +808,21 @@ mod tests {
     }
 
     /// Each access admits the changes its backing allows: anonymous
-    /// memory only commits and decommits, a sealed file's view only maps
-    /// and unmaps, and a
-    /// kernel-only reservation does both.
+    /// memory commits and decommits, and maps a file only on the caller's
+    /// word; a sealed file's view only maps and unmaps; a kernel-only
+    /// reservation does both. An unmap is admitted everywhere, and
+    /// refused by granule state where no file lies.
     #[test]
     fn accesses_admit_only_their_backing() {
         let changes = [Change::Commit, Change::Decommit, Change::Map, Change::Unmap];
-        let admitted = |backs| changes.map(|change| admits(backs, change));
-        assert_eq!(admitted(Backs::Anonymous), [true, true, false, false]);
-        assert_eq!(admitted(Backs::AnyFile), [true; 4]);
-        assert_eq!(admitted(Backs::SealedFile), [false, false, true, true]);
+        let admitted = |backs, assurance| changes.map(|change| admits(backs, change, assurance));
+        let (checked, vouched) = (Assurance::Checked, Assurance::Vouched);
+        assert_eq!(admitted(Backs::Anonymous, checked), [true, true, false, true]);
+        assert_eq!(admitted(Backs::Anonymous, vouched), [true; 4]);
+        assert_eq!(admitted(Backs::AnyFile, checked), [true; 4]);
+        assert_eq!(admitted(Backs::AnyFile, vouched), [true; 4]);
+        assert_eq!(admitted(Backs::SealedFile, checked), [false, false, true, true]);
+        assert_eq!(admitted(Backs::SealedFile, vouched), [false, false, true, true]);
     }
 
     #[test]
@@ -832,17 +1000,31 @@ mod proofs {
         }
     }
 
-    /// For every access rule, change and ending: a change the rule
-    /// admits leaves a granule backed only by what the rule allows, so
-    /// anonymous memory never lies in a sealed file's reservation and a
-    /// file never in an anonymous one.
+    fn any_assurance() -> Assurance {
+        if kani::any() { Assurance::Checked } else { Assurance::Vouched }
+    }
+
+    /// For every access rule, word, starting granule, change and ending:
+    /// a change the rule admits, starting where it may start, leaves a
+    /// granule backed only by what the rule allows. Anonymous memory
+    /// never lies in a sealed file's reservation, and a file comes to lie
+    /// in an anonymous one only by a map on the caller's word, or by an
+    /// unmap that did nothing to a file already there: by induction over
+    /// changes, every file in an anonymous reservation was mapped on a
+    /// word.
     #[kani::proof]
     fn granules_are_backed_only_as_their_access_allows() {
-        let (backs, change, ended) = (any_backs(), any_change(), any_ended());
-        kani::assume(admits(backs, change));
+        let (backs, assurance, start) = (any_backs(), any_assurance(), any_granule());
+        let (change, ended) = (any_change(), any_ended());
+        kani::assume(admits(backs, change, assurance));
+        kani::assume(refusal(change, start).is_none());
         match settle(change, ended) {
             Granule::Backed(Backing::Anonymous) => assert!(backs != Backs::SealedFile),
-            Granule::Backed(Backing::File) => assert!(backs != Backs::Anonymous),
+            Granule::Backed(Backing::File) => assert!(
+                backs != Backs::Anonymous
+                    || (change == Change::Map && assurance == Assurance::Vouched)
+                    || start == Granule::Backed(Backing::File)
+            ),
             Granule::Reserved | Granule::Changing | Granule::Taken(_) | Granule::Poisoned => {}
         }
     }

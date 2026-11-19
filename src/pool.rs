@@ -141,7 +141,7 @@ enum Work {
         descriptor: HeldDescriptor,
         offset: u64,
         range: sys::RawRange,
-        protection: crate::buf::Protection,
+        view: crate::vm::View,
     },
     /// `mmap(2)` with `MAP_FIXED` of anonymous memory with no access over
     /// the granules: bounded as a decommit.
@@ -220,8 +220,8 @@ impl Work {
     /// then unknown (the engine poisons them).
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
         #[cfg(target_os = "linux")]
-        if let Self::MemMap { ref descriptor, offset, range, protection } = *self {
-            return map(descriptor, offset, range, protection);
+        if let Self::MemMap { ref descriptor, offset, range, view } = *self {
+            return map(descriptor, offset, range, view);
         }
         (self.run(local), Moved::Nothing)
     }
@@ -298,8 +298,8 @@ impl Work {
             }
             // `report` keeps what a failure left; this drops it.
             #[cfg(target_os = "linux")]
-            Self::MemMap { ref descriptor, offset, range, protection } => {
-                return map(descriptor, offset, range, protection).0;
+            Self::MemMap { ref descriptor, offset, range, view } => {
+                return map(descriptor, offset, range, view).0;
             }
             #[cfg(target_os = "linux")]
             Self::MemUnmap { range } => {
@@ -370,13 +370,13 @@ fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
 /// everywhere but Linux.
 #[cfg(target_os = "linux")]
 fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
-    let Request::MemMap { target, offset, range, protection } = *request else { return None };
+    let Request::MemMap { target, offset, range, view } = *request else { return None };
     match sys::os::is_disk(target.descriptor) {
         Ok(true) => Some(target.persist().map(|descriptor| Work::MemMap {
             descriptor,
             offset,
             range,
-            protection,
+            view,
         })),
         Ok(false) => None,
         Err(error) => Some(Err(error)),
@@ -397,13 +397,13 @@ fn map(
     descriptor: &HeldDescriptor,
     offset: u64,
     range: sys::RawRange,
-    protection: crate::buf::Protection,
+    view: crate::vm::View,
 ) -> (Result<u32, Error>, Moved) {
     // SAFETY: the engine marked the granules changing when it accepted
     // the operation, and keeps them so (and the reservation alive) until
     // this job's result is reported; they are reserved, and the file is
     // held for the job.
-    match unsafe { sys::os::map_file(range, descriptor.borrow(), offset, protection) } {
+    match unsafe { sys::os::map_file(range, descriptor.borrow(), offset, view) } {
         Ok(result) => (Ok(result), Moved::Nothing),
         Err((error, sys::os::Left::Reserved)) => (Err(error), Moved::Nothing),
         Err((error, sys::os::Left::Unknown)) => (Err(error), Moved::Unknown),
