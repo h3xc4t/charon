@@ -44,8 +44,32 @@ options are tier 2.
   `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec.
 - **Order.** Setup runs between `Socket` and `Bind` (options the kernel
   reads at bind or listen time must be set first); options that only
-  apply after connect are listed as such and wait for the open question
-  below.
+  apply after connect or accept, or change later, go through "After
+  creation" below.
+
+## After creation
+
+A socket charon created ends in `Registered<'e, ..>` (decision 38), and
+the caller no longer holds its descriptor. Ruled by the user: both
+routes, each taking the same three tiers as `SocketSetup`.
+
+- **`AcceptSetup`, `ConnectSetup`.** Carried by the `Accept` (and
+  `AcceptMultishot`) or `Connect` operation and applied to the new or
+  connected socket before its completion reports it, so no other
+  operation can see it unconfigured. A failure to apply fails the
+  operation; for an accept the accepted socket is closed, so the effect
+  is `NoEffect` on the caller's side (the peer saw a connection open and
+  close).
+- **`SetOption`.** A new `SyscallOpKind` on a registered socket or file,
+  for options that change later (pacing, low-water marks, keepalive).
+  As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in
+  `src/coverage.rs` and `docs/coverage.md`; most backends run it
+  `Inline` (a `setsockopt` does not block), io_uring may use
+  `SOCKET_URING_OP_SETSOCKOPT` where its probe reports it. Engine-set
+  options stay out of its type, as out of every tier.
+- **Accepted sockets.** Which options an accepted socket inherits from
+  its listener differs per system (research, under "Open questions");
+  `AcceptSetup` sets what the caller names regardless.
 
 **Source** says how the option's existence was checked here: `libc`
 0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
@@ -150,10 +174,15 @@ connections. The split, as ruled by the user:
   least-loaded slot with `bpf_sk_select_reuseport`. The descriptors go
   into the listener's setup with the shard's index. Charon loads no BPF
   and needs no `CAP_BPF`.
+- **The caller inserts the listener.** Ruled by the user. During setup
+  charon hands out the listening socket's descriptor, borrowed for the
+  call (Linux only), and the caller puts it into its shard's slot of the
+  socket array (`bpf(BPF_MAP_UPDATE_ELEM)`), with whatever privilege
+  its system asks for that. Charon makes no `bpf(2)` call.
 - **Charon publishes.** At setup, each engine checks the maps' type, key
   and value sizes, entry count and flags (checked once, at the
-  boundary), puts its listener into its slot of the socket array, and
-  maps its counter slot. It then stores its active-connection count there on every accept
+  boundary; `/proc/self/fdinfo/<fd>` shows them, no `bpf(2)` needed),
+  and maps its counter slot (a plain `mmap` of the map's descriptor). It then stores its active-connection count there on every accept
   and close: a plain atomic store into memory the kernel shares, no
   system call per change. The kernel is the other party, so the atomic
   is `core::sync::atomic` (AGENTS §11), and `Relaxed` suffices: the count
@@ -162,22 +191,17 @@ connections. The split, as ruled by the user:
   `AcceptMultishot` at high water ("Multishot ops" in
   `docs/architecture.md`).
 
-Open, back to the user: whether this split keeps "no `CAP_BPF`".
-Checking the maps needs no `bpf(2)` (`/proc/self/fdinfo/<fd>` shows
-the map's type, sizes, entries and flags), and mapping the counters is a
-plain `mmap` of the map's descriptor. Inserting the listener into the
-socket array is a `bpf(2)` call, which kernels before 6.5 refuse to an
-unprivileged process while `kernel.unprivileged_bpf_disabled` is set
-(the default on most distributions; 2 on the machine these notes were
-written on): recalled from the kernel's history, *unverified*. Ways
-round it: the caller inserts the listener (charon hands its descriptor
-out during setup), or a socket-filter program attached with
-`SO_ATTACH_REUSEPORT_EBPF` returns an index into the group, which needs
-no socket array but depends on the order the listeners joined. Also:
-rustix has no `bpf(2)`; the calls go through `libc::syscall`
-or a hand-written binding (AGENTS §12 needs the gap named). Whether a
-program may also use `BPF_SK_REUSEPORT_SELECT_OR_MIGRATE` (Linux 5.14)
-for closing listeners is left to the caller's program.
+Notes. The insert is the caller's because `bpf(2)` may be refused to an
+unprivileged process while `kernel.unprivileged_bpf_disabled` is set (2
+on the machine these notes were written on; which kernels refuse which
+commands is recalled, *unverified*). The kernel may also require the
+socket to be listening (hashed) before it accepts it into the array
+(*unverified*), so the descriptor is handed out after `Listen`, before
+the first accept. Not chosen: a socket-filter program attached with
+`SO_ATTACH_REUSEPORT_EBPF` that returns an index into the group needs no
+socket array but depends on the order the listeners joined. Whether a
+program also uses `BPF_SK_REUSEPORT_SELECT_OR_MIGRATE` (Linux 5.14) for
+closing listeners is left to the caller's program.
 
 ## Other areas
 
@@ -247,13 +271,9 @@ engine can wait on, and wait for a spawn operation.
 
 ## Open questions
 
-- **Options on a registered socket.** A socket charon created ends in
-  `Registered<'e, ..>` (decision 38), and the caller no longer holds its
-  descriptor. Options that apply only after connect or accept, or change
-  later (pacing, low-water marks), need either a `SetOption` operation or
-  a setup on `Accept`/`Connect`. Undecided.
 - **Accepted sockets.** Which options a socket accepted from a listener
-  inherits differs per system; an accept may need a setup of its own.
+  inherits differs per system; to be researched per option before
+  `AcceptSetup` documents what it adds to the inherited set.
 - **Verification.** Every *unverified* entry is checked against the
   system's headers or documentation before it becomes a field; existence
   says nothing of behaviour, which each field's tests pin.

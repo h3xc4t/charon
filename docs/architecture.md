@@ -1253,14 +1253,8 @@ Each phase unlocks the next without breaking earlier invariants:
   the user until charon runs on Windows, where the residual can be
   probed; until then the cell stays native.
 
-- **Options after creation.** A socket charon created ends registered
-  (decision 38), so options that apply after connect or accept, or that
-  change later, need a `SetOption` operation or a setup on
-  `Accept`/`Connect`; which options an accepted socket inherits differs
-  per system (`docs/options.md`, "Open questions").
-
 The questions previously open here are settled by Design decisions 6,
-14–17 and 21–23.
+14–17, 21–23 and 43.
 
 ## Design decisions
 
@@ -1892,18 +1886,27 @@ The questions previously open here are settled by Design decisions 6,
     another. Options the engine sets itself for an operation it runs
     (non-blocking mode, `SO_UPDATE_ACCEPT_CONTEXT`, `SO_ZEROCOPY`,
     `TCP_ULP`, `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) belong to no
-    tier. Least-loaded steering on Linux is split: the caller loads the
-    `SK_REUSEPORT` program and its maps and passes their descriptors;
-    each engine checks the maps once, inserts its listener into the
-    socket array and stores its active-connection count in an
-    mmap-able array slot on every accept and close; charon still loads
-    no BPF. `docs/options.md` is the catalogue, with each option's
-    systems and how its existence was checked; a field is written only
-    when the operation it belongs to is built. Agreed by the user: the
-    scope (charon's sockets, the caller's descriptors stay theirs), the
-    three tiers with `cfg`-gated family and system tiers, the split of
-    least-loaded steering, and catalogue before code. Proposed, not yet
-    ruled: placing a result in tier 1 when it exists on both families,
-    keeping engine-set options out of every tier, and who inserts the
-    listener into the socket array, a `bpf(2)` call that may need
-    `CAP_BPF` (`docs/options.md`, "Least-loaded steering").
+    tier. Options that apply after connect or accept, or change later,
+    reach a socket charon created (registered, decision 38) two ways,
+    both in the same tiers: a setup carried by `Accept` and `Connect`
+    (`AcceptSetup`, `ConnectSetup`), applied before the completion
+    reports the socket, and a `SetOption` operation on a registered
+    socket or file, a new `SyscallOpKind` with its own table row and
+    coverage cells (on io_uring it may lower to
+    `SOCKET_URING_OP_SETSOCKOPT`, which decision 42 left unplanned for
+    the caller's own descriptors). Least-loaded steering on Linux is split: the caller
+    loads the `SK_REUSEPORT` program and its maps, passes their
+    descriptors, and inserts the listener into the socket array itself,
+    through the listener's descriptor that charon hands out during
+    setup; each engine checks the maps once and stores its
+    active-connection count in an mmap-able array slot on every accept
+    and close. Charon makes no `bpf(2)` call, so it needs no `CAP_BPF`.
+    `docs/options.md` is the catalogue, with each option's systems and
+    how its existence was checked; a field is written only when the
+    operation it belongs to is built. Agreed by the user: the scope
+    (charon's sockets, the caller's descriptors stay theirs), the three
+    tiers with `cfg`-gated family and system tiers, a result in tier 1
+    when it exists on both families, engine-set options in no tier,
+    both `SetOption` and the `Accept`/`Connect` setup, the split of
+    least-loaded steering with the caller inserting the listener, and
+    catalogue before code.
