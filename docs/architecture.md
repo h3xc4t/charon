@@ -1867,7 +1867,8 @@ The questions previously open here are settled by Design decisions 6,
     (`net.ipv4.tcp_migrate_req`) are read and reported, never set
     (§11: no implicit global state). A further option joins
     `ListenerSetup` (or a sibling intent) only when an engine feature
-    depends on it. Agreed by the user.
+    depends on it. Agreed by the user. Amended by decisions 43
+    (charon's own sockets) and 44 (raw controls).
 43. **Charon sets options on what it creates, in three tiers
     (planned).** Amends decision 42: on a socket charon creates
     (`Socket` → setup → `Bind` → `Listen`), charon applies typed setup,
@@ -1894,13 +1895,16 @@ The questions previously open here are settled by Design decisions 6,
     socket or file, a new `SyscallOpKind` with its own table row and
     coverage cells (on io_uring it may lower to
     `SOCKET_URING_OP_SETSOCKOPT`, which decision 42 left unplanned for
-    the caller's own descriptors). Least-loaded steering on Linux is split: the caller
-    loads the `SK_REUSEPORT` program and its maps, passes their
-    descriptors, and inserts the listener into the socket array itself,
-    through the listener's descriptor that charon hands out during
-    setup; each engine checks the maps once and stores its
-    active-connection count in an mmap-able array slot on every accept
-    and close. Charon makes no `bpf(2)` call, so it needs no `CAP_BPF`.
+    the caller's own descriptors). Least-loaded steering on Linux is
+    split: the caller loads the `SK_REUSEPORT` program and its maps and
+    passes their descriptors; each engine checks the maps once, inserts
+    its listener into its slot of the socket array after `Listen` (a
+    `bpf(2)` call, charon's only one, through `libc::syscall` with a
+    hand-written `bpf_attr` layout), and stores its active-connection
+    count in an mmap-able array slot on every accept and close. Where
+    the insert is refused (no `CAP_BPF` while
+    `kernel.unprivileged_bpf_disabled` is set), the setup fails with
+    `PermissionDenied` and `NoEffect`; charon loads no BPF.
     `docs/options.md` is the catalogue, with each option's systems and
     how its existence was checked; a field is written only when the
     operation it belongs to is built. Agreed by the user: the scope
@@ -1908,5 +1912,59 @@ The questions previously open here are settled by Design decisions 6,
     tiers with `cfg`-gated family and system tiers, a result in tier 1
     when it exists on both families, engine-set options in no tier,
     both `SetOption` and the `Accept`/`Connect` setup, the split of
-    least-loaded steering with the caller inserting the listener, and
+    least-loaded steering with charon inserting the listener, and
     catalogue before code.
+44. **Raw descriptor controls are opt-in operations; what they reach
+    on several systems becomes typed (planned).** Amends decisions 42
+    and 43: on a socket or file charon holds (registered, decision 38),
+    the caller can no longer reach `ioctl`, `fcntl` or io_uring's
+    driver commands, so each is offered as an operation behind an
+    opt-in, classified by AGENTS §18:
+    - **`RawIoctl` (T3).** The request number and argument mean what
+      the driver says, including drivers outside the kernel tree. How
+      much memory it reads or writes through the argument, and whether
+      it keeps the pointer, is a claim no type, proof or test here can
+      establish, so the route is `unsafe` behind `charon_hazmat`, in
+      `charon::hazmat`, and reported as unverified.
+    - **`RawUringCmd` (T3).** `IORING_OP_URING_CMD`, the same claim, and
+      asynchronous: a command such as NVMe passthrough reads user
+      pointers until it completes. A buffer attached to the operation
+      stays engine-owned until the terminal completion (AGENTS §8), so
+      the unverified claim narrows to "the driver touches only the
+      memory the command names, and none after it completes". io_uring
+      only; `Unsupported` elsewhere.
+    - **`RawFcntl` (T2 or T3, by command).** Each system's command set
+      is closed and documented, so charon keeps a per-system table of
+      the commands it knows with the size each pointer argument reads or
+      writes, checked at submit. A command in the table is T2: an
+      `unsafe fn`, whose `# Safety` asks only that the argument memory
+      is valid for the call (the call is synchronous; nothing outlives
+      it). A command not in the table is T3, as `RawIoctl`. Whether the
+      table check suffices is proven over the table (Kani), not over the
+      kernel.
+    Rules for every raw route: state the engine relies on (non-blocking
+    mode, close-on-exec, the options decision 43 keeps out of every
+    tier) is refused through the table where charon can read the
+    command (`F_SETFL` clearing `O_NONBLOCK`, `F_SETFD`), and is part of
+    the `# Safety` obligation where it cannot (`FIONBIO` through
+    `RawIoctl`); a command that can block (`F_SETLKW`, an unknown one)
+    never runs `Inline` and reaches the pool only behind the P8 flag
+    (AGENTS §11), so the default chain refuses it. Where the feature a
+    raw control reaches exists on several systems, it is a typed, safe
+    operation or setup in decision 43's tiers instead, named by its
+    result: bytes waiting to be read (`FIONREAD`,
+    `SOCKET_URING_OP_SIOCINQ`; tier 1), bytes not yet sent (`SIOCOUTQ`,
+    `FIONWRITE`, `SO_NWRITE`; tier 2, Unix), durable flush to the
+    medium (the existing `Sync`: `fsync`, `F_FULLFSYNC`,
+    `FlushFileBuffers`), extent cloning (`FICLONE`, `fclonefileat`,
+    `FSCTL_DUPLICATE_EXTENTS_TO_FILE`; tier 1, `Unsupported` where the
+    file system refuses, a copy in its place only behind the P10 flag),
+    a block device's size (`BLKGETSIZE64`, `DIOCGMEDIASIZE`,
+    `IOCTL_DISK_GET_LENGTH_INFO`; tier 1), preallocation (`fallocate`,
+    `posix_fallocate`, `F_PREALLOCATE`; tier 1), a pipe's buffer size
+    (`F_SETPIPE_SZ`; tier 3, Linux). `docs/options.md`, "Raw controls",
+    is the catalogue; `docs/quirks.md` lists the three opt-ins. The
+    kinds join `SyscallOpKind`, `src/coverage.rs` and `docs/coverage.md`
+    when built; until then each raw route is `Unsupported`. Agreed by
+    the user: the three routes and their tiers, the guarded engine
+    state, and typed operations for what several systems share.

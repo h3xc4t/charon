@@ -67,6 +67,10 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | Planned (decision 37); today's behaviour on every kernel |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
+| `RawFcntl` with a command in charon's per-system table, on a registered socket or file | T2 | P1 (the argument memory is the caller's to keep valid for the call; sizes checked against the table) | Planned (decision 44) |
+| `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | Planned (decision 44) |
+| `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | Planned (decision 44) |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | Planned (decision 44) |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
 does not own, which may be a live Rust value. The pinned-slab case is T2

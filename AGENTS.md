@@ -340,7 +340,11 @@ states why it cannot lose information.
   results on both families, routed per system and `Unsupported` where
   none exists; one family, `cfg(unix)`/`cfg(windows)`; one system,
   `cfg(target_os)`. Each tier is `bitflags` plus typed fields; options
-  the engine sets itself are in no tier.
+  the engine sets itself are in no tier. On what charon holds, raw
+  `ioctl`, `fcntl` and `IORING_OP_URING_CMD` are opt-in operations
+  (decision 44: `RawFcntl` T2 for commands in charon's table, else T3;
+  `RawIoctl`, `RawUringCmd` T3); a feature they reach on several
+  systems is a typed operation in the tiers above instead.
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.

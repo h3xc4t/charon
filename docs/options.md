@@ -172,36 +172,46 @@ connections. The split, as ruled by the user:
   a `BPF_MAP_TYPE_ARRAY` created with `BPF_F_MMAPABLE` holding one
   counter per shard. The program reads the counters and selects the
   least-loaded slot with `bpf_sk_select_reuseport`. The descriptors go
-  into the listener's setup with the shard's index. Charon loads no BPF
-  and needs no `CAP_BPF`.
-- **The caller inserts the listener.** Ruled by the user. During setup
-  charon hands out the listening socket's descriptor, borrowed for the
-  call (Linux only), and the caller puts it into its shard's slot of the
-  socket array (`bpf(BPF_MAP_UPDATE_ELEM)`), with whatever privilege
-  its system asks for that. Charon makes no `bpf(2)` call.
+  into the listener's setup with the shard's index. Charon loads no BPF.
+- **Charon inserts the listener.** Ruled by the user. Once the listener
+  listens, before its first accept, each engine puts it into its shard's
+  slot of the socket array: `bpf(BPF_MAP_UPDATE_ELEM)` with the map's
+  descriptor, the slot index and the listener's descriptor. This is
+  charon's only `bpf(2)` call. rustix has no `bpf(2)`, and libc has the
+  system call number (`SYS_bpf`) but not `union bpf_attr` or the
+  command numbers, so the call goes through `libc::syscall` with a
+  `#[repr(C)]` layout mirroring the map-element part of
+  `include/uapi/linux/bpf.h` (AGENTS §9, §10, §12 gain the entry when it
+  is written).
 - **Charon publishes.** At setup, each engine checks the maps' type, key
   and value sizes, entry count and flags (checked once, at the
   boundary; `/proc/self/fdinfo/<fd>` shows them, no `bpf(2)` needed),
-  and maps its counter slot (a plain `mmap` of the map's descriptor). It then stores its active-connection count there on every accept
+  and maps its counter slot (a plain `mmap` of the map's descriptor).
+  It then stores its active-connection count there on every accept
   and close: a plain atomic store into memory the kernel shares, no
   system call per change. The kernel is the other party, so the atomic
   is `core::sync::atomic` (AGENTS §11), and `Relaxed` suffices: the count
   is a hint, and a stale one only places one connection less well.
+- **Refusal.** The insert may be refused to a process without
+  `CAP_BPF` while `kernel.unprivileged_bpf_disabled` is set (2 on the
+  machine these notes were written on; which kernels refuse which
+  commands is recalled, *unverified*). The setup then fails with
+  `PermissionDenied` and the listener is closed before any connection
+  reaches it, so the effect is `NoEffect`; charon neither retries nor
+  falls back to the hash, since the caller named the program. The test
+  pins both sides: insert with the privilege, refusal without.
 - **Fallback.** No program: `SharedPort`'s hash, plus pausing a shard's
   `AcceptMultishot` at high water ("Multishot ops" in
   `docs/architecture.md`).
 
-Notes. The insert is the caller's because `bpf(2)` may be refused to an
-unprivileged process while `kernel.unprivileged_bpf_disabled` is set (2
-on the machine these notes were written on; which kernels refuse which
-commands is recalled, *unverified*). The kernel may also require the
-socket to be listening (hashed) before it accepts it into the array
-(*unverified*), so the descriptor is handed out after `Listen`, before
-the first accept. Not chosen: a socket-filter program attached with
+Notes. The kernel may require the socket to be listening (hashed)
+before it accepts it into the array (*unverified*), hence the insert
+after `Listen`. Not chosen: a socket-filter program attached with
 `SO_ATTACH_REUSEPORT_EBPF` that returns an index into the group needs no
-socket array but depends on the order the listeners joined. Whether a
-program also uses `BPF_SK_REUSEPORT_SELECT_OR_MIGRATE` (Linux 5.14) for
-closing listeners is left to the caller's program.
+socket array and no `bpf(2)` call, but depends on the order the
+listeners joined. Whether a program also uses
+`BPF_SK_REUSEPORT_SELECT_OR_MIGRATE` (Linux 5.14) for closing listeners
+is left to the caller's program.
 
 ## Other areas
 
@@ -268,6 +278,43 @@ Linux `pidfd` and `clone3` (`CLONE_INTO_CGROUP`), FreeBSD `pdfork`,
 Windows job objects (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, windows-sys). They
 are tier 3 and tier 2 mechanisms for one result, a child process the
 engine can wait on, and wait for a spawn operation.
+
+## Raw controls
+
+Decision 44. On a socket or file charon holds, the caller has no
+descriptor, so the raw controls are operations behind opt-ins
+(AGENTS §18). Planned; until built, each is `Unsupported`.
+
+| Operation | Tier | Gate | Why |
+|---|---|---|---|
+| `RawIoctl` | T3 | `unsafe`, `charon_hazmat`, `charon::hazmat` | The driver defines what the argument means, outside charon's view; unverified claim: it touches only the memory the request names, and keeps no pointer |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | as `RawIoctl`; io_uring only | Same claim, asynchronous: an attached buffer stays engine-owned until the terminal completion; unverified claim: the driver touches only the memory the command names, and none after it completes |
+| `RawFcntl`, command in charon's table | T2 | `unsafe fn` | The command set is closed per system; the table gives each pointer argument's size, checked at submit (Kani over the table); the caller vouches the memory is valid for the call |
+| `RawFcntl`, command not in the table | T3 | as `RawIoctl` | Same reason as `RawIoctl` |
+
+- **Engine state is guarded.** Through the table charon refuses
+  commands that change what the engine relies on (`F_SETFL` clearing
+  `O_NONBLOCK`, `F_SETFD`, the options in no tier); through `RawIoctl`
+  and `RawUringCmd` (`FIONBIO`) not doing so is part of the `# Safety`
+  obligation.
+- **Blocking commands** (`F_SETLKW`, any command not in the table)
+  never run `Inline`; they reach the pool only behind the P8 flag.
+
+What a raw control reaches on several systems is a typed, safe
+operation or setup instead, in the tiers above:
+
+| Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
+|---|---|---|---|---|---|---|
+| Bytes waiting to be read | `FIONREAD`, `SOCKET_URING_OP_SIOCINQ` | `FIONREAD` | `FIONREAD` | `FIONREAD` | 1 | libc, linux-raw-sys, windows-sys |
+| Bytes not yet sent | `SIOCOUTQ` (`TIOCOUTQ`), `SOCKET_URING_OP_SIOCOUTQ` | `FIONWRITE` | `SO_NWRITE` | — | 2 (Unix) | libc (`TIOCOUTQ`, `FIONWRITE`), linux-raw-sys; `SO_NWRITE` *unverified* |
+| On stable storage | `fsync` | `fsync` | `F_FULLFSYNC` | `FlushFileBuffers` | 1 (`Sync`, "Durability") | libc |
+| Clone extents, no copy | `FICLONE`, `FICLONERANGE` | — | `fclonefileat` (whole file) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (ReFS) | 1; `Unsupported` where the file system refuses, a copy only behind the P10 flag | libc, linux-raw-sys, windows-sys |
+| Block device size | `BLKGETSIZE64` | `DIOCGMEDIASIZE` | `DKIOCGETBLOCKCOUNT` × `DKIOCGETBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO` | 1 | linux-raw-sys, windows-sys; FreeBSD, macOS *unverified* |
+| Preallocate | `fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 ("Access advice and allocation") | libc; Windows *unverified* |
+| Pipe buffer size | `F_SETPIPE_SZ` | — | — | — | 3 | libc |
+
+FreeBSD's `copy_file_range` may share blocks on ZFS (block cloning) but
+does not promise it, so it is a copy route (decision 39), not a clone.
 
 ## Open questions
 
