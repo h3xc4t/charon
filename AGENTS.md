@@ -52,7 +52,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/maps.rs` | Whether `/proc/self/maps` shows a reservation's granules intact after a failed map (`Cover`, proven; decision 37), compiled on every target |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
-| `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors |
+| `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors; `VmCommit` past the data limit |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |

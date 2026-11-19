@@ -223,6 +223,14 @@ impl Work {
         if let Self::MemMap { ref descriptor, offset, range, view } = *self {
             return map(descriptor, offset, range, view);
         }
+        #[cfg(any(unix, windows))]
+        if let Self::VmCommit { range, commit } = *self {
+            return commit_granules(range, commit);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Self::VmDecommit { range } = *self {
+            return decommit_granules(range);
+        }
         (self.run(local), Moved::Nothing)
     }
 
@@ -284,18 +292,11 @@ impl Work {
                 // (checked when the engine described it).
                 return unsafe { sys::os::madvise(buf, advice) };
             }
+            // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
-            Self::VmCommit { range, commit } => {
-                // SAFETY: the engine marked the granules changing when it
-                // accepted the operation, and keeps them so (and the
-                // reservation alive) until this job's result is reported.
-                return unsafe { sys::os::commit(range, commit) };
-            }
+            Self::VmCommit { range, commit } => return commit_granules(range, commit).0,
             #[cfg(any(target_os = "linux", windows))]
-            Self::VmDecommit { range } => {
-                // SAFETY: as for `VmCommit`.
-                return unsafe { sys::os::decommit(range) };
-            }
+            Self::VmDecommit { range } => return decommit_granules(range).0,
             // `report` keeps what a failure left; this drops it.
             #[cfg(target_os = "linux")]
             Self::MemMap { ref descriptor, offset, range, view } => {
@@ -407,6 +408,28 @@ fn map(
         Ok(result) => (Ok(result), Moved::Nothing),
         Err((error, sys::os::Left::Reserved)) => (Err(error), Moved::Nothing),
         Err((error, sys::os::Left::Unknown)) => (Err(error), Moved::Unknown),
+    }
+}
+
+/// Commits granules, saying whether a failure left them as they were.
+#[cfg(any(unix, windows))]
+fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u32, Error>, Moved) {
+    // SAFETY: the engine marked the granules changing when it accepted
+    // the operation, and keeps them so (and the reservation alive) until
+    // this job's result is reported.
+    match unsafe { sys::os::commit(range, commit) } {
+        Ok(result) => (Ok(result), Moved::Nothing),
+        Err((error, moved)) => (Err(error), moved),
+    }
+}
+
+/// Decommits granules, saying whether a failure left them as they were.
+#[cfg(any(target_os = "linux", windows))]
+fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
+    // SAFETY: as for `commit_granules`.
+    match unsafe { sys::os::decommit(range) } {
+        Ok(result) => (Ok(result), Moved::Nothing),
+        Err((error, moved)) => (Err(error), moved),
     }
 }
 

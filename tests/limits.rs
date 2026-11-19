@@ -3,11 +3,14 @@
 //! `LimitReached` and `NoEffect`, its granules still reserved and
 //! mappable once the limit allows; at the limit of descriptors, an
 //! operation that needs a duplicate is rejected at `submit`, intact, and
-//! an open fails with `NoEffect`, creating no file.
+//! an open fails with `NoEffect`, creating no file; a `VmCommit` past
+//! the data limit fails with `NoEffect`, the access it gave part of the
+//! range taken back.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
-//! space (`RLIMIT_AS`), descriptors (`RLIMIT_NOFILE`) and the table of
+//! space (`RLIMIT_AS`), descriptors (`RLIMIT_NOFILE`), data
+//! (`RLIMIT_DATA`) and the table of
 //! mappings, which would fail the harness's other tests running beside
 //! it.
 #![allow(
@@ -38,6 +41,7 @@ mod linux {
     use std::os::fd::{AsFd, FromRawFd};
 
     use charon::backend::BackendMask;
+    use charon::buf::KernelSource;
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
     use charon::op::{
@@ -73,6 +77,8 @@ mod linux {
             println!("limits: map past the address-space limit on {name} ... ok");
             descriptors(name, backends);
             println!("limits: open at the limit of descriptors on {name} ... ok");
+            data(name, backends);
+            println!("limits: commit past the data limit on {name} ... ok");
         }
         map_table();
     }
@@ -137,10 +143,85 @@ mod linux {
 
     /// Bytes of address space in use: `VmSize` in `/proc/self/status`.
     fn address_space_in_use() -> u64 {
+        status("VmSize:")
+    }
+
+    /// A field of `/proc/self/status`, in bytes.
+    fn status(field: &str) -> u64 {
         let status = std::fs::read_to_string("/proc/self/status").expect("status");
-        let line = status.lines().find(|line| line.starts_with("VmSize:")).expect("VmSize");
+        let line = status.lines().find(|line| line.starts_with(field)).expect("field");
         let kib: u64 = line.split_whitespace().nth(1).expect("value").parse().expect("number");
         kib * 1024
+    }
+
+    /// The access of each mapping in `start..end`, from
+    /// `/proc/self/maps`.
+    fn accesses(start: usize, end: usize) -> Vec<String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+        maps.lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (from, to) = fields.next()?.split_once('-')?;
+                let from = usize::from_str_radix(from, 16).ok()?;
+                let to = usize::from_str_radix(to, 16).ok()?;
+                (from < end && start < to).then(|| fields.next().map(str::to_owned)).flatten()
+            })
+            .collect()
+    }
+
+    fn change<'r>(
+        engine: &mut Engine<'_, VmSlice<'r, KernelOnly>>,
+        op: SyscallOp<'_, VmSlice<'r, KernelOnly>>,
+    ) -> TerminalOutcome {
+        let _ticket = engine.submit(op).expect("submit");
+        engine.wait().expect("wait").expect("in flight").outcome
+    }
+
+    /// A commit past the data limit (`RLIMIT_DATA`), over a range of two
+    /// mappings: granule 0, committed, populated and decommitted before,
+    /// keeps its own (it holds pages' bookkeeping and its commit charge,
+    /// so it no longer merges with the untouched rest). `mprotect` gives
+    /// it access, then refuses the rest; the commit takes that access
+    /// back and fails with `LimitReached` and `NoEffect`, every mapping
+    /// of the range without access. It commits once the limit allows.
+    fn data(name: &str, backends: BackendMask) {
+        let reservation = reservation();
+        Engine::scope(&PCB, &config(backends), |engine| {
+            let region = engine.register_reservation(&reservation).expect("register");
+            let first = VmRange { region, first: 0, count: 1.try_into().expect("one") };
+            let all = VmRange { region, first: 0, count: COUNT.try_into().expect("count") };
+            assert_eq!(
+                change(engine, SyscallOp::VmCommit { range: first }),
+                TerminalOutcome::Completed(0)
+            );
+            let start = reservation.take(0).expect("committed").as_ptr().addr().get();
+            let end = start + usize::try_from(LEN).expect("length");
+            assert_eq!(
+                change(engine, SyscallOp::VmDecommit { range: first }),
+                TerminalOutcome::Completed(0)
+            );
+            assert!(
+                accesses(start, end).len() >= 2,
+                "{name}: granule 0 apart: {:?}",
+                accesses(start, end)
+            );
+
+            set_limit(libc::RLIMIT_DATA, status("VmData:") + SLACK);
+            let outcome = change(engine, SyscallOp::VmCommit { range: all });
+            set_limit(libc::RLIMIT_DATA, libc::RLIM_INFINITY);
+            assert!(limited(outcome), "{name}: {outcome:?}");
+            let left = accesses(start, end);
+            assert!(left.iter().all(|access| access == "---p"), "{name}: access left: {left:?}");
+            assert!(!reservation.is_committed(0), "{name}: the granules are still reserved");
+
+            assert_eq!(
+                change(engine, SyscallOp::VmCommit { range: all }),
+                TerminalOutcome::Completed(0),
+                "{name}"
+            );
+            assert!(reservation.is_committed(COUNT - 1), "{name}: committed once the limit allows");
+        })
+        .expect("engine");
     }
 
     fn set_address_space_limit(limit: libc::rlim_t) {

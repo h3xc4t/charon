@@ -12,7 +12,7 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{Attempt, Direction, RawBuf, RawRange, Request, Target};
+use super::{Attempt, Direction, Moved, RawBuf, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(target_os = "linux")]
 use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
@@ -187,27 +187,48 @@ fn intact(range: RawRange) -> bool {
 /// [`Commit::Populate`](crate::vm::Commit::Populate), maps every page now
 /// (`MADV_POPULATE_WRITE`, Linux 5.14), so a shortage fails here rather
 /// than on first touch. A failed commit takes the access back and frees
-/// what it mapped, as far as it can.
+/// what it mapped: [`Moved::Nothing`] if that worked, the granules as
+/// they were, [`Moved::Unknown`] if not.
 ///
 /// # Errors
 ///
-/// The system's error; [`ErrorKind::Unsupported`] where populating is
-/// not available (before Linux 5.14, and on other systems).
+/// The system's error; [`ErrorKind::LimitReached`] for `ENOMEM` from
+/// allowing access, undone (decision 37); [`ErrorKind::Unsupported`]
+/// where populating is not available (before Linux 5.14, and on other
+/// systems).
 ///
 /// # Safety
 ///
 /// `range` lies inside one reservation, whose granules in it are changing
 /// (no reference into them exists, and nothing else changes them).
-pub(crate) unsafe fn commit(range: RawRange, commit: crate::vm::Commit) -> Result<u32, Error> {
+pub(crate) unsafe fn commit(
+    range: RawRange,
+    commit: crate::vm::Commit,
+) -> Result<u32, (Error, Moved)> {
     use rustix::mm::MprotectFlags;
     #[cfg(not(target_os = "linux"))]
     if matches!(commit, crate::vm::Commit::Populate) {
-        return Err(Error::new(ErrorKind::Unsupported));
+        return Err((Error::new(ErrorKind::Unsupported), Moved::Nothing));
     }
     let (ptr, len) = (range.ptr.as_ptr().cast(), range.len);
     // SAFETY: the caller's contract: the range is the reservation's own,
     // and nothing refers to it.
-    unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::READ | MprotectFlags::WRITE) }?;
+    let allowed =
+        unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::READ | MprotectFlags::WRITE) };
+    if let Err(errno) = allowed {
+        // `mprotect` changes the range's mappings one at a time, and may
+        // stop at one (a split refused at the limit of mappings, the data
+        // limit, `RLIMIT_DATA`) after changing others. Taking the access
+        // away from the whole range again undoes them; none was touched,
+        // so no page came. `ENOMEM` is a limit, or the kernel's memory:
+        // the `errno` cannot say which.
+        // SAFETY: as above.
+        let undone = unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::empty()) };
+        return Err(match undone {
+            Ok(()) => (limited(errno), Moved::Nothing),
+            Err(_) => (errno.into(), Moved::Unknown),
+        });
+    }
     #[cfg(target_os = "linux")]
     if matches!(commit, crate::vm::Commit::Populate) {
         use rustix::mm::Advice;
@@ -215,13 +236,17 @@ pub(crate) unsafe fn commit(range: RawRange, commit: crate::vm::Commit) -> Resul
         let populated = unsafe { rustix::mm::madvise(ptr, len, Advice::LinuxPopulateWrite) };
         if let Err(errno) = populated {
             // SAFETY: as above.
-            unsafe { decommit(range) }.ok();
+            let moved = match unsafe { decommit(range) } {
+                Ok(_) => Moved::Nothing,
+                Err(_) => Moved::Unknown,
+            };
             // `EINVAL` for an advice the kernel does not know.
-            return Err(if errno == Errno::INVAL {
+            let error = if errno == Errno::INVAL {
                 Error::with_os_code(ErrorKind::Unsupported, errno.raw_os_error())
             } else {
                 errno.into()
-            });
+            };
+            return Err((error, moved));
         }
     }
     Ok(0)
@@ -230,22 +255,37 @@ pub(crate) unsafe fn commit(range: RawRange, commit: crate::vm::Commit) -> Resul
 /// Takes `range` of a reservation's access away, then frees its pages
 /// (`MADV_DONTNEED`), so it reads as zero when committed again. Linux
 /// only: elsewhere `MADV_DONTNEED` is a hint that may keep the pages.
+/// A failure to take the access away gives it back, the pages untouched:
+/// [`Moved::Nothing`] if that worked, [`Moved::Unknown`] if not, or once
+/// the pages may be partly freed.
 ///
 /// # Errors
 ///
-/// The system's error.
+/// The system's error; [`ErrorKind::LimitReached`] for `ENOMEM` from
+/// taking the access away, undone (decision 37).
 ///
 /// # Safety
 ///
 /// As for [`commit`].
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     use rustix::mm::{Advice, MprotectFlags};
     let (ptr, len) = (range.ptr.as_ptr().cast(), range.len);
     // SAFETY: the caller's contract.
-    unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::empty()) }?;
+    let taken = unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::empty()) };
+    if let Err(errno) = taken {
+        // As for a commit, the other way: no page was freed yet.
+        // SAFETY: the caller's contract.
+        let undone =
+            unsafe { rustix::mm::mprotect(ptr, len, MprotectFlags::READ | MprotectFlags::WRITE) };
+        return Err(match undone {
+            Ok(()) => (limited(errno), Moved::Nothing),
+            Err(_) => (errno.into(), Moved::Unknown),
+        });
+    }
     // SAFETY: the caller's contract; nothing can read the range now.
-    unsafe { rustix::mm::madvise(ptr, len, Advice::LinuxDontNeed) }?;
+    let freed = unsafe { rustix::mm::madvise(ptr, len, Advice::LinuxDontNeed) };
+    freed.map_err(|errno| (errno.into(), Moved::Unknown))?;
     Ok(0)
 }
 
@@ -347,9 +387,8 @@ pub(crate) unsafe fn map_file(
     Err((errno.into(), unsafe { reserve_again(range) }))
 }
 
-/// The error of a map that changed nothing: `ENOMEM` as
+/// The error of a change of mappings that changed nothing: `ENOMEM` as
 /// [`ErrorKind::LimitReached`] (decision 37), keeping the code.
-#[cfg(target_os = "linux")]
 fn limited(errno: Errno) -> Error {
     if errno == Errno::NOMEM {
         Error::with_os_code(ErrorKind::LimitReached, errno.raw_os_error())

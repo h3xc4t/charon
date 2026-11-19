@@ -72,13 +72,17 @@ pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
 ///
 /// `range` lies inside one reservation, whose granules in it are changing
 /// (no reference into them exists, and nothing else changes them).
-pub(crate) unsafe fn commit(range: RawRange, _commit: crate::vm::Commit) -> Result<u32, Error> {
+pub(crate) unsafe fn commit(
+    range: RawRange,
+    _commit: crate::vm::Commit,
+) -> Result<u32, (Error, super::Moved)> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     // SAFETY: the caller's contract: the range is the reservation's own.
     let address =
         unsafe { VirtualAlloc(range.ptr.as_ptr().cast(), range.len, MEM_COMMIT, PAGE_READWRITE) };
     if address.is_null() {
-        return Err(Error::from_win32(last_error()));
+        // Whether a failed commit committed part is not documented.
+        return Err((Error::from_win32(last_error()), super::Moved::Unknown));
     }
     Ok(0)
 }
@@ -93,11 +97,11 @@ pub(crate) unsafe fn commit(range: RawRange, _commit: crate::vm::Commit) -> Resu
 /// # Safety
 ///
 /// As for [`commit`].
-pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, Error> {
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, super::Moved)> {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
     // SAFETY: the caller's contract.
     check(unsafe { VirtualFree(range.ptr.as_ptr().cast(), range.len, MEM_DECOMMIT) })
-        .map_err(Error::from_win32)?;
+        .map_err(|code| (Error::from_win32(code), super::Moved::Unknown))?;
     Ok(0)
 }
 

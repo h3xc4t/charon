@@ -411,19 +411,18 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::ResolveDns { .. }
             // A map that left its granules unknown says so
             // (`Moved::Unknown`); any other failure reserved them again.
-            | Self::MemMap(_) => FailureEffect::NoEffect,
+            // A commit or decommit that could not undo what it did says
+            // so too (`sys::os::commit`, `sys::os::decommit`).
+            | Self::MemMap(_)
+            | Self::VmCommit(_)
+            | Self::VmDecommit(_) => FailureEffect::NoEffect,
             Self::OpenAt { disposition, .. } if !disposition.modifies() => FailureEffect::NoEffect,
             // Every advice but `DontNeed` leaves the bytes as they were;
             // `madvise` may fail part-way, after emptying some pages.
             Self::MemAdvise { advice, .. } if !matches!(advice, Advice::DontNeed) => {
                 FailureEffect::NoEffect
             }
-            // A decommit may fail after taking the access away, before the
-            // pages are freed; a failed commit undoes what it did, but the
-            // undo can fail too (`sys::os::commit`).
             Self::MemAdvise { .. }
-            | Self::VmCommit(_)
-            | Self::VmDecommit(_)
             // A failed unmap could not reserve its granules again.
             | Self::MemUnmap(_)
             | Self::FsSync
@@ -2324,14 +2323,16 @@ mod outcome_tests {
         }
     }
 
+    /// A commit or decommit undoes what it did when it fails, and says
+    /// when it could not (`Moved::Unknown`).
     #[test]
-    fn reservation_changes_fail_uncertainly() {
+    fn reservation_changes_fail_quietly() {
         use crate::buf::Heap;
         use crate::vm::{VmId, VmRange};
         let region = VmId { index: 0, generation: 0 };
         let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
         for held in [Held::<Heap, Running>::VmCommit(range), Held::VmDecommit(range)] {
-            assert_eq!(held.quiet_failure(), FailureEffect::Uncertain);
+            assert_eq!(held.quiet_failure(), FailureEffect::NoEffect);
             assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
         }
     }

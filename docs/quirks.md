@@ -376,7 +376,7 @@ names memory the caller can use; access alone is not that.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit tries to take the access back and free what it mapped, so its effect is uncertain. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
+| Populate (default) | Linux: `mprotect`, then `MADV_POPULATE_WRITE` (Linux 5.14), which maps every page and reports a shortage as `ENOMEM` (`ErrorKind::OutOfMemory`); a failed commit takes the access back and frees what it mapped: `NoEffect` if that worked, `Uncertain` if not. Before 5.14 the advice is unknown: the pool probes for it once at start-up (a call for zero bytes, which the kernel still checks) and without it refuses the commit at submit (`Unsupported`). macOS, FreeBSD and DragonFly have no call that maps pages and reports the failure, so there a commit is refused (`Unsupported`) | Every page is mapped (and zeroed) during the commit, on a pool worker |
 | `Quirks::LAZY_COMMIT` | `mprotect` only: the commit completes once access is allowed | A shortage at first touch is the system's to handle |
 
 **Why populating is the default.** It is the commit Windows gives, and
@@ -424,6 +424,16 @@ no file. An operation whose backend keeps a duplicate of its target
 at `submit` and comes back rejected with `LimitReached`, intact
 (decision 37). No opt-in: nothing is lost. Pinned by `tests/limits.rs`
 on each primary.
+
+### Commits
+
+A `VmCommit` past the data limit (`RLIMIT_DATA`) or the limit of
+mappings, and a `VmDecommit` at the limit of mappings, fail with
+`LimitReached` and `NoEffect`: `mprotect` may stop part-way through a
+range, and the worker sets the whole range back before reporting
+(decision 37). No opt-in: nothing is lost. Pinned by `tests/limits.rs`
+on each primary (the data limit; the limit of mappings is not
+reachable here).
 
 ### io_uring ring size
 
@@ -680,7 +690,7 @@ lost granule is damage the caller cannot undo.
 
 **Pinned by** `maps_need_names_or_q7` (both sides, each primary;
 branches on the probe), `reservations_are_named_where_the_kernel_can`,
-`tests/limits.rs` (`LimitReached` at the address-space limit and at
-the limit of descriptors on each primary; the map-count test skips where names or a reachable
+`tests/limits.rs` (`LimitReached` at the address-space limit, the
+limit of descriptors and the data limit on each primary; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof
 `intact_means_every_address_is_ours`.

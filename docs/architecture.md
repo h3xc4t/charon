@@ -744,8 +744,9 @@ the caller creates it, before the scope, as a slab's free list is.
 codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
 `LimitReached` is a system limit met by an accepted operation, which then
 had no effect (decision 37), or met at `submit`, where the operation
-comes back rejected and intact; built for `MemMap` and descriptors
-(`EMFILE`, `ENFILE`), the other limits still to be audited.
+comes back rejected and intact; built for `MemMap`, `VmCommit`,
+`VmDecommit` and descriptors (`EMFILE`, `ENFILE`), locked memory still
+to be audited.
 
 ### Future frontend (`src/task.rs`) and executor integrations
 
@@ -1024,9 +1025,9 @@ allocator metadata from backing memory:
 ## Not built yet
 
 - **Limits as refusals (decision 37):** *(`LimitReached`, the named
-  reservation and the map-count check for `MemMap`, and descriptors are
-  built.)* An audit of the other limits an accepted operation can meet
-  (`VmCommit`'s `mprotect` splitting mappings, locked memory).
+  reservation and the map-count check for `MemMap`, commits, decommits
+  and descriptors are built.)* Locked memory (`RLIMIT_MEMLOCK`:
+  `register_slab`, `SendZeroCopy`).
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
@@ -1805,6 +1806,27 @@ The questions previously open here are settled by Design decisions 6,
     file created). At a soft limit of 3 or less, `std`'s duplicate
     (`F_DUPFD_CLOEXEC` from 3) gets `EINVAL`, reported as
     `InvalidInput`.
+
+    Commits and decommits (built): `mprotect` changes a range's
+    mappings one at a time and can stop at one after changing others
+    (a split refused at the limit of mappings; for a commit, the data
+    limit, `RLIMIT_DATA`, checked per mapping). On failure the worker
+    sets the whole range back (no access for a commit, read and write
+    for a decommit, before any page is freed); `mprotect` skips
+    mappings already so. If that succeeds the granules are as they
+    were, the failure `NoEffect`, and `ENOMEM` is `LimitReached`
+    (the `errno` cannot tell a limit from the kernel's memory, and
+    charon calls it a limit); if it fails, the effect is `Uncertain` as
+    before and the granules are reserved. A populating commit that
+    fails frees what it mapped the same way, keeping `OutOfMemory`.
+    Windows reports a failed `VirtualAlloc` or `VirtualFree` as
+    `Uncertain` (whether part was done is not documented). Pinned by
+    `tests/limits.rs` on each primary: granule 0, committed, populated
+    and decommitted, keeps a mapping of its own, so a commit of the
+    whole reservation past the data limit gives it access and is then
+    refused; afterwards every mapping of the range has no access
+    (control: without the undo, granule 0 is left `rw-p`). A decommit
+    at the limit of mappings is not reachable here and untested.
 38. **Resources from elsewhere are handed to the engine, and named by
     branded, typed ids (planned).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and

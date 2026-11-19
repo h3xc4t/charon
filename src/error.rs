@@ -56,8 +56,10 @@ pub enum ErrorKind {
     OutOfMemory,
     /// A system limit refused the operation (decision 37): the limit of
     /// mappings (`vm.max_map_count`) for a
-    /// [`MemMap`](crate::op::SyscallOp::MemMap), or of descriptors
-    /// (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
+    /// [`MemMap`](crate::op::SyscallOp::MemMap); of mappings or data
+    /// (`RLIMIT_DATA`) for a [`VmCommit`](crate::op::SyscallOp::VmCommit)
+    /// or [`VmDecommit`](crate::op::SyscallOp::VmDecommit); of
+    /// descriptors (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
     /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
     /// operation would have changed is as it was. At `submit`, where a
     /// backend could not take the reference it needs (a duplicate of the
@@ -91,7 +93,7 @@ impl Error {
 
     /// An error of `kind`, keeping the operating system's `code` where
     /// charon classifies it differently from the usual mapping.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) const fn with_os_code(kind: ErrorKind, code: i32) -> Self {
         Self { kind, os_code: code }
     }

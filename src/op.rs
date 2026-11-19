@@ -923,9 +923,12 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     ///
     /// The granules must all be reserved, not committed
     /// ([`ErrorKind::InvalidInput`] otherwise), and none may be changing
-    /// ([`ErrorKind::Busy`]). A failed commit leaves them reserved, its
-    /// effect uncertain (taking the access back can itself fail); a
-    /// cancelled one, which never started, leaves them reserved. The
+    /// ([`ErrorKind::Busy`]). A failed commit takes back what it did and
+    /// leaves them reserved: [`FailureEffect::NoEffect`], or
+    /// [`FailureEffect::Uncertain`] if taking the access back failed too.
+    /// A limit met on the way (the data limit, `RLIMIT_DATA`, or the
+    /// limit of mappings) is [`ErrorKind::LimitReached`]. A cancelled
+    /// one, which never started, leaves them reserved. The
     /// system may hold part of the memory until the
     /// reservation is dropped. On the blocking pool, which runs the
     /// system calls; cancelling has an effect only before a worker starts
@@ -941,9 +944,13 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     ///
     /// The granules must all be committed ([`ErrorKind::InvalidInput`]
     /// otherwise), and none may be changing or held by a
-    /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failed
-    /// decommit leaves them reserved, its effect uncertain; a cancelled
-    /// one, which never started, leaves them committed. Linux appears to keep
+    /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A
+    /// decommit that fails taking the access away gives it back and
+    /// leaves them committed, their bytes kept
+    /// ([`FailureEffect::NoEffect`]; [`ErrorKind::LimitReached`] at the
+    /// limit of mappings); one that cannot, or fails freeing the pages,
+    /// leaves them reserved, its effect uncertain. A cancelled one, which
+    /// never started, leaves them committed. Linux appears to keep
     /// the commit charge until the reservation is dropped, though the
     /// pages are freed (read from the kernel source, not tested; Q6). On the blocking pool of Linux and Windows; elsewhere
     /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
