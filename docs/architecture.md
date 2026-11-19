@@ -1292,8 +1292,8 @@ it needs:
    descriptors along (40), listener steering (the listener's descriptor)
    and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
 
-3a. `Ticket` and `VmId` branded with the engine's `'e`, in a commit
-   of their own: a foreign ticket today cancels another engine's
+3a. `Ticket` and `VmId` branded with the engine's `'e` (`Ticket`
+   done), each in a commit of its own: a foreign ticket today cancels another engine's
    operation (decision 46, prerequisite). Branch
    `feature/engine-handoff`, stacked on `feature/registered-resources`.
 
@@ -2307,7 +2307,10 @@ The questions previously open here are settled by Design decisions 6,
 
     *Prerequisite:* every value that names one engine's state must be
     branded with that engine, or a hand-over cannot keep them apart.
-    `Ticket` and `VmId` are not today. Measured: engine A's ticket
+    `Ticket` was not: it is now `Ticket<'e, P>`, invariant in `'e` like
+    `ResourceId`, and a ticket from another engine does not compile
+    (`compile_fail` doctest on `Ticket`). `VmId` is not yet. Measured
+    before the fix: engine A's ticket
     passed to engine B's `cancel` ends B's unrelated operation in the
     same slot and generation (`Canceled(NoEffect)` on B's read, on
     io_uring and epoll; journal `COMPLETION-ENGINE:0112`). This

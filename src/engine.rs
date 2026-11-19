@@ -1131,7 +1131,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
         self.admit(op, Entry::Now)
     }
 
@@ -1163,7 +1163,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn queue(
         &mut self,
         op: SyscallOp<'env, 'static, S>,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'static, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'static, S>> {
         self.admit(op, Entry::Staged)
     }
 
@@ -1217,7 +1217,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn submit_chain<const N: usize>(
         &mut self,
         ops: [SyscallOp<'env, 'static, S>; N],
-    ) -> Result<[Ticket<Running>; N], RejectedChain<'env, S, N>> {
+    ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
         // A signal wait is retried by the driver when the kernel gives up
         // on it (`uring::Driver::terminal`), which a link cannot follow.
         if !self.primary.links()
@@ -1274,7 +1274,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
         entry: Entry,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
         let kind = op.kind();
         // Checked before capacity, so a full engine still says "never"
         // rather than "retry" for an operation no backend takes.
@@ -1333,7 +1333,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// or with its real result if it finished first. Its buffer stays with
     /// the engine until then. Cancelling an operation whose completion was
     /// already reaped does nothing.
-    pub fn cancel(&mut self, ticket: Ticket<Running>) -> Ticket<Canceling> {
+    pub fn cancel(&mut self, ticket: Ticket<'env, Running>) -> Ticket<'env, Canceling> {
         self.request_cancel(ticket.cookie());
         ticket.into_canceling()
     }
@@ -2626,7 +2626,7 @@ mod tests {
     #[test]
     fn unproven_work_is_not_inline() {
         each(&WITH_INLINE, |engine| {
-            let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<Running>| {
+            let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<'_, Running>| {
                 assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
             };
             // A pipe can block.
@@ -5314,7 +5314,7 @@ mod tests {
     /// order.
     fn outcomes<const N: usize>(
         engine: &mut Engine<'_, Heap>,
-        tickets: &[Ticket<Running>; N],
+        tickets: &[Ticket<'_, Running>; N],
     ) -> [Option<TerminalOutcome>; N] {
         let mut outcomes = [None; N];
         while let Some(done) = engine.wait().expect("wait") {
@@ -6260,10 +6260,10 @@ mod tests {
 
     const STALLED_LEN: usize = 4 << 20;
 
-    fn send_zero_copy(
-        engine: &mut Engine<'_, Heap>,
+    fn send_zero_copy<'e>(
+        engine: &mut Engine<'e, Heap>,
         client: &std::net::TcpStream,
-    ) -> Ticket<Running> {
+    ) -> Ticket<'e, Running> {
         engine
             .submit(SyscallOp::SendZeroCopy {
                 target: client.as_fd().into(),

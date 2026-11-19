@@ -1510,7 +1510,8 @@ pub struct Completion<S: KernelSource> {
     pub done: Done<S>,
 }
 
-/// Proof that an operation was submitted, in phase `P`.
+/// Proof that an operation was submitted to the engine of lifetime `'e`,
+/// in phase `P`.
 ///
 /// The ticket is a plain token: dropping it neither cancels the operation
 /// nor loses its completion. Cancelling consumes a `Ticket<Running>` and
@@ -1518,19 +1519,46 @@ pub struct Completion<S: KernelSource> {
 ///
 /// ```compile_fail,E0382
 /// # use charon::{buf::Heap, engine::Engine, op::Ticket, state::Running};
-/// fn twice(engine: &mut Engine<'_, Heap>, ticket: Ticket<Running>) {
+/// fn twice<'e>(engine: &mut Engine<'e, Heap>, ticket: Ticket<'e, Running>) {
 ///     let _ = engine.cancel(ticket);
 ///     let _ = engine.cancel(ticket); // use of moved value
 /// }
 /// ```
+///
+/// The ticket is branded with its engine's invariant lifetime, as a
+/// registered id is ([`crate::resource`]): another engine's slot of the
+/// same index and generation is a different operation, so a ticket from
+/// another engine does not compile:
+///
+/// ```compile_fail,E0521
+/// # use std::os::fd::AsFd;
+/// # use charon::{buf::{Heap, IoBuf}, engine::{Config, Engine}, op::SyscallOp};
+/// # use charon::process::ProcessControlBlock;
+/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
+/// let config = Config::default();
+/// let (reader, _writer) = std::io::pipe().unwrap();
+/// Engine::<Heap>::scope(&PCB, &config, |outer| {
+///     let buf = IoBuf::new(Heap::new(8));
+///     let read = SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None };
+///     let ticket = outer.submit(read).unwrap();
+///     Engine::<Heap>::scope(&PCB, &config, |inner| {
+///         let _ = inner.cancel(ticket); // `ticket` is branded with `outer`
+///     })
+///     .ok();
+/// })
+/// .ok();
+/// ```
 #[derive(Debug)]
 #[must_use = "the cookie is needed to match the completion"]
-pub struct Ticket<P: Phase> {
+pub struct Ticket<'e, P: Phase> {
     cookie: CompletionCookie,
     phase: PhantomData<fn() -> P>,
+    /// Makes `'e` invariant, so no other engine's lifetime may stand in
+    /// for it.
+    brand: PhantomData<fn(&'e ()) -> &'e ()>,
 }
 
-impl<P: Phase> Ticket<P> {
+impl<P: Phase> Ticket<'_, P> {
     /// The value that the matching [`Completion`] will carry.
     #[must_use]
     pub const fn cookie(&self) -> CompletionCookie {
@@ -1538,13 +1566,13 @@ impl<P: Phase> Ticket<P> {
     }
 }
 
-impl Ticket<Running> {
+impl<'e> Ticket<'e, Running> {
     pub(crate) const fn new(cookie: CompletionCookie) -> Self {
-        Self { cookie, phase: PhantomData }
+        Self { cookie, phase: PhantomData, brand: PhantomData }
     }
 
-    pub(crate) const fn into_canceling(self) -> Ticket<Canceling> {
-        Ticket { cookie: self.cookie, phase: PhantomData }
+    pub(crate) const fn into_canceling(self) -> Ticket<'e, Canceling> {
+        Ticket { cookie: self.cookie, phase: PhantomData, brand: PhantomData }
     }
 }
 
