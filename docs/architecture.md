@@ -1024,6 +1024,12 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
+- **Writes past the file-size limit (decision 37 follow-up):** a write
+  that crosses `RLIMIT_FSIZE` is cut short at it, and the next one raises
+  `SIGXFSZ`, whose default action ends the process (seen on 7.3.4; with
+  the signal ignored, `EFBIG`). A limit as damage, against decision 37;
+  the design (map `EFBIG` to `LimitReached`, check against the limit,
+  or refuse by default behind a T1 flag) is open.
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
