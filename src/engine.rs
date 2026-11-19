@@ -594,6 +594,13 @@ const fn outcome(
         // its queue (`udp_recvmsg` frees the datagram), so no kind can
         // promise that a faulted operation did nothing.
         Moved::Nothing if matches!(error.kind(), ErrorKind::BadAddress) => FailureEffect::Uncertain,
+        // A limit refuses before anything happens: the kernel takes the
+        // new descriptor's number and file before it opens, accepts or
+        // creates (`tests/limits.rs`), and a driver reports `LimitReached`
+        // otherwise only where it saw the state untouched (decision 37).
+        Moved::Nothing if matches!(error.kind(), ErrorKind::LimitReached) => {
+            FailureEffect::NoEffect
+        }
         Moved::Nothing => quiet_failure,
         Moved::Bytes(bytes) => FailureEffect::Partial(bytes),
         Moved::Unknown => FailureEffect::Uncertain,
@@ -674,7 +681,9 @@ impl<S: KernelSource> FlightPhase<S> {
 #[derive(Debug)]
 pub struct Rejected<'fd, S: KernelSource> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
-    /// backend takes it, [`ErrorKind::Busy`] if the engine is full.
+    /// backend takes it, [`ErrorKind::Busy`] if the engine is full,
+    /// [`ErrorKind::LimitReached`] if no descriptor was left for the
+    /// duplicate the backend keeps.
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
     pub op: SyscallOp<'fd, S>,
@@ -1008,8 +1017,10 @@ impl<S: KernelSource> Engine<'_, S> {
     /// Returns the operation back, untouched, if no backend takes it
     /// ([`ErrorKind::Unsupported`]), the engine is full
     /// ([`ErrorKind::Busy`]: reap completions and retry), a registered
-    /// target is stale ([`ErrorKind::BadDescriptor`]), or the chosen
-    /// backend refuses it right now.
+    /// target is stale ([`ErrorKind::BadDescriptor`]), the process has no
+    /// descriptor to spare for the duplicate a backend keeps
+    /// ([`ErrorKind::LimitReached`]), or the chosen backend refuses it
+    /// right now.
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'fd, S>,
@@ -2236,6 +2247,14 @@ mod outcome_tests {
             CancelEffect::NoEffect,
         );
         assert_eq!(got, TerminalOutcome::Failed { error: fault, effect: FailureEffect::Uncertain });
+        // A limit refuses before anything happens, whatever the kind.
+        let limit = Error::new(ErrorKind::LimitReached);
+        let got = outcome(
+            event(Err(limit), Moved::Nothing),
+            FailureEffect::Uncertain,
+            CancelEffect::NoEffect,
+        );
+        assert_eq!(got, TerminalOutcome::Failed { error: limit, effect: FailureEffect::NoEffect });
         let unknown = failed(Moved::Unknown, FailureEffect::NoEffect);
         assert_eq!(
             unknown,

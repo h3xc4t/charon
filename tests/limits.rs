@@ -1,11 +1,15 @@
-//! A `MemMap` refused at a system limit fails with `LimitReached` and
-//! `NoEffect`, its granules still reserved and mappable once the limit
-//! allows (decision 37), on each Linux primary.
+//! An operation that meets a system limit is refused with nothing
+//! changed (decision 37), on each Linux primary: a `MemMap` fails with
+//! `LimitReached` and `NoEffect`, its granules still reserved and
+//! mappable once the limit allows; at the limit of descriptors, an
+//! operation that needs a duplicate is rejected at `submit`, intact, and
+//! an open fails with `NoEffect`, creating no file.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
-//! space (`RLIMIT_AS`) and the table of mappings, which would fail the
-//! harness's other tests running beside it.
+//! space (`RLIMIT_AS`), descriptors (`RLIMIT_NOFILE`) and the table of
+//! mappings, which would fail the harness's other tests running beside
+//! it.
 #![allow(
     unsafe_code,
     reason = "sets process limits and makes a memfd and mappings through libc, which have no safe wrapper here"
@@ -14,6 +18,8 @@
     target_os = "linux",
     expect(clippy::print_stdout, reason = "reports what it checked, as the harness would")
 )]
+
+extern crate alloc;
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -27,13 +33,17 @@ fn main() {
     reason = "test arithmetic on page counts and sizes far from overflow; checks run inside the engine's closures"
 )]
 mod linux {
+    use alloc::ffi::CString;
     use std::fs::File;
     use std::os::fd::{AsFd, FromRawFd};
 
     use charon::backend::BackendMask;
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
-    use charon::op::{Done, FailureEffect, SyscallOp, SyscallOpKind, TerminalOutcome};
+    use charon::op::{
+        Disposition, Done, FailureEffect, FileAccess, SyscallOp, SyscallOpKind, TerminalOutcome,
+    };
+    use charon::path::KernelPath;
     use charon::process::ProcessControlBlock;
     use charon::quirks::Quirks;
     use charon::slab::GranuleOrder;
@@ -61,6 +71,8 @@ mod linux {
         for (name, backends) in PRIMARIES {
             address_space(name, backends);
             println!("limits: map past the address-space limit on {name} ... ok");
+            descriptors(name, backends);
+            println!("limits: open at the limit of descriptors on {name} ... ok");
         }
         map_table();
     }
@@ -132,12 +144,84 @@ mod linux {
     }
 
     fn set_address_space_limit(limit: libc::rlim_t) {
+        set_limit(libc::RLIMIT_AS, limit);
+    }
+
+    /// Sets the soft `resource` limit to `limit`, returning the old one.
+    fn set_limit(resource: libc::__rlimit_resource_t, limit: libc::rlim_t) -> libc::rlim_t {
         let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: `old` is a valid out-structure for the call.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut old) }, 0);
+        assert_eq!(unsafe { libc::getrlimit(resource, &raw mut old) }, 0);
         let new = libc::rlimit { rlim_cur: limit, rlim_max: old.rlim_max };
         // SAFETY: `new` is a valid structure for the call.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const new) }, 0, "setrlimit");
+        assert_eq!(unsafe { libc::setrlimit(resource, &raw const new) }, 0, "setrlimit");
+        old.rlim_cur
+    }
+
+    /// The number the next descriptor would get.
+    fn lowest_free_descriptor() -> libc::rlim_t {
+        // SAFETY: duplicates standard input, closed below.
+        let fd = unsafe { libc::dup(0) };
+        assert!(fd > 3, "descriptors 0 to 3 in use");
+        // SAFETY: the duplicate just made, owned by nothing else.
+        unsafe { libc::close(fd) };
+        fd.try_into().expect("non-negative")
+    }
+
+    fn path(text: &str) -> KernelPath {
+        KernelPath::from(CString::new(text).expect("no nul"))
+    }
+
+    /// With no descriptor to spare (`RLIMIT_NOFILE` at the lowest free
+    /// number, above 3, where `std`'s duplicates start: at or below it
+    /// `fcntl(F_DUPFD)` fails with `EINVAL` instead): an open
+    /// relative to a directory needs the directory duplicated at `submit`
+    /// on every primary (io_uring holds it for the entry, the pool for
+    /// the job), so it comes back rejected, intact; an open by absolute
+    /// path reaches the kernel, which refuses before it creates the file.
+    /// Both work once the limit allows.
+    fn descriptors(name: &str, backends: BackendMask) {
+        let dir = std::env::temp_dir().join(format!("charon-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let held = File::open(&dir).expect("open directory");
+        let absolute = dir.join("styx");
+        let absolute = absolute.to_str().expect("UTF-8 temporary directory");
+        let relative = |dir| SyscallOp::OpenAt {
+            dir: Some(dir),
+            path: path("acheron"),
+            access: FileAccess::Write,
+            disposition: Disposition::CreateNew,
+        };
+        Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor());
+            let rejected = engine.submit(relative(held.as_fd().into()));
+            let open = SyscallOp::OpenAt {
+                dir: None,
+                path: path(absolute),
+                access: FileAccess::Write,
+                disposition: Disposition::CreateNew,
+            };
+            let _ticket = engine.submit(open).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            set_limit(libc::RLIMIT_NOFILE, old);
+
+            let rejected = rejected.expect_err("{name}: no duplicate to take");
+            assert_eq!(rejected.error.kind(), ErrorKind::LimitReached, "{name}");
+            let SyscallOp::OpenAt { path: back, .. } = rejected.op else {
+                panic!("{name}: changed")
+            };
+            assert_eq!(back.as_c_str(), c"acheron", "{name}");
+            assert_eq!(engine.in_flight(), 0, "{name}");
+            assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
+            assert!(matches!(done.done, Done::OpenAt { file: None, .. }), "{name}");
+            assert!(!std::fs::exists(dir.join("styx")).expect("look"), "{name}: not created");
+
+            let _ticket = engine.submit(relative(held.as_fd().into())).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}: opens once allowed");
+        })
+        .expect("engine");
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     /// Mapping the file where the kernel chooses needs 64 MiB of address

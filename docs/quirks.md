@@ -413,6 +413,18 @@ Kernel limits charon reports by default instead of working around. Each
 one's opt-in, when it lands, is listed under "Opt-ins" above; the text
 below is today's behaviour.
 
+### Descriptors
+
+At the process's limit of descriptors (`RLIMIT_NOFILE`, `EMFILE`) or the
+system's (`fs.file-max`, `ENFILE`), an operation that creates one fails
+with `LimitReached` and `NoEffect`: the kernel takes the descriptor
+before it opens, accepts or creates anything, so a creating open makes
+no file. An operation whose backend keeps a duplicate of its target
+(the pool, readiness pollers, io_uring for a directory) meets the limit
+at `submit` and comes back rejected with `LimitReached`, intact
+(decision 37). No opt-in: nothing is lost. Pinned by `tests/limits.rs`
+on each primary.
+
 ### io_uring ring size
 
 `IORING_MAX_ENTRIES` is 32768 submission entries and the completion queue
@@ -668,7 +680,7 @@ lost granule is damage the caller cannot undo.
 
 **Pinned by** `maps_need_names_or_q7` (both sides, each primary;
 branches on the probe), `reservations_are_named_where_the_kernel_can`,
-`tests/limits.rs` (`LimitReached` at the address-space limit on each
-primary; the map-count test skips where names or a reachable
+`tests/limits.rs` (`LimitReached` at the address-space limit and at
+the limit of descriptors on each primary; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof
 `intact_means_every_address_is_ours`.

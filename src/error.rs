@@ -56,9 +56,12 @@ pub enum ErrorKind {
     OutOfMemory,
     /// A system limit refused the operation (decision 37): the limit of
     /// mappings (`vm.max_map_count`) for a
-    /// [`MemMap`](crate::op::SyscallOp::MemMap). Always with
+    /// [`MemMap`](crate::op::SyscallOp::MemMap), or of descriptors
+    /// (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
     /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
-    /// operation would have changed is as it was. Apart from
+    /// operation would have changed is as it was. At `submit`, where a
+    /// backend could not take the reference it needs (a duplicate of the
+    /// descriptor), the operation comes back rejected, intact. Apart from
     /// [`Busy`](Self::Busy), charon's own capacity, and from
     /// [`OutOfMemory`](Self::OutOfMemory), the system's memory; the
     /// operation decides which `ENOMEM` means.
@@ -143,6 +146,9 @@ impl From<rustix::io::Errno> for Error {
             Errno::INVAL => ErrorKind::InvalidInput,
             Errno::BUSY => ErrorKind::Busy,
             Errno::NOMEM => ErrorKind::OutOfMemory,
+            // The process's descriptors (`RLIMIT_NOFILE`), or the
+            // system's open files (`fs.file-max`).
+            Errno::MFILE | Errno::NFILE => ErrorKind::LimitReached,
             Errno::NOSYS | Errno::OPNOTSUPP => ErrorKind::Unsupported,
             Errno::PIPE => ErrorKind::BrokenPipe,
             Errno::CONNREFUSED => ErrorKind::ConnectionRefused,
@@ -178,6 +184,7 @@ impl Error {
         const WSAEAFNOSUPPORT: u32 = W::WSAEAFNOSUPPORT.cast_unsigned();
         const WSAEINVAL: u32 = W::WSAEINVAL.cast_unsigned();
         const WSAEFAULT: u32 = W::WSAEFAULT.cast_unsigned();
+        const WSAEMFILE: u32 = W::WSAEMFILE.cast_unsigned();
 
         let kind = match code {
             // Winsock's two for a cancelled name lookup (`GetAddrInfoExW`).
@@ -194,6 +201,7 @@ impl Error {
             F::ERROR_NOT_ENOUGH_MEMORY | F::ERROR_OUTOFMEMORY | F::ERROR_COMMITMENT_LIMIT => {
                 ErrorKind::OutOfMemory
             }
+            F::ERROR_TOO_MANY_OPEN_FILES | WSAEMFILE => ErrorKind::LimitReached,
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
             F::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,

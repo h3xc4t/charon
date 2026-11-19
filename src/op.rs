@@ -734,7 +734,9 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// pool may run it, and the flag stays set. A created file gets mode
     /// `0o666`, less the process's umask. A failure is
     /// [`FailureEffect::Uncertain`] when the disposition may create or
-    /// empty a file. Unix only so far.
+    /// empty a file, except at the limit of descriptors
+    /// ([`ErrorKind::LimitReached`]): the kernel takes the descriptor
+    /// before it opens anything. Unix only so far.
     ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].

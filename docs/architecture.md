@@ -743,8 +743,9 @@ the caller creates it, before the scope, as a slab's free list is.
 `Error { kind: ErrorKind, os_code }`, mapped from `errno` on Unix and Win32
 codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
 `LimitReached` is a system limit met by an accepted operation, which then
-had no effect (decision 37); built for `MemMap`, the other limits still
-to be audited.
+had no effect (decision 37), or met at `submit`, where the operation
+comes back rejected and intact; built for `MemMap` and descriptors
+(`EMFILE`, `ENFILE`), the other limits still to be audited.
 
 ### Future frontend (`src/task.rs`) and executor integrations
 
@@ -1023,10 +1024,9 @@ allocator metadata from backing memory:
 ## Not built yet
 
 - **Limits as refusals (decision 37):** *(`LimitReached`, the named
-  reservation and the map-count check for `MemMap` are built.)* An audit of
-  the other limits an accepted operation can meet (`VmCommit`'s
-  `mprotect` splitting mappings, `Target::persist` duplicating
-  descriptors, locked memory).
+  reservation and the map-count check for `MemMap`, and descriptors are
+  built.)* An audit of the other limits an accepted operation can meet
+  (`VmCommit`'s `mprotect` splitting mappings, locked memory).
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
@@ -1787,6 +1787,24 @@ The questions previously open here are settled by Design decisions 6,
     this was built (7.3.4, `CONFIG_ANON_VMA_NAME` unset) cannot name, so
     the named path is written and unit-tested in parts but has run on
     no kernel; ruled: "Build as ruled" (journal 0089).
+
+    Descriptors (built): `EMFILE` and `ENFILE` are `LimitReached`
+    wherever they come from (`ERROR_TOO_MANY_OPEN_FILES` and
+    `WSAEMFILE` on Windows). A failure of that kind with nothing moved
+    is `NoEffect` whatever the operation, since Linux takes the new
+    descriptor's number and file before it opens, accepts or creates
+    anything (`get_unused_fd_flags`, `alloc_empty_file`); a creating
+    open is no longer uncertain there. Where a backend duplicates the
+    target at `submit` (`Target::persist`, `Target::duplicate`), the
+    limit is met before the operation is accepted, so it comes back as
+    `Rejected` with `LimitReached`, intact: an amendment of the rule
+    above, which made every limit a failure; returning the operation is
+    the stronger form of `NoEffect`. Pinned by `tests/limits.rs` on each
+    primary (`RLIMIT_NOFILE` at the lowest free number: an open beside a
+    held directory is rejected, an open by absolute path fails with no
+    file created). At a soft limit of 3 or less, `std`'s duplicate
+    (`F_DUPFD_CLOEXEC` from 3) gets `EINVAL`, reported as
+    `InvalidInput`.
 38. **Resources from elsewhere are handed to the engine, and named by
     branded, typed ids (planned).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and
