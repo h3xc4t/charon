@@ -1189,7 +1189,8 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error>
 ///
 /// # Errors
 ///
-/// If `fstat` or `fcntl` fails, or the count would overflow
+/// If `fstat` or `fcntl` fails, the identity of a blocking socket cannot
+/// be read (`socket_key`), or the count would overflow
 /// ([`ErrorKind::LimitReached`]); nothing is then changed.
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn nonblocking_socket(
@@ -1200,11 +1201,19 @@ pub(crate) fn nonblocking_socket(
     if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
         return Ok(super::ModeChange::Kept);
     }
-    let key = socket_key(fd, &stat)?;
+    let key = socket_key(fd, &stat);
     // The mode is read and changed under the lock, so another engine
     // cannot restore it between the two.
     let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let blocking = !is_nonblocking(fd)?;
+    // Only a blocking socket needs its identity: one whose identity
+    // cannot be read (FreeBSD without `F_KINFO`, a sandbox on macOS)
+    // can never have been listed, so a non-blocking one is kept as is.
+    let key = match key {
+        Ok(key) => key,
+        Err(error) if blocking => return Err(error),
+        Err(_) => return Ok(super::ModeChange::Kept),
+    };
     if !blocking && !shared.listed(key) {
         return Ok(super::ModeChange::Kept);
     }
