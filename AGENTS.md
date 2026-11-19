@@ -45,7 +45,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
 | `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
-| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier` |
+| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier`; `RegisteredFile` and its `ModeChange` (the blocking mode set at registration, undone at `unregister`) |
 | `src/sys/uring.rs` | Linux io_uring driver |
 | `src/sys/epoll.rs` | Linux epoll driver (fallback) |
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |

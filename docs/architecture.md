@@ -1034,8 +1034,7 @@ unwired modules where they let agents work on separate leaves in
 parallel (journal `COMPLETION-ENGINE:0096`, overriding 0078). Each says
 so in its `dead_code` reasons and its row in `AGENTS.md`.
 
-- **The rest of decision 38:** the blocking mode set at registration
-  and restored at `unregister`; offsets only on `Seekable`, by type
+- **The rest of decision 38:** offsets only on `Seekable`, by type
   (with `Transfer`, decision 39); copying adapters behind features.
 - **`Transfer`, data ports and planning (decisions 39–41).**
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
@@ -1279,11 +1278,10 @@ it needs:
 2. *(Done.)* The leaf modules fixed and committed unwired: `caps`
    (item 8), the `graph` model (10, decisions 40 and 41), `options`
    (decision 43) and the `fcntl` table (decision 44).
-3. *(In progress, branch `feature/registered-resources`.)* Decision
-   38, registered resources (`Registered<'e, K>`, ownership taken at
-   registration). Built: branded typed ids, classification,
-   `register_as`, directories. Left: the blocking mode; offsets by type
-   move to item 5. It comes first because graph edges that hand
+3. *(Done, branch `feature/registered-resources`.)* Decision 38,
+   registered resources (`Registered<'e, K>`, ownership taken at
+   registration): branded typed ids, classification, `register_as`,
+   directories, the blocking mode. Offsets by type move to item 5. It comes first because graph edges that hand
    descriptors along (40), listener steering (the listener's descriptor)
    and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
 4. `Bind`, `Listen` and `SocketSetup` (the front of item 11, decisions
@@ -1909,7 +1907,8 @@ The questions previously open here are settled by Design decisions 6,
     explicit call, not something `Engine::scope` does. Pinned on each
     Linux primary in `tests/limits.rs`, with and without the call.
 38. **Resources from elsewhere are handed to the engine, and named by
-    branded, typed ids (built, except where noted).** `register` takes `impl
+    branded, typed ids (built, but for offsets by type and the
+    adapters).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and
     `OwnedHandle`, and through them socket2, mio and tokio
     (`into_std`). Registering transfers ownership; `unregister` hands
@@ -1945,8 +1944,15 @@ The questions previously open here are settled by Design decisions 6,
     completion port, epoll or kqueue interest). A descriptor from
     another runtime is usually non-blocking; registration sets the
     mode each backend needs and records the one it found, rather than
-    inheriting one, and `unregister` restores it (ruled "Restore";
-    planned). A duplicate the caller kept shares the mode meanwhile. Adapters to borrowed-buffer traits (`AsyncRead`,
+    inheriting one, and `unregister` (or the scope's end) restores it
+    (ruled "Restore"). Measured on Linux 7.3: io_uring reads, receives,
+    accepts and connects in either mode, and epoll transfers on pipes
+    and sockets in either mode (`RWF_NOWAIT`); epoll and kqueue refuse
+    `accept` and `connect` on a blocking socket (`ready_check`). So a
+    readiness primary sets `O_NONBLOCK` on sockets only, and nothing
+    else changes a mode; pipes and terminals are left alone (a terminal
+    shared with the shell must not turn non-blocking). A duplicate the
+    caller kept shares the mode meanwhile. Adapters to borrowed-buffer traits (`AsyncRead`,
     `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
     since completion I/O must own its memory; they are feature-gated,
     documented as copying (a degraded route, §8), and charon's own

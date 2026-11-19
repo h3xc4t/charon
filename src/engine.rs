@@ -974,6 +974,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// `Sequential` here, and [`register_as`](Self::register_as) takes it
     /// as a [`Listener`](crate::resource::Listener) if it has no peer.
     ///
+    /// A readiness primary (epoll, kqueue) needs a socket non-blocking for
+    /// `Accept` and `Connect`; registering one in blocking mode there sets
+    /// `O_NONBLOCK`, and [`unregister`](Self::unregister), or the end of
+    /// the scope, clears it again. The mode belongs to the open file
+    /// description, so a duplicate the caller kept is non-blocking
+    /// meanwhile. io_uring and completion ports leave every mode as
+    /// found, as readiness primaries do for pipes and terminals.
+    ///
     /// On Windows this associates the handle with the engine's completion
     /// port, which is what lets that port serve it; the association is
     /// permanent, even after [`unregister`](Self::unregister).
@@ -1048,14 +1056,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
+        let mode = match self.primary.adopt_mode(&descriptor, kind) {
+            Ok(mode) => mode,
+            Err(error) => return Err((error, descriptor)),
+        };
         let attachment = match self.primary.register(vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
-            Err(error) => return Err((error, descriptor)),
+            Err(error) => {
+                // Handed back as it came. Should restoring fail, the
+                // registration's error is still the one to report.
+                mode.undo(&descriptor).ok();
+                return Err((error, descriptor));
+            }
         };
         let (index, generation) = vacant.insert(RegisteredFile {
             inline: RegisteredFile::classify(&descriptor),
             descriptor: Arc::new(descriptor),
             attachment,
+            mode,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -1068,8 +1086,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight or while staged operations could not all be handed to the
     /// kernel (see [`flush`](Self::flush)), or the kernel's error if it
-    /// refuses to let go of the descriptor (io_uring's fixed-file table).
-    /// It then stays registered.
+    /// refuses to let go of the descriptor (io_uring's fixed-file table),
+    /// or `fcntl` refuses to restore the mode registration found. It then
+    /// stays registered.
     pub fn unregister(
         &mut self,
         id: impl Into<ResourceId<'env>>,
@@ -1090,7 +1109,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if Arc::get_mut(&mut registered.descriptor).is_none() {
             return Err(Error::new(ErrorKind::Busy));
         }
-        self.primary.unregister(registered.attachment)?;
+        // Restore the mode first, so a failure leaves it registered as
+        // it was; a failed unregistration makes the change again.
+        registered.mode.undo(&registered.descriptor)?;
+        if let Err(error) = self.primary.unregister(registered.attachment) {
+            // The registration's error is the one to report; should this
+            // fail too, the readiness driver refuses `accept` and
+            // `connect` on the descriptor rather than block.
+            registered.mode.redo(&registered.descriptor).ok();
+            return Err(error);
+        }
         self.files
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
@@ -1695,6 +1723,11 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             // A backend may still write into these buffers; never free
             // them.
             self.slots.leak();
+        }
+        // Duplicates the caller kept see the mode registration found.
+        // Nothing can report a failure here; the descriptor closes anyway.
+        for (_, _, registered) in self.files.iter() {
+            registered.mode.undo(&registered.descriptor).ok();
         }
     }
 }
@@ -5780,6 +5813,77 @@ mod tests {
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
             drop(engine.unregister(id).expect("unregister"));
         });
+    }
+
+    fn nonblocking(fd: &OwnedFd) -> bool {
+        rustix::fs::fcntl_getfl(fd).expect("flags").contains(rustix::fs::OFlags::NONBLOCK)
+    }
+
+    /// Registration sets the mode the primary needs and puts back the one
+    /// it found (decision 38): a readiness driver gets blocking sockets
+    /// non-blocking, so `Accept` and `Connect` run where they were
+    /// refused before; io_uring and the pool leave the mode alone.
+    /// `unregister` and the end of the scope restore it, as a duplicate
+    /// the caller kept shows.
+    #[test]
+    fn registration_sets_and_restores_the_blocking_mode() {
+        use std::net::{TcpListener, TcpStream};
+
+        for backends in ALL {
+            let readiness = backends == EPOLL;
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let address = listener.local_addr().expect("address");
+                let listener: OwnedFd = listener.into();
+                let kept = listener.try_clone().expect("dup");
+                assert!(!nonblocking(&kept));
+                let id = engine.register(listener).expect("register");
+                assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                if engine.supports(SyscallOpKind::Accept) {
+                    let _ticket =
+                        engine.submit(SyscallOp::Accept { target: id.into() }).expect("submit");
+                    let _client = TcpStream::connect(address).expect("connect");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                }
+                drop(engine.unregister(id).expect("unregister"));
+                assert!(!nonblocking(&kept), "unregister restores the mode");
+
+                // Already non-blocking: nothing to undo.
+                let socket = rustix::net::socket(
+                    rustix::net::AddressFamily::INET,
+                    rustix::net::SocketType::STREAM,
+                    None,
+                )
+                .expect("socket");
+                rustix::io::ioctl_fionbio(&socket, true).expect("non-blocking");
+                let kept_socket = socket.try_clone().expect("dup");
+                let id = engine.register(socket).expect("register");
+                drop(engine.unregister(id).expect("unregister"));
+                assert!(nonblocking(&kept_socket), "a mode it did not set stays");
+
+                // Still registered when the scope ends.
+                let server = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let socket = rustix::net::socket(
+                    rustix::net::AddressFamily::INET,
+                    rustix::net::SocketType::STREAM,
+                    None,
+                )
+                .expect("socket");
+                let kept_socket = socket.try_clone().expect("dup");
+                let id = engine.register(socket).expect("register");
+                if engine.supports(SyscallOpKind::Connect) {
+                    let address = server.local_addr().expect("address");
+                    let _ticket = engine
+                        .submit(SyscallOp::Connect { target: id.into(), address })
+                        .expect("submit");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                }
+                assert_eq!(nonblocking(&kept_socket), readiness);
+                kept_socket
+            })
+            .map(|kept| assert!(!nonblocking(&kept), "the scope's end restores the mode"))
+            .expect("engine");
+        }
     }
 
     fn slab() -> Slab {

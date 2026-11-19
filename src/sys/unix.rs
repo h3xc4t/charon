@@ -1089,6 +1089,40 @@ pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::fs::fcntl_getfl(fd)?.contains(rustix::fs::OFlags::NONBLOCK))
 }
 
+/// Sets or clears `O_NONBLOCK` on `fd`.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error> {
+    use rustix::fs::OFlags;
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    let flags = if on { flags | OFlags::NONBLOCK } else { flags.difference(OFlags::NONBLOCK) };
+    Ok(rustix::fs::fcntl_setfl(fd, flags)?)
+}
+
+/// Makes `descriptor` non-blocking if it is a socket in blocking mode,
+/// for a readiness driver, and says whether it changed it.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn nonblocking_socket(
+    descriptor: &std::os::fd::OwnedFd,
+) -> Result<super::ModeChange, Error> {
+    use std::os::fd::AsFd as _;
+    let fd = descriptor.as_fd();
+    let socket = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) == FileType::Socket;
+    if !socket || is_nonblocking(fd)? {
+        return Ok(super::ModeChange::Kept);
+    }
+    set_nonblocking(fd, true)?;
+    #[cfg(any(target_os = "linux", kqueue))]
+    return Ok(super::ModeChange::Nonblocking);
+    #[cfg(not(any(target_os = "linux", kqueue)))]
+    Ok(super::ModeChange::Kept)
+}
+
 /// Starts connecting a non-blocking socket. `Ok` means connected already;
 /// [`Errno::INPROGRESS`] that the result comes with writability. An
 /// interrupted connect also continues in the kernel (a retry would report

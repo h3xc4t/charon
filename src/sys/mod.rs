@@ -24,6 +24,7 @@ use crate::op::{
     BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
     Symlinks, SyscallOpKind, UnlinkKind,
 };
+use crate::resource::ResourceKind;
 
 /// A descriptor's number, owned elsewhere.
 #[cfg(unix)]
@@ -232,6 +233,61 @@ pub(crate) struct RegisteredFile {
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// What registration changed in the descriptor's mode, undone when the
+    /// engine lets go of it.
+    pub(crate) mode: ModeChange,
+}
+
+/// What registration changed in a descriptor's mode, to undo when the
+/// engine lets go of it (decision 38). The mode belongs to the open file
+/// description, which duplicates the caller kept share meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ModeChange {
+    /// Nothing: the primary works with the mode found.
+    Kept,
+    /// `O_NONBLOCK` set on a socket, which a readiness driver needs for
+    /// `accept` and `connect` (`unix::ready_check`).
+    #[cfg(any(target_os = "linux", kqueue))]
+    Nonblocking,
+}
+
+impl ModeChange {
+    /// Restores the mode registration found.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(
+            unused_variables,
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only readiness drivers change the mode"
+        )
+    )]
+    pub(crate) fn undo(self, descriptor: &OwnedDescriptor) -> Result<(), Error> {
+        match self {
+            Self::Kept => Ok(()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Nonblocking => os::set_nonblocking(std::os::fd::AsFd::as_fd(descriptor), false),
+        }
+    }
+
+    /// Makes the change again, after an [`undo`](Self::undo) whose
+    /// unregistration failed.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(
+            unused_variables,
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only readiness drivers change the mode"
+        )
+    )]
+    pub(crate) fn redo(self, descriptor: &OwnedDescriptor) -> Result<(), Error> {
+        match self {
+            Self::Kept => Ok(()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Nonblocking => os::set_nonblocking(std::os::fd::AsFd::as_fd(descriptor), true),
+        }
+    }
 }
 
 /// How the primary driver holds a registered descriptor, decided once at
@@ -1110,6 +1166,41 @@ impl<'env> Primary<'env> {
 
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
+    }
+
+    /// Sets the mode this primary needs on a descriptor of `kind`, and
+    /// says what it changed: readiness drivers need sockets non-blocking
+    /// for `accept` and `connect`; io_uring and completion ports work in
+    /// either mode, and transfers on pipes and terminals never wait on
+    /// a readiness driver (`RWF_NOWAIT`, or kqueue's reported amount), so
+    /// those are left alone.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only readiness drivers change the mode"
+        )
+    )]
+    pub(crate) fn adopt_mode(
+        &self,
+        descriptor: &OwnedDescriptor,
+        kind: ResourceKind,
+    ) -> Result<ModeChange, Error> {
+        let socket_kind = match kind {
+            ResourceKind::Seekable | ResourceKind::Directory => false,
+            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
+        };
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) if socket_kind => os::nonblocking_socket(descriptor),
+            #[cfg(kqueue)]
+            Self::Kqueue(_) if socket_kind => os::nonblocking_socket(descriptor),
+            _ => {
+                let _: (&OwnedDescriptor, bool) = (descriptor, socket_kind);
+                Ok(ModeChange::Kept)
+            }
+        }
     }
 
     /// Prepares a descriptor for registration in the engine's file table
