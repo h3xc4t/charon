@@ -294,7 +294,10 @@ descriptor, so the raw controls are operations behind opt-ins
 
 - **Engine state is guarded.** Through the table charon refuses
   commands that change what the engine relies on (`F_SETFL` clearing
-  `O_NONBLOCK`, `F_SETFD`, the options in no tier); through `RawIoctl`
+  `O_NONBLOCK` or setting `O_APPEND`, `O_DIRECT` or `O_ASYNC`;
+  `F_SETFD`; `F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG`, `F_NOTIFY` and
+  `F_SETLEASE`, which have the kernel signal the process; the options in
+  no tier); through `RawIoctl`
   and `RawUringCmd` (`FIONBIO`) not doing so is part of the `# Safety`
   obligation.
 - **Blocking commands** (`F_SETLKW`, any command not in the table)

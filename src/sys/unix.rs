@@ -1453,3 +1453,54 @@ mod tests {
         assert!(populates());
     }
 }
+
+/// Whether the kernel attaches the upper-layer protocol `name` to a TCP
+/// socket of this process (`"tls"` for `HardwareCaps::KTLS`): `TCP_ULP` on a new,
+/// unconnected socket fails with `ENOTCONN` once the module is found
+/// (`tcp_set_ulp`, then `tls_init` in `net/tls/tls_main.c`), and with
+/// `ENOENT` if it is not loaded and this process may not load it. Any
+/// other answer, or no IPv4 TCP socket at all, is "no".
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn ulp_attaches(name: &[u8]) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let Ok(socket) = rustix::net::socket_with(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    ) else {
+        return false;
+    };
+    let Ok(len) = libc::socklen_t::try_from(name.len()) else {
+        return false;
+    };
+    // SAFETY: `socket` is open for the call; `name` is `len` readable
+    // bytes, and `TCP_ULP` reads at most `optlen` of them.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_ULP,
+            name.as_ptr().cast(),
+            len,
+        )
+    };
+    result != 0 && Errno::from_io_error(&std::io::Error::last_os_error()) == Some(Errno::NOTCONN)
+}
+
+#[cfg(all(test, target_os = "linux", not(miri)))]
+mod ulp_tests {
+    use super::ulp_attaches;
+
+    /// The probe tells a protocol the kernel has from one it has not: a
+    /// loaded `tls` module answers `ENOTCONN`; a name no module has never
+    /// attaches (negative control).
+    #[test]
+    fn ulp_probe_tells_loaded_from_unknown() {
+        assert!(!ulp_attaches(b"charon-no-such-ulp"));
+        if std::path::Path::new("/sys/module/tls").is_dir() {
+            assert!(ulp_attaches(b"tls"), "tls is loaded, so TCP_ULP must find it");
+        }
+    }
+}

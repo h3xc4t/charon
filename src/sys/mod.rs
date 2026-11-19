@@ -37,6 +37,7 @@ pub(crate) use crate::path::{RawMetadata, RawPath};
 pub(crate) mod console;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
+pub(crate) mod fcntl;
 #[cfg(windows)]
 pub(crate) mod iocp;
 #[cfg(kqueue)]

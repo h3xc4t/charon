@@ -1,0 +1,2387 @@
+//! Branded operation DAGs, typed ports and one-pass topological planning
+//! (decisions 21, 40 and 41 in `docs/architecture.md`).
+//!
+//! [`OpGraph::build`] and [`OpGraph::build_with`] hand a closure a
+//! [`GraphBuilder<'g>`] whose invariant lifetime `'g` brands every
+//! [`NodeId<'g, P>`]. Because a handle can only be named by operations added
+//! after it inside the same builder scope, every edge satisfies `src < dst`
+//! (acyclicity and topological ordering) by construction:
+//!
+//! ```compile_fail,E0521
+//! use charon::graph::{OpGraph, Ownership};
+//!
+//! let _ = OpGraph::build(|b1| {
+//!     let read = b1.read_seekable(Ownership::Intermediate, &[])?;
+//!     let _ = OpGraph::build(|b2| {
+//!         let _ = b2.send_sequential(read, Ownership::Intermediate, &[])?;
+//!         Ok(())
+//!     });
+//!     Ok(())
+//! });
+//! ```
+//!
+//! A branded handle cannot escape its builder closure either:
+//!
+//! ```compile_fail,E0521
+//! use charon::graph::{OpGraph, Ownership};
+//!
+//! let mut escaped = None;
+//! let _ = OpGraph::build(|b| {
+//!     escaped = Some(b.read_seekable(Ownership::Intermediate, &[])?);
+//!     Ok(())
+//! });
+//! ```
+//!
+//! Or be returned directly from [`OpGraph::build_with`]:
+//!
+//! ```compile_fail
+//! use charon::graph::{OpGraph, Ownership};
+//!
+//! let _ = OpGraph::build_with(|b| b.read_seekable(Ownership::Intermediate, &[]));
+//! ```
+//!
+//! Edges also carry a sealed [`PortKind`] marker (`NoData`, [`BufferPort`],
+//! [`SeekablePort`], [`SequentialPort`]), so mismatched ports fail to compile:
+//!
+//! ```compile_fail,E0308
+//! use charon::graph::{OpGraph, Ownership};
+//!
+//! let _ = OpGraph::build(|b| {
+//!     let buf = b.read_seekable(Ownership::Intermediate, &[])?;
+//!     let _ = b.read_from_seekable(buf, Ownership::Intermediate, &[])?;
+//!     Ok(())
+//! });
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use charon::graph::{OpGraph, Ownership};
+//!
+//! let _ = OpGraph::build(|b| {
+//!     let file = b.seekable_source(&[])?;
+//!     let _ = b.send_sequential(file, Ownership::Intermediate, &[])?;
+//!     Ok(())
+//! });
+//! ```
+//!
+//! The [`PortKind`] trait itself is sealed and cannot be implemented downstream:
+//!
+//! ```compile_fail,E0277
+//! enum CustomPort {}
+//! impl charon::graph::PortKind for CustomPort {}
+//! ```
+//!
+//! ```compile_fail,E0603
+//! enum CustomPort {}
+//! impl charon::graph::sealed::Sealed for CustomPort {}
+//! ```
+
+use core::marker::PhantomData;
+
+use crate::error::{Error, ErrorKind};
+use crate::op::{CancelEffect, FailureEffect, TerminalOutcome};
+
+/// Maximum number of nodes in a single [`OpGraph`].
+pub const MAX_NODES: usize = 64;
+
+/// Maximum number of edges in a single [`OpGraph`].
+pub const MAX_EDGES: usize = 256;
+
+const _: () = assert!(MAX_NODES <= 65_535, "node indices must fit in u16");
+
+mod sealed {
+    // `pub` on purpose: `pub(crate)` here would put a private trait in the
+    // public bounds of `PortKind` (`private_bounds` is denied).
+    pub trait Sealed {}
+
+    pub trait PortRule {
+        const PORT: super::Port;
+    }
+}
+
+/// Runtime representation of a [`PortKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Port {
+    /// Execution-order dependency only; no data payload crosses the edge.
+    NoData,
+    /// A graph-owned intermediate or caller-provided byte buffer.
+    Buffer,
+    /// A seekable descriptor (regular file or block device).
+    Seekable,
+    /// A sequential stream descriptor (socket, pipe or FIFO).
+    Sequential,
+}
+
+impl Port {
+    /// Runtime [`Port`] corresponding to a compile-time [`PortKind`] marker `P`.
+    #[must_use]
+    pub const fn of<P: PortKind>() -> Self {
+        P::PORT
+    }
+}
+
+/// Sealed marker trait for typed graph ports ([`NoData`], [`BufferPort`],
+/// [`SeekablePort`], [`SequentialPort`]).
+pub trait PortKind: sealed::Sealed + sealed::PortRule {}
+
+/// Port marker for execution-order dependencies and sinks with no data output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NoData {}
+
+/// Port marker for nodes that produce or consume a byte buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BufferPort {}
+
+/// Port marker for nodes that provide or accept a seekable descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SeekablePort {}
+
+/// Port marker for nodes that provide or accept a sequential descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SequentialPort {}
+
+impl sealed::Sealed for NoData {}
+impl sealed::Sealed for BufferPort {}
+impl sealed::Sealed for SeekablePort {}
+impl sealed::Sealed for SequentialPort {}
+
+impl sealed::PortRule for NoData {
+    const PORT: Port = Port::NoData;
+}
+impl sealed::PortRule for BufferPort {
+    const PORT: Port = Port::Buffer;
+}
+impl sealed::PortRule for SeekablePort {
+    const PORT: Port = Port::Seekable;
+}
+impl sealed::PortRule for SequentialPort {
+    const PORT: Port = Port::Sequential;
+}
+
+impl PortKind for NoData {}
+impl PortKind for BufferPort {}
+impl PortKind for SeekablePort {}
+impl PortKind for SequentialPort {}
+
+// Lock in the marker trait contract, as in `state.rs`.
+const _: () = {
+    const fn assert_marker<T: core::fmt::Debug + Copy + Ord + core::hash::Hash + Send + Sync>() {}
+
+    assert_marker::<NoData>();
+    assert_marker::<BufferPort>();
+    assert_marker::<SeekablePort>();
+    assert_marker::<SequentialPort>();
+};
+
+/// Whether a node's buffer output is observed by the caller upon completion
+/// or stays internal to the graph as an intermediate handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Ownership {
+    /// Graph-owned intermediate buffer handed along an edge inside the engine;
+    /// eligible for planner fusion when consumed by a single downstream node.
+    Intermediate,
+    /// Caller-observed buffer: the caller expects this buffer back in `Done`,
+    /// so the planner never elides its output.
+    Observed,
+}
+
+/// Whether kernel TLS (kTLS) encrypts what is sent on a sequential
+/// descriptor: a property of that descriptor, set by the caller's
+/// `setsockopt(TCP_ULP, "tls")` and `TLS_TX`, never of the whole plan
+/// (decision 41: "on a kTLS socket"). The planner drops an
+/// `AeadEncrypt` before a send only where the send's descriptor node says
+/// [`Tx`](Self::Tx); a send with no descriptor node, or one on an
+/// [`Off`](Self::Off) descriptor, keeps its encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum KernelTls {
+    /// No kernel TLS: bytes sent go out as given.
+    #[default]
+    Off,
+    /// Kernel TLS transmit is configured: the kernel encrypts what is sent.
+    Tx,
+}
+
+impl Ownership {
+    /// Whether the caller observes this node's buffer output (`Observed`).
+    #[must_use]
+    pub const fn is_observed(self) -> bool {
+        matches!(self, Self::Observed)
+    }
+}
+
+/// Kind of CPU/SIMD transform executed by [`NodeOp::CpuTransform`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TransformKind {
+    /// Copy bytes between buffers.
+    Copy,
+    /// Compress bytes.
+    Compress,
+    /// Decompress bytes.
+    Decompress,
+    /// Compute a digest over bytes.
+    Hash,
+}
+
+flat_enum! {
+    /// Payload-free discriminator for [`NodeOp`], used by the `const` rewrite
+    /// rule table.
+    #[derive(PartialOrd, Ord)]
+    pub enum NodeOpKind {
+        /// Provides a seekable descriptor.
+        SeekableSource,
+        /// Provides a sequential descriptor.
+        SequentialSource,
+        /// Provides an initial buffer.
+        BufferSource,
+        /// Read from a seekable descriptor into a buffer.
+        ReadSeekable,
+        /// Write a buffer to a seekable descriptor.
+        WriteSeekable,
+        /// Send a buffer on a sequential descriptor.
+        SendSequential,
+        /// Receive from a sequential descriptor into a buffer.
+        RecvSequential,
+        /// Userspace AEAD encryption over a buffer.
+        AeadEncrypt,
+        /// Single CPU/SIMD buffer transform.
+        CpuTransform,
+        /// Kernel-space splice from a seekable source to a sequential sink.
+        Splice,
+        /// Kernel-space copy between two seekable files.
+        CopyFileRange,
+        /// Two adjacent CPU/SIMD buffer transforms fused into one task.
+        FusedCpuTransform,
+        /// Pure ordering barrier.
+        Barrier,
+    }
+}
+
+/// Operation descriptor stored on each [`GraphNode`] and [`PlannedNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NodeOp {
+    /// Provides a seekable descriptor ([`Port::Seekable`]).
+    SeekableSource,
+    /// Provides a sequential descriptor ([`Port::Sequential`]).
+    SequentialSource {
+        /// Whether kernel TLS encrypts what is sent on this descriptor.
+        tls: KernelTls,
+    },
+    /// Provides an initial buffer ([`Port::Buffer`]).
+    BufferSource {
+        /// Whether the caller receives this buffer back on completion.
+        ownership: Ownership,
+    },
+    /// Read from a seekable file into a buffer ([`Port::Buffer`]).
+    ReadSeekable {
+        /// Whether the caller receives the read buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Write a buffer to a seekable file ([`Port::NoData`]).
+    WriteSeekable {
+        /// Whether the caller receives the written buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Send a buffer on a sequential descriptor ([`Port::NoData`]).
+    SendSequential {
+        /// Whether the caller receives the sent buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Receive from a sequential descriptor into a buffer ([`Port::Buffer`]).
+    RecvSequential {
+        /// Whether the caller receives the received buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Encrypt a buffer with userspace AEAD ([`Port::Buffer`]).
+    AeadEncrypt {
+        /// Whether the caller receives the encrypted buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Run a CPU/SIMD buffer transform ([`Port::Buffer`]).
+    CpuTransform {
+        /// Which transform to run.
+        kind: TransformKind,
+        /// Whether the caller receives the transformed buffer back in `Done`.
+        ownership: Ownership,
+    },
+    /// Kernel-space splice from a seekable file to a sequential descriptor
+    /// ([`Port::NoData`]).
+    Splice,
+    /// Kernel-space file-range copy between seekable descriptors
+    /// ([`Port::NoData`]).
+    CopyFileRange,
+    /// Two adjacent CPU/SIMD transforms fused into one task ([`Port::Buffer`]).
+    FusedCpuTransform {
+        /// First transform stage.
+        first: TransformKind,
+        /// Second transform stage, consuming the first stage's output.
+        second: TransformKind,
+        /// Ownership of the second stage's output buffer.
+        ownership: Ownership,
+    },
+    /// Execution-order barrier ([`Port::NoData`]).
+    Barrier,
+}
+
+impl NodeOp {
+    /// Payload-free discriminator of this operation.
+    #[must_use]
+    pub const fn kind(self) -> NodeOpKind {
+        match self {
+            Self::SeekableSource => NodeOpKind::SeekableSource,
+            Self::SequentialSource { .. } => NodeOpKind::SequentialSource,
+            Self::BufferSource { .. } => NodeOpKind::BufferSource,
+            Self::ReadSeekable { .. } => NodeOpKind::ReadSeekable,
+            Self::WriteSeekable { .. } => NodeOpKind::WriteSeekable,
+            Self::SendSequential { .. } => NodeOpKind::SendSequential,
+            Self::RecvSequential { .. } => NodeOpKind::RecvSequential,
+            Self::AeadEncrypt { .. } => NodeOpKind::AeadEncrypt,
+            Self::CpuTransform { .. } => NodeOpKind::CpuTransform,
+            Self::Splice => NodeOpKind::Splice,
+            Self::CopyFileRange => NodeOpKind::CopyFileRange,
+            Self::FusedCpuTransform { .. } => NodeOpKind::FusedCpuTransform,
+            Self::Barrier => NodeOpKind::Barrier,
+        }
+    }
+
+    /// Output [`Port`] produced by this operation.
+    #[must_use]
+    pub const fn output_port(self) -> Port {
+        match self {
+            Self::SeekableSource => Port::Seekable,
+            Self::SequentialSource { .. } => Port::Sequential,
+            Self::BufferSource { .. }
+            | Self::ReadSeekable { .. }
+            | Self::RecvSequential { .. }
+            | Self::AeadEncrypt { .. }
+            | Self::CpuTransform { .. }
+            | Self::FusedCpuTransform { .. } => Port::Buffer,
+            Self::WriteSeekable { .. }
+            | Self::SendSequential { .. }
+            | Self::Splice
+            | Self::CopyFileRange
+            | Self::Barrier => Port::NoData,
+        }
+    }
+
+    /// Whether the caller observes this node's buffer (`Ownership::Observed`).
+    #[must_use]
+    pub const fn is_observed(self) -> bool {
+        match self {
+            Self::BufferSource { ownership }
+            | Self::ReadSeekable { ownership }
+            | Self::WriteSeekable { ownership }
+            | Self::SendSequential { ownership }
+            | Self::RecvSequential { ownership }
+            | Self::AeadEncrypt { ownership }
+            | Self::CpuTransform { ownership, .. }
+            | Self::FusedCpuTransform { ownership, .. } => ownership.is_observed(),
+            Self::SeekableSource
+            | Self::SequentialSource { .. }
+            | Self::Splice
+            | Self::CopyFileRange
+            | Self::Barrier => false,
+        }
+    }
+}
+
+/// An invariant-branded node identifier inside an [`OpGraph::build`] scope.
+///
+/// The lifetime `'g` is invariant (`PhantomData<fn(&'g ()) -> &'g ()>`), so
+/// a `NodeId` created by one [`GraphBuilder`] cannot be passed to another or
+/// returned out of the closure. `P` tracks the node's output [`PortKind`].
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId<'g, P: PortKind = NoData> {
+    index: u16,
+    brand: PhantomData<fn(&'g ()) -> &'g ()>,
+    port: PhantomData<fn() -> P>,
+}
+
+impl<P: PortKind> Clone for NodeId<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: PortKind> Copy for NodeId<'_, P> {}
+
+impl<'g, P: PortKind> NodeId<'g, P> {
+    /// Topological index of this node within the graph being built.
+    #[must_use]
+    pub const fn index(self) -> u16 {
+        self.index
+    }
+
+    /// Converts this handle into an execution-order dependency handle
+    /// ([`NoData`]), allowing downstream nodes to depend on completion without
+    /// consuming a typed data port.
+    #[must_use]
+    pub const fn as_dep(self) -> NodeId<'g, NoData> {
+        NodeId { index: self.index, brand: PhantomData, port: PhantomData }
+    }
+}
+
+/// Semantic kind of a graph edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EdgeKind {
+    /// Execution-order dependency (`Port::NoData`).
+    Dependency,
+    /// Sequential stream-order dependency (`Port::NoData`): never reversed or
+    /// collapsed across distinct planned nodes.
+    StreamOrder,
+    /// Graph-owned or caller-provided buffer handoff (`Port::Buffer`).
+    DataHandoff,
+    /// Descriptor handoff (`Port::Seekable` or `Port::Sequential`).
+    DescriptorHandoff,
+}
+
+/// A node inside an unrewritten [`OpGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GraphNode {
+    /// Operation performed by this node.
+    pub op: NodeOp,
+    /// Runtime output port kind of this node.
+    pub output_port: Port,
+}
+
+/// A directed edge inside an [`OpGraph`] or [`PlannedGraph`], always satisfying
+/// `src < dst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GraphEdge {
+    /// Source node index (`src < dst`).
+    pub src: u16,
+    /// Destination node index (`src < dst`).
+    pub dst: u16,
+    /// Runtime port kind carried across the edge.
+    pub port: Port,
+    /// Semantic role of the edge.
+    pub kind: EdgeKind,
+}
+
+/// Branded builder passed to the closure of [`OpGraph::build`] and
+/// [`OpGraph::build_with`].
+#[derive(Debug)]
+pub struct GraphBuilder<'g> {
+    nodes: heapless::Vec<GraphNode, MAX_NODES>,
+    edges: heapless::Vec<GraphEdge, MAX_EDGES>,
+    brand: PhantomData<fn(&'g ()) -> &'g ()>,
+}
+
+impl<'g> GraphBuilder<'g> {
+    const fn new() -> Self {
+        Self { nodes: heapless::Vec::new(), edges: heapless::Vec::new(), brand: PhantomData }
+    }
+
+    /// Number of nodes added so far.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of edges added so far.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Adds a node and its incoming edges transactionally: if capacity is
+    /// exceeded, neither `self.nodes` nor `self.edges` changes.
+    fn push_node<P: PortKind>(
+        &mut self,
+        op: NodeOp,
+        fixed_edges: &[(u16, Port, EdgeKind)],
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, P>, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        if self.nodes.len() >= MAX_NODES {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let dst = u16::try_from(self.nodes.len()).map_err(|_| invalid())?;
+        let new_edges = fixed_edges.len().checked_add(after.len()).ok_or_else(invalid)?;
+        let total_edges = self.edges.len().checked_add(new_edges).ok_or_else(invalid)?;
+        if total_edges > MAX_EDGES {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        for &(src, _, _) in fixed_edges {
+            if src >= dst {
+                return Err(invalid());
+            }
+        }
+        for &dep in after {
+            if dep.index >= dst {
+                return Err(invalid());
+            }
+        }
+
+        // Validation succeeded; commit without failing.
+        self.nodes.push(GraphNode { op, output_port: P::PORT }).ok();
+        for &(src, port, kind) in fixed_edges {
+            self.edges.push(GraphEdge { src, dst, port, kind }).ok();
+        }
+        for &dep in after {
+            self.edges
+                .push(GraphEdge {
+                    src: dep.index,
+                    dst,
+                    port: Port::NoData,
+                    kind: EdgeKind::Dependency,
+                })
+                .ok();
+        }
+        Ok(NodeId { index: dst, brand: PhantomData, port: PhantomData })
+    }
+
+    /// Adds a seekable descriptor source node (`SeekablePort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn seekable_source(
+        &mut self,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SeekablePort>, Error> {
+        self.push_node(NodeOp::SeekableSource, &[], after)
+    }
+
+    /// Adds a sequential descriptor source node (`SequentialPort`); `tls`
+    /// says whether kernel TLS encrypts what is sent on it ([`KernelTls`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn sequential_source(
+        &mut self,
+        tls: KernelTls,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SequentialPort>, Error> {
+        self.push_node(NodeOp::SequentialSource { tls }, &[], after)
+    }
+
+    /// Adds a caller-provided initial buffer source node (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn buffer_source(
+        &mut self,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(NodeOp::BufferSource { ownership }, &[], after)
+    }
+
+    /// Adds a seekable read node over an external target (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn read_seekable(
+        &mut self,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(NodeOp::ReadSeekable { ownership }, &[], after)
+    }
+
+    /// Adds a seekable read node bound to `target` (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn read_from_seekable(
+        &mut self,
+        target: NodeId<'g, SeekablePort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::ReadSeekable { ownership },
+            &[(target.index, Port::Seekable, EdgeKind::DescriptorHandoff)],
+            after,
+        )
+    }
+
+    /// Adds a seekable write node consuming `data` (`NoData`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn write_seekable(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::WriteSeekable { ownership },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Adds a seekable write node bound to `target` and consuming `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn write_to_seekable(
+        &mut self,
+        target: NodeId<'g, SeekablePort>,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::WriteSeekable { ownership },
+            &[
+                (target.index, Port::Seekable, EdgeKind::DescriptorHandoff),
+                (data.index, Port::Buffer, EdgeKind::DataHandoff),
+            ],
+            after,
+        )
+    }
+
+    /// Adds a sequential send node consuming `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn send_sequential(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::SendSequential { ownership },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Adds a sequential send node consuming `data` and ordered strictly after
+    /// `stream_prev` via [`EdgeKind::StreamOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn send_sequential_after_stream(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        stream_prev: NodeId<'g, NoData>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::SendSequential { ownership },
+            &[
+                (data.index, Port::Buffer, EdgeKind::DataHandoff),
+                (stream_prev.index, Port::NoData, EdgeKind::StreamOrder),
+            ],
+            after,
+        )
+    }
+
+    /// Adds a sequential send node bound to `target` and consuming `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn send_to_sequential(
+        &mut self,
+        target: NodeId<'g, SequentialPort>,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::SendSequential { ownership },
+            &[
+                (target.index, Port::Sequential, EdgeKind::DescriptorHandoff),
+                (data.index, Port::Buffer, EdgeKind::DataHandoff),
+            ],
+            after,
+        )
+    }
+
+    /// Adds a sequential send node bound to `target`, consuming `data`, and
+    /// ordered strictly after `stream_prev` via [`EdgeKind::StreamOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn send_to_sequential_after_stream(
+        &mut self,
+        target: NodeId<'g, SequentialPort>,
+        data: NodeId<'g, BufferPort>,
+        stream_prev: NodeId<'g, NoData>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::SendSequential { ownership },
+            &[
+                (target.index, Port::Sequential, EdgeKind::DescriptorHandoff),
+                (data.index, Port::Buffer, EdgeKind::DataHandoff),
+                (stream_prev.index, Port::NoData, EdgeKind::StreamOrder),
+            ],
+            after,
+        )
+    }
+
+    /// Adds a sequential receive node over an external target (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn recv_sequential(
+        &mut self,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(NodeOp::RecvSequential { ownership }, &[], after)
+    }
+
+    /// Adds a sequential receive node bound to `target` (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn recv_from_sequential(
+        &mut self,
+        target: NodeId<'g, SequentialPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::RecvSequential { ownership },
+            &[(target.index, Port::Sequential, EdgeKind::DescriptorHandoff)],
+            after,
+        )
+    }
+
+    /// Adds a sequential receive node ordered strictly after `stream_prev`
+    /// via [`EdgeKind::StreamOrder`] (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn recv_sequential_after_stream(
+        &mut self,
+        stream_prev: NodeId<'g, NoData>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::RecvSequential { ownership },
+            &[(stream_prev.index, Port::NoData, EdgeKind::StreamOrder)],
+            after,
+        )
+    }
+
+    /// Adds a userspace AEAD encryption node over `data` (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn aead_encrypt(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::AeadEncrypt { ownership },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Adds a CPU/SIMD buffer transform node over `data` (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn cpu_transform(
+        &mut self,
+        kind: TransformKind,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::CpuTransform { kind, ownership },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Adds an explicit kernel splice node from `from` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn splice(
+        &mut self,
+        from: NodeId<'g, SeekablePort>,
+        to: NodeId<'g, SequentialPort>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::Splice,
+            &[
+                (from.index, Port::Seekable, EdgeKind::DescriptorHandoff),
+                (to.index, Port::Sequential, EdgeKind::DescriptorHandoff),
+            ],
+            after,
+        )
+    }
+
+    /// Adds an explicit kernel `copy_file_range` node from `from` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn copy_file_range(
+        &mut self,
+        from: NodeId<'g, SeekablePort>,
+        to: NodeId<'g, SeekablePort>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::CopyFileRange,
+            &[
+                (from.index, Port::Seekable, EdgeKind::DescriptorHandoff),
+                (to.index, Port::Seekable, EdgeKind::DescriptorHandoff),
+            ],
+            after,
+        )
+    }
+
+    /// Adds an execution-order barrier node depending on `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn barrier(&mut self, after: &[NodeId<'g, NoData>]) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(NodeOp::Barrier, &[], after)
+    }
+
+    /// Adds a stream-order barrier strictly after `stream_prev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn stream_barrier(
+        &mut self,
+        stream_prev: NodeId<'g, NoData>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(
+            NodeOp::Barrier,
+            &[(stream_prev.index, Port::NoData, EdgeKind::StreamOrder)],
+            after,
+        )
+    }
+}
+
+/// Topologically ordered DAG of I/O and compute operations.
+///
+/// Built via [`OpGraph::build`] or [`OpGraph::build_with`], then lowered once
+/// before submission via [`OpGraph::plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpGraph {
+    nodes: heapless::Vec<GraphNode, MAX_NODES>,
+    edges: heapless::Vec<GraphEdge, MAX_EDGES>,
+}
+
+impl OpGraph {
+    /// Builds an [`OpGraph`] inside an invariant-branded scope.
+    ///
+    /// Every [`NodeId`] created inside `f` is tied to the scope's invariant
+    /// lifetime, proving `src < dst` and acyclicity at compile time.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f` (such as [`ErrorKind::Busy`] if
+    /// [`MAX_NODES`] or [`MAX_EDGES`] is exceeded).
+    pub fn build<F>(f: F) -> Result<Self, Error>
+    where
+        F: for<'g> FnOnce(&mut GraphBuilder<'g>) -> Result<(), Error>,
+    {
+        let (graph, ()) = Self::build_with(f)?;
+        Ok(graph)
+    }
+
+    /// Builds an [`OpGraph`] and returns a user-supplied non-branded summary
+    /// value `R` (such as raw node indices from [`NodeId::index`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f`.
+    pub fn build_with<R, F>(f: F) -> Result<(Self, R), Error>
+    where
+        F: for<'g> FnOnce(&mut GraphBuilder<'g>) -> Result<R, Error>,
+    {
+        let mut builder = GraphBuilder::new();
+        let value = f(&mut builder)?;
+        Ok((Self { nodes: builder.nodes, edges: builder.edges }, value))
+    }
+
+    /// Nodes in topological order (`0..self.len()`).
+    #[must_use]
+    pub fn nodes(&self) -> &[GraphNode] {
+        self.nodes.as_slice()
+    }
+
+    /// Edges of the graph; every edge satisfies `src < dst`.
+    #[must_use]
+    pub fn edges(&self) -> &[GraphEdge] {
+        self.edges.as_slice()
+    }
+
+    /// Number of nodes in the graph.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the graph contains zero nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Rewrites this graph in a single topological pass using `caps` and the
+    /// `const` rewrite rule table (decision 41).
+    ///
+    /// ```
+    /// use charon::graph::{NodeOp, OpGraph, Ownership, PlanCaps};
+    ///
+    /// let graph = OpGraph::build(|b| {
+    ///     let r = b.read_seekable(Ownership::Intermediate, &[])?;
+    ///     let _ = b.send_sequential(r, Ownership::Intermediate, &[])?;
+    ///     Ok(())
+    /// })
+    /// .expect("valid graph");
+    ///
+    /// let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+    /// assert_eq!(planned.len(), 1);
+    /// assert_eq!(planned.nodes()[0].op, NodeOp::Splice);
+    /// ```
+    #[must_use]
+    pub fn plan(&self, caps: &PlanCaps) -> PlannedGraph {
+        let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(&self.nodes, &self.edges, *caps);
+        let mut nodes = heapless::Vec::new();
+        nodes.extend_from_slice(planned.nodes.as_slice()).ok();
+        let mut edges = heapless::Vec::new();
+        edges.extend_from_slice(planned.edges.as_slice()).ok();
+        let mut outcome_map = heapless::Vec::new();
+        outcome_map.extend_from_slice(planned.outcome_map.as_slice()).ok();
+        PlannedGraph { nodes, edges, outcome_map }
+    }
+}
+
+const EMPTY_PLANNED_NODE: PlannedNode =
+    PlannedNode { op: NodeOp::Barrier, output_port: Port::NoData };
+const EMPTY_EDGE: GraphEdge =
+    GraphEdge { src: 0, dst: 0, port: Port::NoData, kind: EdgeKind::Dependency };
+const EMPTY_TARGET: OutcomeTarget = OutcomeTarget::Direct(0);
+const EMPTY_OUTCOME: NodeOutcome = TerminalOutcome::Completed(0);
+
+/// Fixed-capacity `Copy` list avoiding `MaybeUninit`/`Drop` loops during Kani
+/// symbolic execution.
+struct FixedList<T: Copy, const CAP: usize> {
+    items: [T; CAP],
+    len: usize,
+}
+
+impl<T: Copy, const CAP: usize> FixedList<T, CAP> {
+    const fn new(fill: T) -> Self {
+        Self { items: [fill; CAP], len: 0 }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, value: T) -> bool {
+        let Some(slot) = self.items.get_mut(self.len) else {
+            return false;
+        };
+        *slot = value;
+        self.len = self.len.saturating_add(1);
+        true
+    }
+
+    fn get(&self, index: usize) -> Option<&T> {
+        if index < self.len { self.items.get(index) } else { None }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+}
+
+struct BoundedPlan<const N: usize, const E: usize> {
+    nodes: FixedList<PlannedNode, N>,
+    edges: FixedList<GraphEdge, E>,
+    outcome_map: FixedList<OutcomeTarget, N>,
+}
+
+fn plan_bounded<const N: usize, const E: usize>(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    caps: PlanCaps,
+) -> BoundedPlan<N, E> {
+    if nodes.is_empty() {
+        return BoundedPlan {
+            nodes: FixedList::new(EMPTY_PLANNED_NODE),
+            edges: FixedList::new(EMPTY_EDGE),
+            outcome_map: FixedList::new(EMPTY_TARGET),
+        };
+    }
+
+    let stats = EdgeStats::<N>::collect::<E>(nodes, edges);
+    let plan_state = lower_nodes::<N>(nodes, &stats, caps);
+    let planned_edges = remap_edges::<N, E>(edges, &plan_state.orig_to_planned);
+
+    BoundedPlan {
+        nodes: plan_state.planned_nodes,
+        edges: planned_edges,
+        outcome_map: plan_state.outcome_map,
+    }
+}
+
+/// Single topological pass `0..nodes.len()` applying `REWRITE_RULES`.
+fn lower_nodes<const N: usize>(
+    nodes: &[GraphNode],
+    stats: &EdgeStats<N>,
+    caps: PlanCaps,
+) -> PlanPassState<N> {
+    let mut defer_from: [Option<(u16, NodeOp)>; N] = [None; N];
+    let mut orig_to_planned: [u16; N] = [0; N];
+    let mut planned_nodes = FixedList::new(EMPTY_PLANNED_NODE);
+    let mut outcome_buf: [OutcomeTarget; N] = [EMPTY_TARGET; N];
+
+    for i in 0..N {
+        let Some(&node) = nodes.get(i) else {
+            break;
+        };
+        let Ok(i_u16) = u16::try_from(i) else {
+            break;
+        };
+        if let Some(Some((producer_u16, fused_op))) = defer_from.get(i).copied() {
+            emit_fused(
+                producer_u16,
+                i_u16,
+                fused_op,
+                &mut planned_nodes,
+                &mut orig_to_planned,
+                &mut outcome_buf,
+            );
+            continue;
+        }
+        if let Some((consumer_u16, fused_op)) =
+            try_defer_forward(nodes, i, node.op, stats, &defer_from, caps)
+            && let Some(slot) = defer_from.get_mut(usize::from(consumer_u16))
+        {
+            *slot = Some((i_u16, fused_op));
+            continue;
+        }
+        emit_direct(i_u16, node.op, &mut planned_nodes, &mut orig_to_planned, &mut outcome_buf);
+    }
+
+    let mut outcome_map = FixedList::new(EMPTY_TARGET);
+    for i in 0..N {
+        if i >= nodes.len() {
+            break;
+        }
+        if let Some(&target) = outcome_buf.get(i) {
+            outcome_map.push(target);
+        }
+    }
+
+    PlanPassState { planned_nodes, orig_to_planned, outcome_map }
+}
+
+/// Checks whether node `i` can fuse into its unique buffer consumer `v`,
+/// deferring emission until `v` is visited.
+fn try_defer_forward<const N: usize>(
+    nodes: &[GraphNode],
+    i: usize,
+    op_i: NodeOp,
+    stats: &EdgeStats<N>,
+    defer_from: &[Option<(u16, NodeOp)>],
+    caps: PlanCaps,
+) -> Option<(u16, NodeOp)> {
+    if stats.defer_blocked.get(i).copied().unwrap_or(true) {
+        return None;
+    }
+    if stats.buf_out_count.get(i).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let consumer_u16 = stats.buf_out_target.get(i).copied().flatten()?;
+    let consumer = usize::from(consumer_u16);
+    if consumer <= i || consumer >= nodes.len() {
+        return None;
+    }
+    if stats.buf_in_count.get(consumer).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    if defer_from.get(consumer).copied().flatten().is_some() {
+        return None;
+    }
+    let consumer_op = nodes.get(consumer)?.op;
+    let sink = stats.seq_in_tls.get(consumer).copied().unwrap_or(KernelTls::Off);
+    let fused_op = match_rewrite(op_i, consumer_op, caps, sink)?;
+    Some((consumer_u16, fused_op))
+}
+
+/// Capabilities inspected during [`OpGraph::plan`].
+///
+/// Kernel TLS is not here: it belongs to each descriptor
+/// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PlanCaps {
+    /// Whether in-kernel `splice(2)` is active.
+    pub has_splice: bool,
+    /// Whether in-kernel `copy_file_range(2)` is active.
+    pub has_copy_file_range: bool,
+    /// Whether `CpuBound` task fusion is enabled.
+    pub cpu_bound: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredCap {
+    Splice,
+    CopyFileRange,
+    /// The consumer's own descriptor encrypts with kernel TLS.
+    KtlsTxSink,
+    CpuBound,
+}
+
+impl RequiredCap {
+    /// `sink` is the kernel TLS state of the consumer's descriptor node
+    /// ([`EdgeStats::seq_in_tls`]).
+    const fn is_available(self, caps: PlanCaps, sink: KernelTls) -> bool {
+        match self {
+            Self::Splice => caps.has_splice,
+            Self::CopyFileRange => caps.has_copy_file_range,
+            Self::KtlsTxSink => matches!(sink, KernelTls::Tx),
+            Self::CpuBound => caps.cpu_bound,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FusedOpKind {
+    Splice,
+    CopyFileRange,
+    SendSequential,
+    FusedCpuTransform,
+}
+
+impl FusedOpKind {
+    const fn preserves_buffer_output(self) -> bool {
+        match self {
+            Self::FusedCpuTransform => true,
+            Self::Splice | Self::CopyFileRange | Self::SendSequential => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RewriteRule {
+    producer: NodeOpKind,
+    consumer: NodeOpKind,
+    cap: RequiredCap,
+    allow_observed_consumer: bool,
+    fused: FusedOpKind,
+}
+
+/// `const` rewrite rule table applied in one topological pass (`0..nodes.len()`).
+const REWRITE_RULES: [RewriteRule; 4] = [
+    RewriteRule {
+        producer: NodeOpKind::ReadSeekable,
+        consumer: NodeOpKind::SendSequential,
+        cap: RequiredCap::Splice,
+        allow_observed_consumer: false,
+        fused: FusedOpKind::Splice,
+    },
+    RewriteRule {
+        producer: NodeOpKind::ReadSeekable,
+        consumer: NodeOpKind::WriteSeekable,
+        cap: RequiredCap::CopyFileRange,
+        allow_observed_consumer: false,
+        fused: FusedOpKind::CopyFileRange,
+    },
+    RewriteRule {
+        producer: NodeOpKind::AeadEncrypt,
+        consumer: NodeOpKind::SendSequential,
+        cap: RequiredCap::KtlsTxSink,
+        allow_observed_consumer: false,
+        fused: FusedOpKind::SendSequential,
+    },
+    RewriteRule {
+        producer: NodeOpKind::CpuTransform,
+        consumer: NodeOpKind::CpuTransform,
+        cap: RequiredCap::CpuBound,
+        allow_observed_consumer: true,
+        fused: FusedOpKind::FusedCpuTransform,
+    },
+];
+
+// Verify `REWRITE_RULES` invariants at compile time:
+// 1. Every rule has a distinct `(producer, consumer)` pair.
+// 2. Any rule allowing an observed consumer keeps a `Buffer` output.
+const _: () = {
+    let mut outer = REWRITE_RULES.as_slice();
+    while let Some((&rule_i, rest)) = outer.split_first() {
+        if rule_i.allow_observed_consumer {
+            assert!(
+                rule_i.fused.preserves_buffer_output(),
+                "observed consumer cannot fuse into an op without a buffer output"
+            );
+        }
+        let mut inner = rest;
+        while let Some((&rule_j, inner_rest)) = inner.split_first() {
+            let same_pair = rule_i.producer.discriminant() == rule_j.producer.discriminant()
+                && rule_i.consumer.discriminant() == rule_j.consumer.discriminant();
+            assert!(!same_pair, "duplicate (producer, consumer) pair in REWRITE_RULES");
+            inner = inner_rest;
+        }
+        outer = rest;
+    }
+};
+
+/// Matches `(producer, consumer)` against [`REWRITE_RULES`]; `sink` is the
+/// kernel TLS state of the consumer's descriptor node.
+const fn match_rewrite(
+    producer: NodeOp,
+    consumer: NodeOp,
+    caps: PlanCaps,
+    sink: KernelTls,
+) -> Option<NodeOp> {
+    if producer.is_observed() {
+        return None;
+    }
+    let prod_kind = producer.kind().discriminant();
+    let cons_kind = consumer.kind().discriminant();
+    let mut rules = REWRITE_RULES.as_slice();
+    while let Some((&rule, rest)) = rules.split_first() {
+        if rule.producer.discriminant() == prod_kind
+            && rule.consumer.discriminant() == cons_kind
+            && (rule.allow_observed_consumer || !consumer.is_observed())
+            && rule.cap.is_available(caps, sink)
+        {
+            return build_fused_op(rule.fused, producer, consumer);
+        }
+        rules = rest;
+    }
+    None
+}
+
+const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) -> Option<NodeOp> {
+    match fused {
+        FusedOpKind::Splice => Some(NodeOp::Splice),
+        FusedOpKind::CopyFileRange => Some(NodeOp::CopyFileRange),
+        FusedOpKind::SendSequential => match consumer {
+            NodeOp::SendSequential { ownership } => Some(NodeOp::SendSequential { ownership }),
+            NodeOp::SeekableSource
+            | NodeOp::SequentialSource { .. }
+            | NodeOp::BufferSource { .. }
+            | NodeOp::ReadSeekable { .. }
+            | NodeOp::WriteSeekable { .. }
+            | NodeOp::RecvSequential { .. }
+            | NodeOp::AeadEncrypt { .. }
+            | NodeOp::CpuTransform { .. }
+            | NodeOp::Splice
+            | NodeOp::CopyFileRange
+            | NodeOp::FusedCpuTransform { .. }
+            | NodeOp::Barrier => None,
+        },
+        FusedOpKind::FusedCpuTransform => match (producer, consumer) {
+            (
+                NodeOp::CpuTransform { kind: first, .. },
+                NodeOp::CpuTransform { kind: second, ownership },
+            ) => Some(NodeOp::FusedCpuTransform { first, second, ownership }),
+            (
+                NodeOp::SeekableSource
+                | NodeOp::SequentialSource { .. }
+                | NodeOp::BufferSource { .. }
+                | NodeOp::ReadSeekable { .. }
+                | NodeOp::WriteSeekable { .. }
+                | NodeOp::SendSequential { .. }
+                | NodeOp::RecvSequential { .. }
+                | NodeOp::AeadEncrypt { .. }
+                | NodeOp::CpuTransform { .. }
+                | NodeOp::Splice
+                | NodeOp::CopyFileRange
+                | NodeOp::FusedCpuTransform { .. }
+                | NodeOp::Barrier,
+                _,
+            ) => None,
+        },
+    }
+}
+
+/// Scratch statistics computed in `O(V + E)` before the lowering pass.
+struct EdgeStats<const N: usize> {
+    buf_out_count: [u16; N],
+    buf_out_target: [Option<u16>; N],
+    buf_in_count: [u16; N],
+    defer_blocked: [bool; N],
+    /// Per node, the kernel TLS state of the descriptor node its
+    /// `Sequential` input comes from: `Tx` only if every such input is a
+    /// [`NodeOp::SequentialSource`] with [`KernelTls::Tx`].
+    seq_in_tls: [KernelTls; N],
+}
+
+impl<const N: usize> EdgeStats<N> {
+    fn collect<const E: usize>(nodes: &[GraphNode], edges: &[GraphEdge]) -> Self {
+        let mut buf_out_count = [0_u16; N];
+        let mut buf_out_target = [None; N];
+        let mut buf_in_count = [0_u16; N];
+        let mut defer_blocked = [false; N];
+        let mut seq_in_any = [false; N];
+        let mut seq_in_plain = [false; N];
+
+        for idx in 0..E {
+            let Some(edge) = edges.get(idx) else {
+                break;
+            };
+            if edge.port == Port::Sequential
+                && let (Some(any), Some(plain)) = (
+                    seq_in_any.get_mut(usize::from(edge.dst)),
+                    seq_in_plain.get_mut(usize::from(edge.dst)),
+                )
+            {
+                *any = true;
+                *plain |= !matches!(
+                    nodes.get(usize::from(edge.src)).map(|node| node.op),
+                    Some(NodeOp::SequentialSource { tls: KernelTls::Tx })
+                );
+            }
+            if edge.port != Port::Buffer {
+                continue;
+            }
+            if let Some(count) = buf_out_count.get_mut(usize::from(edge.src)) {
+                *count = count.saturating_add(1);
+            }
+            if let Some(target) = buf_out_target.get_mut(usize::from(edge.src)) {
+                *target = Some(edge.dst);
+            }
+            if let Some(count) = buf_in_count.get_mut(usize::from(edge.dst)) {
+                *count = count.saturating_add(1);
+            }
+        }
+
+        // An outgoing edge from `src` to `dst < consumer` would invert order if
+        // `src` were deferred to `consumer`; a `StreamOrder` edge directly to
+        // `consumer` must never be elided.
+        for idx in 0..E {
+            let Some(edge) = edges.get(idx) else {
+                break;
+            };
+            let Some(consumer) = buf_out_target.get(usize::from(edge.src)).copied().flatten()
+            else {
+                continue;
+            };
+            let blocks =
+                edge.dst < consumer || (edge.dst == consumer && edge.kind == EdgeKind::StreamOrder);
+            if blocks && let Some(blocked) = defer_blocked.get_mut(usize::from(edge.src)) {
+                *blocked = true;
+            }
+        }
+
+        let seq_in_tls = core::array::from_fn(|i| {
+            let any = seq_in_any.get(i).copied().unwrap_or(false);
+            let plain = seq_in_plain.get(i).copied().unwrap_or(true);
+            if any && !plain { KernelTls::Tx } else { KernelTls::Off }
+        });
+        Self { buf_out_count, buf_out_target, buf_in_count, defer_blocked, seq_in_tls }
+    }
+}
+
+struct PlanPassState<const N: usize> {
+    planned_nodes: FixedList<PlannedNode, N>,
+    orig_to_planned: [u16; N],
+    outcome_map: FixedList<OutcomeTarget, N>,
+}
+
+fn emit_direct<const N: usize>(
+    orig_idx: u16,
+    op: NodeOp,
+    planned_nodes: &mut FixedList<PlannedNode, N>,
+    orig_to_planned: &mut [u16; N],
+    outcome_map: &mut [OutcomeTarget; N],
+) {
+    let Ok(p_idx) = u16::try_from(planned_nodes.len()) else {
+        return;
+    };
+    planned_nodes.push(PlannedNode { op, output_port: op.output_port() });
+    if let Some(slot) = orig_to_planned.get_mut(usize::from(orig_idx)) {
+        *slot = p_idx;
+    }
+    if let Some(target) = outcome_map.get_mut(usize::from(orig_idx)) {
+        *target = OutcomeTarget::Direct(p_idx);
+    }
+}
+
+fn emit_fused<const N: usize>(
+    producer_idx: u16,
+    consumer_idx: u16,
+    fused_op: NodeOp,
+    planned_nodes: &mut FixedList<PlannedNode, N>,
+    orig_to_planned: &mut [u16; N],
+    outcome_map: &mut [OutcomeTarget; N],
+) {
+    let Ok(p_idx) = u16::try_from(planned_nodes.len()) else {
+        return;
+    };
+    planned_nodes.push(PlannedNode { op: fused_op, output_port: fused_op.output_port() });
+    if let Some(slot) = orig_to_planned.get_mut(usize::from(producer_idx)) {
+        *slot = p_idx;
+    }
+    if let Some(slot) = orig_to_planned.get_mut(usize::from(consumer_idx)) {
+        *slot = p_idx;
+    }
+    if let Some(target) = outcome_map.get_mut(usize::from(producer_idx)) {
+        *target = OutcomeTarget::FromFused { planned_node: p_idx, role: FusedRole::Producer };
+    }
+    if let Some(target) = outcome_map.get_mut(usize::from(consumer_idx)) {
+        *target = OutcomeTarget::FromFused { planned_node: p_idx, role: FusedRole::Consumer };
+    }
+}
+
+fn remap_edges<const N: usize, const E: usize>(
+    orig_edges: &[GraphEdge],
+    orig_to_planned: &[u16; N],
+) -> FixedList<GraphEdge, E> {
+    let mut planned_edges = FixedList::new(EMPTY_EDGE);
+    for idx in 0..E {
+        let Some(edge) = orig_edges.get(idx) else {
+            break;
+        };
+        let Some(&psrc) = orig_to_planned.get(usize::from(edge.src)) else {
+            continue;
+        };
+        let Some(&pdst) = orig_to_planned.get(usize::from(edge.dst)) else {
+            continue;
+        };
+        if psrc == pdst {
+            continue;
+        }
+        let remapped = GraphEdge { src: psrc, dst: pdst, port: edge.port, kind: edge.kind };
+        let mut duplicate = false;
+        for prev in 0..idx {
+            if planned_edges.get(prev) == Some(&remapped) {
+                duplicate = true;
+                break;
+            }
+        }
+        if !duplicate {
+            planned_edges.push(remapped);
+        }
+    }
+    planned_edges
+}
+
+/// Role of an original node inside a fused [`PlannedNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FusedRole {
+    /// Upstream producer whose intermediate output buffer was elided.
+    Producer,
+    /// Downstream consumer whose stage completed the fused operation.
+    Consumer,
+}
+
+/// Maps one original [`OpGraph`] node back to its [`PlannedGraph`] completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OutcomeTarget {
+    /// Original node mapped directly without fusion to `planned_node`.
+    Direct(u16),
+    /// Original node fused with a neighbour into `planned_node`.
+    FromFused {
+        /// Index into [`PlannedGraph::nodes`].
+        planned_node: u16,
+        /// Whether this original node was the producer or consumer of the pair.
+        role: FusedRole,
+    },
+}
+
+impl OutcomeTarget {
+    /// Index of the [`PlannedNode`] carrying this original node's outcome.
+    #[must_use]
+    pub const fn planned_node(self) -> u16 {
+        match self {
+            Self::Direct(idx) | Self::FromFused { planned_node: idx, .. } => idx,
+        }
+    }
+}
+
+/// Completion outcome recorded for a single planned or original graph node.
+pub type NodeOutcome = TerminalOutcome;
+
+/// A lowered node inside a [`PlannedGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlannedNode {
+    /// Lowered operation descriptor.
+    pub op: NodeOp,
+    /// Runtime output port kind of this node.
+    pub output_port: Port,
+}
+
+/// Result of [`OpGraph::plan`]: topologically ordered lowered nodes, remapped
+/// edges, and a 1-to-1 outcome map back to every original node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedGraph {
+    nodes: heapless::Vec<PlannedNode, MAX_NODES>,
+    edges: heapless::Vec<GraphEdge, MAX_EDGES>,
+    outcome_map: heapless::Vec<OutcomeTarget, MAX_NODES>,
+}
+
+impl PlannedGraph {
+    /// Planned nodes in topological order.
+    #[must_use]
+    pub fn nodes(&self) -> &[PlannedNode] {
+        self.nodes.as_slice()
+    }
+
+    /// Remapped edges between planned nodes; every edge satisfies `src < dst`.
+    #[must_use]
+    pub fn edges(&self) -> &[GraphEdge] {
+        self.edges.as_slice()
+    }
+
+    /// Per-original-node outcome mapping (`0..original_len()`).
+    #[must_use]
+    pub fn outcome_map(&self) -> &[OutcomeTarget] {
+        self.outcome_map.as_slice()
+    }
+
+    /// Number of nodes in the planned graph.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the planned graph has zero nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Number of nodes in the original [`OpGraph`] before planning.
+    #[must_use]
+    pub fn original_len(&self) -> usize {
+        self.outcome_map.len()
+    }
+
+    /// Outcome mapping for original node `orig_node`, if in bounds.
+    #[must_use]
+    pub fn outcome_target(&self, orig_node: usize) -> Option<OutcomeTarget> {
+        self.outcome_map.get(orig_node).copied()
+    }
+
+    /// Resolves the [`NodeOutcome`] for a single original node `orig_node` from
+    /// `planned_outcomes`.
+    #[must_use]
+    pub fn resolve_outcome(
+        &self,
+        orig_node: usize,
+        planned_outcomes: &[NodeOutcome],
+    ) -> Option<NodeOutcome> {
+        resolve_outcome_at(&self.outcome_map, self.nodes.len(), orig_node, planned_outcomes)
+    }
+
+    /// Maps one [`NodeOutcome`] per planned node back into one [`NodeOutcome`]
+    /// per original node (`0..self.original_len()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `planned_outcomes.len()` does not
+    /// equal `self.len()`, or if an internal outcome target is out of bounds.
+    pub fn resolve_outcomes(
+        &self,
+        planned_outcomes: &[NodeOutcome],
+    ) -> Result<heapless::Vec<NodeOutcome, MAX_NODES>, Error> {
+        let resolved = resolve_outcomes_into::<MAX_NODES>(
+            &self.outcome_map,
+            self.nodes.len(),
+            planned_outcomes,
+        )?;
+        let mut out = heapless::Vec::new();
+        out.extend_from_slice(resolved.as_slice())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        Ok(out)
+    }
+}
+
+fn resolve_outcome_at(
+    outcome_map: &[OutcomeTarget],
+    planned_len: usize,
+    orig_node: usize,
+    planned_outcomes: &[NodeOutcome],
+) -> Option<NodeOutcome> {
+    if planned_outcomes.len() != planned_len {
+        return None;
+    }
+    let target = outcome_map.get(orig_node).copied()?;
+    resolve_target(target, planned_outcomes)
+}
+
+fn resolve_outcomes_into<const N: usize>(
+    outcome_map: &[OutcomeTarget],
+    planned_len: usize,
+    planned_outcomes: &[NodeOutcome],
+) -> Result<FixedList<NodeOutcome, N>, Error> {
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    if planned_outcomes.len() != planned_len || outcome_map.len() > N {
+        return Err(invalid());
+    }
+    let mut resolved = FixedList::new(EMPTY_OUTCOME);
+    for idx in 0..N {
+        let Some(&target) = outcome_map.get(idx) else {
+            break;
+        };
+        let outcome = resolve_target(target, planned_outcomes).ok_or_else(invalid)?;
+        if !resolved.push(outcome) {
+            return Err(invalid());
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_target(target: OutcomeTarget, planned_outcomes: &[NodeOutcome]) -> Option<NodeOutcome> {
+    match target {
+        OutcomeTarget::Direct(idx) => planned_outcomes.get(usize::from(idx)).copied(),
+        OutcomeTarget::FromFused { planned_node, role } => {
+            let outcome = planned_outcomes.get(usize::from(planned_node)).copied()?;
+            Some(map_fused_outcome(outcome, role))
+        }
+    }
+}
+
+/// One outcome per original node of a fused pair (decision 41 (2)).
+///
+/// The consumer's outcome is the fused operation's: what reached the sink
+/// is what the fused operation did. The producer's is the handoff: how
+/// many bytes it passed on. Bytes the fused operation moved were produced
+/// and taken, so a `Partial(n)` (failed or canceled after `n` bytes) is
+/// `Completed(n)` for the producer, the failure being the consumer's. With
+/// nothing moved (`NoEffect`) or an unknown amount (`Uncertain`,
+/// `Committed`), the producer reports the same as the fused operation:
+/// a fused operation cannot say which half stopped.
+const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> NodeOutcome {
+    match role {
+        FusedRole::Consumer => outcome,
+        FusedRole::Producer => match outcome {
+            TerminalOutcome::Failed { effect: FailureEffect::Partial(n), .. }
+            | TerminalOutcome::Canceled(CancelEffect::Partial(n)) => {
+                TerminalOutcome::Completed(n.get())
+            }
+            TerminalOutcome::Completed(_)
+            | TerminalOutcome::Failed {
+                effect: FailureEffect::NoEffect | FailureEffect::Uncertain,
+                ..
+            }
+            | TerminalOutcome::Canceled(
+                CancelEffect::NoEffect | CancelEffect::Committed | CancelEffect::Uncertain,
+            ) => outcome,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU32;
+
+    use super::*;
+
+    #[test]
+    fn empty_graph_plans_to_empty() {
+        let graph = OpGraph::build(|_| Ok(())).expect("empty build");
+        assert!(graph.is_empty());
+        assert_eq!(graph.len(), 0);
+        let planned =
+            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        assert!(planned.is_empty());
+        assert_eq!(planned.original_len(), 0);
+        assert!(planned.resolve_outcomes(&[]).expect("empty outcomes").is_empty());
+    }
+
+    #[test]
+    fn fuse_read_send_into_splice_with_descriptors_and_stream_order() {
+        let (graph, (r1_idx, s1_idx, r2_idx, s2_idx)) = OpGraph::build_with(|b| {
+            let file = b.seekable_source(&[])?;
+            let sock = b.sequential_source(KernelTls::Off, &[])?;
+            let r1 = b.read_from_seekable(file, Ownership::Intermediate, &[])?;
+            let r2 = b.read_from_seekable(file, Ownership::Intermediate, &[])?;
+            let s1 = b.send_to_sequential(sock, r1, Ownership::Intermediate, &[])?;
+            let s2 =
+                b.send_to_sequential_after_stream(sock, r2, s1, Ownership::Intermediate, &[])?;
+            Ok((r1.index(), s1.index(), r2.index(), s2.index()))
+        })
+        .expect("valid graph");
+
+        let caps = PlanCaps { has_splice: true, ..PlanCaps::default() };
+        let planned = graph.plan(&caps);
+
+        // file(0), sock(1), splice1(2), splice2(3)
+        assert_eq!(planned.len(), 4);
+        assert_eq!(planned.nodes()[0].op, NodeOp::SeekableSource);
+        assert_eq!(planned.nodes()[1].op, NodeOp::SequentialSource { tls: KernelTls::Off });
+        assert_eq!(planned.nodes()[2].op, NodeOp::Splice);
+        assert_eq!(planned.nodes()[3].op, NodeOp::Splice);
+
+        assert_eq!(
+            planned.outcome_target(usize::from(r1_idx)),
+            Some(OutcomeTarget::FromFused { planned_node: 2, role: FusedRole::Producer })
+        );
+        assert_eq!(
+            planned.outcome_target(usize::from(s1_idx)),
+            Some(OutcomeTarget::FromFused { planned_node: 2, role: FusedRole::Consumer })
+        );
+        assert_eq!(
+            planned.outcome_target(usize::from(r2_idx)),
+            Some(OutcomeTarget::FromFused { planned_node: 3, role: FusedRole::Producer })
+        );
+        assert_eq!(
+            planned.outcome_target(usize::from(s2_idx)),
+            Some(OutcomeTarget::FromFused { planned_node: 3, role: FusedRole::Consumer })
+        );
+
+        assert!(planned.edges().iter().all(|e| e.src < e.dst));
+        assert!(planned.edges().contains(&GraphEdge {
+            src: 2,
+            dst: 3,
+            port: Port::NoData,
+            kind: EdgeKind::StreamOrder,
+        }));
+
+        let outcomes = [
+            TerminalOutcome::Completed(0),
+            TerminalOutcome::Completed(0),
+            TerminalOutcome::Completed(4096),
+            TerminalOutcome::Canceled(CancelEffect::Partial(NonZeroU32::new(128).expect("nz"))),
+        ];
+        let resolved = planned.resolve_outcomes(&outcomes).expect("resolved");
+        assert_eq!(resolved.len(), graph.len());
+        assert_eq!(resolved[usize::from(r1_idx)], TerminalOutcome::Completed(4096));
+        assert_eq!(resolved[usize::from(s1_idx)], TerminalOutcome::Completed(4096));
+        // The producer handed on the 128 bytes the canceled splice moved.
+        assert_eq!(resolved[usize::from(r2_idx)], TerminalOutcome::Completed(128));
+        assert_eq!(
+            resolved[usize::from(s2_idx)],
+            TerminalOutcome::Canceled(CancelEffect::Partial(NonZeroU32::new(128).expect("nz")))
+        );
+    }
+
+    #[test]
+    fn all_four_rewrite_rules_and_disabled_controls() {
+        let graph = OpGraph::build(|b| {
+            // Rule 1: ReadSeekable -> SendSequential
+            let r1 = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(r1, Ownership::Intermediate, &[])?;
+            // Rule 2: ReadSeekable -> WriteSeekable
+            let r2 = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _ = b.write_seekable(r2, Ownership::Intermediate, &[])?;
+            // Rule 3: AeadEncrypt -> SendSequential on a kTLS descriptor
+            let src = b.buffer_source(Ownership::Observed, &[])?;
+            let tls = b.sequential_source(KernelTls::Tx, &[])?;
+            let enc = b.aead_encrypt(src, Ownership::Intermediate, &[])?;
+            let _ = b.send_to_sequential(tls, enc, Ownership::Intermediate, &[])?;
+            // Rule 4: CpuTransform -> CpuTransform (consumer observed!)
+            let t1 = b.cpu_transform(TransformKind::Compress, src, Ownership::Intermediate, &[])?;
+            let _ = b.cpu_transform(TransformKind::Hash, t1, Ownership::Observed, &[])?;
+            Ok(())
+        })
+        .expect("graph");
+
+        // Control: no plan capabilities -> only the kTLS rule, which rests
+        // on the descriptor, fuses: 10 nodes lower to 9.
+        let unoptimized = graph.plan(&PlanCaps::default());
+        assert_eq!(unoptimized.len(), 9);
+
+        // All capabilities enabled -> 4 fusions, 10 nodes lower to 6 nodes.
+        let optimized =
+            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        assert_eq!(optimized.len(), 6);
+        assert_eq!(optimized.nodes()[0].op, NodeOp::Splice);
+        assert_eq!(optimized.nodes()[1].op, NodeOp::CopyFileRange);
+        assert_eq!(
+            optimized.nodes()[2].op,
+            NodeOp::BufferSource { ownership: Ownership::Observed }
+        );
+        assert_eq!(optimized.nodes()[3].op, NodeOp::SequentialSource { tls: KernelTls::Tx });
+        assert_eq!(
+            optimized.nodes()[4].op,
+            NodeOp::SendSequential { ownership: Ownership::Intermediate }
+        );
+        assert_eq!(
+            optimized.nodes()[5].op,
+            NodeOp::FusedCpuTransform {
+                first: TransformKind::Compress,
+                second: TransformKind::Hash,
+                ownership: Ownership::Observed,
+            }
+        );
+    }
+
+    /// kTLS is the descriptor's, not the plan's: of two encrypted sends in
+    /// one graph, only the one on a `KernelTls::Tx` descriptor drops its
+    /// encryption; the one on a plain socket, and one with no descriptor
+    /// node, keep it.
+    #[test]
+    fn ktls_rewrite_follows_each_descriptor() {
+        let graph = OpGraph::build(|b| {
+            let data = b.buffer_source(Ownership::Observed, &[])?;
+            let tls = b.sequential_source(KernelTls::Tx, &[])?;
+            let plain = b.sequential_source(KernelTls::Off, &[])?;
+            let enc_tls = b.aead_encrypt(data, Ownership::Intermediate, &[])?;
+            let _ = b.send_to_sequential(tls, enc_tls, Ownership::Intermediate, &[])?;
+            let enc_plain = b.aead_encrypt(data, Ownership::Intermediate, &[])?;
+            let _ = b.send_to_sequential(plain, enc_plain, Ownership::Intermediate, &[])?;
+            let enc_bare = b.aead_encrypt(data, Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(enc_bare, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("graph");
+        let caps = PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true };
+        let planned = graph.plan(&caps);
+        assert_eq!(planned.len(), graph.len() - 1, "only the kTLS send fuses");
+        let encrypts = planned
+            .nodes()
+            .iter()
+            .filter(|node| matches!(node.op, NodeOp::AeadEncrypt { .. }))
+            .count();
+        assert_eq!(encrypts, 2, "the plain and the bare send keep their encryption");
+    }
+
+    /// Decision 41 (2): the consumer keeps the fused outcome; the producer
+    /// reports the bytes it handed on, so a partial transfer completes for
+    /// it, and an outcome with no known count is passed through.
+    #[test]
+    fn fused_outcome_is_mapped_per_role() {
+        let n = NonZeroU32::new(7).expect("7");
+        let error = Error::new(ErrorKind::BrokenPipe);
+        let cases = [
+            (TerminalOutcome::Completed(9), TerminalOutcome::Completed(9)),
+            (
+                TerminalOutcome::Failed { error, effect: FailureEffect::Partial(n) },
+                TerminalOutcome::Completed(7),
+            ),
+            (TerminalOutcome::Canceled(CancelEffect::Partial(n)), TerminalOutcome::Completed(7)),
+            (
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect },
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect },
+            ),
+            (
+                TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain },
+                TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain },
+            ),
+            (
+                TerminalOutcome::Canceled(CancelEffect::NoEffect),
+                TerminalOutcome::Canceled(CancelEffect::NoEffect),
+            ),
+            (
+                TerminalOutcome::Canceled(CancelEffect::Committed),
+                TerminalOutcome::Canceled(CancelEffect::Committed),
+            ),
+            (
+                TerminalOutcome::Canceled(CancelEffect::Uncertain),
+                TerminalOutcome::Canceled(CancelEffect::Uncertain),
+            ),
+        ];
+        for (fused, producer) in cases {
+            assert_eq!(map_fused_outcome(fused, FusedRole::Consumer), fused);
+            assert_eq!(map_fused_outcome(fused, FusedRole::Producer), producer, "{fused:?}");
+        }
+    }
+
+    #[test]
+    fn observed_and_fanout_buffers_are_never_elided() {
+        let graph = OpGraph::build(|b| {
+            // Observed producer cannot fuse.
+            let r_obs = b.read_seekable(Ownership::Observed, &[])?;
+            let _ = b.send_sequential(r_obs, Ownership::Intermediate, &[])?;
+            // Observed consumer cannot fuse into Splice/CopyFileRange/kTLS.
+            let r_int = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(r_int, Ownership::Observed, &[])?;
+            // Fan-out intermediate buffer (2 consumers) cannot fuse.
+            let r_fan = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(r_fan, Ownership::Intermediate, &[])?;
+            let _ = b.write_seekable(r_fan, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("graph");
+
+        let planned =
+            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        assert_eq!(planned.len(), graph.len());
+    }
+
+    #[test]
+    fn dependency_sandwich_blocks_unsafe_deferral_and_keeps_topological_order() {
+        // Node 0 -> Node 1 (Dependency), Node 0 -> Node 2 (Buffer).
+        // Deferring 0 to 2 would violate 0 -> 1, so planner must decline fusion.
+        let graph = OpGraph::build(|b| {
+            let r = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _mid = b.barrier(&[r.as_dep()])?;
+            let _send = b.send_sequential(r, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("graph");
+
+        let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+        assert_eq!(planned.len(), 3);
+        assert!(planned.edges().iter().all(|e| e.src < e.dst));
+    }
+
+    #[test]
+    fn capacity_limits_reject_transactionally() {
+        let err = OpGraph::build(|b| {
+            for _ in 0..=MAX_NODES {
+                b.barrier(&[])?;
+            }
+            Ok(())
+        })
+        .expect_err("exceeded MAX_NODES");
+        assert_eq!(err.kind(), ErrorKind::Busy);
+
+        // Edge limit check leaves builder state intact on failure.
+        let graph = OpGraph::build(|b| {
+            let root = b.barrier(&[])?;
+            let deps = [root; 16];
+            while b.barrier(&deps).is_ok() {}
+            assert_eq!(b.barrier(&deps).expect_err("edge limit").kind(), ErrorKind::Busy);
+            // Adding a zero-edge node still works if node_count < MAX_NODES.
+            assert!(b.node_count() < MAX_NODES);
+            assert!(b.edge_count() <= MAX_EDGES);
+            Ok(())
+        })
+        .expect("recovered cleanly");
+        assert!(graph.edges().len() <= MAX_EDGES);
+    }
+
+    #[test]
+    fn resolve_outcomes_rejects_mismatched_lengths() {
+        let graph = OpGraph::build(|b| {
+            let r = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(r, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("graph");
+        let planned = graph.plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned.resolve_outcome(0, &[]), None);
+        assert_eq!(
+            planned.resolve_outcomes(&[]).expect_err("wrong len").kind(),
+            ErrorKind::InvalidInput
+        );
+        let failed = TerminalOutcome::Failed {
+            error: Error::new(ErrorKind::BrokenPipe),
+            effect: FailureEffect::NoEffect,
+        };
+        assert_eq!(planned.resolve_outcomes(&[failed]).expect("ok").as_slice(), &[failed, failed]);
+    }
+}
+
+/// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
+#[cfg(kani)]
+mod proofs {
+    use core::num::NonZeroU32;
+
+    use super::*;
+
+    /// Maximum node count explored by Kani proofs: 3 nodes covers every 2-node
+    /// fusion rule alongside a third node (producer, consumer, barrier,
+    /// fan-out, fan-in, or sandwich), while keeping fixed stack arrays and CBMC
+    /// bounds small (`plan_bounded` is parameterized over `<N, E>`).
+    const KANI_MAX_NODES: usize = 3;
+
+    /// Maximum edge count explored by Kani proofs: up to 4 arbitrary `src < dst`
+    /// edges covers buffer handoffs alongside descriptor, fan-out/fan-in,
+    /// dependency-sandwich, and stream-order edges.
+    const KANI_MAX_EDGES: usize = 4;
+
+    fn any_ownership() -> Ownership {
+        if kani::any() { Ownership::Observed } else { Ownership::Intermediate }
+    }
+
+    fn any_transform() -> TransformKind {
+        match kani::any::<u8>() {
+            0 => TransformKind::Copy,
+            1 => TransformKind::Compress,
+            2 => TransformKind::Decompress,
+            _ => TransformKind::Hash,
+        }
+    }
+
+    fn any_caps() -> PlanCaps {
+        PlanCaps {
+            has_splice: kani::any(),
+            has_copy_file_range: kani::any(),
+            cpu_bound: kani::any(),
+        }
+    }
+
+    fn any_error() -> Error {
+        let kind = match kani::any::<u8>() {
+            0 => ErrorKind::BrokenPipe,
+            1 => ErrorKind::InvalidInput,
+            2 => ErrorKind::Interrupted,
+            _ => ErrorKind::Other,
+        };
+        Error::new(kind)
+    }
+
+    fn any_outcome() -> TerminalOutcome {
+        let nonzero = NonZeroU32::new(kani::any()).unwrap_or(NonZeroU32::MIN);
+        match kani::any::<u8>() {
+            0 => TerminalOutcome::Completed(kani::any()),
+            1 => TerminalOutcome::Canceled(CancelEffect::NoEffect),
+            2 => TerminalOutcome::Canceled(CancelEffect::Partial(nonzero)),
+            3 => TerminalOutcome::Canceled(CancelEffect::Committed),
+            4 => TerminalOutcome::Canceled(CancelEffect::Uncertain),
+            5 => TerminalOutcome::Failed { error: any_error(), effect: FailureEffect::NoEffect },
+            6 => TerminalOutcome::Failed {
+                error: any_error(),
+                effect: FailureEffect::Partial(nonzero),
+            },
+            _ => TerminalOutcome::Failed { error: any_error(), effect: FailureEffect::Uncertain },
+        }
+    }
+
+    fn any_non_fused_op() -> NodeOp {
+        let ownership = any_ownership();
+        match kani::any::<u8>() {
+            0 => NodeOp::SeekableSource,
+            1 => NodeOp::SequentialSource {
+                tls: if kani::any() { KernelTls::Tx } else { KernelTls::Off },
+            },
+            2 => NodeOp::BufferSource { ownership },
+            3 => NodeOp::ReadSeekable { ownership },
+            4 => NodeOp::WriteSeekable { ownership },
+            5 => NodeOp::SendSequential { ownership },
+            6 => NodeOp::RecvSequential { ownership },
+            7 => NodeOp::AeadEncrypt { ownership },
+            8 => NodeOp::CpuTransform { kind: any_transform(), ownership },
+            9 => NodeOp::Splice,
+            10 => NodeOp::CopyFileRange,
+            _ => NodeOp::Barrier,
+        }
+    }
+
+    /// Constructs an arbitrary topologically ordered `(nodes, len, edges, edge_count)`
+    /// tuple up to `KANI_MAX_NODES` and `KANI_MAX_EDGES`. Allowing arbitrary
+    /// `src < dst` edges across all five `(Port, EdgeKind)` pairs produces a
+    /// strict superset of graphs constructible via `GraphBuilder` (without
+    /// dynamic allocation or drop loops).
+    fn any_valid_graph() -> ([GraphNode; KANI_MAX_NODES], usize, [GraphEdge; KANI_MAX_EDGES], usize)
+    {
+        const _: () = assert!(KANI_MAX_NODES == 3);
+        let len: usize = kani::any_where(|&l| l <= KANI_MAX_NODES);
+        let edge_count: usize = kani::any_where(|&c| c <= KANI_MAX_EDGES && (len > 1 || c == 0));
+
+        let nodes: [GraphNode; KANI_MAX_NODES] = core::array::from_fn(|_| {
+            let op = any_non_fused_op();
+            GraphNode { op, output_port: op.output_port() }
+        });
+
+        let edges: [GraphEdge; KANI_MAX_EDGES] = core::array::from_fn(|idx| {
+            if idx < edge_count {
+                let (src, dst): (u16, u16) = match kani::any::<u8>() {
+                    0 => (0, 1),
+                    1 => (0, 2),
+                    _ => (1, 2),
+                };
+                kani::assume(usize::from(dst) < len);
+                let (port, kind) = match kani::any::<u8>() {
+                    0 => (Port::NoData, EdgeKind::Dependency),
+                    1 => (Port::NoData, EdgeKind::StreamOrder),
+                    2 => (Port::Buffer, EdgeKind::DataHandoff),
+                    3 => (Port::Seekable, EdgeKind::DescriptorHandoff),
+                    _ => (Port::Sequential, EdgeKind::DescriptorHandoff),
+                };
+                GraphEdge { src, dst, port, kind }
+            } else {
+                EMPTY_EDGE
+            }
+        });
+
+        (nodes, len, edges, edge_count)
+    }
+
+    fn contains_edge(edges: &FixedList<GraphEdge, KANI_MAX_EDGES>, target: GraphEdge) -> bool {
+        for i in 0..KANI_MAX_EDGES {
+            if edges.get(i) == Some(&target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Any original node marked `Observed` (caller gets its buffer back) is
+    /// never elided into a fused node that drops its output.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn rewrite_preserves_caller_observed_outputs() {
+        let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+        let nodes = &node_buf[..len];
+        let edges = &edge_buf[..edge_count];
+        let caps = any_caps();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+
+        for orig_idx in 0..KANI_MAX_NODES {
+            let Some(&orig_node) = nodes.get(orig_idx) else {
+                break;
+            };
+            if !orig_node.op.is_observed() {
+                continue;
+            }
+            let target = planned.outcome_map.get(orig_idx).copied().expect("target exists");
+            match target {
+                OutcomeTarget::Direct(p_idx) => {
+                    let p_node = planned.nodes.get(usize::from(p_idx)).copied().expect("p_node");
+                    assert_eq!(p_node.op, orig_node.op);
+                    assert!(p_node.op.is_observed());
+                    assert_eq!(p_node.output_port, orig_node.output_port);
+                }
+                OutcomeTarget::FromFused { planned_node, role } => {
+                    // The elided producer never has `Observed` ownership.
+                    assert_eq!(role, FusedRole::Consumer);
+                    let p_node =
+                        planned.nodes.get(usize::from(planned_node)).copied().expect("p_node");
+                    assert!(p_node.op.is_observed());
+                    assert_eq!(p_node.output_port, Port::Buffer);
+                    assert!(matches!(p_node.op, NodeOp::FusedCpuTransform { .. }));
+                }
+            }
+        }
+    }
+
+    /// Every original node `0..orig_len` maps to a valid planned node index
+    /// `< planned.nodes.len()`, every planned node comes from 1 or 2 original
+    /// nodes, and outcome resolution maps planned completions back 1-to-1.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn fused_outcomes_map_one_to_one() {
+        let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+        let nodes = &node_buf[..len];
+        let edges = &edge_buf[..edge_count];
+        let caps = any_caps();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+
+        let orig_len = nodes.len();
+        let plan_len = planned.nodes.len();
+        assert!(plan_len <= orig_len);
+        assert_eq!(planned.outcome_map.len(), orig_len);
+
+        let mut producer_count = [0_u8; KANI_MAX_NODES];
+        let mut consumer_count = [0_u8; KANI_MAX_NODES];
+        let mut direct_count = [0_u8; KANI_MAX_NODES];
+
+        for orig_idx in 0..KANI_MAX_NODES {
+            if orig_idx >= orig_len {
+                break;
+            }
+            let target = planned.outcome_map.get(orig_idx).copied().expect("in range");
+            let p_idx = usize::from(target.planned_node());
+            assert!(p_idx < plan_len);
+            match target {
+                OutcomeTarget::Direct(_) => {
+                    direct_count[p_idx] = direct_count[p_idx].saturating_add(1);
+                }
+                OutcomeTarget::FromFused { role: FusedRole::Producer, .. } => {
+                    producer_count[p_idx] = producer_count[p_idx].saturating_add(1);
+                }
+                OutcomeTarget::FromFused { role: FusedRole::Consumer, .. } => {
+                    consumer_count[p_idx] = consumer_count[p_idx].saturating_add(1);
+                }
+            }
+        }
+
+        for p_idx in 0..KANI_MAX_NODES {
+            if p_idx >= plan_len {
+                break;
+            }
+            let is_direct = direct_count[p_idx] == 1
+                && producer_count[p_idx] == 0
+                && consumer_count[p_idx] == 0;
+            let is_fused = direct_count[p_idx] == 0
+                && producer_count[p_idx] == 1
+                && consumer_count[p_idx] == 1;
+            assert!(is_direct ^ is_fused);
+        }
+
+        let all_outcomes: [TerminalOutcome; KANI_MAX_NODES] =
+            core::array::from_fn(|_| any_outcome());
+        let outcome_slice = &all_outcomes[..plan_len];
+        let resolved = resolve_outcomes_into::<KANI_MAX_NODES>(
+            planned.outcome_map.as_slice(),
+            plan_len,
+            outcome_slice,
+        )
+        .expect("valid length");
+        assert_eq!(resolved.len(), orig_len);
+
+        for orig_idx in 0..KANI_MAX_NODES {
+            if orig_idx >= orig_len {
+                break;
+            }
+            let target = planned.outcome_map.get(orig_idx).copied().expect("in range");
+            let fused = outcome_slice[usize::from(target.planned_node())];
+            // Direct nodes and consumers keep the planned outcome; a
+            // producer reports the bytes it handed on (decision 41 (2)).
+            let expected = match (target, fused) {
+                (
+                    OutcomeTarget::FromFused { role: FusedRole::Producer, .. },
+                    TerminalOutcome::Failed { effect: FailureEffect::Partial(n), .. }
+                    | TerminalOutcome::Canceled(CancelEffect::Partial(n)),
+                ) => TerminalOutcome::Completed(n.get()),
+                _ => fused,
+            };
+            assert_eq!(resolved.get(orig_idx).copied(), Some(expected));
+            assert_eq!(
+                resolve_outcome_at(
+                    planned.outcome_map.as_slice(),
+                    plan_len,
+                    orig_idx,
+                    outcome_slice
+                ),
+                Some(expected)
+            );
+        }
+    }
+
+    /// Every edge in `planned` satisfies `src < dst`, and stream-order
+    /// dependencies are never reversed or dropped.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn plan_preserves_topological_order() {
+        let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+        let nodes = &node_buf[..len];
+        let edges = &edge_buf[..edge_count];
+        let caps = any_caps();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+
+        for i in 0..KANI_MAX_EDGES {
+            let Some(&edge) = planned.edges.get(i) else {
+                break;
+            };
+            assert!(edge.src < edge.dst);
+            assert!(usize::from(edge.dst) < planned.nodes.len());
+        }
+
+        for i in 0..KANI_MAX_EDGES {
+            let Some(&orig_edge) = edges.get(i) else {
+                break;
+            };
+            let psrc = planned
+                .outcome_map
+                .get(usize::from(orig_edge.src))
+                .copied()
+                .expect("src")
+                .planned_node();
+            let pdst = planned
+                .outcome_map
+                .get(usize::from(orig_edge.dst))
+                .copied()
+                .expect("dst")
+                .planned_node();
+            if orig_edge.kind == EdgeKind::StreamOrder {
+                assert!(psrc < pdst);
+                assert!(contains_edge(
+                    &planned.edges,
+                    GraphEdge {
+                        src: psrc,
+                        dst: pdst,
+                        port: orig_edge.port,
+                        kind: EdgeKind::StreamOrder,
+                    },
+                ));
+            } else if psrc != pdst {
+                assert!(psrc < pdst);
+                assert!(contains_edge(
+                    &planned.edges,
+                    GraphEdge { src: psrc, dst: pdst, port: orig_edge.port, kind: orig_edge.kind },
+                ));
+            }
+        }
+    }
+
+    /// kTLS is per descriptor (decision 41): an `AeadEncrypt` is elided
+    /// into a send only if every `Sequential` input of that send comes
+    /// from a `SequentialSource` with `KernelTls::Tx`, and it has one.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn encryption_is_dropped_only_on_a_ktls_descriptor() {
+        let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+        let nodes = &node_buf[..len];
+        let edges = &edge_buf[..edge_count];
+        let caps = any_caps();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+
+        for producer in 0..KANI_MAX_NODES {
+            let Some(&node) = nodes.get(producer) else {
+                break;
+            };
+            if !matches!(node.op, NodeOp::AeadEncrypt { .. }) {
+                continue;
+            }
+            let target = planned.outcome_map.get(producer).copied().expect("target");
+            let OutcomeTarget::FromFused { planned_node, .. } = target else {
+                continue;
+            };
+            // The consumer fused with it is the other original node mapped
+            // to the same planned node.
+            let mut tx_inputs = 0_u8;
+            let mut plain_inputs = 0_u8;
+            for consumer in 0..KANI_MAX_NODES {
+                if consumer == producer || consumer >= len {
+                    continue;
+                }
+                let other = planned.outcome_map.get(consumer).copied().expect("target");
+                if other.planned_node() != planned_node {
+                    continue;
+                }
+                for e in 0..KANI_MAX_EDGES {
+                    let Some(&edge) = edges.get(e) else {
+                        break;
+                    };
+                    if usize::from(edge.dst) != consumer || edge.port != Port::Sequential {
+                        continue;
+                    }
+                    let source = nodes.get(usize::from(edge.src)).expect("src").op;
+                    if source == (NodeOp::SequentialSource { tls: KernelTls::Tx }) {
+                        tx_inputs = tx_inputs.saturating_add(1);
+                    } else {
+                        plain_inputs = plain_inputs.saturating_add(1);
+                    }
+                }
+            }
+            assert!(tx_inputs > 0 && plain_inputs == 0);
+        }
+    }
+}

@@ -2041,7 +2041,13 @@ The questions previously open here are settled by Design decisions 6,
     Rules for every raw route: state the engine relies on (non-blocking
     mode, close-on-exec, the options decision 43 keeps out of every
     tier) is refused through the table where charon can read the
-    command (`F_SETFL` clearing `O_NONBLOCK`, `F_SETFD`), and is part of
+    command (`F_SETFL` clearing `O_NONBLOCK` or setting `O_APPEND`,
+    which makes a positional write ignore its offset, `O_DIRECT`, which
+    puts alignment rules on every later transfer, or `O_ASYNC`;
+    `F_SETFD`; and the commands that have the kernel send a signal for
+    the descriptor, `SIGIO` by default, which ends the process:
+    `F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG`, `F_NOTIFY`, `F_SETLEASE`;
+    ruled 2026-11-19, journal `COMPLETION-ENGINE:0096`), and is part of
     the `# Safety` obligation where it cannot (`FIONBIO` through
     `RawIoctl`); a command that can block (`F_SETLKW`, an unknown one)
     never runs `Inline` and reaches the pool only behind the P8 flag

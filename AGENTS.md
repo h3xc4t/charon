@@ -32,9 +32,12 @@ completions, with buffer ownership tracked in the type system.
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
+| `src/caps.rs` | `HardwareCaps`: CPU ISA and kernel offload capabilities attempted, never inferred (`KTLS` by a `TCP_ULP` attempt); unwired: `Engine::scope` does not call it yet (build order 8, ruling 0096) |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
+| `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); unwired until `Listen` lands (ruling 0096) |
+| `src/graph.rs` | Branded operation DAG builder (`OpGraph`, `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and proven one-pass topological rewriter (decisions 21, 40, 41); kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; a model without operands, unwired (ruling 0096) |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
@@ -52,6 +55,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/maps.rs` | Whether `/proc/self/maps` shows a reservation's granules intact after a failed map (`Cover`, proven; decision 37), compiled on every target |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
+| `src/sys/fcntl.rs` | Closed per-system command table, argument shapes and engine-state guards for `RawFcntl` (decision 44), compiled on every target; unwired until `RawFcntl` lands (ruling 0096) |
 | `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors; `VmCommit` past the data limit; writes, preallocations, copies and splices at the file-size limit (`RLIMIT_FSIZE`), in forked children with and without `ignore_file_size_signal`; on io_uring, `SendZeroCopy` and `register_slab` at the locked-memory limit |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
@@ -448,7 +452,7 @@ states why it cannot lose information.
 
 - Keep `unsafe` in boundary modules: `buf.rs`, `slab.rs` (`KernelSource`
   and `MemorySource` for slices, unmapping), `vm.rs` (the same for committed granules,
-  releasing the reservation, the engine's borrow of it), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `sys/` and `pool.rs`, plus the engine's calls
+  releasing the reservation, the engine's borrow of it), `path.rs` (kernel-read paths, kernel-written metadata and signal records, worker-written addresses), `options.rs` (`setsockopt`, `WSAIoctl`, `bpf(BPF_MAP_UPDATE_ELEM)` and `mmap` of the reuseport load counter, decision 43), `sys/` and `pool.rs`, plus the engine's calls
   into the in-flight typestate transitions and its registration of
   reservations (`engine.rs`).
   Each opts in with `#![allow(unsafe_code, reason = "..")]`; adding a module
