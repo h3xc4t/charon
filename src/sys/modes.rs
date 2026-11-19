@@ -12,14 +12,22 @@
 
 use core::num::NonZeroU32;
 
-/// A socket's identity: the device and inode `fstat` reports, which
-/// duplicates share and, on Linux, no other socket has (each socket has
-/// its own `sockfs` inode). On kqueue systems uniqueness is unverified.
+/// A socket's identity, which duplicates share and no other open socket
+/// has: the device and inode `fstat` reports (Linux, DragonFly), or on
+/// FreeBSD, whose `fstat` reports 0 for both, the address of its protocol
+/// control block (`unix::socket_key`). Not yet on Apple's systems, whose
+/// internet sockets also report 0 for both. Uniqueness is tested on Linux
+/// only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SocketKey {
     pub(crate) device: u64,
     pub(crate) inode: u64,
 }
+
+/// The table under the lock it is read and changed with, together with
+/// the modes it records. Every access writes, so a plain mutex.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) type Lock = std::sync::Mutex<Shared>;
 
 /// What [`Shared::leave`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

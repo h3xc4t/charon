@@ -1028,7 +1028,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let borrowed = std::os::fd::AsFd::as_fd(&descriptor);
         #[cfg(windows)]
         let borrowed = std::os::windows::io::AsHandle::as_handle(&descriptor);
-        let found = match crate::sys::os::classify(borrowed) {
+        #[cfg(unix)]
+        let found = crate::sys::os::classify(borrowed);
+        // Telling a pipe from a socket needs Winsock started.
+        #[cfg(windows)]
+        let found = crate::sys::os::classify(borrowed, self.pcb.winsock());
+        let found = match found {
             Ok(found) => found,
             Err(error) => return Err((error, descriptor)),
         };
@@ -1097,13 +1102,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Busy));
         }
         // Restore the mode first, so a failure leaves it registered as
-        // it was; a failed unregistration makes the change again.
+        // it was. The primary's step can fail only on io_uring, which
+        // changes no mode, so nothing restored ever needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
-        if let Err(error) = self.primary.unregister(registered.attachment) {
-            // The registration's error is the one to report.
-            registered.mode = registered.mode.redo(&registered.descriptor, self.pcb);
-            return Err(error);
-        }
+        self.primary.unregister(registered.attachment)?;
         self.files
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
@@ -5940,6 +5942,34 @@ mod tests {
                 drop(engine.unregister(first).expect("unregister"));
                 drop(engine.unregister(second).expect("unregister"));
                 assert!(nonblocking(&kept), "a mode charon did not set stays");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A borrowed `Accept` in flight on a readiness primary counts like
+    /// a registration: letting go of the registration that made the
+    /// socket non-blocking leaves it so until the accept ends, so `accept`
+    /// never runs on a blocking socket. (On the registered id, the
+    /// accept keeps `unregister` `Busy` instead.) io_uring changes no
+    /// mode at all.
+    #[test]
+    fn an_accept_in_flight_keeps_its_socket_non_blocking() {
+        for backends in [URING, EPOLL] {
+            let readiness = backends == EPOLL;
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let kept = OwnedFd::from(listener.try_clone().expect("dup"));
+                let id = engine.register(OwnedFd::from(listener)).expect("register");
+                assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                let ticket = engine
+                    .submit(SyscallOp::Accept { target: kept.as_fd().into() })
+                    .expect("submit");
+                drop(engine.unregister(id).expect("unregister"));
+                assert_eq!(nonblocking(&kept), readiness, "the accept still needs it");
+                let _canceling = engine.cancel(ticket);
+                assert!(matches!(only(engine).outcome, TerminalOutcome::Canceled(_)));
+                assert!(!nonblocking(&kept), "the accept's end restores the mode");
             })
             .expect("engine");
         }

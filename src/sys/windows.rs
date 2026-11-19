@@ -150,14 +150,40 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
 /// What `handle` is, for registration (decision 38): `GetFileType`, the
 /// directory attribute of a disk file, and for a socket `SO_TYPE` and
 /// `SO_ACCEPTCONN`. A pipe that is not a socket is
-/// [`Sequential`](ResourceKind::Sequential).
-pub(crate) fn classify(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
+/// [`Sequential`](ResourceKind::Sequential), and so is a handle of no type
+/// Windows knows (`FILE_TYPE_UNKNOWN`: a device such as a TAP adapter),
+/// as on Unix. Asking whether a pipe is a socket starts Winsock
+/// (`winsock`): before `WSAStartup` every handle would answer
+/// `WSANOTINITIALISED`.
+///
+/// # Errors
+///
+/// If `GetFileType` or `GetFileInformationByHandle` fails, if Winsock
+/// cannot start, or if a socket's options cannot be read.
+pub(crate) fn classify(
+    handle: BorrowedHandle<'_>,
+    winsock: &super::lookup::Winsock,
+) -> Result<ResourceKind, Error> {
+    use windows_sys::Win32::Foundation::{NO_ERROR, SetLastError};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
-        GetFileInformationByHandle,
+        FILE_TYPE_UNKNOWN, GetFileInformationByHandle,
     };
+    // SAFETY: writes thread-local state only. Cleared so that an unknown
+    // type is not mistaken for a failure left over from an earlier call.
+    unsafe { SetLastError(NO_ERROR) };
     // SAFETY: the handle is valid for the duration of the borrow.
     let file_type = unsafe { GetFileType(handle.as_raw_handle()) };
+    if file_type == FILE_TYPE_UNKNOWN {
+        // Unknown is also how `GetFileType` fails; only the last error
+        // tells the two apart.
+        let code = last_error();
+        return if code == NO_ERROR {
+            Ok(ResourceKind::Sequential)
+        } else {
+            Err(Error::from_win32(code))
+        };
+    }
     if file_type == FILE_TYPE_DISK {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle is valid for the duration of the borrow, and
@@ -174,9 +200,12 @@ pub(crate) fn classify(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error
         return Ok(ResourceKind::Sequential);
     }
     if file_type == FILE_TYPE_PIPE {
+        winsock.start()?;
         return classify_pipe(handle);
     }
-    Err(Error::new(ErrorKind::InvalidInput))
+    // `FILE_TYPE_REMOTE`, unused by Windows, or a type newer than this
+    // code: no offset is known, so no positional transfer is offered.
+    Ok(ResourceKind::Sequential)
 }
 
 /// A pipe, or a socket by `SO_TYPE` and `SO_ACCEPTCONN`.

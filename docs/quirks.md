@@ -769,7 +769,9 @@ socket is registered, so a blocking `read` on it returns `WouldBlock`
 instead. And two registrations of one socket (duplicates registered in
 one engine, or in two engines) share the mode: the first to let go
 would make the socket blocking under the other, whose `Accept` and
-`Connect` would then be refused.
+`Connect` would then be refused, and one already in flight would block
+the engine's thread inside `accept` should another acceptor take the
+connection first.
 
 **What charon does.** Registration records whether it set the mode, and
 `unregister`, or the end of the scope, restores it (ruled "Restore",
@@ -777,7 +779,9 @@ journal `COMPLETION-ENGINE:0104`). The `ProcessControlBlock` counts,
 per socket, the registrations that need the change, in every engine on
 the block; the mode is restored only when the last of them lets go
 (ruled: "not restoring while another reg exists", journal
-`COMPLETION-ENGINE:0108`). A socket that was non-blocking already, by
+`COMPLETION-ENGINE:0108`). An `Accept` or `Connect` in flight on a
+readiness primary counts like a registration, from submit until it
+ends, however it ends. A socket that was non-blocking already, by
 nobody's registration, is never cleared. Pipes and terminals are never
 changed: a terminal shared with the shell must not turn non-blocking.
 There is no flag: no alternative keeps `Accept` and `Connect` working
@@ -786,10 +790,22 @@ on a readiness primary.
 Not covered: engines on different `ProcessControlBlock`s (which the
 block's documentation already rules out) and duplicates in another
 process (after `fork`), which cannot see the count. A socket is
-identified by the device and inode `fstat` reports; on Linux each
-socket has its own `sockfs` inode, which the test below pins. On kqueue
-systems that identity is **unverified**: if two sockets reported the
-same pair, one's mode could stay non-blocking after its last
+identified by the device and inode `fstat` reports. Linux gives each
+socket its own `sockfs` inode, which the test below pins; DragonFly
+numbers each socket in `soalloc` (`so_inum`, read from its source).
+FreeBSD's `fstat` reports device and inode 0 for every socket
+(`soo_stat` zeroes the record), so there the key is the address of the
+socket's protocol control block, which `fcntl(F_KINFO)` reports as
+`kf_sock_pcb`. Where `F_KINFO` is missing (`EINVAL`) or refused
+(`ECAPMODE`, in Capsicum's capability mode), registering a blocking
+socket on kqueue fails; an `Accept` or `Connect` on a socket the caller
+made non-blocking still runs. **Open:** Apple's systems also report 0
+for internet sockets (XNU's `soo_stat` zeroes the record; only
+unix-domain sockets get an inode, in `uipc_sense`), so there they all
+share one key; a candidate identity is `proc_pidfdinfo`'s
+`PROC_PIDFDSOCKETINFO`, which `libc` does not describe. On kqueue
+systems the identity is **unverified** by test: if two open sockets
+share a key, one's mode can stay non-blocking after its last
 registration, or be cleared while the other is registered.
 
 **Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
@@ -800,6 +816,13 @@ by the scope's end; a mode it did not set stays),
 one's scope ending first, an already non-blocking socket; controls:
 restoring on every unregistration, and not counting a registration that
 found the mode set, each fail it) and
-`socket_keys_name_the_open_file_description`, with the Kani proof
+`socket_keys_name_the_open_file_description`,
+`an_accept_in_flight_keeps_its_socket_non_blocking` (a borrowed accept
+keeps the mode past `unregister` on epoll, and its end restores it;
+controls: not counting the accept, and not releasing it, each fail it),
+with the Kani proof
 `join_and_leave_count` and unit tests of the count under Miri.
-**Not pinned:** kqueue (type-checked only).
+**Not pinned:** kqueue, including its accept and connect holds and
+FreeBSD's `F_KINFO` key (type-checked only; the `kinfo_file` mirror's
+size is checked against `libc`'s, its offset only against the header
+as read).

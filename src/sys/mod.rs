@@ -251,7 +251,8 @@ pub(crate) enum ModeChange {
     Kept,
     /// A socket non-blocking by charon's doing, which a readiness driver
     /// needs for `accept` and `connect` (`unix::ready_check`), counted
-    /// under its key until this registration lets go.
+    /// under its key until this registration lets go. An accept or
+    /// connect in flight counts too (`unix::Hold`).
     #[cfg(any(target_os = "linux", kqueue))]
     Nonblocking(modes::SocketKey),
 }
@@ -280,29 +281,8 @@ impl ModeChange {
         match self {
             Self::Kept => Ok(()),
             #[cfg(any(target_os = "linux", kqueue))]
-            Self::Nonblocking(key) => os::restore_blocking(descriptor, key, pcb.modes()),
-        }
-    }
-
-    /// Makes the change again, after an [`undo`](Self::undo) whose
-    /// unregistration failed, and returns what now stands.
-    #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
-        expect(
-            unused_variables,
-            clippy::missing_const_for_fn,
-            reason = "only readiness drivers change the mode"
-        )
-    )]
-    pub(crate) fn redo(self, descriptor: &OwnedDescriptor, pcb: &ProcessControlBlock) -> Self {
-        match self {
-            Self::Kept => Self::Kept,
-            // Should this fail, nothing is counted, and the readiness
-            // driver refuses `accept` and `connect` on the descriptor
-            // rather than block.
-            #[cfg(any(target_os = "linux", kqueue))]
-            Self::Nonblocking(_) => {
-                os::nonblocking_socket(descriptor, pcb.modes()).unwrap_or(Self::Kept)
+            Self::Nonblocking(key) => {
+                os::restore_blocking(std::os::fd::AsFd::as_fd(descriptor), key, pcb.modes())
             }
         }
     }
@@ -1006,7 +986,10 @@ impl<'env> Primary<'env> {
         config: &crate::engine::Config,
         capacity: usize,
         notifier: &'env Notifier,
-        #[cfg_attr(not(windows), expect(unused_variables, reason = "only IOCP serves it"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "only IOCP and the readiness drivers serve it")
+        )]
         pcb: &'env ProcessControlBlock,
     ) -> Self {
         match notifier {
@@ -1014,12 +997,12 @@ impl<'env> Primary<'env> {
             #[cfg(target_os = "linux")]
             Notifier::EventFd(eventfd) => {
                 use std::os::fd::AsFd as _;
-                Self::open_linux(config, capacity, eventfd.as_fd())
+                Self::open_linux(config, capacity, eventfd.as_fd(), pcb.modes())
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks))
+                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes()))
             }
             #[cfg(windows)]
             Notifier::Port(port) => {
@@ -1041,6 +1024,7 @@ impl<'env> Primary<'env> {
         config: &crate::engine::Config,
         capacity: usize,
         eventfd: std::os::fd::BorrowedFd<'env>,
+        modes: &'env modes::Lock,
     ) -> Self {
         use crate::backend::BackendMask;
         if config.backends.contains(BackendMask::LINUX_IO_URING)
@@ -1054,7 +1038,7 @@ impl<'env> Primary<'env> {
             return Self::Uring(driver);
         }
         if config.backends.contains(BackendMask::LINUX_EPOLL)
-            && let Ok(driver) = epoll::Driver::new(eventfd, capacity)
+            && let Ok(driver) = epoll::Driver::new(eventfd, capacity, modes)
         {
             return Self::Epoll(driver);
         }
@@ -1212,9 +1196,13 @@ impl<'env> Primary<'env> {
         };
         match self {
             #[cfg(target_os = "linux")]
-            Self::Epoll(_) if socket_kind => os::nonblocking_socket(descriptor, pcb.modes()),
+            Self::Epoll(_) if socket_kind => {
+                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
+            }
             #[cfg(kqueue)]
-            Self::Kqueue(_) if socket_kind => os::nonblocking_socket(descriptor, pcb.modes()),
+            Self::Kqueue(_) if socket_kind => {
+                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
+            }
             _ => {
                 let _: (&OwnedDescriptor, bool, &ProcessControlBlock) =
                     (descriptor, socket_kind, pcb);

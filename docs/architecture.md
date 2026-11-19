@@ -1145,8 +1145,9 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   handle's value can meanwhile be reused by another lookup, which the
   late cancel would then end; whether that keeps the route native is
   an open decision, deferred until charon runs on Windows. Winsock is
-  started on the
-  first lookup and never cleaned up, a flag in the `ProcessControlBlock`.
+  started on the first lookup, or on the first registration of a pipe
+  (asking whether a handle is a socket needs it), and never cleaned up,
+  a flag in the `ProcessControlBlock`.
   Hosts go to Windows as UTF-16 of at most 255 units (a DNS name has 253
   characters); longer, or not UTF-8, is `InvalidInput`. `NS_ALL` asks
   every namespace provider and merges their answers, so the same address
@@ -1969,7 +1970,16 @@ The questions previously open here are settled by Design decisions 6,
     registrations of the socket, in this engine or another: the
     `ProcessControlBlock` counts them, and the mode is restored only
     when the last lets go (ruled: "not restoring while another reg
-    exists", journal `COMPLETION-ENGINE:0108`; `docs/quirks.md` Q8). Adapters to borrowed-buffer traits (`AsyncRead`,
+    exists", journal `COMPLETION-ENGINE:0108`; `docs/quirks.md` Q8). An
+    `Accept` or `Connect` in flight on a readiness primary counts too,
+    from submit until it ends, so letting go of the registration
+    meanwhile cannot make its socket block under it. A socket is
+    identified by its `fstat` device and inode, except on FreeBSD, whose
+    `fstat` reports 0 for both: there by its protocol control block's
+    address (`fcntl(F_KINFO)`). Apple's systems report 0 for internet
+    sockets too and have no identity yet (open, Q8). On Windows a handle of a
+    type the system does not know (`FILE_TYPE_UNKNOWN`: a device such as
+    a TAP adapter) registers as `Sequential`, as on Unix. Adapters to borrowed-buffer traits (`AsyncRead`,
     `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
     since completion I/O must own its memory; they are feature-gated,
     documented as copying (a degraded route, §8), and charon's own

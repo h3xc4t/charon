@@ -10,7 +10,7 @@ use crate::op::SignalSet;
 /// Today that is Windows' console handler: the signals it takes, the ones
 /// that came and no wait has taken, the waits that arm it and the engines'
 /// ports it wakes (`docs/quirks.md`, Q3 and Q4); and whether Winsock is
-/// started, for name lookups. On Linux and kqueue systems it is the
+/// started, for name lookups and for classifying a pipe at registration. On Linux and kqueue systems it is the
 /// sockets registration made non-blocking for a readiness primary, and
 /// how many registrations, in any engine, need them so: the mode is
 /// restored only when the last lets go. Pass it on every system, so code
@@ -47,14 +47,15 @@ pub struct ProcessControlBlock {
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
-    /// Whether Winsock is started, for name lookups (`sys::lookup`).
+    /// Whether Winsock is started, for name lookups and for telling a
+    /// pipe from a socket at registration (`sys::lookup`).
     #[cfg(windows)]
     winsock: crate::sys::lookup::Winsock,
     /// The sockets registration made non-blocking, and how many
     /// registrations need them so (`sys::modes`). Read and changed with
     /// the mode, under the lock.
     #[cfg(any(target_os = "linux", kqueue))]
-    modes: std::sync::RwLock<crate::sys::modes::Shared>,
+    modes: crate::sys::modes::Lock,
     /// Keeps the fields private on every system.
     _private: (),
 }
@@ -81,7 +82,7 @@ impl ProcessControlBlock {
             #[cfg(windows)]
             winsock: crate::sys::lookup::Winsock::new(),
             #[cfg(any(target_os = "linux", kqueue))]
-            modes: std::sync::RwLock::new(crate::sys::modes::Shared::new()),
+            modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
             _private: (),
         }
     }
@@ -158,7 +159,7 @@ impl ProcessControlBlock {
     /// The sockets registration made non-blocking, for readiness
     /// primaries.
     #[cfg(any(target_os = "linux", kqueue))]
-    pub(crate) const fn modes(&self) -> &std::sync::RwLock<crate::sys::modes::Shared> {
+    pub(crate) const fn modes(&self) -> &crate::sys::modes::Lock {
         &self.modes
     }
 
