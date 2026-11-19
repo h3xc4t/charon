@@ -368,6 +368,13 @@ states why it cannot lose information.
   bounded (`Engine::capacity`); a full engine returns `Busy` with the
   operation or graph intact. No unbounded queues, no silent truncation, and
   a full backend never spills into a slower one.
+- **A limit is a refusal, never damage.** An accepted operation that meets
+  a system limit (descriptors, mappings, locked memory) fails with
+  `LimitReached` and `NoEffect`, leaving every state it touched as it was;
+  a limit charon counts itself is `Busy` at submit. Where a limit's
+  failure cannot be made `NoEffect`, the default refuses the route and a
+  T1 flag may accept the damage (§18; decision 37 in
+  `docs/architecture.md`).
 - **Falling down the backend chain is routing, not a fallback to report.**
   A backend that is missing, fails its probe or fails to start because of
   the environment (no kernel support, a seccomp or sysctl refusal, a

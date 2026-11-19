@@ -1502,13 +1502,27 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
 /// One engine takes reservations of one [`Access`](crate::state::Access),
 /// the one its buffer type names.
 impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
-    /// Registers `reservation`, so that [`SyscallOp::VmCommit`] and
-    /// [`SyscallOp::VmDecommit`] can change its granules through the
+    /// Registers `reservation`, so that [`SyscallOp::VmCommit`],
+    /// [`SyscallOp::VmDecommit`], [`SyscallOp::MemMap`] and
+    /// [`SyscallOp::MemUnmap`] can change its granules through the
     /// returned id.
     ///
     /// The reservation is borrowed for as long as the engine's slices are,
     /// so it outlives the registration, which lasts as long as the engine.
     /// Registering it again takes another entry.
+    ///
+    /// A reservation of another access does not register, so an engine
+    /// whose slices user code reads never holds one that may map a file:
+    ///
+    /// ```compile_fail,E0308
+    /// use charon::engine::Engine;
+    /// use charon::state::KernelOnly;
+    /// use charon::vm::{Reservation, VmSlice};
+    ///
+    /// fn run<'r>(engine: &mut Engine<'_, VmSlice<'r>>, files: &'r Reservation<KernelOnly>) {
+    ///     engine.register_reservation(files).ok();
+    /// }
+    /// ```
     ///
     /// # Errors
     ///

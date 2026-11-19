@@ -127,7 +127,7 @@ operation proofs at 15–25 seconds each.
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
 | `vm.rs` | `spans_are_exactly_the_ranges_inside` | For any granule order, reservation size and range, `span` returns the range's offset and length exactly when the range lies inside the reservation (and the reservation's length fits a `usize`), and what it returns ends inside it |
-| | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts |
+| | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts; only a map or unmap that ended unknown poisons, and a file's mapping comes only from a map (or an unmap undone) |
 | | `releases_exactly_the_unpoisoned_runs` | For every table of up to four granules: a dropped reservation releases nothing while one is changing or taken, and otherwise releases ordered, disjoint, maximal runs that cover exactly the granules that are not poisoned |
 
 The `slots.rs` proofs explore every valid table of three slots (any

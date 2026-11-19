@@ -91,9 +91,23 @@ pub trait Phase: sealed::Sealed {}
 pub trait Access: sealed::Sealed + sealed::AccessRule {}
 
 /// An [`Access`] under which user code may load the memory.
+///
+/// Only the crate's accesses are readable:
+///
+/// ```compile_fail,E0277
+/// enum Mine {}
+/// impl charon::state::Readable for Mine {} // `Access` is not implemented
+/// ```
 pub trait Readable: Access {}
 
 /// An [`Access`] under which user code may also store to the memory.
+///
+/// Only the crate's accesses are writable:
+///
+/// ```compile_fail,E0277
+/// enum Mine {}
+/// impl charon::state::Writable for Mine {} // `Readable` is not implemented
+/// ```
 pub trait Writable: Readable {}
 
 /// Only the kernel reaches the memory, through its address: granules may

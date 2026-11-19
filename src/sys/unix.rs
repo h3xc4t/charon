@@ -1087,6 +1087,9 @@ mod tests {
         let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
         let middle = RawRange { ptr: at(1), len: page };
         // SAFETY: the test's own reservation; nothing refers to it.
+        let intact = unsafe { reserve_again(middle) };
+        assert_eq!(intact, Left::Unknown, "untagged, the reservation's own mapping is anyone's");
+        // SAFETY: as above.
         unsafe { unmap(middle.ptr, page) }.expect("hole");
         // SAFETY: as above.
         assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved, "a hole");

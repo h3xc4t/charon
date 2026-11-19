@@ -1,7 +1,10 @@
 //! Reservations: address space reserved without memory behind it, whose
 //! granules [`SyscallOp::VmCommit`](crate::op::SyscallOp::VmCommit) backs
 //! with memory and [`SyscallOp::VmDecommit`](crate::op::SyscallOp::VmDecommit)
-//! returns.
+//! returns, and into which [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)
+//! maps a file that [`SyscallOp::MemUnmap`](crate::op::SyscallOp::MemUnmap)
+//! takes out again (a [`KernelOnly`](crate::state::KernelOnly) reservation
+//! only).
 //!
 //! A [`Reservation`] is made before
 //! [`Engine::scope`](crate::engine::Engine::scope) and outlives the engine,
@@ -9,14 +12,15 @@
 //! (`mmap(2)` with no access, `VirtualAlloc` with `MEM_RESERVE`), and
 //! releasing is dropping it. An engine borrows it through
 //! [`Engine::register_reservation`](crate::engine::Engine::register_reservation)
-//! and then commits and decommits its granules as operations, on the
-//! blocking pool. [`Reservation::take`] hands out a committed granule as a
-//! [`VmSlice`], an engine buffer; a granule cannot be decommitted while a
-//! slice holds it.
+//! and then changes its granules as operations, on the blocking pool.
+//! [`Reservation::take`] hands out a granule with memory or a file behind
+//! it as a [`VmSlice`], an engine buffer; a granule cannot be changed
+//! while a slice holds it.
 //!
-//! What each granule is (reserved, changing, committed, taken) lives in
-//! host memory beside the reservation, never inside it, so no bookkeeping
-//! touches memory that may have no pages behind it.
+//! What each granule is (reserved, changing, backed by memory or a file,
+//! taken, or poisoned by a change that could not put the address space
+//! back) lives in host memory beside the reservation, never inside it, so
+//! no bookkeeping touches memory that may have no pages behind it.
 //!
 //! The engine borrows the reservation for as long as it lives, so it
 //! cannot be dropped while registered:
@@ -84,8 +88,10 @@ impl Registration {
 }
 
 /// Granules `first..first + count` of a registered reservation: what a
-/// [`SyscallOp::VmCommit`](crate::op::SyscallOp::VmCommit) or
-/// [`SyscallOp::VmDecommit`](crate::op::SyscallOp::VmDecommit) changes.
+/// [`SyscallOp::VmCommit`](crate::op::SyscallOp::VmCommit),
+/// [`SyscallOp::VmDecommit`](crate::op::SyscallOp::VmDecommit),
+/// [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap) or
+/// [`SyscallOp::MemUnmap`](crate::op::SyscallOp::MemUnmap) changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VmRange {
     /// The reservation.
@@ -261,13 +267,38 @@ impl<A: Access> Reservation<A> {
     /// than the system's page, or the total overflows; the system's error
     /// if it cannot reserve the address space.
     pub fn with_access(order: GranuleOrder, count: u32) -> Result<Self, Error> {
+        Self::reserve_with(order, count, sys::os::reserve)
+    }
+
+    /// A reservation at `address`, where nothing else is mapped, for tests
+    /// that look at the address space after it is dropped: no other
+    /// test's mapping lands at a fixed low address.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) fn at(order: GranuleOrder, count: u32, address: NonNull<u8>) -> Result<Self, Error> {
+        Self::reserve_with(order, count, |len| {
+            let range = sys::RawRange { ptr: address, len };
+            // SAFETY: `MAP_FIXED_NOREPLACE` replaces nothing, so no memory
+            // anything refers to changes.
+            match unsafe { sys::os::reserve_again(range) } {
+                sys::os::Left::Reserved => Ok(address),
+                sys::os::Left::Unknown => Err(Error::new(ErrorKind::AlreadyExists)),
+            }
+        })
+    }
+
+    /// Checks the shape, then reserves its address space with `reserve`.
+    fn reserve_with(
+        order: GranuleOrder,
+        count: u32,
+        reserve: impl FnOnce(usize) -> Result<NonNull<u8>, Error>,
+    ) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         if count == 0 || order.bytes() < sys::os::page_size() {
             return Err(invalid());
         }
         let len = span(order, count, 0, count).ok_or_else(invalid)?.1;
         let slots = usize::try_from(count).map_err(|_| invalid())?;
-        let base = sys::os::reserve(len)?;
+        let base = reserve(len)?;
         let table = RefCell::new(vec![Granule::Reserved; slots].into_boxed_slice());
         let core = Granules { admits_files: A::ADMITS_FILES, base, granule: order, count, table };
         Ok(Self { core, access: PhantomData })
@@ -629,11 +660,13 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", not(miri)))]
     fn poisoned_granules_stay_behind() {
-        let reservation = Reservation::<crate::state::KernelOnly>::with_access(
-            GranuleOrder::new(16).expect("order"),
-            3,
-        )
-        .expect("reserve");
+        // Low and fixed, apart from `reserving_again_replaces_nothing`'s:
+        // the kernel places other mappings high, so no other test's
+        // thread maps into the granules released below.
+        let low = NonNull::new(core::ptr::without_provenance_mut::<u8>(1 << 38)).expect("low");
+        let order = GranuleOrder::new(16).expect("order");
+        let reservation =
+            Reservation::<crate::state::KernelOnly>::at(order, 3, low).expect("reserve low");
         reservation.core().begin(1, one());
         reservation.core().end(1, one(), Change::Map, Ended::Unknown);
         assert_eq!(reservation.core().state(1), Some(Granule::Poisoned));
@@ -652,16 +685,12 @@ mod tests {
         // SAFETY: left mapped by the reservation, and referred to by
         // nothing; `MAP_FIXED_NOREPLACE` replaces nothing.
         assert_eq!(unsafe { sys::os::reserve_again(poisoned) }, sys::os::Left::Unknown);
-        // The released granules are free, unless another test's thread
-        // has mapped there since, so they are not asserted (`releasable`
-        // has its proof); reserving them again replaces nothing, and only
-        // what this test reserved is released.
         for range in [first, last] {
             // SAFETY: as above.
-            if unsafe { sys::os::reserve_again(range) } == sys::os::Left::Reserved {
-                // SAFETY: just reserved by this test; nothing refers to it.
-                unsafe { sys::os::unmap(range.ptr, range.len) }.expect("release");
-            }
+            let left = unsafe { sys::os::reserve_again(range) };
+            assert_eq!(left, sys::os::Left::Reserved, "released by the drop");
+            // SAFETY: just reserved by this test; nothing refers to it.
+            unsafe { sys::os::unmap(range.ptr, range.len) }.expect("release");
         }
         // SAFETY: left behind by the reservation, which is gone; nothing
         // refers to it.

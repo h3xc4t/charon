@@ -520,7 +520,8 @@ OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible -- CpuWritable
   effects, and read by nothing else; gates `as_mut_slice`,
   `capacity_mut` and `fill_from`. A read-only view stops below it.
 
-`Heap`, `SlabSlice` and `VmSlice` are all four.
+`Heap`, `SlabSlice` and a `ReadWrite` reservation's `VmSlice` are all
+four; a `KernelOnly` one is `KernelSource` only (decision 36).
 
 One engine takes one buffer type `S`; a *buffer set* lets that type be
 one of several (decision 32). `buffer_set![A, B]` is
@@ -740,7 +741,9 @@ the caller creates it, before the scope, as a slab's free list is.
 ### Errors (`src/error.rs`)
 
 `Error { kind: ErrorKind, os_code }`, mapped from `errno` on Unix and Win32
-codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
+codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows. Planned:
+`LimitReached`, a system limit met by an accepted operation, which then
+had no effect (decision 37).
 
 ### Future frontend (`src/task.rs`) and executor integrations
 
@@ -988,6 +991,15 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
+- **Limits as refusals (decision 37):** `ErrorKind::LimitReached`; the
+  tagged reservation and the map-count check for `MemMap`; an audit of
+  the other limits an accepted operation can meet (`VmCommit`'s
+  `mprotect` splitting mappings, `Target::persist` duplicating
+  descriptors, locked memory).
+- **Registered resources (decision 38):** `register(impl
+  Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
+  blocking mode set at registration, copying adapters behind features.
+- **`Transfer`, data ports and planning (decisions 39–41).**
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
@@ -1571,8 +1583,9 @@ The questions previously open here are settled by Design decisions 6,
     written by nothing else; `CpuAccessible` plain loads (`as_slice`);
     `CpuWritable: CpuAccessible` adds mapped writable, plain stores and
     read by nothing else (`as_mut_slice`, `capacity_mut`, `fill_from`).
-    `Heap`, `SlabSlice` and `VmSlice` hold all of them, so nothing they
-    allow changes; buffer sets derive `CpuWritable` by delegation, so a
+    `Heap`, `SlabSlice` and `VmSlice` (of the default `ReadWrite`
+    access; decision 36) hold all of them, so nothing they allow
+    changes; buffer sets derive `CpuWritable` by delegation, so a
     read-only member takes the store accessors from the set
     (`compile_fail` in `buf.rs`). The reason is the view of a sealed
     `memfd` (decision 31): on Linux 7.3 a `MAP_SHARED` writable mapping
@@ -1631,10 +1644,144 @@ The questions previously open here are settled by Design decisions 6,
     (`reserving_again_replaces_nothing`); at the exact address the
     failure had no effect and the granules are reserved, otherwise
     the worker reports `Moved::Unknown`, the effect is `Uncertain` and
-    the granules are poisoned. `MemUnmap` maps anonymous memory with
+    the granules are poisoned. As built, a move that failed before
+    touching the granules (`mremap` checks the map-count limit before
+    it unmaps the destination) also poisons them: the reservation's
+    own `PROT_NONE` mapping is still there, and nothing yet tells it
+    from another owner's. Decision 37 replaces that with a refusal
+    (planned). `MemUnmap` maps anonymous memory with
     no access over them (`MAP_FIXED`), falling back to the same
     re-reserve; it fails only when that fails too (`Uncertain`,
     poisoned). The fate travels in the event's `Moved`, so no new
     channel exists between worker and engine. Ruled by the user:
     file operand "Both", failed `MAP_FIXED` "Re-reserve, then trust"
-    (refined to re-reserve without replacing, then poison).
+    (refined to re-reserve without replacing, then poison; amended by
+    decision 37 for a move refused at the map-count limit).
+37. **A limit is a refusal, never damage.** An accepted operation that
+    reaches a system limit (descriptors, `EMFILE`/`ENFILE`; mappings,
+    `vm.max_map_count`; locked memory) ends `Failed { error, effect:
+    NoEffect }` with the planned `ErrorKind::LimitReached`, and leaves
+    every state it touched as it was. It is a failure, not a
+    `Rejected`: the limit is met when the call runs, on a worker or in
+    the kernel, after `submit` returned. Limits charon counts itself
+    stay rejections at submit (`Busy`: a full engine, a full file
+    table). `LimitReached` is apart from `Busy` (charon's capacity)
+    and from `OutOfMemory` (the system out of memory); the operation
+    kind decides at the completion boundary, since one `errno` can
+    mean either (`ENOMEM`). Where charon cannot make a limit's failure
+    `NoEffect`, the default refuses the route (`Unsupported`, or
+    `NeedsOptIn` once it exists), and a T1 flag may accept the damage,
+    naming P10. A backend that fails to *start* because of a limit
+    still lets the next one take the operation (§8, routing); this
+    rule is about operations a backend has accepted. Limits charon
+    refuses are listed in `docs/quirks.md`, "Limits", as before.
+
+    `MemMap` at the map-count limit (planned): `mremap` checks the
+    count under the mmap write lock before it unmaps the destination
+    (upstream `check_map_count_against_split_early`, headroom of four;
+    Linux 6.6 `mremap_to`, `map_count + 2 >= max - 3`), so a refusal
+    at the limit leaves the granules intact. `ENOMEM` also stands for
+    an allocation failing after the destination is unmapped, so the
+    `errno` alone cannot say which. The reservation's mapping is
+    named with a tag unique to it (`PR_SET_VMA_ANON_NAME`, when
+    created and when reserved again); on `ENOMEM` the worker reads
+    `/proc/self/maps` for the range, on the failure path only. Tagged
+    throughout: untouched, the granules stay `Reserved` and the
+    outcome is `LimitReached` with `NoEffect`. Otherwise the hole path
+    of decision 36 runs. Naming needs `CONFIG_ANON_VMA_NAME`, probed
+    once in `Engine::scope`; without it `MemMap` is `Unsupported`
+    unless the caller sets a T1 flag that keeps today's poisoning.
+    The pinning test fills the map table in a process of its own
+    (`harness = false`); on a host whose `vm.max_map_count` is out of
+    reach (Fedora sets 2147483642) it skips and the path is reported
+    untested there. Ruled by the user: keep "Re-reserve, then trust",
+    "with the amendment to refuse the operation if the process reaches
+    the vm.max_map_count limit", and as policy, "if something would
+    break because of a limit being reached, the operation is just
+    refused with a new type of Refusal/Error"; refusal as a failure
+    with `NoEffect`, and the default refusing where that cannot be
+    verified, agreed (journal 0073).
+38. **Resources from elsewhere are handed to the engine, and named by
+    branded, typed ids (planned).** `register` takes `impl
+    Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and
+    `OwnedHandle`, and through them socket2, mio and tokio
+    (`into_std`). Registering transfers ownership; `unregister` hands
+    the `OwnedDescriptor` back, to be turned into the caller's own
+    type again, and the engine closes whatever is still registered
+    when the scope ends. `AsRawFd` cannot transfer ownership and is
+    not accepted; `AsFd` stays the borrowed path
+    (`TargetDescriptor::Borrowed`). A crate-specific importer behind a
+    feature is added only for a type with no route into `OwnedFd`.
+    The id is `Registered<'e, K>`: branded with the engine scope's
+    invariant lifetime, so it cannot cross engines or outlive the
+    scope (replaces the unbranded `FileId`; the API is unreleased),
+    with a kind `K` fixed once at registration from `fstat` and
+    `SO_TYPE`: `Seekable` (regular file, block device; positional
+    offsets), `Sequential` (stream socket, pipe, FIFO, character
+    device; no offset), `Datagram` and `Listener`. Operations take an
+    offset only on `Seekable`, by type. "Stream" stays the name of a
+    multishot stream (`StreamTicket`). Registration is the one
+    explicit act (P9: a Windows handle is never associated
+    implicitly); after it the engine propagates the descriptor to
+    every subsystem that needs it (io_uring fixed files, the
+    completion port, epoll or kqueue interest). A descriptor from
+    another runtime is usually non-blocking; registration sets the
+    mode each backend needs and records it, rather than inheriting
+    one. Adapters to borrowed-buffer traits (`AsyncRead`,
+    `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
+    since completion I/O must own its memory; they are feature-gated,
+    documented as copying (a degraded route, §8), and charon's own
+    async layer stays owned-buffer (`read(buf) -> (buf, result)`).
+    Agreed by the user.
+39. **Moving data is one operation that names a result, lowered by a
+    table (planned).** `Transfer { src, dst, len }` moves bytes
+    between endpoints of three kinds, a buffer (`IoBuf`), a
+    `Seekable` and a `Sequential`, lowered through a `const` table
+    indexed by `(source kind, destination kind)` and the active
+    backends (§7):
+
+    | From \ To | Buffer | `Seekable` | `Sequential` |
+    |---|---|---|---|
+    | Buffer | copy (`Inline` under a size bound, else `CpuBound`) | `Write` | `Send` / `Write` |
+    | `Seekable` | `Read` | `CopyFileRange` | `Splice` (sendfile); `TransmitFile` on Windows |
+    | `Sequential` | `Recv` / `Read` | `Splice` through a pipe | `Splice` through a pipe |
+
+    Operations that name a mechanism (`Splice`, `Tee`,
+    `CopyFileRange`, `SendZeroCopy`) stay, for a caller who needs that
+    mechanism. Where a cell has no direct route, the lowering copies
+    through a bounce buffer: allowed by default, since `Transfer`
+    names the result, not zero copies. Bounce buffers come from a
+    budget sized in `Engine::scope`; with none free the transfer is
+    rejected (`Busy`). A two-step lowering reports what reached the
+    destination: if the source is `Sequential` and fewer bytes were
+    written than read, the rest have left the source, so the outcome
+    is `Partial` with the loss marked, never `NoEffect`. Agreed by the
+    user.
+40. **Graph edges carry data through typed ports (planned).**
+    Decision 21's builder orders nodes; data flow adds ports. A node
+    declares its input and output ports by endpoint kind, and an edge
+    hands a graph-owned buffer (or a registered descriptor) from one
+    port to the next inside the engine. Transforms (`Aead*`, `Hash`,
+    compression) are buffer-to-buffer nodes whose input port needs
+    `CpuAccessible` and whose output port needs `CpuWritable`, so a
+    pipeline is declared, not hand-wired: `Seekable` → `Read` →
+    compress → `AeadEncrypt` → `SendZeroCopy` → `Sequential`.
+    Mismatched ports do not type-check (the builder's brand already
+    carries node ids). Agreed by the user.
+41. **Rewriting runs in a planning step, by proven rules (planned).**
+    `OpGraph::plan(&capabilities)` rewrites a graph once, before
+    submission; the planned graph is reusable, and `submit_graph`
+    stays bounded and allocation-free. The rules are a `const` table,
+    applied in one pass in topological order, so planning terminates
+    and its cost is linear in the graph. Examples: `Read` then `Send`
+    over a graph-owned buffer becomes one `Splice`; `Read` then
+    `Write` between `Seekable`s becomes `CopyFileRange`; `AeadEncrypt`
+    then `Send` on a kTLS socket becomes a plain `Send`; adjacent
+    `CpuBound` transforms fuse into one task; kernel chains become
+    `IOSQE_IO_LINK` links; independent UDP sends become one GSO
+    `sendmsg`. A rule applies only if it (1) removes only graph-owned
+    intermediates (a buffer the caller gets back in `Done` keeps its
+    bytes), (2) maps the fused result back to one `TerminalOutcome`
+    per original node, so completions and cancelling look the same,
+    and (3) keeps stream order. Each rule is a pure function over
+    graph data with a Kani proof of (1) to (3). Agreed by the user.

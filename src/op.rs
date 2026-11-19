@@ -966,8 +966,13 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// granules, so a file the system refuses to map
     /// (`EACCES` for one opened read-only) fails with no effect and leaves
     /// them reserved. If the move fails, the address space is reserved
-    /// again without replacing anything; if even that fails, the effect
-    /// is `Uncertain` and the granules are lost to the reservation
+    /// again without replacing anything. That works only where the move
+    /// had already unmapped the granules; where it failed before touching
+    /// them (at the system's limit of mappings, `vm.max_map_count`), the
+    /// reservation's own mapping cannot yet be told from someone else's
+    /// (a refusal with no effect is planned). Either way, unless the
+    /// granules are reserved again, the
+    /// effect is `Uncertain` and they are lost to the reservation
     /// (poisoned): nothing starts on them again, and dropping the
     /// reservation leaves them mapped. On the blocking pool of Linux;
     /// elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling has an

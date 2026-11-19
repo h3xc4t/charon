@@ -38,6 +38,11 @@ where it is missing, unless the user opts into the degraded route.
   what the alternative gives up: a `Quirks` flag (T1) only for one that
   keeps memory safety (P1), an `unsafe` call (T2) for one that does not,
   and a build `cfg` for hazmat (T3) and provably unsound (T4) routes.
+- **A limit is a refusal, never damage.** An accepted operation that meets
+  a system limit fails with `LimitReached` (planned) and `NoEffect`, its
+  state unchanged. Where charon cannot make that failure `NoEffect`, the
+  route is refused by default and a T1 flag may accept the damage
+  (`docs/architecture.md`, decision 37).
 
 ## Opt-ins
 
@@ -58,6 +63,8 @@ pinning tests yet; until it lands, its route is refused as described.
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
+| `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens) | Planned (decision 35) |
+| `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | Planned (decision 37); today's behaviour on every kernel |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 
@@ -478,13 +485,23 @@ the granules; if the move fails, or `MemUnmap`'s `MAP_FIXED` fails, the
 range is reserved again with `MAP_FIXED_NOREPLACE`, which replaces
 nothing. When even that fails, something charon does not own may lie
 there: the granules are poisoned, never changed again, and left mapped
-when the reservation is dropped. The cost is their address space, until
+when the reservation is dropped. Today it fails also when the move was
+refused before touching the granules (the map-count limit,
+`vm.max_map_count`, is checked before the destination is unmapped): the
+reservation's own mapping is still there, and from outside it looks
+like anyone's, so those granules are poisoned too. Planned (decision
+37): the reservation's mapping carries a unique name, checked on
+`ENOMEM`, so a refusal at the limit fails with `LimitReached` and
+`NoEffect` and the granules stay reserved; without names `MemMap` is
+`Unsupported` unless the caller opts into today's poisoning (see
+"Opt-ins"). The cost is their address space, until
 the process ends; no opt-in trades it back, since replacing what lies
 there could unmap another owner's memory. Pinned by
 `refused_files_leave_granules_reserved` (a read-only file is refused
 before anything moves), `reserving_again_replaces_nothing` (a hole is
-reserved again; a range with anything mapped in it is refused and left
-as it was) and `poisoned_granules_stay_behind`. **Not pinned:** a failed
+reserved again; a range with anything mapped in it, the reservation's
+own mapping included, is refused and left as it was) and
+`poisoned_granules_stay_behind`. **Not pinned:** a failed
 move itself, which no test can provoke.
 
 ### Link timeouts on worker-only operations
