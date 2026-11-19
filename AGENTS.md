@@ -16,6 +16,9 @@ completions, with buffer ownership tracked in the type system.
 - **`docs/quirks.md`** holds the operating-system quirks and the opt-ins
   (§18): kernel behaviour that conflicts with a promise charon makes, the
   choices the user has, the defaults, and the tier of each opt-in.
+- **`docs/options.md`** catalogues the typed setup charon applies to
+  what it creates (sockets, files, memory), by tier and system, with how
+  each option's existence was checked (decision 43).
 - **`docs/coverage.md`** shows `src/coverage.rs` as a matrix: what each
   backend does with each operation, with and without an opt-in.
 
@@ -331,9 +334,13 @@ states why it cannot lose information.
   per system (`SO_REUSEPORT_LB` on FreeBSD) and is `Unsupported` where
   nothing spreads them (macOS).
 - Charon covers operations, not descriptor options: `setsockopt`,
-  `ioctl` and `fcntl` on a descriptor the caller owns stay the caller's.
-  An option becomes a typed intent in charon only when an engine feature
-  depends on it (decision 42 in `docs/architecture.md`).
+  `ioctl` and `fcntl` on a descriptor the caller owns stay the caller's
+  (decision 42 in `docs/architecture.md`). On what charon creates, it
+  applies typed setup in three tiers (decision 43, `docs/options.md`):
+  results on both families, routed per system and `Unsupported` where
+  none exists; one family, `cfg(unix)`/`cfg(windows)`; one system,
+  `cfg(target_os)`. Each tier is `bitflags` plus typed fields; options
+  the engine sets itself are in no tier.
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.

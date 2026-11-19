@@ -858,9 +858,11 @@ Insights from kernel TLS and NIC offloading
   replenished. Stream sockets preserve CQE sequence ordering into downstream
   crypto/parse DAG nodes so parallel `CpuBound` tasks never reorder TLS
   records.
-- **Listeners are set up by charon (`ListenerSetup`, planned; decision
-  42):** the options the shard model rests on are typed intents, not raw
-  flags, set in the order the kernel requires (before `bind`):
+- **Listeners are set up by charon (`ListenerSetup`, planned; decisions
+  42 and 43):** the options the shard model rests on are typed intents,
+  not raw flags, set in the order the kernel requires (before `bind`).
+  They are the first fields of `SocketSetup`'s tiers (decision 43,
+  `docs/options.md`):
   - `ReuseMode::RestartSafe`: `SO_REUSEADDR` on Unix (`TIME_WAIT`
     rebind); on Windows `SO_EXCLUSIVEADDRUSE` instead, since Windows'
     `SO_REUSEADDR` permits port hijacking.
@@ -879,7 +881,10 @@ Insights from kernel TLS and NIC offloading
     eBPF program, possibly selecting through a
     `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`, is loaded by the caller, e.g.
     with aya or libbpf, and handed over as a descriptor; charon loads
-    no BPF).
+    no BPF). Least-loaded steering: the caller's program reads one
+    connection counter per shard from an mmap-able BPF array, and each
+    engine stores its own count there on every accept and close, with
+    no system call per change (decision 43; `docs/options.md`).
 - **Planned socket operations:** `Bind` (`IORING_OP_BIND`, Linux 6.11)
   and `Listen` (`IORING_OP_LISTEN`, 6.11) join `Socket` and `Accept`, so
   a listener is built inside the engine: `Socket` → options → `Bind` →
@@ -1220,7 +1225,8 @@ Each phase unlocks the next without breaking earlier invariants:
        `MemInvalidate`).
    11. Add bounded long-running / multishot stages (`StreamTicket`,
        `Bind` and `Listen` operations, `ListenerSetup` (`ReuseMode`,
-       `Steering`; decision 42), `IORING_OP_ACCEPT` multishot per shard,
+       `Steering`; decision 42) as the first fields of `SocketSetup`
+       (decision 43), `IORING_OP_ACCEPT` multishot per shard,
        `RECV_MULTISHOT`, `IORING_REGISTER_PBUF_RING` and re-arming software
        fallbacks on readiness/IOCP).
 5. **Crypto, KTLS & protocol dispatch (built on DAGs):**
@@ -1246,6 +1252,12 @@ Each phase unlocks the next without breaking earlier invariants:
   reuses the handle's value). The alternative is an opt-in. Deferred by
   the user until charon runs on Windows, where the residual can be
   probed; until then the cell stays native.
+
+- **Options after creation.** A socket charon created ends registered
+  (decision 38), so options that apply after connect or accept, or that
+  change later, need a `SetOption` operation or a setup on
+  `Accept`/`Connect`; which options an accepted socket inherits differs
+  per system (`docs/options.md`, "Open questions").
 
 The questions previously open here are settled by Design decisions 6,
 14–17 and 21–23.
@@ -1862,3 +1874,36 @@ The questions previously open here are settled by Design decisions 6,
     (§11: no implicit global state). A further option joins
     `ListenerSetup` (or a sibling intent) only when an engine feature
     depends on it. Agreed by the user.
+43. **Charon sets options on what it creates, in three tiers
+    (planned).** Amends decision 42: on a socket charon creates
+    (`Socket` → setup → `Bind` → `Listen`), charon applies typed setup,
+    not only the options an engine feature rests on; on a descriptor
+    the caller owns, options stay the caller's, as before. The setup
+    (`SocketSetup`, later the same shape for opening files, durability,
+    memory and the engine's own `Config`) has three tiers, placed by
+    where an option's result exists: (1) on both families, named as a
+    result and routed per system, `Unsupported` at submit where no
+    route exists (`SharedPort` on macOS); (2) in one family only,
+    `cfg(unix)` or `cfg(windows)`; (3) on one system only,
+    `cfg(target_os)`. Family and system tiers are `cfg`-gated types, so
+    naming a Linux option on macOS fails to compile (AGENTS §1). Each
+    tier is a struct: `bitflags` for on/off options and typed fields for
+    values and exclusive choices, so no combination contradicts
+    another. Options the engine sets itself for an operation it runs
+    (non-blocking mode, `SO_UPDATE_ACCEPT_CONTEXT`, `SO_ZEROCOPY`,
+    `TCP_ULP`, `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) belong to no
+    tier. Least-loaded steering on Linux is split: the caller loads the
+    `SK_REUSEPORT` program and its maps and passes their descriptors;
+    each engine checks the maps once, inserts its listener into the
+    socket array and stores its active-connection count in an
+    mmap-able array slot on every accept and close; charon still loads
+    no BPF. `docs/options.md` is the catalogue, with each option's
+    systems and how its existence was checked; a field is written only
+    when the operation it belongs to is built. Agreed by the user: the
+    scope (charon's sockets, the caller's descriptors stay theirs), the
+    three tiers with `cfg`-gated family and system tiers, the split of
+    least-loaded steering, and catalogue before code. Proposed, not yet
+    ruled: placing a result in tier 1 when it exists on both families,
+    keeping engine-set options out of every tier, and who inserts the
+    listener into the socket array, a `bpf(2)` call that may need
+    `CAP_BPF` (`docs/options.md`, "Least-loaded steering").
