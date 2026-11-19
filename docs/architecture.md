@@ -2240,7 +2240,7 @@ The questions previously open here are settled by Design decisions 6,
     reserved for the T3 cases and possibly some T2 we encounter in the
     future".
 46. **Engines hand a closed set of objects to each other through
-    types, not a mailbox (planned).** Charon is thread-per-core: an
+    types, not a mailbox.** Charon is thread-per-core: an
     engine stays on its thread, `!Send + !Sync`, and an object moves
     to another engine only by an explicit hand-over, never by sharing
     one runtime between threads. Ruled by the user (journal

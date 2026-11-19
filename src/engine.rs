@@ -6968,8 +6968,12 @@ mod tests {
     fn detached_descriptors_move_between_engines() {
         use crate::resource::Listener;
         use std::net::{TcpListener, TcpStream};
-        for from in ALL {
-            for to in ALL {
+        // Let go by `unregister`, or by the receiving scope's end.
+        for (from, to, unregister) in ALL
+            .into_iter()
+            .flat_map(|f| ALL.into_iter().flat_map(move |t| [(f, t, true), (f, t, false)]))
+        {
+            {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
                 let address = listener.local_addr().expect("address");
                 let listener: OwnedFd = listener.into();
@@ -6998,10 +7002,13 @@ mod tests {
                                     let _client = TcpStream::connect(address).expect("connect");
                                     assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
                                 }
-                                drop(engine.unregister(id).expect("unregister"));
-                                assert!(!nonblocking(&kept), "{from:?} -> {to:?}: restored");
+                                if unregister {
+                                    drop(engine.unregister(id).expect("unregister"));
+                                    assert!(!nonblocking(&kept), "{from:?} -> {to:?}: restored");
+                                }
                             })
                             .expect("engine");
+                            assert!(!nonblocking(&kept), "{from:?} -> {to:?}: the scope's end");
                         })
                         .join()
                         .expect("thread");

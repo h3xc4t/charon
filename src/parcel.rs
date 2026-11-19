@@ -26,6 +26,14 @@
 //! }
 //! ```
 //!
+//! The portable sources are sealed:
+//!
+//! ```compile_fail,E0277
+//! # use charon::buf::{Heap, KernelSource};
+//! struct Mine(Heap);
+//! impl charon::parcel::Portable for Mine {}
+//! ```
+//!
 //! The parcels are a closed set, sealed:
 //!
 //! ```compile_fail,E0277
