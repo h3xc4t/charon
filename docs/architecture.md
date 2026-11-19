@@ -1208,8 +1208,10 @@ Each phase unlocks the next without breaking earlier invariants:
       populate by default; lazy behind Q6, the only commit on the kqueue
       pools), with `ErrorKind::OutOfMemory`, *open there:* decommit on
       the kqueue systems); `MemMap`/`MemUnmap` of a file into a
-      `KernelOnly` reservation, and of a sealed memfd into a `ReadOnly`
-      one, on the Linux pool (decisions 36, 35), *open there:* other
+      `KernelOnly` reservation, of a sealed memfd into a `ReadOnly`
+      one, and of any regular file into a CPU view on the caller's
+      `vm::Vouch` (T2), on the Linux pool (decisions 36, 35, 45),
+      *open there:* other
       systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, KTLS SW/HW,

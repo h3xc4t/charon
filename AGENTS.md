@@ -795,7 +795,7 @@ breaks". The design is decision 27 in `docs/architecture.md`.
 (`src/coverage.rs`) holds a `Cell` for every operation kind and backend,
 shown as the matrix in `docs/coverage.md`. Of the opt-ins, T1 exists
 in code (the `Quirks` flags), and of T2 one route: `vm::Vouch` on
-`MemMap`, a CPU view of any regular file (decision 35). `NeedsOptIn`,
+`MemMap`, a CPU view of any regular file (decisions 35, 45). `NeedsOptIn`,
 `IoBuf<S, Unchecked>` (reserved for T3 and for any T2 route that hands
 an in-flight buffer to the caller), the `charon::hazmat`
 and `charon::unsound` modules and their `cfg`s are planned names; until
