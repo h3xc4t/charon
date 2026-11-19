@@ -435,6 +435,14 @@ range, and the worker sets the whole range back before reporting
 on each primary (the data limit; the limit of mappings is not
 reachable here).
 
+### Locked memory
+
+A `SendZeroCopy` past the locked-memory limit (`RLIMIT_MEMLOCK`, unless
+the process has `CAP_IPC_LOCK`) fails with `LimitReached` and
+`NoEffect`, nothing sent; `Engine::register_slab` returns
+`LimitReached` with nothing pinned (decision 37). No opt-in: nothing is
+lost. Pinned by `tests/limits.rs` on io_uring.
+
 ### io_uring ring size
 
 `IORING_MAX_ENTRIES` is 32768 submission entries and the completion queue
@@ -691,6 +699,7 @@ lost granule is damage the caller cannot undo.
 **Pinned by** `maps_need_names_or_q7` (both sides, each primary;
 branches on the probe), `reservations_are_named_where_the_kernel_can`,
 `tests/limits.rs` (`LimitReached` at the address-space limit, the
-limit of descriptors and the data limit on each primary; the map-count test skips where names or a reachable
+limit of descriptors and the data limit on each primary, and the
+locked-memory limit on io_uring; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof
 `intact_means_every_address_is_ours`.

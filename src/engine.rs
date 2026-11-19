@@ -663,6 +663,16 @@ impl<S: KernelSource> FlightPhase<S> {
         }
     }
 
+    /// Whether the operation locks the pages it reads, charged to the
+    /// locked-memory limit (`RLIMIT_MEMLOCK`): a zero-copy send.
+    #[cfg(target_os = "linux")]
+    const fn locks_memory(&self) -> bool {
+        matches!(
+            self,
+            Self::Running(Held::SendZeroCopy(_)) | Self::Canceling(Held::SendZeroCopy(_))
+        )
+    }
+
     /// # Safety
     ///
     /// As for [`Held::complete`].
@@ -1375,6 +1385,16 @@ impl<S: KernelSource> Engine<'_, S> {
         {
             event.result = Err(Error::new(ErrorKind::Canceled));
         }
+        // A zero-copy send charges the pages it locks before it sends
+        // anything; its `ENOMEM` is the locked-memory limit (decision 37,
+        // `tests/limits.rs`).
+        #[cfg(target_os = "linux")]
+        if flight.phase.locks_memory()
+            && let Err(error) = event.result
+            && error.kind() == ErrorKind::OutOfMemory
+        {
+            event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
+        }
         let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
@@ -1482,15 +1502,28 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     /// of the slab is still in flight (pinning first would keep the pages
     /// the advice is about to replace; retry once it completes),
     /// [`ErrorKind::InvalidInput`] if the slab is larger than one buffer
-    /// may be (1 GiB), or the kernel's error (such as `ENOMEM` when the
-    /// pinned pages exceed `RLIMIT_MEMLOCK`).
+    /// may be (1 GiB), [`ErrorKind::LimitReached`] when the pinned pages
+    /// would exceed the locked-memory limit (`RLIMIT_MEMLOCK`; nothing is
+    /// registered), or the kernel's error.
     pub fn register_slab(&mut self, slab: &'s Slab) -> Result<Pinning, Error> {
         let (base, len) = slab.range();
         #[cfg(target_os = "linux")]
         if self.would_pin_dont_need(base, len) {
             return Err(Error::new(ErrorKind::Busy));
         }
-        self.primary.pin(base, len)
+        let pinned = self.primary.pin(base, len);
+        // Pinning charges the pages to the locked-memory limit
+        // (`RLIMIT_MEMLOCK`); `ENOMEM` is that limit, and nothing was
+        // registered (decision 37, `tests/limits.rs`).
+        #[cfg(target_os = "linux")]
+        let pinned = pinned.map_err(|error| {
+            if error.kind() == ErrorKind::OutOfMemory {
+                Error::with_os_code(ErrorKind::LimitReached, error.os_code())
+            } else {
+                error
+            }
+        });
+        pinned
     }
 
     /// Whether pinning `len` bytes from `base` would catch a `DontNeed`

@@ -5,12 +5,13 @@
 //! operation that needs a duplicate is rejected at `submit`, intact, and
 //! an open fails with `NoEffect`, creating no file; a `VmCommit` past
 //! the data limit fails with `NoEffect`, the access it gave part of the
-//! range taken back.
+//! range taken back; on io_uring, a zero-copy send and pinning a slab
+//! at the locked-memory limit fail, sending and pinning nothing.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
 //! space (`RLIMIT_AS`), descriptors (`RLIMIT_NOFILE`), data
-//! (`RLIMIT_DATA`) and the table of
+//! (`RLIMIT_DATA`), locked memory (`RLIMIT_MEMLOCK`) and the table of
 //! mappings, which would fail the harness's other tests running beside
 //! it.
 #![allow(
@@ -41,6 +42,7 @@ mod linux {
     use std::os::fd::{AsFd, FromRawFd};
 
     use charon::backend::BackendMask;
+    use charon::buf::IoBuf;
     use charon::buf::KernelSource;
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
@@ -50,7 +52,7 @@ mod linux {
     use charon::path::KernelPath;
     use charon::process::ProcessControlBlock;
     use charon::quirks::Quirks;
-    use charon::slab::GranuleOrder;
+    use charon::slab::{GranuleOrder, PageSize, Pinning, Slab, SlabSlice};
     use charon::state::KernelOnly;
     use charon::vm::{Reservation, VmRange, VmSlice};
 
@@ -80,6 +82,10 @@ mod linux {
             data(name, backends);
             println!("limits: commit past the data limit on {name} ... ok");
         }
+        locked();
+        println!(
+            "limits: zero-copy send and pinning at the locked-memory limit on io_uring ... ok"
+        );
         map_table();
     }
 
@@ -321,6 +327,52 @@ mod linux {
             assert_eq!(map(engine, &file, range), TerminalOutcome::Completed(0), "{name}");
             assert!(reservation.is_committed(0), "{name}: mapped once the limit allows");
             unmap(engine, range);
+        })
+        .expect("engine");
+    }
+
+    /// With no memory to lock (`RLIMIT_MEMLOCK` at zero, and no
+    /// `CAP_IPC_LOCK`): a zero-copy send fails with `LimitReached` and
+    /// `NoEffect`, nothing received, and pinning a slab fails with
+    /// `LimitReached`, nothing pinned. Both work once the limit allows.
+    /// io_uring only: the other primaries send no zero-copy and pin
+    /// nothing.
+    fn locked() {
+        use std::io::Read;
+        let slab =
+            Slab::new(GranuleOrder::new(16).expect("order"), 1, PageSize::Base).expect("slab");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let sender =
+            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (mut receiver, _) = listener.accept().expect("accept");
+        receiver.set_nonblocking(true).expect("non-blocking");
+        let backends = PRIMARIES[0].1;
+        let config = Config::default().with_capacity(4).with_backends(backends);
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config, |engine| {
+            assert_eq!(engine.active_backends(), backends, "io_uring passed its probe");
+            let mut buf = IoBuf::new(slab.take().expect("slice"));
+            buf.fill_from(&[7; 4096]);
+            let old = set_limit(libc::RLIMIT_MEMLOCK, 0);
+            let send = |buf| SyscallOp::SendZeroCopy { target: sender.as_fd().into(), buf };
+            let _ticket = engine.submit(send(buf)).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            let pinned = engine.register_slab(&slab);
+            set_limit(libc::RLIMIT_MEMLOCK, old);
+
+            assert!(limited(done.outcome), "send: {:?}", done.outcome);
+            let mut incoming = [0; 8192];
+            let nothing = receiver.read(&mut incoming).expect_err("nothing sent");
+            assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
+            let error = pinned.expect_err("nothing to pin with");
+            assert_eq!(error.kind(), ErrorKind::LimitReached, "{error:?}");
+
+            assert_eq!(engine.register_slab(&slab).expect("pin"), Pinning::Pinned);
+            let Done::SendZeroCopy(buf) = done.done else { panic!("the buffer comes back") };
+            let mut buf = buf.reset();
+            buf.fill_from(&[7; 4096]);
+            let _ticket = engine.submit(send(buf)).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4096), "sends once allowed");
         })
         .expect("engine");
     }

@@ -744,9 +744,9 @@ the caller creates it, before the scope, as a slab's free list is.
 codes (NTSTATUS via `RtlNtStatusToDosError`) on Windows.
 `LimitReached` is a system limit met by an accepted operation, which then
 had no effect (decision 37), or met at `submit`, where the operation
-comes back rejected and intact; built for `MemMap`, `VmCommit`,
-`VmDecommit` and descriptors (`EMFILE`, `ENFILE`), locked memory still
-to be audited.
+comes back rejected and intact: `MemMap`, `VmCommit`, `VmDecommit`,
+descriptors (`EMFILE`, `ENFILE`) and locked memory (`SendZeroCopy`,
+and `register_slab`, a call rather than an operation).
 
 ### Future frontend (`src/task.rs`) and executor integrations
 
@@ -1024,10 +1024,6 @@ allocator metadata from backing memory:
 
 ## Not built yet
 
-- **Limits as refusals (decision 37):** *(`LimitReached`, the named
-  reservation and the map-count check for `MemMap`, commits, decommits
-  and descriptors are built.)* Locked memory (`RLIMIT_MEMLOCK`:
-  `register_slab`, `SendZeroCopy`).
 - **Registered resources (decision 38):** `register(impl
   Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
   blocking mode set at registration, copying adapters behind features.
@@ -1827,6 +1823,19 @@ The questions previously open here are settled by Design decisions 6,
     refused; afterwards every mapping of the range has no access
     (control: without the undo, granule 0 is left `rw-p`). A decommit
     at the limit of mappings is not reachable here and untested.
+
+    Locked memory (built): io_uring charges the pages a zero-copy send
+    reads, and the pages `register_slab` pins, to `RLIMIT_MEMLOCK`
+    (unless the process has `CAP_IPC_LOCK`) before it sends or
+    registers anything, and answers `ENOMEM` past it. For those two the
+    engine reports `LimitReached`: a send `NoEffect` (nothing reaches
+    the peer), a pin a plain error with nothing registered. The
+    `errno` alone cannot tell the limit from the kernel's memory;
+    the operation decides, as the rule says. The ring itself is
+    charged on kernels before 5.12; that is a backend failing to
+    start, so epoll takes over (routing). Pinned by `tests/limits.rs`
+    on io_uring, with the limit at zero (controls: without either
+    mapping the error is `OutOfMemory`).
 38. **Resources from elsewhere are handed to the engine, and named by
     branded, typed ids (planned).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and

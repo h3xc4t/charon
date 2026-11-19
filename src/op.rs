@@ -679,7 +679,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// until the kernel reports it has let go of the pages, which may be
     /// after the bytes were sent; only then does the operation complete.
     /// A socket that cannot send zero-copy (a Unix-domain one) fails with
-    /// [`ErrorKind::Unsupported`]. Linux io_uring only.
+    /// [`ErrorKind::Unsupported`]. The pages are charged to the
+    /// locked-memory limit (`RLIMIT_MEMLOCK`, unless the process has
+    /// `CAP_IPC_LOCK`) before anything is sent; past it the send fails
+    /// with [`ErrorKind::LimitReached`] and
+    /// [`FailureEffect::NoEffect`]. Linux io_uring only.
     SendZeroCopy {
         /// The socket.
         target: TargetDescriptor<'fd>,

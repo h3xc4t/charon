@@ -58,7 +58,10 @@ pub enum ErrorKind {
     /// mappings (`vm.max_map_count`) for a
     /// [`MemMap`](crate::op::SyscallOp::MemMap); of mappings or data
     /// (`RLIMIT_DATA`) for a [`VmCommit`](crate::op::SyscallOp::VmCommit)
-    /// or [`VmDecommit`](crate::op::SyscallOp::VmDecommit); of
+    /// or [`VmDecommit`](crate::op::SyscallOp::VmDecommit); of locked
+    /// memory (`RLIMIT_MEMLOCK`) for a
+    /// [`SendZeroCopy`](crate::op::SyscallOp::SendZeroCopy) and for
+    /// [`Engine::register_slab`](crate::engine::Engine::register_slab); of
     /// descriptors (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
     /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
     /// operation would have changed is as it was. At `submit`, where a
