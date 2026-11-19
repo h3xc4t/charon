@@ -56,6 +56,7 @@ use crate::op::{
     FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor,
     TerminalOutcome, Ticket,
 };
+use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
@@ -65,8 +66,8 @@ use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile, Request, Start,
-    Target, Wait,
+    Driver as _, Event, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile,
+    Request, Start, Target, Wait,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -1155,6 +1156,129 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
             .ok_or(Error::new(ErrorKind::Busy))
+    }
+
+    /// Takes a registered descriptor out of this engine as a
+    /// [`parcel::Descriptor`], for another engine on the same block to
+    /// [`adopt`](Self::adopt) (decision 46). It leaves the engine as by
+    /// [`unregister`](Self::unregister), except that the blocking mode
+    /// registration set stays, counted by the parcel (`docs/quirks.md`,
+    /// Q8), and the kind stays known.
+    ///
+    /// `pcb` is the block this engine was opened on, passed again so the
+    /// parcel can outlive the engine's scope: with a `static` block it is
+    /// `'static`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] if `pcb` is not this engine's block;
+    /// otherwise as for [`unregister`](Self::unregister): `BadDescriptor`,
+    /// `Busy` while an operation holds the descriptor, or the kernel's
+    /// error. On io_uring an operation in flight holds the kernel's own
+    /// reference instead, so it does not refuse a detach: the operation
+    /// still ends in this engine. On Windows, a handle associated with
+    /// the completion port stays with it ([`ErrorKind::Unsupported`]):
+    /// the association is permanent. The descriptor then stays registered.
+    pub fn detach<'p, K: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        id: Registered<'env, K>,
+    ) -> Result<parcel::Descriptor<'p, K>, Error> {
+        if !core::ptr::eq(pcb, self.pcb) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let id = id.id();
+        if self.files.get(id.index, id.generation).is_none() {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        }
+        // As in `unregister`: staged operations reach the kernel first.
+        self.primary.flush()?;
+        let Some(registered) = self.files.get_mut(id.index, id.generation) else {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        };
+        if Arc::get_mut(&mut registered.descriptor).is_none() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        #[cfg(windows)]
+        if registered.attachment == crate::sys::Attachment::Associated {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        self.primary.unregister(registered.attachment)?;
+        let registered =
+            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
+        let (mode, inline) = (registered.mode, registered.inline);
+        let descriptor =
+            Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
+        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline }, pcb))
+    }
+
+    /// Registers a descriptor another engine [`detach`](Self::detach)ed,
+    /// as the kind it was classified as there, and returns its id here.
+    /// A blocking mode the parcel counts carries over as it is, whatever
+    /// this engine's primary: the socket stays non-blocking until this
+    /// registration lets go (Q8). A socket the parcel left as found gets
+    /// what this primary needs, as at [`register`](Self::register).
+    ///
+    /// # Errors
+    ///
+    /// Returns the parcel intact if it was detached under another
+    /// [`ProcessControlBlock`] ([`ErrorKind::InvalidInput`]), the table is
+    /// full ([`ErrorKind::Busy`]), or the mode or the backend refuses it,
+    /// as for [`register`](Self::register).
+    pub fn adopt<'p, K: Kind>(
+        &mut self,
+        parcel: parcel::Descriptor<'p, K>,
+    ) -> Result<Registered<'env, K>, (Error, parcel::Descriptor<'p, K>)> {
+        let pcb = parcel.pcb();
+        if !core::ptr::eq(pcb, self.pcb) {
+            return Err((Error::new(ErrorKind::InvalidInput), parcel));
+        }
+        let contents = match parcel.take() {
+            Ok(contents) => contents,
+            Err(empty) => return Err((Error::new(ErrorKind::BadDescriptor), empty)),
+        };
+        match self.adopt_contents(contents, K::KIND) {
+            Ok(id) => Ok(Registered::new(id)),
+            Err((error, contents)) => Err((error, parcel::Descriptor::new(contents, pcb))),
+        }
+    }
+
+    /// Registers what a parcel held; hands it back unchanged on failure.
+    fn adopt_contents(
+        &mut self,
+        contents: parcel::Contents,
+        kind: ResourceKind,
+    ) -> Result<ResourceId<'env>, (Error, parcel::Contents)> {
+        let Some(vacant) = self.files.vacant() else {
+            return Err((Error::new(ErrorKind::Busy), contents));
+        };
+        let carried = contents.mode != ModeChange::Kept;
+        let mode = if carried {
+            contents.mode
+        } else {
+            match self.primary.adopt_mode(&contents.descriptor, kind, self.pcb) {
+                Ok(mode) => mode,
+                Err(error) => return Err((error, contents)),
+            }
+        };
+        let attachment = match self.primary.register(vacant.key().0, &contents.descriptor) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                // Only what this adoption set is undone; a count the
+                // parcel carried goes back with it.
+                if !carried {
+                    mode.undo(&contents.descriptor, self.pcb).ok();
+                }
+                return Err((error, contents));
+            }
+        };
+        let (index, generation) = vacant.insert(RegisteredFile {
+            inline: contents.inline,
+            descriptor: Arc::new(contents.descriptor),
+            attachment,
+            mode,
+        });
+        Ok(ResourceId::new(index, generation))
     }
 
     /// Hands `op` to the first active backend that accepts it.
@@ -6784,6 +6908,146 @@ mod tests {
             let _ = only(engine);
             engine.unregister(id).expect("unregister");
         });
+    }
+
+    /// A detached descriptor moves to an engine on another thread, of any
+    /// primary, keeps its kind, and works there; the blocking mode the
+    /// sender set stays counted on the way and is restored by the
+    /// receiver's last registration (decision 46, Q8).
+    #[test]
+    fn detached_descriptors_move_between_engines() {
+        use crate::resource::Listener;
+        use std::net::{TcpListener, TcpStream};
+        for from in ALL {
+            for to in ALL {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let address = listener.local_addr().expect("address");
+                let listener: OwnedFd = listener.into();
+                let kept = listener.try_clone().expect("dup");
+                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+                    let id = engine.register_as::<Listener>(listener).expect("register");
+                    engine.detach(&PCB, id).expect("detach")
+                })
+                .expect("engine");
+                // Detached, the mode is as the sender left it.
+                assert_eq!(nonblocking(&kept), from == EPOLL, "{from:?} -> {to:?}");
+                thread::scope(|threads| {
+                    threads
+                        .spawn(move || {
+                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
+                                let id = engine.adopt(parcel).expect("adopt");
+                                assert_eq!(
+                                    nonblocking(&kept),
+                                    from == EPOLL || to == EPOLL,
+                                    "{from:?} -> {to:?}"
+                                );
+                                if engine.supports(SyscallOpKind::Accept) {
+                                    let _ticket = engine
+                                        .submit(SyscallOp::Accept { target: id.into() })
+                                        .expect("submit");
+                                    let _client = TcpStream::connect(address).expect("connect");
+                                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                                }
+                                drop(engine.unregister(id).expect("unregister"));
+                                assert!(!nonblocking(&kept), "{from:?} -> {to:?}: restored");
+                            })
+                            .expect("engine");
+                        })
+                        .join()
+                        .expect("thread");
+                });
+            }
+        }
+    }
+
+    /// Detach refuses what `unregister` refuses, and a block that is not
+    /// the engine's; the descriptor then stays registered.
+    #[test]
+    fn detach_refuses_and_leaves_the_registration() {
+        use crate::resource::Sequential;
+        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+        for backends in ALL {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let (reader, _writer) = std::io::pipe().expect("pipe");
+                let id = engine.register_as::<Sequential>(reader).expect("register");
+                let wrong = engine.detach(&OTHER, id).expect_err("another block");
+                assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
+                // On epoll the operation holds the registration; io_uring's
+                // holds the kernel's own reference, as for `unregister`.
+                if backends == EPOLL {
+                    let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
+                    let busy = engine.detach(&PCB, id).expect_err("in flight");
+                    assert_eq!(busy.kind(), ErrorKind::Busy);
+                    let _canceling = engine.cancel(ticket);
+                    let _ = only(engine);
+                }
+                let parcel = engine.detach(&PCB, id).expect("detach");
+                let stale = engine.detach(&PCB, id).expect_err("gone");
+                assert_eq!(stale.kind(), ErrorKind::BadDescriptor);
+                drop(parcel);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A refused adoption hands the parcel back intact, to be adopted
+    /// later: from an engine on another block, or with a full table.
+    #[test]
+    fn a_refused_adoption_hands_the_parcel_back() {
+        use crate::resource::Sequential;
+        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+        for backends in ALL {
+            let socket = stream_socket();
+            let kept = socket.try_clone().expect("dup");
+            let parcel = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_as::<Sequential>(socket).expect("register");
+                engine.detach(&PCB, id).expect("detach")
+            })
+            .expect("engine");
+            let parcel = Engine::<Heap>::scope(&OTHER, &config(backends), |engine| {
+                let (error, parcel) = engine.adopt(parcel).expect_err("another block");
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                parcel
+            })
+            .expect("engine");
+            let full = config(backends).with_registered_files(1);
+            Engine::<Heap>::scope(&PCB, &full, |engine| {
+                let other = engine.register(memfd()).expect("register");
+                let (error, parcel) = engine.adopt(parcel).expect_err("full");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                assert_eq!(nonblocking(&kept), backends == EPOLL, "the count is still held");
+                drop(engine.unregister(other).expect("unregister"));
+                let id = engine.adopt(parcel).expect("adopt");
+                drop(engine.unregister(id).expect("unregister"));
+            })
+            .expect("engine");
+            assert!(!nonblocking(&kept), "{backends:?}");
+        }
+    }
+
+    /// A parcel dropped unadopted lets go of its count, restoring the
+    /// mode if no other registration needs it, and closes the descriptor.
+    #[test]
+    fn an_unadopted_parcel_restores_the_mode_and_closes() {
+        use crate::resource::Sequential;
+        Engine::<Heap>::scope(&PCB, &config(EPOLL), |engine| {
+            let socket = stream_socket();
+            let kept = socket.try_clone().expect("dup");
+            let first = engine.register(socket.try_clone().expect("dup")).expect("register");
+            let second = engine.register_as::<Sequential>(socket).expect("register");
+            let parcel = engine.detach(&PCB, second).expect("detach");
+            drop(engine.unregister(first).expect("unregister"));
+            assert!(nonblocking(&kept), "the parcel still counts");
+            drop(parcel);
+            assert!(!nonblocking(&kept), "its drop restores the mode");
+
+            let (ours, peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+            let id = engine.register_as::<Sequential>(ours).expect("register");
+            drop(engine.detach(&PCB, id).expect("detach"));
+            let mut byte = [0_u8; 1];
+            assert_eq!(std::io::Read::read(&mut &peer, &mut byte).expect("read"), 0, "closed");
+        })
+        .expect("engine");
     }
 
     #[test]

@@ -781,7 +781,11 @@ the block; the mode is restored only when the last of them lets go
 (ruled: "not restoring while another reg exists", journal
 `COMPLETION-ENGINE:0108`). An `Accept` or `Connect` in flight on a
 readiness primary counts like a registration, from submit until it
-ends, however it ends. A socket that was non-blocking already, by
+ends, however it ends. A registration detached for another engine
+(decision 46) keeps its count in the parcel until adopted, when it
+becomes the receiving registration's whatever that engine's primary
+(a socket moved from epoll to io_uring stays non-blocking until it is
+unregistered there), or until the parcel is dropped. A socket that was non-blocking already, by
 nobody's registration, is never cleared. Pipes and terminals are never
 changed: a terminal shared with the shell must not turn non-blocking.
 There is no flag: no alternative keeps `Accept` and `Connect` working
@@ -826,6 +830,11 @@ one's scope ending first, an already non-blocking socket; controls:
 restoring on every unregistration, and not counting a registration that
 found the mode set, each fail it) and
 `socket_keys_name_the_open_file_description`,
+`detached_descriptors_move_between_engines` (every pair of primaries,
+across threads), `a_refused_adoption_hands_the_parcel_back` and
+`an_unadopted_parcel_restores_the_mode_and_closes` (controls: undoing
+the mode at detach, and not undoing it in the parcel's drop, each fail
+them),
 `an_accept_in_flight_keeps_its_socket_non_blocking` (a borrowed accept
 keeps the mode past `unregister` on epoll, and its end restores it;
 controls: not counting the accept, and not releasing it, each fail it),

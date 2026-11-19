@@ -1041,8 +1041,9 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   `closesocket`); `Statx` of an open file that is not a directory
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
-- **Hand-over between engines (decision 46):** `Parcel`, `detach` and
-  `adopt` (`Ticket` and `VmId` are branded already). Charon provides the
+- **Hand-over of operations between engines (decision 46):**
+  `detach_op` and `adopt_op` for an unsubmitted `SyscallOp`; registered
+  descriptors move already (`parcel::Descriptor`). Charon provides the
   types only; slab and reservation memory stays with its engine.
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
@@ -1300,7 +1301,8 @@ it needs:
 
 3b. Hand-over between engines (decision 46): `Parcel`,
    `Engine::detach` and `Engine::adopt` for unsubmitted operations and
-   registered descriptors, the mode count held across the move. It
+   registered descriptors, the mode count held across the move.
+   *(Descriptors done: `parcel::Descriptor`; operations next.)* It
    follows 3 because a registered descriptor is what it moves, and
    comes before 4 so that a listener can be moved once it is built.
 
@@ -2262,7 +2264,10 @@ The questions previously open here are settled by Design decisions 6,
       id, or the descriptors it names are detached with it in one
       parcel, which adopt registers before it re-brands the
       operation. A registered descriptor is detached only while nothing
-      in flight holds it (`Busy` otherwise, as `unregister`), leaves
+      in flight holds it (`Busy` otherwise, as `unregister`; on
+      io_uring an operation holds the kernel's own reference to a fixed
+      file instead, so it does not refuse a detach and still ends in the
+      sending engine), leaves
       every subsystem of the sending engine (io_uring's file table,
       epoll or kqueue interest), and keeps the kind it was classified
       as: adopt does not classify it again. Its blocking mode does not
@@ -2270,9 +2275,19 @@ The questions previously open here are settled by Design decisions 6,
       `ProcessControlBlock`'s mode table (Q8) from detach until adopt
       has joined the receiving engine's count, and a parcel dropped
       unadopted releases its count (restoring the mode if it was the
-      last) and closes the descriptor. A parcel names the
-      `ProcessControlBlock` it was detached under, and adopt on an
-      engine of another block refuses it with `InvalidInput`.
+      last) and closes the descriptor. A count the parcel holds carries
+      over into the receiving registration whatever its primary, so a
+      socket moved from epoll to io_uring stays non-blocking until that
+      registration lets go; a socket the parcel left as found gets what
+      the receiving primary needs, as at `register`. A parcel names the
+      `ProcessControlBlock` it was detached under: `detach` takes the
+      block again (`InvalidInput` unless it is the engine's), so the
+      parcel borrows it beyond the engine's scope (`'static` for a
+      `static` block), and adopt on an engine of another block refuses
+      it with `InvalidInput`.
+      *Built for descriptors* (`src/parcel.rs`, `Engine::detach`,
+      `Engine::adopt`), tested on io_uring, epoll and the pool, every
+      pair across threads.
       Parcels are a sealed trait (`Parcel`) with a `compile_fail`
       doctest against an outside implementation, and each member has
       a `const` assertion that it is `Send`.
