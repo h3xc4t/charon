@@ -858,27 +858,52 @@ Insights from kernel TLS and NIC offloading
   replenished. Stream sockets preserve CQE sequence ordering into downstream
   crypto/parse DAG nodes so parallel `CpuBound` tasks never reorder TLS
   records.
-- **Listener reuse options (`ReuseMode`):** model intent as an enum rather
-  than raw flags:
-  - `RestartSafe`: `SO_REUSEADDR` on Unix (`TIME_WAIT` rebind); on Windows,
-    `SO_EXCLUSIVEADDRUSE` instead of `SO_REUSEADDR` (which permits port
-    hijacking).
-  - `SharedPort`: `SO_REUSEPORT` on Linux and BSDs (plus `RestartSafe`);
-    explicitly `Unsupported` on Windows unless routed through a single
-    listener distribution policy.
-- **Per-shard multishot `Accept` with `SO_REUSEPORT`:** because Charon is
-  strictly shard-per-thread (`!Send + !Sync`), each shard binds its own
-  `SO_REUSEPORT` socket, registers it, and runs its own `AcceptMultishot`
+- **Listeners are set up by charon (`ListenerSetup`, planned; decision
+  42):** the options the shard model rests on are typed intents, not raw
+  flags, set in the order the kernel requires (before `bind`):
+  - `ReuseMode::RestartSafe`: `SO_REUSEADDR` on Unix (`TIME_WAIT`
+    rebind); on Windows `SO_EXCLUSIVEADDRUSE` instead, since Windows'
+    `SO_REUSEADDR` permits port hijacking.
+  - `ReuseMode::SharedPort`: names a result, "every shard's listener
+    shares the port *and* the kernel spreads connections across them"
+    (plus `RestartSafe`). Linux and DragonFly: `SO_REUSEPORT`. FreeBSD
+    12.0+: `SO_REUSEPORT_LB` (plain `SO_REUSEPORT` there shares the port
+    without spreading). Windows: one shared `AcceptEx` listener whose
+    accepted sockets are distributed across shards (below). macOS and
+    other systems: `Unsupported`; their `SO_REUSEPORT` does not spread
+    TCP connections, and sharing without spreading is not the result
+    the intent names.
+  - `Steering` (Linux only; names a mechanism, `Unsupported` elsewhere):
+    `IncomingCpu` (`SO_INCOMING_CPU`), or a program attached to the
+    group (`SO_ATTACH_REUSEPORT_CBPF`, `SO_ATTACH_REUSEPORT_EBPF`; an
+    eBPF program, possibly selecting through a
+    `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`, is loaded by the caller, e.g.
+    with aya or libbpf, and handed over as a descriptor; charon loads
+    no BPF).
+- **Planned socket operations:** `Bind` (`IORING_OP_BIND`, Linux 6.11)
+  and `Listen` (`IORING_OP_LISTEN`, 6.11) join `Socket` and `Accept`, so
+  a listener is built inside the engine: `Socket` → options → `Bind` →
+  `Listen`, ending in a `Registered<'e, Listener>` (decision 38). On
+  other backends both run `Inline` where they provably do not block
+  (an IP socket; a Unix-domain path creates a file and does not
+  qualify) and in the pool otherwise.
+- **Per-shard multishot `Accept` with `SharedPort`:** because Charon is
+  strictly shard-per-thread (`!Send + !Sync`), each shard sets up its
+  own `SharedPort` listener and runs its own `AcceptMultishot`
   (optionally installing accepted sockets straight into
   `IORING_REGISTER_FILES` via `IORING_FILE_INDEX_ALLOC` when mixed-backend
   fallback is not needed). Zero cross-thread fd passing is required. To
-  handle `SO_REUSEPORT` operational edge cases:
-  - Bind all shard listeners before advertising readiness, and drain
-    gracefully (`shutdown` / pause accept before closing) so teardowns do
-    not drop queued backlog connections.
+  handle the reuse group's operational edge cases:
+  - Set up all shard listeners before advertising readiness.
+  - Drain before closing: stop the shard's `AcceptMultishot`, accept
+    what is queued, then close. Connections the kernel queues on the
+    closing listener in between are reset, unless the system enables
+    `net.ipv4.tcp_migrate_req` (Linux 5.14), which moves them to
+    another listener of the group. That sysctl is system-wide, so
+    charon reads it and reports it, and never sets it.
   - Cancel/pause `AcceptMultishot` on a shard when its `Engine::capacity`
-    reaches high water (and pair with `SO_INCOMING_CPU` or eBPF reuseport
-    steering where supported) to limit connection skew across shards.
+    reaches high water (and pair with `Steering` where supported) to
+    limit connection skew across shards.
 - **Software fallback on readiness, IOCP and older Linux kernels:** when
   kernel multishot or buffer rings are unavailable (`epoll`, `kqueue`,
   `IOCP`, Linux `< 5.19`/`6.0`), the engine implements a transparent
@@ -1192,7 +1217,8 @@ Each phase unlocks the next without breaking earlier invariants:
        device-memory / sparse-binding sequences (`VmBindSparse`, `MemFlush`,
        `MemInvalidate`).
    11. Add bounded long-running / multishot stages (`StreamTicket`,
-       `IORING_OP_ACCEPT` multishot with `SO_REUSEPORT` / `ReuseMode`,
+       `Bind` and `Listen` operations, `ListenerSetup` (`ReuseMode`,
+       `Steering`; decision 42), `IORING_OP_ACCEPT` multishot per shard,
        `RECV_MULTISHOT`, `IORING_REGISTER_PBUF_RING` and re-arming software
        fallbacks on readiness/IOCP).
 5. **Crypto, KTLS & protocol dispatch (built on DAGs):**
@@ -1785,3 +1811,30 @@ The questions previously open here are settled by Design decisions 6,
     per original node, so completions and cancelling look the same,
     and (3) keeps stream order. Each rule is a pure function over
     graph data with a Kani proof of (1) to (3). Agreed by the user.
+42. **Charon covers operations; descriptor options stay with the
+    caller, except the ones its design rests on (planned).** The
+    coverage rule (decision 27) asks that every asynchronous interface
+    be reachable. Configuring a descriptor (`setsockopt`, `ioctl`,
+    `fcntl`) is synchronous, hands the kernel no memory beyond the
+    call, and needs nothing the engine owns, so on a descriptor the
+    caller owns (before `register`, or one passed borrowed) it stays
+    the caller's, through `std`, rustix or socket2. That is a
+    boundary, not a hole: io_uring's asynchronous `setsockopt`
+    (`IORING_OP_URING_CMD` with `SOCKET_URING_OP_SETSOCKOPT`) adds
+    nothing over the synchronous call and is not planned. The
+    exception is configuration charon's own design depends on, which
+    charon owns as typed intents: today the listener a shard accepts
+    on (`ListenerSetup`: `ReuseMode`, `Steering`; "Multishot ops"
+    above), whose options must be set before `bind` and whose meaning
+    differs per system. `SharedPort` names a result (port shared and
+    connections spread), so it routes per system (`SO_REUSEPORT`,
+    `SO_REUSEPORT_LB`, a shared `AcceptEx` listener) and is
+    `Unsupported` where no route spreads connections (macOS);
+    `Steering` names a mechanism and exists on Linux only. To build a
+    listener inside the engine, `Bind` and `Listen` become operations
+    (`IORING_OP_BIND`, `IORING_OP_LISTEN`), planned beside
+    `AcceptMultishot`. System-wide settings
+    (`net.ipv4.tcp_migrate_req`) are read and reported, never set
+    (§11: no implicit global state). A further option joins
+    `ListenerSetup` (or a sibling intent) only when an engine feature
+    depends on it. Agreed by the user.

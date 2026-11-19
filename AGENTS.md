@@ -327,6 +327,13 @@ states why it cannot lose information.
 - Listener reuse policy is modeled as an intent enum (`ReuseMode`, e.g.
   `RestartSafe` vs `SharedPort`), not raw booleans or `SO_REUSEADDR` on
   Windows (where `SO_EXCLUSIVEADDRUSE` is required to prevent hijacking).
+  `SharedPort` means the kernel also spreads connections, so it routes
+  per system (`SO_REUSEPORT_LB` on FreeBSD) and is `Unsupported` where
+  nothing spreads them (macOS).
+- Charon covers operations, not descriptor options: `setsockopt`,
+  `ioctl` and `fcntl` on a descriptor the caller owns stay the caller's.
+  An option becomes a typed intent in charon only when an engine feature
+  depends on it (decision 42 in `docs/architecture.md`).
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.
