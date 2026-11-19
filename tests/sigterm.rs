@@ -48,7 +48,7 @@ mod linux {
         Config::default().with_capacity(4).with_backends(backends)
     }
 
-    fn terminate() -> SyscallOp<'static, Heap> {
+    fn terminate<'e>() -> SyscallOp<'e, 'static, Heap> {
         let buf = SignalBuf::new(SignalSet::of(Signal::Terminate)).expect("signalfd");
         SyscallOp::SignalWait { buf }
     }

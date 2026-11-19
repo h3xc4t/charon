@@ -225,7 +225,7 @@ impl Attempt {
 
 /// A descriptor registered with the engine.
 #[derive(Debug)]
-pub(crate) struct Registered {
+pub(crate) struct RegisteredFile {
     pub(crate) descriptor: Arc<OwnedDescriptor>,
     /// How the primary driver holds it.
     pub(crate) attachment: Attachment,
@@ -250,7 +250,7 @@ pub(crate) enum Attachment {
     Fixed(i32),
 }
 
-impl Registered {
+impl RegisteredFile {
     /// Whether `descriptor` is a device the `Inline` backend may run
     /// transfers on. A failed probe proves nothing, so it says no.
     pub(crate) fn classify(descriptor: &OwnedDescriptor) -> bool {
@@ -266,7 +266,7 @@ impl Registered {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Target<'a> {
     pub(crate) descriptor: BorrowedDescriptor<'a>,
-    pub(crate) registered: Option<&'a Registered>,
+    pub(crate) registered: Option<&'a RegisteredFile>,
 }
 
 impl Target<'_> {

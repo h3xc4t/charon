@@ -483,9 +483,9 @@ mod linux {
             .collect()
     }
 
-    fn change<'r>(
-        engine: &mut Engine<'_, VmSlice<'r, KernelOnly>>,
-        op: SyscallOp<'_, VmSlice<'r, KernelOnly>>,
+    fn change<'e, 'r>(
+        engine: &mut Engine<'e, VmSlice<'r, KernelOnly>>,
+        op: SyscallOp<'e, '_, VmSlice<'r, KernelOnly>>,
     ) -> TerminalOutcome {
         let _ticket = engine.submit(op).expect("submit");
         engine.wait().expect("wait").expect("in flight").outcome
@@ -581,14 +581,14 @@ mod linux {
         let held = File::open(&dir).expect("open directory");
         let absolute = dir.join("styx");
         let absolute = absolute.to_str().expect("UTF-8 temporary directory");
-        let relative = |dir| SyscallOp::OpenAt {
-            dir: Some(dir),
-            path: path("acheron"),
-            access: FileAccess::Write,
-            disposition: Disposition::CreateNew,
-        };
         Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
             let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor());
+            let relative = |dir| SyscallOp::OpenAt {
+                dir: Some(dir),
+                path: path("acheron"),
+                access: FileAccess::Write,
+                disposition: Disposition::CreateNew,
+            };
             let rejected = engine.submit(relative(held.as_fd().into()));
             let open = SyscallOp::OpenAt {
                 dir: None,

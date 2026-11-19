@@ -8,6 +8,7 @@ use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
+use crate::resource::{Directory, Kind, Registered, Resource, ResourceId};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 use crate::vm::{VmRange, Vouch};
 
@@ -584,43 +585,81 @@ pub enum UnlinkKind {
     Directory,
 }
 
-/// A descriptor registered with an engine
-/// ([`Engine::register`](crate::engine::Engine::register)).
-///
-/// An index plus a generation: a handle that outlives its registration is
-/// rejected instead of naming whatever was registered in its place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FileId {
-    pub(crate) index: u32,
-    pub(crate) generation: u16,
-}
-
 /// What an operation acts on.
+///
+/// `'e` is the engine's brand, carried by registered ids; `'fd` the borrow
+/// of a descriptor the caller keeps.
 #[derive(Debug, Clone, Copy)]
-pub enum TargetDescriptor<'fd> {
+pub enum TargetDescriptor<'e, 'fd> {
     /// A descriptor the caller keeps open. Backends that run the operation
     /// after `submit` returns take their own duplicate of it, so it may be
     /// closed once `submit` has returned.
     Borrowed(BorrowedDescriptor<'fd>),
     /// A descriptor the engine owns. Required for completion ports on
     /// Windows, where associating a handle with a port is permanent.
-    Registered(FileId),
+    Registered(ResourceId<'e>),
 }
 
-impl<'fd> From<BorrowedDescriptor<'fd>> for TargetDescriptor<'fd> {
+impl<'fd> From<BorrowedDescriptor<'fd>> for TargetDescriptor<'_, 'fd> {
     fn from(descriptor: BorrowedDescriptor<'fd>) -> Self {
         Self::Borrowed(descriptor)
     }
 }
 
-impl From<FileId> for TargetDescriptor<'_> {
-    fn from(id: FileId) -> Self {
+impl<'e> From<ResourceId<'e>> for TargetDescriptor<'e, '_> {
+    fn from(id: ResourceId<'e>) -> Self {
         Self::Registered(id)
     }
 }
 
+impl<'e, K: Kind> From<Registered<'e, K>> for TargetDescriptor<'e, '_> {
+    fn from(registered: Registered<'e, K>) -> Self {
+        Self::Registered(registered.id())
+    }
+}
+
+impl<'e> From<Resource<'e>> for TargetDescriptor<'e, '_> {
+    fn from(resource: Resource<'e>) -> Self {
+        Self::Registered(resource.id())
+    }
+}
+
+/// The directory a path operation starts from: borrowed, or registered as
+/// a [`Directory`].
+#[derive(Debug, Clone, Copy)]
+pub enum DirectoryDescriptor<'e, 'fd> {
+    /// A directory descriptor the caller keeps open, as for
+    /// [`TargetDescriptor::Borrowed`].
+    Borrowed(BorrowedDescriptor<'fd>),
+    /// A directory the engine owns.
+    Registered(Registered<'e, Directory>),
+}
+
+impl<'e, 'fd> DirectoryDescriptor<'e, 'fd> {
+    /// The same descriptor as an operation target.
+    #[must_use]
+    pub const fn as_target(self) -> TargetDescriptor<'e, 'fd> {
+        match self {
+            Self::Borrowed(descriptor) => TargetDescriptor::Borrowed(descriptor),
+            Self::Registered(registered) => TargetDescriptor::Registered(registered.id()),
+        }
+    }
+}
+
+impl<'fd> From<BorrowedDescriptor<'fd>> for DirectoryDescriptor<'_, 'fd> {
+    fn from(descriptor: BorrowedDescriptor<'fd>) -> Self {
+        Self::Borrowed(descriptor)
+    }
+}
+
+impl<'e> From<Registered<'e, Directory>> for DirectoryDescriptor<'e, '_> {
+    fn from(registered: Registered<'e, Directory>) -> Self {
+        Self::Registered(registered)
+    }
+}
+
 #[cfg(windows)]
-impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'fd> {
+impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'_, 'fd> {
     fn from(socket: std::os::windows::io::BorrowedSocket<'fd>) -> Self {
         Self::Borrowed(crate::sys::os::socket_as_handle(socket))
     }
@@ -631,13 +670,13 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
 /// Buffers are passed by value in the [`Unsubmitted`] state and come back in
 /// the matching [`Done`] variant.
 #[derive(Debug)]
-pub enum SyscallOp<'fd, S: KernelSource> {
+pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Read up to `buf.capacity()` bytes. A buffer mapped read-only
     /// ([`KernelSource::protection`]) is rejected at submit with
     /// [`ErrorKind::InvalidInput`].
     Read {
         /// Where to read from.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
         /// File offset, or `None` for the current position (required for
@@ -655,7 +694,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// was called.
     Write {
         /// Where to write to.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// The bytes to write.
         buf: IoBuf<S, Unsubmitted>,
         /// File offset, or `None` for the current position.
@@ -666,7 +705,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// rejected as for [`Read`](Self::Read).
     Recv {
         /// The socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
     },
@@ -676,7 +715,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// promise that (macOS), the operation is not supported.
     Send {
         /// The socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
     },
@@ -692,7 +731,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`]. Linux io_uring only.
     SendZeroCopy {
         /// The socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
     },
@@ -716,7 +755,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// io_uring takes either. Unix only so far.
     Accept {
         /// The listening socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
     },
     /// Connect a socket to `address`. Readiness backends require a
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
@@ -725,7 +764,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// effects are `Uncertain`. Unix only so far.
     Connect {
         /// The socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to. Copied into the engine at submission.
         address: core::net::SocketAddr,
     },
@@ -733,7 +772,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// connection. Unix only so far.
     Shutdown {
         /// The socket.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Which side.
         how: std::net::Shutdown,
     },
@@ -752,7 +791,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// truncates but `access` is [`FileAccess::Read`].
     OpenAt {
         /// As for [`MkdirAt`](Self::MkdirAt).
-        dir: Option<TargetDescriptor<'fd>>,
+        dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// The file to open. Comes back in [`Done::OpenAt`].
         path: KernelPath,
         /// Reading, writing or both.
@@ -774,7 +813,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// comes back in [`Done::Statx`]. Linux only so far.
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
-        dir: Option<TargetDescriptor<'fd>>,
+        dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// The file to describe. Comes back in [`Done::Statx`].
         path: KernelPath,
         /// Whether a final symbolic link is followed.
@@ -787,14 +826,14 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     MkdirAt {
         /// The directory a relative `path` is resolved in, or `None` for
         /// the process's current directory when the operation runs.
-        dir: Option<TargetDescriptor<'fd>>,
+        dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// The directory to create. Comes back in [`Done::MkdirAt`].
         path: KernelPath,
     },
     /// Remove the directory entry `path`. Unix only so far.
     UnlinkAt {
         /// As for [`MkdirAt`](Self::MkdirAt).
-        dir: Option<TargetDescriptor<'fd>>,
+        dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// The entry to remove. Comes back in [`Done::UnlinkAt`].
         path: KernelPath,
         /// Whether `path` must be a directory or must not be one.
@@ -805,18 +844,18 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     RenameAt {
         /// The directory a relative `from` is resolved in, as for
         /// [`MkdirAt`](Self::MkdirAt).
-        from_dir: Option<TargetDescriptor<'fd>>,
+        from_dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// The entry to rename.
         from: KernelPath,
         /// The directory a relative `to` is resolved in.
-        to_dir: Option<TargetDescriptor<'fd>>,
+        to_dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// Its new name.
         to: KernelPath,
     },
     /// Flush to stable storage.
     FsSync {
         /// The file to flush.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Skip metadata that is not needed to read the data back.
         data_only: bool,
     },
@@ -829,7 +868,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// not exceed `i64::MAX`. Linux only so far.
     Fallocate {
         /// The file.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Where the range starts.
         offset: u64,
         /// How long it is.
@@ -850,11 +889,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// the output full. Linux only so far.
     Splice {
         /// The input.
-        from: TargetDescriptor<'fd>,
+        from: TargetDescriptor<'e, 'fd>,
         /// Where to read in `from`.
         from_offset: Option<u64>,
         /// The output.
-        to: TargetDescriptor<'fd>,
+        to: TargetDescriptor<'e, 'fd>,
         /// Where to write in `to`.
         to_offset: Option<u64>,
         /// The most bytes to move.
@@ -865,9 +904,9 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// Linux only so far.
     Tee {
         /// The pipe to copy from; its bytes stay there.
-        from: TargetDescriptor<'fd>,
+        from: TargetDescriptor<'e, 'fd>,
         /// The pipe to copy to.
-        to: TargetDescriptor<'fd>,
+        to: TargetDescriptor<'e, 'fd>,
         /// The most bytes to copy.
         len: u32,
     },
@@ -889,11 +928,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// blocking pool: io_uring has no such operation.
     CopyFileRange {
         /// The file to read.
-        from: TargetDescriptor<'fd>,
+        from: TargetDescriptor<'e, 'fd>,
         /// Where to read in `from`.
         from_offset: Option<u64>,
         /// The file to write.
-        to: TargetDescriptor<'fd>,
+        to: TargetDescriptor<'e, 'fd>,
         /// Where to write in `to`.
         to_offset: Option<u64>,
         /// The most bytes to copy.
@@ -1051,7 +1090,7 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     /// has an effect only before a worker starts it.
     MemMap {
         /// The file.
-        target: TargetDescriptor<'fd>,
+        target: TargetDescriptor<'e, 'fd>,
         /// Where the mapping starts in the file.
         offset: u64,
         /// The granules.
@@ -1190,11 +1229,11 @@ pub enum SyscallOp<'fd, S: KernelSource> {
     },
 }
 
-impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
+impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// What the operation acts on, if anything: for a path operation, the
     /// directory its (first) path is resolved in.
     #[must_use]
-    pub const fn target(&self) -> Option<TargetDescriptor<'fd>> {
+    pub const fn target(&self) -> Option<TargetDescriptor<'e, 'fd>> {
         match self {
             Self::Read { target, .. }
             | Self::Write { target, .. }
@@ -1214,8 +1253,14 @@ impl<'fd, S: KernelSource> SyscallOp<'fd, S> {
             Self::OpenAt { dir, .. }
             | Self::Statx { dir, .. }
             | Self::MkdirAt { dir, .. }
-            | Self::UnlinkAt { dir, .. } => *dir,
-            Self::RenameAt { from_dir, .. } => *from_dir,
+            | Self::UnlinkAt { dir, .. } => match dir {
+                Some(dir) => Some(dir.as_target()),
+                None => None,
+            },
+            Self::RenameAt { from_dir, .. } => match from_dir {
+                Some(dir) => Some(dir.as_target()),
+                None => None,
+            },
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }

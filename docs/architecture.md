@@ -540,15 +540,20 @@ twice is ambiguous to narrow to, a compile error
 - `SyscallOpKind`: flat `#[repr(u8)]` enum of all 35 operations the router
   knows. `COUNT`, `ALL`, `index` and `pick` (table lookup) come from one
   macro, the only place discriminants are cast.
-- `SyscallOp<'fd, S>`: the operations that can be submitted today: `Read`,
+- `SyscallOp<'e, 'fd, S>`: the operations that can be submitted today: `Read`,
   `Write`, `Recv`, `Send`, `Socket`, `Accept`, `Connect`, `Shutdown`,
   `SendZeroCopy`, `OpenAt`, `Close`, `Statx`, `MkdirAt`, `UnlinkAt`,
   `RenameAt`, `FsSync`, `Fallocate`, `Splice`, `Tee`, `CopyFileRange`,
   `MemAdvise`, `Timeout`.
-- `TargetDescriptor<'fd>`: `Borrowed(BorrowedDescriptor)` (a `BorrowedFd` on
-  Unix, `BorrowedHandle` on Windows) or `Registered(FileId)`.
-- `FileId`: index plus generation into the engine's registered-file table; a
-  stale one is rejected with `BadDescriptor`.
+- `TargetDescriptor<'e, 'fd>`: `Borrowed(BorrowedDescriptor<'fd>)` (a
+  `BorrowedFd` on Unix, `BorrowedHandle` on Windows) or
+  `Registered(ResourceId<'e>)`. `DirectoryDescriptor<'e, 'fd>`, where a
+  path operation starts, takes only a `Registered<'e, Directory>`.
+- `Resource<'e>`, `Registered<'e, K>`, `ResourceId<'e>`
+  (`src/resource.rs`, decision 38): index plus generation into the
+  engine's registered-file table, branded with the engine's invariant
+  lifetime `'e`, typed by the kind found at registration; a stale one is
+  rejected with `BadDescriptor`.
 - `Ticket<P: Phase>`: non-clonable token returned by `submit`. `cancel`
   consumes `Ticket<Running>` and returns `Ticket<Canceling>`.
 - `Completion<S>`: cookie, `TerminalOutcome`, and `Done<S>` carrying the
@@ -594,7 +599,7 @@ to a backend that has a driver and the mechanism.
 submit(op)
   |
   |-- describe: resolve the target, take raw parts of the still-unsubmitted buffer
-  |       stale FileId ---------------------------------> Rejected(BadDescriptor)
+  |       stale registered id ------------------------> Rejected(BadDescriptor)
   |-- reserve a vacant slot, build the cookie
   |       table full -----------------------------------> Rejected(Busy)
   |-- offer to each candidate backend, best first
@@ -785,7 +790,7 @@ buffers.
   reserves every node's slot atomically ("reserve, then commit") or rejects
   the entire graph intact. When lowering a graph, the engine fuses linear
   kernel chains onto `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` (with
-  `Registered(FileId)` / eager descriptor persistence), routes parallel
+  registered ids / eager descriptor persistence), routes parallel
   fan-out branches to `CpuBound` or I/O backends, and supports bounded
   long-running / multishot stages (e.g. multishot accept/recv or streaming
   transform pipelines) that advance inside `reap`/`wait` without caller
@@ -930,7 +935,7 @@ or socket setup and paired with a deterministic software fallback:
 |---|---|---|
 | kTLS + NIC TLS offload | `TCP_ULP`/`TLS_TX`/`TLS_RX`, `ethtool` HW offload | `[Aead <-> Send/Recv]` DAG on `CpuBound` / `Inline` (per direction) |
 | `io_uring` multishot + `PBUF_RING` | `ACCEPT_MULTISHOT`, `RECV_MULTISHOT`, `POLL_MULTISHOT` | Re-arming single-shot stream slot + userspace buffer ring |
-| Fixed files & pinned buffers | `IORING_REGISTER_FILES`/`BUFFERS`, `RIO`, `IoRing` | Engine `Arc<OwnedDescriptor>` (`FileId`) + `Heap` `IoBuf` |
+| Fixed files & pinned buffers | `IORING_REGISTER_FILES`/`BUFFERS`, `RIO`, `IoRing` | Engine `Arc<OwnedDescriptor>` (`Registered<'e, K>`) + `Heap` `IoBuf` |
 | Zero-copy socket I/O & GSO/GRO | `SEND_ZC` (`F_NOTIF`), `RECV_ZC`, `UDP_SEGMENT`/`UDP_GRO` | None for `SendZeroCopy`/`RecvZeroCopy`, which name the mechanism (`Unsupported`; a copying path only as a T1 opt-in, decision 27); GSO/GRO: regular `SendMsg`/`RecvMsg` or chunked DAG |
 | In-kernel `fd -> fd` copy | `sendfile`, `splice`, `tee`, `copy_file_range`, `TransmitFile` | `CpuBound` -> `BlockingPool` bounded copy / `[Read -> Write]` DAG |
 | Async prefault & timers | `IORING_OP_MADVISE`, `IORING_OP_TIMEOUT`/`LINK_TIMEOUT` | `BlockingPool` `madvise`, `timers.rs` deadline queue |
@@ -1029,9 +1034,9 @@ unwired modules where they let agents work on separate leaves in
 parallel (journal `COMPLETION-ENGINE:0096`, overriding 0078). Each says
 so in its `dead_code` reasons and its row in `AGENTS.md`.
 
-- **Registered resources (decision 38):** `register(impl
-  Into<OwnedDescriptor>)`, `Registered<'e, K>` replacing `FileId`, the
-  blocking mode set at registration, copying adapters behind features.
+- **The rest of decision 38:** the blocking mode set at registration
+  and restored at `unregister`; offsets only on `Seekable`, by type
+  (with `Transfer`, decision 39); copying adapters behind features.
 - **`Transfer`, data ports and planning (decisions 39–41).**
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
@@ -1071,7 +1076,7 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
 - **Kernel fixed-file table:** *(done for io_uring.)* The ring reserves a
   sparse table (`IORING_REGISTER_FILES2` + `IORING_RSRC_REGISTER_SPARSE`,
   Linux 5.19) as large as the engine's file table at setup. `register`
-  puts the descriptor at its `FileId` index (`IORING_REGISTER_FILES_UPDATE`)
+  puts the descriptor at its id's index (`IORING_REGISTER_FILES_UPDATE`)
   and records `Attachment::Fixed`; operations on it carry
   `IOSQE_FIXED_FILE`. `unregister` empties the entry before handing the
   descriptor back, and fails, leaving it registered, if the kernel refuses
@@ -1177,7 +1182,7 @@ Each phase unlocks the next without breaking earlier invariants:
    3. *(Done.)* Implement `Backend::Inline` (bit 0) with conservative
       boundedness checks and immediate ready-queue completion.
    4. *(Done.)* Separate staging from flushing (`queue`/`flush`; the batch is
-      repeated `queue` calls) for `'static` or `Registered(FileId)` targets,
+      repeated `queue` calls) for `'static` or registered targets,
       plus `io_uring` `IOSQE_IO_LINK` (`submit_chain`).
 2. **Registered resources & core syscall coverage:**
    5. *(Done.)* Wire `Engine::register` into `io_uring` `IORING_REGISTER_FILES`
@@ -1274,8 +1279,11 @@ it needs:
 2. *(Done.)* The leaf modules fixed and committed unwired: `caps`
    (item 8), the `graph` model (10, decisions 40 and 41), `options`
    (decision 43) and the `fcntl` table (decision 44).
-3. Decision 38, registered resources (`Registered<'e, K>`, ownership
-   taken at registration). It comes first because graph edges that hand
+3. *(In progress, branch `feature/registered-resources`.)* Decision
+   38, registered resources (`Registered<'e, K>`, ownership taken at
+   registration). Built: branded typed ids, classification,
+   `register_as`, directories. Left: the blocking mode; offsets by type
+   move to item 5. It comes first because graph edges that hand
    descriptors along (40), listener steering (the listener's descriptor)
    and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
 4. `Bind`, `Listen` and `SocketSetup` (the front of item 11, decisions
@@ -1657,10 +1665,10 @@ The questions previously open here are settled by Design decisions 6,
     branch (`compile_fail` in `buf.rs`). Device memory with no exported
     descriptor (`VkDeviceMemory`) stays `OpaqueSource`; a buffer the
     backend registered is an engine id (index and generation, like
-    `FileId`), not a trait. Taken before its first operation, which
+    `ResourceId`), not a trait. Taken before its first operation, which
     supersedes decision 33's "with the first operation that takes a
     handle". `MemMap` takes its file as a `TargetDescriptor` (a
-    registered `FileId`, or a borrowed descriptor the pool duplicates;
+    registered id, or a borrowed descriptor the pool duplicates;
     ruled "Both") with an offset and a granule range, not a
     `HandleSource`: a constructor from one can come later. Asked by the user: "then add the handle source".
 35. **Readable and writable are separate promises (`CpuWritable`), and
@@ -1901,7 +1909,7 @@ The questions previously open here are settled by Design decisions 6,
     explicit call, not something `Engine::scope` does. Pinned on each
     Linux primary in `tests/limits.rs`, with and without the call.
 38. **Resources from elsewhere are handed to the engine, and named by
-    branded, typed ids (planned).** `register` takes `impl
+    branded, typed ids (built, except where noted).** `register` takes `impl
     Into<OwnedDescriptor>`: `std`'s files and sockets, `OwnedFd` and
     `OwnedHandle`, and through them socket2, mio and tokio
     (`into_std`). Registering transfers ownership; `unregister` hands
@@ -1917,16 +1925,28 @@ The questions previously open here are settled by Design decisions 6,
     with a kind `K` fixed once at registration from `fstat` and
     `SO_TYPE`: `Seekable` (regular file, block device; positional
     offsets), `Sequential` (stream socket, pipe, FIFO, character
-    device; no offset), `Datagram` and `Listener`. Operations take an
-    offset only on `Seekable`, by type. "Stream" stays the name of a
+    device; no offset), `Datagram` (also sequenced-packet sockets,
+    which keep message boundaries), `Listener` and `Directory` (the
+    only kind a path operation may start from: `DirectoryDescriptor`).
+    `register` returns `Resource<'e>`, an enum of the typed ids;
+    `register_as::<K>` checks for one kind and hands the descriptor
+    back with `InvalidInput` on a mismatch. Apple systems lack
+    `SO_ACCEPTCONN`: a stream socket is `Sequential` there, and
+    `register_as::<Listener>` takes one with no peer. Windows sockets
+    have no route into `OwnedHandle`, so they go through
+    `register_socket`. Ruled by the user ("Both", "Fifth kind",
+    journal `COMPLETION-ENGINE:0104`). Operations will take an offset
+    only on `Seekable`, by type; ruled for a later branch, with
+    `Transfer` (decision 39); borrowed targets keep `Option<u64>`. "Stream" stays the name of a
     multishot stream (`StreamTicket`). Registration is the one
     explicit act (P9: a Windows handle is never associated
     implicitly); after it the engine propagates the descriptor to
     every subsystem that needs it (io_uring fixed files, the
     completion port, epoll or kqueue interest). A descriptor from
     another runtime is usually non-blocking; registration sets the
-    mode each backend needs and records it, rather than inheriting
-    one. Adapters to borrowed-buffer traits (`AsyncRead`,
+    mode each backend needs and records the one it found, rather than
+    inheriting one, and `unregister` restores it (ruled "Restore";
+    planned). A duplicate the caller kept shares the mode meanwhile. Adapters to borrowed-buffer traits (`AsyncRead`,
     `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
     since completion I/O must own its memory; they are feature-gated,
     documented as copying (a degraded route, §8), and charon's own

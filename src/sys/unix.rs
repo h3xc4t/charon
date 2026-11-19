@@ -18,6 +18,7 @@ use crate::error::{Error, ErrorKind};
 use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 use crate::path::MetadataBuf;
+use crate::resource::ResourceKind;
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -569,6 +570,84 @@ pub(crate) fn is_inline_device(fd: BorrowedFd<'_>) -> Result<bool, Error> {
 #[cfg(not(target_os = "linux"))]
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the Linux version")]
 pub(crate) const fn is_inline_device(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(false)
+}
+
+/// What `fd` is, for registration (decision 38): `fstat`, then for a
+/// socket `SO_TYPE` and, outside Apple systems, `SO_ACCEPTCONN`.
+///
+/// Apple systems do not implement `SO_ACCEPTCONN`, so a stream socket is
+/// [`Sequential`](ResourceKind::Sequential) there unless
+/// [`accepts`] lets the caller name it a listener.
+pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile | FileType::BlockDevice => Ok(ResourceKind::Seekable),
+        FileType::Directory => Ok(ResourceKind::Directory),
+        FileType::Fifo | FileType::CharacterDevice => Ok(ResourceKind::Sequential),
+        FileType::Socket => classify_socket(fd),
+        FileType::Symlink | FileType::Unknown => Err(Error::new(ErrorKind::InvalidInput)),
+    }
+}
+
+/// What a socket is: by `SO_TYPE`, and listening or not.
+fn classify_socket(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
+    use rustix::net::SocketType;
+    let kind = rustix::net::sockopt::socket_type(fd)?;
+    if kind == SocketType::DGRAM || kind == SocketType::RAW || kind == SocketType::RDM {
+        return Ok(ResourceKind::Datagram);
+    }
+    if listening(fd)? {
+        return Ok(ResourceKind::Listener);
+    }
+    if kind == SocketType::SEQPACKET {
+        return Ok(ResourceKind::Datagram);
+    }
+    Ok(ResourceKind::Sequential)
+}
+
+/// Whether a socket listens (`SO_ACCEPTCONN`).
+#[cfg(not(target_vendor = "apple"))]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
+}
+
+/// Apple systems do not implement `SO_ACCEPTCONN`: unknown, so no.
+#[cfg(target_vendor = "apple")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
+const fn listening(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(false)
+}
+
+/// Whether `fd`, classified as `found`, may be registered as `wanted`:
+/// the same kind, or on Apple systems, which cannot tell, a stream socket
+/// with no peer named a listener.
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    expect(clippy::unnecessary_wraps, reason = "Apple systems ask the socket")
+)]
+pub(crate) fn accepts(
+    fd: BorrowedFd<'_>,
+    found: ResourceKind,
+    wanted: ResourceKind,
+) -> Result<bool, Error> {
+    if found == wanted {
+        return Ok(true);
+    }
+    #[cfg(target_vendor = "apple")]
+    if found == ResourceKind::Sequential
+        && wanted == ResourceKind::Listener
+        && rustix::fs::fstat(fd)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Socket)
+    {
+        return match rustix::net::getpeername(fd) {
+            Err(Errno::NOTCONN) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(errno) => Err(errno.into()),
+        };
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _: BorrowedFd<'_> = fd;
     Ok(false)
 }
 

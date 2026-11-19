@@ -28,7 +28,8 @@ completions, with buffer ownership tracked in the type system.
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`, `ReadOnly`) with `Readable`, `Writable`: what user code may do with a reservation's memory, and what may back it (`Backs`) |
 | `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
-| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
+| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
+| `src/resource.rs` | Registered descriptors (decision 38): `Resource<'e>`, `Registered<'e, K>`, `ResourceId<'e>`, branded with the engine's invariant lifetime; sealed kinds `Seekable`, `Sequential`, `Datagram`, `Listener`, `Directory` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
@@ -230,7 +231,7 @@ state that changes at run time in response to events (the slot table's
    add one for documentation value.
 
 Related type-level tools to reach for before a runtime check: newtypes for
-every id and unit (`FileId`, `CompletionCookie`), `NonZero*` for values that
+every id and unit (`ResourceId`, `CompletionCookie`), `NonZero*` for values that
 cannot be zero, zero-sized capability tokens, and branded indices
 (guide §3.4–§3.6).
 
@@ -375,7 +376,7 @@ states why it cannot lose information.
   addresses and out-structs are owned values).
 - **Handles are index + generation**, never pointers or references between
   entities. A stale handle must miss rather than alias a reused slot
-  (`Slots`, `CompletionCookie`, `FileId`).
+  (`Slots`, `CompletionCookie`, `ResourceId`).
 - **A borrowed descriptor is only used while its borrow is alive.** A backend
   that acts after `submit` returns holds its own reference: io_uring's file
   reference, a duplicate (`Target::persist`, `Target::duplicate`), or the
