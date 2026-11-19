@@ -62,13 +62,49 @@ use crate::slab::{GranuleOrder, PageSize};
 use crate::state::{Access, Backs, ReadWrite, Readable, Writable};
 use crate::sys;
 
-/// A reservation registered with an engine
+/// A reservation registered with the engine of lifetime `'e`
 /// ([`Engine::register_reservation`](crate::engine::Engine::register_reservation)).
 /// Only that engine knows it.
+///
+/// Branded with the engine's invariant lifetime, as a registered
+/// descriptor's id is ([`crate::resource`]): another engine's
+/// reservation of the same index and generation is a different one, so
+/// an id from another engine does not compile:
+///
+/// ```compile_fail,E0521
+/// # use core::num::NonZeroU32;
+/// # use charon::engine::{Config, Engine};
+/// # use charon::op::SyscallOp;
+/// # use charon::process::ProcessControlBlock;
+/// # use charon::slab::GranuleOrder;
+/// # use charon::vm::{Reservation, VmRange, VmSlice};
+/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
+/// let config = Config::default();
+/// let reservation = Reservation::new(GranuleOrder::new(16).unwrap(), 1).unwrap();
+/// Engine::<VmSlice<'_>>::scope(&PCB, &config, |outer| {
+///     let region = outer.register_reservation(&reservation).unwrap();
+///     let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+///     Engine::<VmSlice<'_>>::scope(&PCB, &config, |inner| {
+///         // `range` is branded with `outer`
+///         inner.submit(SyscallOp::VmCommit { range }).ok();
+///     })
+///     .ok();
+/// })
+/// .ok();
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VmId {
+pub struct VmId<'e> {
     pub(crate) index: u32,
     pub(crate) generation: u16,
+    /// Makes `'e` invariant, so no other engine's lifetime may stand in
+    /// for it.
+    brand: PhantomData<fn(&'e ()) -> &'e ()>,
+}
+
+impl VmId<'_> {
+    pub(crate) const fn new(index: u32, generation: u16) -> Self {
+        Self { index, generation, brand: PhantomData }
+    }
 }
 
 /// An engine's borrow of a [`Reservation`], kept in its table of
@@ -99,13 +135,35 @@ impl Registration {
 /// [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap) or
 /// [`SyscallOp::MemUnmap`](crate::op::SyscallOp::MemUnmap) changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VmRange {
+pub struct VmRange<'e> {
     /// The reservation.
-    pub region: VmId,
+    pub region: VmId<'e>,
     /// The first granule.
     pub first: u32,
     /// How many granules.
     pub count: NonZeroU32,
+}
+
+impl VmRange<'_> {
+    /// The range without its brand, for the engine's own tables.
+    pub(crate) const fn unbranded(self) -> HeldRange {
+        HeldRange {
+            index: self.region.index,
+            generation: self.region.generation,
+            first: self.first,
+            count: self.count,
+        }
+    }
+}
+
+/// A [`VmRange`] the engine accepted, kept in its slot while the change
+/// runs: unbranded, since it never leaves the engine that checked it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldRange {
+    pub(crate) index: u32,
+    pub(crate) generation: u16,
+    pub(crate) first: u32,
+    pub(crate) count: NonZeroU32,
 }
 
 /// The caller's word for one [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)

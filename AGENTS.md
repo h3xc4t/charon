@@ -40,7 +40,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); unwired until `Listen` lands (ruling 0096) |
 | `src/graph.rs` | Branded operation DAG builder (`OpGraph`, `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and proven one-pass topological rewriter (decisions 21, 40, 41); kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; a model without operands, unwired (ruling 0096) |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
-| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId`, `VmRange`: what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
+| `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId<'e>`, `VmRange<'e>` (branded with the engine; decision 46): what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |

@@ -998,7 +998,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// it.
     VmCommit {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Return the memory behind committed granules of a
     /// [`Reservation`](crate::vm::Reservation) registered with this
@@ -1020,7 +1020,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// may keep the pages.
     VmDecommit {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Map `range.count` granules of `target`, from `offset`, into
     /// reserved granules of a
@@ -1096,7 +1096,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the mapping starts in the file.
         offset: u64,
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
         /// The caller's word that nothing else changes the file while
         /// the view lives, for a view user code reads (and writes) where
         /// charon cannot check it; `None` for the routes that need none.
@@ -1115,7 +1115,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the blocking pool of Linux.
     MemUnmap {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
@@ -1383,14 +1383,17 @@ pub enum Done<S: KernelSource> {
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),
-    /// The granules committed, or reserved again if the commit failed.
-    VmCommit(VmRange),
-    /// The granules decommitted.
-    VmDecommit(VmRange),
-    /// The granules mapping the file, or as the outcome left them.
-    MemMap(VmRange),
-    /// The granules reserved again, or as the outcome left them.
-    MemUnmap(VmRange),
+    /// Nothing to return: the caller keeps the range (it is `Copy`). The
+    /// granules are committed, or reserved again if the commit failed.
+    VmCommit,
+    /// Nothing to return; the granules are decommitted.
+    VmDecommit,
+    /// Nothing to return; the granules map the file, or are as the
+    /// outcome left them.
+    MemMap,
+    /// Nothing to return; the granules are reserved again, or as the
+    /// outcome left them.
+    MemUnmap,
     /// Nothing to return.
     Timeout,
     /// Nothing to return. `Completed(0)`: the time ran out, and the

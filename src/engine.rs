@@ -69,7 +69,7 @@ use crate::sys::{
     Target, Wait,
 };
 use crate::vm::{
-    Assurance, Change, Ended, Registration, Reservation, View, VmId, VmRange, VmSlice,
+    Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
 };
 
 /// How to set up an engine. Start from [`Config::default`].
@@ -230,10 +230,10 @@ enum Held<S: KernelSource, P: Phase> {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
     },
-    VmCommit(VmRange),
-    VmDecommit(VmRange),
-    MemMap(VmRange),
-    MemUnmap(VmRange),
+    VmCommit(HeldRange),
+    VmDecommit(HeldRange),
+    MemMap(HeldRange),
+    MemUnmap(HeldRange),
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
@@ -268,10 +268,10 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
-            SyscallOp::VmCommit { range } => Self::VmCommit(range),
-            SyscallOp::VmDecommit { range } => Self::VmDecommit(range),
-            SyscallOp::MemMap { range, .. } => Self::MemMap(range),
-            SyscallOp::MemUnmap { range } => Self::MemUnmap(range),
+            SyscallOp::VmCommit { range } => Self::VmCommit(range.unbranded()),
+            SyscallOp::VmDecommit { range } => Self::VmDecommit(range.unbranded()),
+            SyscallOp::MemMap { range, .. } => Self::MemMap(range.unbranded()),
+            SyscallOp::MemUnmap { range } => Self::MemUnmap(range.unbranded()),
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
@@ -315,6 +315,42 @@ impl<S: KernelSource> Held<S, Running> {
 }
 
 impl<S: KernelSource, P: Phase> Held<S, P> {
+    /// The granules the operation changes and how, if it changes a
+    /// reservation's.
+    const fn change(&self) -> Option<(HeldRange, Change)> {
+        match *self {
+            Self::VmCommit(range) => Some((range, Change::Commit)),
+            Self::VmDecommit(range) => Some((range, Change::Decommit)),
+            Self::MemMap(range) => Some((range, Change::Map)),
+            Self::MemUnmap(range) => Some((range, Change::Unmap)),
+            Self::Read(_)
+            | Self::Write(_)
+            | Self::Recv(_)
+            | Self::Send(_)
+            | Self::SendZeroCopy(_)
+            | Self::Socket
+            | Self::Accept
+            | Self::Connect
+            | Self::Shutdown
+            | Self::OpenAt { .. }
+            | Self::Close(_)
+            | Self::Statx { .. }
+            | Self::MkdirAt(_)
+            | Self::UnlinkAt(_)
+            | Self::RenameAt { .. }
+            | Self::FsSync
+            | Self::Fallocate
+            | Self::Splice
+            | Self::Tee
+            | Self::CopyFileRange
+            | Self::MemAdvise { .. }
+            | Self::Timeout
+            | Self::LinkTimeout
+            | Self::SignalWait(_)
+            | Self::ResolveDns { .. } => None,
+        }
+    }
+
     const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read(_) => SyscallOpKind::Read,
@@ -550,10 +586,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::CopyFileRange => Done::CopyFileRange,
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
-            Self::VmCommit(range) => Done::VmCommit(range),
-            Self::VmDecommit(range) => Done::VmDecommit(range),
-            Self::MemMap(range) => Done::MemMap(range),
-            Self::MemUnmap(range) => Done::MemUnmap(range),
+            Self::VmCommit(_) => Done::VmCommit,
+            Self::VmDecommit(_) => Done::VmDecommit,
+            Self::MemMap(_) => Done::MemMap,
+            Self::MemUnmap(_) => Done::MemUnmap,
             Self::Timeout => Done::Timeout,
             Self::LinkTimeout => Done::LinkTimeout,
             Self::SignalWait(buf) => {
@@ -672,6 +708,15 @@ impl<S: KernelSource> FlightPhase<S> {
             self,
             Self::Running(Held::SendZeroCopy(_)) | Self::Canceling(Held::SendZeroCopy(_))
         )
+    }
+
+    /// The granules the operation changes and how, if it changes a
+    /// reservation's.
+    const fn change(&self) -> Option<(HeldRange, Change)> {
+        match self {
+            Self::Running(held) => held.change(),
+            Self::Canceling(held) => held.change(),
+        }
     }
 
     /// # Safety
@@ -1494,12 +1539,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
         }
         let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
+        let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let done = unsafe { flight.phase.complete(outcome, created) };
-        self.end_change(&done, outcome);
+        self.end_change(change, outcome);
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1644,7 +1690,7 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
 /// Reservations, for an engine whose buffers are their committed granules.
 /// One engine takes reservations of one [`Access`](crate::state::Access),
 /// the one its buffer type names.
-impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
+impl<'env, 'r, A: crate::state::Access> Engine<'env, VmSlice<'r, A>> {
     /// Registers `reservation`, so that [`SyscallOp::VmCommit`],
     /// [`SyscallOp::VmDecommit`], [`SyscallOp::MemMap`] and
     /// [`SyscallOp::MemUnmap`] can change its granules through the
@@ -1671,34 +1717,27 @@ impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
     ///
     /// [`ErrorKind::Busy`] if the table is full
     /// ([`Config::registered_reservations`]).
-    pub fn register_reservation(&mut self, reservation: &'r Reservation<A>) -> Result<VmId, Error> {
+    pub fn register_reservation(
+        &mut self,
+        reservation: &'r Reservation<A>,
+    ) -> Result<VmId<'env>, Error> {
         let vacant = self.reservations.vacant().ok_or(Error::new(ErrorKind::Busy))?;
         // SAFETY: the engine holds `VmSlice<'r>`s, so `'r` outlives it and
         // its table, which never hands the registration out.
         let registration = unsafe { Registration::new(reservation) };
         let (index, generation) = vacant.insert(registration);
-        Ok(VmId { index, generation })
+        Ok(VmId::new(index, generation))
     }
 }
 
 impl<S: KernelSource> Engine<'_, S> {
     /// Marks the granules a finished change of them left, as its
     /// outcome says it left them (`vm::settle`).
-    fn end_change(&self, done: &Done<S>, outcome: TerminalOutcome) {
-        let (range, change) = if let Done::VmCommit(range) = *done {
-            (range, Change::Commit)
-        } else if let Done::VmDecommit(range) = *done {
-            (range, Change::Decommit)
-        } else if let Done::MemMap(range) = *done {
-            (range, Change::Map)
-        } else if let Done::MemUnmap(range) = *done {
-            (range, Change::Unmap)
-        } else {
+    fn end_change(&self, change: Option<(HeldRange, Change)>, outcome: TerminalOutcome) {
+        let Some((range, change)) = change else {
             return;
         };
-        if let Some(registration) =
-            self.reservations.get(range.region.index, range.region.generation)
-        {
+        if let Some(registration) = self.reservations.get(range.index, range.generation) {
             registration.get().end(range.first, range.count, change, Ended::from(outcome));
         }
     }
@@ -2078,7 +2117,7 @@ fn vm_request<'a, S: KernelSource>(
     } else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    let VmId { index, generation } = range.region;
+    let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
@@ -2110,7 +2149,7 @@ fn map_request<'a>(
     if offset.checked_rem(page) != Some(0) {
         return Err(invalid());
     }
-    let VmId { index, generation } = range.region;
+    let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
@@ -2450,8 +2489,8 @@ mod outcome_tests {
     fn maps_fail_quietly_and_unmaps_uncertainly() {
         use crate::buf::Heap;
         use crate::vm::{VmId, VmRange};
-        let region = VmId { index: 0, generation: 0 };
-        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        let region = VmId::new(0, 0);
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN }.unbranded();
         let (map, unmap) = (Held::<Heap, Running>::MemMap(range), Held::MemUnmap(range));
         assert_eq!(map.quiet_failure(), FailureEffect::NoEffect);
         assert_eq!(unmap.quiet_failure(), FailureEffect::Uncertain);
@@ -2466,8 +2505,8 @@ mod outcome_tests {
     fn reservation_changes_fail_quietly() {
         use crate::buf::Heap;
         use crate::vm::{VmId, VmRange};
-        let region = VmId { index: 0, generation: 0 };
-        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        let region = VmId::new(0, 0);
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN }.unbranded();
         for held in [Held::<Heap, Running>::VmCommit(range), Held::VmDecommit(range)] {
             assert_eq!(held.quiet_failure(), FailureEffect::NoEffect);
             assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
@@ -4115,9 +4154,9 @@ mod tests {
 
     /// Submits a commit, decommit or unmap of `range` and returns its
     /// outcome.
-    fn change<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
-        range: VmRange,
+    fn change<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
+        range: VmRange<'e>,
         change: Change,
     ) -> TerminalOutcome {
         let op = match change {
@@ -4132,11 +4171,10 @@ mod tests {
         };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        let back = matches!(
-            done.done,
-            Done::VmCommit(back) | Done::VmDecommit(back) | Done::MemUnmap(back) if back == range
+        assert!(
+            matches!(done.done, Done::VmCommit | Done::VmDecommit | Done::MemUnmap),
+            "a change of granules completes as one"
         );
-        assert!(back, "the range comes back");
         done.outcome
     }
 
@@ -4212,7 +4250,7 @@ mod tests {
                 (SyscallOp::VmCommit { range: granules(id, 3, 2) }, ErrorKind::InvalidInput),
                 (SyscallOp::VmCommit { range: granules(id, u32::MAX, 1) }, ErrorKind::InvalidInput),
                 (
-                    SyscallOp::VmCommit { range: granules(VmId { index: 1, generation: 0 }, 0, 1) },
+                    SyscallOp::VmCommit { range: granules(VmId::new(1, 0), 0, 1) },
                     ErrorKind::BadDescriptor,
                 ),
             ];
@@ -4412,16 +4450,16 @@ mod tests {
     }
 
     /// Maps `file` from `offset` into `range` and returns the outcome.
-    fn map<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
+    fn map<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
         file: &impl AsFd,
         offset: u64,
-        range: VmRange,
+        range: VmRange<'e>,
     ) -> TerminalOutcome {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
         done.outcome
     }
 
@@ -4681,11 +4719,11 @@ mod tests {
 
     /// Maps `file` from `offset` into `range` on the caller's word and
     /// returns the outcome.
-    fn map_vouched<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
+    fn map_vouched<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
         file: &impl AsFd,
         offset: u64,
-        range: VmRange,
+        range: VmRange<'e>,
     ) -> TerminalOutcome {
         // SAFETY: each test's file is its own; nothing but the
         // reservation's slices reads, writes or shrinks it while the
@@ -4694,7 +4732,7 @@ mod tests {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
         done.outcome
     }
 
@@ -6073,10 +6111,10 @@ mod tests {
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
                     | Done::MemAdvise(_)
-                    | Done::VmCommit(_)
-                    | Done::VmDecommit(_)
-                    | Done::MemMap(_)
-                    | Done::MemUnmap(_)
+                    | Done::VmCommit
+                    | Done::VmDecommit
+                    | Done::MemMap
+                    | Done::MemUnmap
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -6162,10 +6200,10 @@ mod tests {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
             | Done::MemAdvise(_)
-            | Done::VmCommit(_)
-            | Done::VmDecommit(_)
-            | Done::MemMap(_)
-            | Done::MemUnmap(_)
+            | Done::VmCommit
+            | Done::VmDecommit
+            | Done::MemMap
+            | Done::MemUnmap
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)

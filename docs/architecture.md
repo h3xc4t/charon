@@ -977,7 +977,8 @@ allocator metadata from backing memory:
     30.)* A `Reservation` (`src/vm.rs`) is reserved before the scope
     (`mmap` with `PROT_NONE`, `VirtualAlloc` `MEM_RESERVE`) and released
     by dropping it, like a slab; `Engine::register_reservation` borrows
-    it and returns a generation-checked `VmId`. `VmCommit` / `VmDecommit`
+    it and returns a generation-checked `VmId<'e>`, branded with the
+    engine (decision 46). `VmCommit` / `VmDecommit`
     change its granules on the pool (`mprotect` + `MADV_POPULATE_WRITE`,
     Q6; `mprotect` + `MADV_DONTNEED`; `VirtualAlloc` `MEM_COMMIT` /
     `VirtualFree` `MEM_DECOMMIT`), with each granule's state (reserved,
@@ -1040,8 +1041,8 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   `closesocket`); `Statx` of an open file that is not a directory
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
-- **Hand-over between engines (decision 46):** branding `Ticket` and
-  `VmId`, then `Parcel`, `detach` and `adopt`. Charon provides the
+- **Hand-over between engines (decision 46):** `Parcel`, `detach` and
+  `adopt` (`Ticket` and `VmId` are branded already). Charon provides the
   types only; slab and reservation memory stays with its engine.
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
@@ -1292,10 +1293,10 @@ it needs:
    descriptors along (40), listener steering (the listener's descriptor)
    and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
 
-3a. `Ticket` and `VmId` branded with the engine's `'e` (`Ticket`
-   done), each in a commit of its own: a foreign ticket today cancels another engine's
-   operation (decision 46, prerequisite). Branch
-   `feature/engine-handoff`, stacked on `feature/registered-resources`.
+3a. *(Done, branch `feature/engine-handoff`, stacked on
+   `feature/registered-resources`.)* `Ticket` and `VmId` branded with
+   the engine's `'e`, each in a commit of its own: a foreign ticket
+   cancelled another engine's operation (decision 46, prerequisite).
 
 3b. Hand-over between engines (decision 46): `Parcel`,
    `Engine::detach` and `Engine::adopt` for unsubmitted operations and
@@ -2309,10 +2310,15 @@ The questions previously open here are settled by Design decisions 6,
     branded with that engine, or a hand-over cannot keep them apart.
     `Ticket` was not: it is now `Ticket<'e, P>`, invariant in `'e` like
     `ResourceId`, and a ticket from another engine does not compile
-    (`compile_fail` doctest on `Ticket`). `VmId` is not yet. Measured
-    before the fix: engine A's ticket
-    passed to engine B's `cancel` ends B's unrelated operation in the
-    same slot and generation (`Canceled(NoEffect)` on B's read, on
-    io_uring and epoll; journal `COMPLETION-ENGINE:0112`). This
-    predates decision 46; the fix brands both with `'e` and comes
-    first, in its own commit.
+    (`compile_fail` doctest on `Ticket`). Measured before the fix:
+    engine A's ticket passed to engine B's `cancel` ended B's unrelated
+    operation in the same slot and generation (`Canceled(NoEffect)` on
+    B's read, on io_uring and epoll; journal `COMPLETION-ENGINE:0112`).
+    `VmId<'e>` and `VmRange<'e>` are branded the same way (a foreign
+    one was not tried at run time; the brand closes it by type). The
+    four changes of granules (`Done::VmCommit`, `VmDecommit`, `MemMap`,
+    `MemUnmap`) no longer hand the range back: a branded range there
+    would brand `Done`, `Completion` and `Wakeup` with `'e`, and keep
+    a completion from leaving the scope whole. The caller keeps the
+    range (it is `Copy`). Ruled by the user ("Unit variants", journal
+    `COMPLETION-ENGINE:0115`).
