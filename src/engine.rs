@@ -733,6 +733,18 @@ impl<S: KernelSource> FlightPhase<S> {
     }
 }
 
+/// An operation parcel names nothing of any engine, since `detach_op`
+/// admits only such operations; one that does is a broken invariant of
+/// this crate, which no result could report.
+#[expect(
+    clippy::panic,
+    reason = "broken internal invariant: detach_op admits only unbranded operations"
+)]
+#[cold]
+fn branded_parcel() -> ! {
+    panic!("an operation parcel names an engine")
+}
+
 /// An operation the engine did not accept, handed back intact.
 #[derive(Debug)]
 pub struct Rejected<'e, 'fd, S: KernelSource> {
@@ -1279,6 +1291,44 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             mode,
         });
         Ok(ResourceId::new(index, generation))
+    }
+
+    /// Takes an unsubmitted operation out of this engine's brand as a
+    /// [`parcel::Operation`], for another engine to
+    /// [`adopt_op`](Self::adopt_op) (decision 46). Only an operation that
+    /// names nothing of this engine moves: no registered descriptor (move
+    /// it with [`detach`](Self::detach)) and no reservation's range.
+    /// Nothing in the engine changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation intact with [`ErrorKind::InvalidInput`] if
+    /// it names a registered descriptor or a reservation's range.
+    pub fn detach_op(
+        &self,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::Operation<S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        op.rebrand()
+            .map(parcel::Operation::new)
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })
+    }
+
+    /// Brands an operation another engine
+    /// [`detach_op`](Self::detach_op)ed with this engine, ready to
+    /// [`submit`](Self::submit).
+    #[must_use]
+    pub fn adopt_op(&self, parcel: parcel::Operation<S>) -> SyscallOp<'env, 'static, S>
+    where
+        S: parcel::Portable,
+    {
+        match parcel.into_op().rebrand() {
+            Ok(op) => op,
+            // It names nothing of any engine: rebranding cannot refuse.
+            Err(_) => branded_parcel(),
+        }
     }
 
     /// Hands `op` to the first active backend that accepts it.
@@ -6956,6 +7006,60 @@ mod tests {
                         .join()
                         .expect("thread");
                 });
+            }
+        }
+    }
+
+    /// An unsubmitted operation, its buffer with it, moves to an engine
+    /// on another thread, of any primary, and runs there; one naming a
+    /// registered descriptor stays, handed back intact (decision 46).
+    #[test]
+    fn detached_operations_move_between_engines() {
+        // A `'static` borrow, as a detached operation needs.
+        let file: &'static OwnedFd = {
+            static mut FILE: Option<OwnedFd> = None;
+            let pointer = &raw mut FILE;
+            // SAFETY: `pointer` is `FILE`'s, valid for `'static`, and the
+            // harness runs this test function once, so this is the only
+            // reference to `FILE` ever made.
+            let slot = unsafe { &mut *pointer };
+            slot.insert(memfd())
+        };
+        for from in ALL {
+            for to in ALL {
+                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+                    let mut buf = IoBuf::new(Heap::new(5));
+                    buf.fill_from(b"moved");
+                    let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
+                    let (reader, _writer) = std::io::pipe().expect("pipe");
+                    let id = engine.register(reader).expect("register");
+                    let named = read_op(id.into(), 8);
+                    let refused = engine.detach_op(named).expect_err("names a registration");
+                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                    let Some(TargetDescriptor::Registered(back)) = refused.op.target() else {
+                        panic!("handed back changed");
+                    };
+                    assert_eq!(back, id.id());
+                    engine.detach_op(op).expect("detach")
+                })
+                .expect("engine");
+                thread::scope(|threads| {
+                    threads
+                        .spawn(move || {
+                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
+                                let op = engine.adopt_op(parcel);
+                                let _ticket = engine.submit(op).expect("submit");
+                                let done = only(engine);
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+                            })
+                            .expect("engine");
+                        })
+                        .join()
+                        .expect("thread");
+                });
+                let mut bytes = [0_u8; 5];
+                assert_eq!(rustix::io::pread(file, &mut bytes, 0).expect("pread"), 5);
+                assert_eq!(&bytes, b"moved", "{from:?} -> {to:?}");
             }
         }
     }

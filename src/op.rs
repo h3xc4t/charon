@@ -1231,7 +1231,157 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
 }
 
+/// `target` under another engine's brand, if it names no registered
+/// descriptor.
+const fn unbranded<'b, 'fd>(
+    target: TargetDescriptor<'_, 'fd>,
+) -> Option<TargetDescriptor<'b, 'fd>> {
+    match target {
+        TargetDescriptor::Borrowed(descriptor) => Some(TargetDescriptor::Borrowed(descriptor)),
+        TargetDescriptor::Registered(_) => None,
+    }
+}
+
+/// An operand names its engine's state, so it cannot move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Branded;
+
+/// `dir` under another engine's brand, if it names no registered
+/// directory.
+const fn unbranded_dir<'b, 'fd>(
+    dir: Option<DirectoryDescriptor<'_, 'fd>>,
+) -> Result<Option<DirectoryDescriptor<'b, 'fd>>, Branded> {
+    match dir {
+        None => Ok(None),
+        Some(DirectoryDescriptor::Borrowed(descriptor)) => {
+            Ok(Some(DirectoryDescriptor::Borrowed(descriptor)))
+        }
+        Some(DirectoryDescriptor::Registered(_)) => Err(Branded),
+    }
+}
+
 impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
+    /// The same operation under the brand `'b`, if it names nothing of
+    /// its engine: no registered descriptor and no reservation's range
+    /// (decision 46). Otherwise hands it back unchanged.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
+    pub(crate) fn rebrand<'b>(self) -> Result<SyscallOp<'b, 'fd, S>, Self> {
+        Ok(match self {
+            Self::Read { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Read { target, buf, offset });
+                };
+                SyscallOp::Read { target: t, buf, offset }
+            }
+            Self::Write { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Write { target, buf, offset });
+                };
+                SyscallOp::Write { target: t, buf, offset }
+            }
+            Self::Recv { target, buf } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
+                SyscallOp::Recv { target: t, buf }
+            }
+            Self::Send { target, buf } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
+                SyscallOp::Send { target: t, buf }
+            }
+            Self::SendZeroCopy { target, buf } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::SendZeroCopy { target, buf });
+                };
+                SyscallOp::SendZeroCopy { target: t, buf }
+            }
+            Self::Socket { domain, kind } => SyscallOp::Socket { domain, kind },
+            Self::Accept { target } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
+                SyscallOp::Accept { target: t }
+            }
+            Self::Connect { target, address } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Connect { target, address });
+                };
+                SyscallOp::Connect { target: t, address }
+            }
+            Self::Shutdown { target, how } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
+                SyscallOp::Shutdown { target: t, how }
+            }
+            Self::OpenAt { dir, path, access, disposition } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::OpenAt { dir, path, access, disposition });
+                };
+                SyscallOp::OpenAt { dir: d, path, access, disposition }
+            }
+            Self::Close { descriptor } => SyscallOp::Close { descriptor },
+            Self::Statx { dir, path, symlinks, buf } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::Statx { dir, path, symlinks, buf });
+                };
+                SyscallOp::Statx { dir: d, path, symlinks, buf }
+            }
+            Self::MkdirAt { dir, path } => {
+                let Ok(d) = unbranded_dir(dir) else { return Err(Self::MkdirAt { dir, path }) };
+                SyscallOp::MkdirAt { dir: d, path }
+            }
+            Self::UnlinkAt { dir, path, kind } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::UnlinkAt { dir, path, kind });
+                };
+                SyscallOp::UnlinkAt { dir: d, path, kind }
+            }
+            Self::RenameAt { from_dir, from, to_dir, to } => {
+                let (Ok(f), Ok(t)) = (unbranded_dir(from_dir), unbranded_dir(to_dir)) else {
+                    return Err(Self::RenameAt { from_dir, from, to_dir, to });
+                };
+                SyscallOp::RenameAt { from_dir: f, from, to_dir: t, to }
+            }
+            Self::FsSync { target, data_only } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::FsSync { target, data_only });
+                };
+                SyscallOp::FsSync { target: t, data_only }
+            }
+            Self::Fallocate { target, offset, len, mode } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Fallocate { target, offset, len, mode });
+                };
+                SyscallOp::Fallocate { target: t, offset, len, mode }
+            }
+            Self::Splice { from, from_offset, to, to_offset, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::Splice { from, from_offset, to, to_offset, len });
+                };
+                SyscallOp::Splice { from: f, from_offset, to: t, to_offset, len }
+            }
+            Self::Tee { from, to, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::Tee { from, to, len });
+                };
+                SyscallOp::Tee { from: f, to: t, len }
+            }
+            Self::CopyFileRange { from, from_offset, to, to_offset, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::CopyFileRange { from, from_offset, to, to_offset, len });
+                };
+                SyscallOp::CopyFileRange { from: f, from_offset, to: t, to_offset, len }
+            }
+            Self::MemAdvise { buf, advice } => SyscallOp::MemAdvise { buf, advice },
+            // A reservation's range is its engine's.
+            op @ (Self::VmCommit { .. }
+            | Self::VmDecommit { .. }
+            | Self::MemMap { .. }
+            | Self::MemUnmap { .. }) => return Err(op),
+            Self::Timeout { duration } => SyscallOp::Timeout { duration },
+            Self::LinkTimeout { duration } => SyscallOp::LinkTimeout { duration },
+            Self::SignalWait { buf } => SyscallOp::SignalWait { buf },
+            Self::ResolveDns { host, port, family, buf } => {
+                SyscallOp::ResolveDns { host, port, family, buf }
+            }
+        })
+    }
+
     /// What the operation acts on, if anything: for a path operation, the
     /// directory its (first) path is resolved in.
     #[must_use]
@@ -1582,6 +1732,54 @@ impl<'e> Ticket<'e, Running> {
 #[cfg(test)]
 mod tests {
     use super::{AnySignal, RealtimeSignal, Signal, SignalSet};
+
+    /// Only an operation that names nothing of its engine takes another
+    /// brand; one that does comes back as it was (decision 46).
+    #[test]
+    fn rebranding_refuses_what_names_an_engine() {
+        use core::num::NonZeroU32;
+        use core::time::Duration;
+
+        use super::{DirectoryDescriptor, SyscallOp, TargetDescriptor};
+        use crate::buf::{Heap, IoBuf};
+        use crate::resource::{Registered, ResourceId};
+        use crate::vm::{VmId, VmRange};
+
+        type Op<'e> = SyscallOp<'e, 'static, Heap>;
+        let id = ResourceId::new(0, 1);
+        let range = VmRange { region: VmId::new(0, 1), first: 0, count: NonZeroU32::MIN };
+        let refused: [Op<'_>; 4] = [
+            SyscallOp::Read {
+                target: TargetDescriptor::Registered(id),
+                buf: IoBuf::new(Heap::new(8)),
+                offset: None,
+            },
+            SyscallOp::Tee {
+                from: TargetDescriptor::Registered(id),
+                to: TargetDescriptor::Registered(id),
+                len: 1,
+            },
+            SyscallOp::MkdirAt {
+                dir: Some(DirectoryDescriptor::Registered(Registered::new(id))),
+                path: c"d".to_owned().into(),
+            },
+            SyscallOp::VmCommit { range },
+        ];
+        for op in refused {
+            let kind = op.kind();
+            let back = op.rebrand::<'_>().expect_err("names an engine");
+            assert_eq!(back.kind(), kind);
+        }
+        let moved: [Op<'_>; 2] = [
+            SyscallOp::Timeout { duration: Duration::from_secs(1) },
+            SyscallOp::MemAdvise { buf: IoBuf::new(Heap::new(8)), advice: super::Advice::WillNeed },
+        ];
+        for op in moved {
+            let kind = op.kind();
+            let op: Op<'_> = op.rebrand().expect("names no engine");
+            assert_eq!(op.kind(), kind);
+        }
+    }
 
     fn realtime(offset: u8) -> RealtimeSignal {
         RealtimeSignal::new(offset).expect("in range")

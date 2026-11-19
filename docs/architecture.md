@@ -1041,10 +1041,10 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   `closesocket`); `Statx` of an open file that is not a directory
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
-- **Hand-over of operations between engines (decision 46):**
-  `detach_op` and `adopt_op` for an unsubmitted `SyscallOp`; registered
-  descriptors move already (`parcel::Descriptor`). Charon provides the
-  types only; slab and reservation memory stays with its engine.
+- **Bundled hand-over (decision 46):** an operation and the registered
+  descriptors it names in one parcel, which adopt registers before it
+  re-brands the operation. Descriptors and operations that name none
+  move apart today (`parcel::Descriptor`, `parcel::Operation`).
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
@@ -1302,7 +1302,8 @@ it needs:
 3b. Hand-over between engines (decision 46): `Parcel`,
    `Engine::detach` and `Engine::adopt` for unsubmitted operations and
    registered descriptors, the mode count held across the move.
-   *(Descriptors done: `parcel::Descriptor`; operations next.)* It
+   *(Done: `parcel::Descriptor`, `parcel::Operation`; an operation
+   bundled with its descriptors is deferred.)* It
    follows 3 because a registered descriptor is what it moves, and
    comes before 4 so that a listener can be moved once it is built.
 
@@ -2287,7 +2288,13 @@ The questions previously open here are settled by Design decisions 6,
       it with `InvalidInput`.
       *Built for descriptors* (`src/parcel.rs`, `Engine::detach`,
       `Engine::adopt`), tested on io_uring, epoll and the pool, every
-      pair across threads.
+      pair across threads. *Built for operations* that name nothing of
+      their engine (`Engine::detach_op`, `Engine::adopt_op`,
+      `parcel::Operation<S>`): a registered descriptor or a
+      reservation's range is refused with `InvalidInput`, the operation
+      handed back, and the buffer source must be `parcel::Portable`
+      (sealed; `Heap` only), so a slab's buffer does not compile.
+      Bundling an operation with its descriptors is deferred.
       Parcels are a sealed trait (`Parcel`) with a `compile_fail`
       doctest against an outside implementation, and each member has
       a `const` assertion that it is `Send`.

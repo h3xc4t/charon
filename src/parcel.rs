@@ -11,6 +11,21 @@
 //! of the caller's choice, and the caller wakes the receiving engine with
 //! its [`Remote`](crate::engine::Remote) after posting it.
 //!
+//! An unsubmitted operation moves the same way, through
+//! [`Engine::detach_op`](crate::engine::Engine::detach_op) and
+//! [`Engine::adopt_op`](crate::engine::Engine::adopt_op), as an
+//! [`Operation`] parcel: only one that names nothing of its engine (no
+//! registered descriptor, no reservation's range), borrows no descriptor
+//! for less than `'static`, and whose buffer may leave its engine
+//! ([`Portable`]: a [`Heap`] buffer, not a slab's):
+//!
+//! ```compile_fail,E0277
+//! # use charon::{engine::Engine, op::SyscallOp, slab::SlabSlice};
+//! fn send<'s>(engine: &Engine<'_, SlabSlice<'s>>, op: SyscallOp<'_, 'static, SlabSlice<'s>>) {
+//!     engine.detach_op(op).ok();
+//! }
+//! ```
+//!
 //! The parcels are a closed set, sealed:
 //!
 //! ```compile_fail,E0277
@@ -38,7 +53,8 @@
 
 use core::marker::PhantomData;
 
-use crate::op::OwnedDescriptor;
+use crate::buf::{Heap, KernelSource};
+use crate::op::{OwnedDescriptor, SyscallOp};
 use crate::process::ProcessControlBlock;
 use crate::resource::Kind;
 use crate::sys::ModeChange;
@@ -52,6 +68,39 @@ mod sealed {
 /// An object in transit between engines: it names no engine and may cross
 /// threads. Sealed; the set is closed (decision 46).
 pub trait Parcel: sealed::Sealed + Send {}
+
+/// A buffer source whose memory may leave its engine with an operation:
+/// it names no engine's slab or reservation, which stay bound to the
+/// engine they are from (journal `COMPLETION-ENGINE:0113`). Sealed.
+pub trait Portable: KernelSource + Send + sealed::Sealed {}
+
+impl sealed::Sealed for Heap {}
+impl Portable for Heap {}
+
+/// An unsubmitted operation detached from its engine by
+/// [`Engine::detach_op`](crate::engine::Engine::detach_op), to be adopted
+/// by another engine with
+/// [`Engine::adopt_op`](crate::engine::Engine::adopt_op). It names no
+/// registered descriptor or reservation, and its descriptors are
+/// borrowed for `'static` or owned; dropping it drops the operation, as
+/// dropping an unsubmitted operation does.
+#[derive(Debug)]
+pub struct Operation<S: Portable> {
+    op: SyscallOp<'static, 'static, S>,
+}
+
+impl<S: Portable> Operation<S> {
+    pub(crate) const fn new(op: SyscallOp<'static, 'static, S>) -> Self {
+        Self { op }
+    }
+
+    pub(crate) fn into_op(self) -> SyscallOp<'static, 'static, S> {
+        self.op
+    }
+}
+
+impl<S: Portable> sealed::Sealed for Operation<S> {}
+impl<S: Portable> Parcel for Operation<S> {}
 
 /// What a descriptor parcel holds, taken out whole by
 /// [`Engine::adopt`](crate::engine::Engine::adopt).
@@ -121,4 +170,5 @@ const _: () = {
     const fn parcel<T: Parcel>() {}
     parcel::<Descriptor<'static, crate::resource::Seekable>>();
     parcel::<Descriptor<'static, crate::resource::Listener>>();
+    parcel::<Operation<Heap>>();
 };
