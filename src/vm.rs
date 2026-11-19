@@ -620,7 +620,10 @@ unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
 //   enough to back the whole range: the kernel refuses every write to the
 //   file and every writable shared mapping of it, and the pages stay
 //   (pinned by `sealed_memfds_refuse_writes_and_shrinking`), so the bytes
-//   are initialised file contents nothing writes.
+//   are initialised file contents nothing writes. The mapping is populated
+//   when it is made (`MADV_POPULATE_READ`; a failure fails the map), so a
+//   hole in the file has its page before any load: no load faults for
+//   want of memory (pinned by `read_only_views_fill_holes_at_map`).
 // Either way, readable from any thread.
 unsafe impl<A: Readable> MemorySource for VmSlice<'_, A> {}
 

@@ -2095,7 +2095,7 @@ fn advised<S: KernelSource>(
         return Err(invalid());
     }
     // A read-only view cannot be made writable: the kernel would refuse
-    // with `EFAULT` after the fact, so the request is refused before it.
+    // the advice, so the request is refused before any backend sees it.
     if matches!((advice, buf.protection()), (Advice::PopulateWrite, Protection::ReadOnly)) {
         return Err(invalid());
     }
@@ -4407,6 +4407,31 @@ mod tests {
                 drop((first, received));
                 assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A read-only view populates at map time: a hole in the file gets its
+    /// page then, so later loads never fault for want of memory (`MemorySource`
+    /// on `VmSlice` rests on it). The file's allocated blocks grow by the
+    /// hole's size during the map (control: before it they cover only the
+    /// written granule).
+    #[test]
+    fn read_only_views_fill_holes_at_map() {
+        let blocks = |file: &File| rustix::fs::fstat(file).expect("fstat").st_blocks;
+        let granule_blocks = i64::try_from(GRANULE / 512).expect("blocks");
+        for &backends in &ALL {
+            let (reservation, file) = (read_only(), sealed(SEALED));
+            assert_eq!(blocks(&file), granule_blocks, "only the written granule {backends:?}");
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 1);
+                let offset = u64::try_from(GRANULE).expect("offset");
+                assert_eq!(map(engine, &file, offset, range), TerminalOutcome::Completed(0));
+                let filled = granule_blocks.checked_mul(2).expect("blocks");
+                assert_eq!(blocks(&file), filled, "the hole got its pages {backends:?}");
+                assert_eq!(change(engine, range, Change::Unmap), TerminalOutcome::Completed(0));
             })
             .expect("engine");
         }
