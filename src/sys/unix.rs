@@ -1106,25 +1106,78 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error>
 }
 
 /// Makes `descriptor` non-blocking if it is a socket in blocking mode,
-/// for a readiness driver, and says whether it changed it.
-#[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
-    expect(dead_code, reason = "no readiness driver on this target")
-)]
+/// for a readiness driver, and counts the registration in `modes` while
+/// charon's change stands: one it made now, or one an earlier
+/// registration of the same socket made (journal
+/// `COMPLETION-ENGINE:0108`). A socket that was non-blocking already,
+/// by nobody's registration, is left alone and not counted.
+///
+/// # Errors
+///
+/// If `fstat` or `fcntl` fails, or the count would overflow
+/// ([`ErrorKind::LimitReached`]); nothing is then changed.
+#[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn nonblocking_socket(
     descriptor: &std::os::fd::OwnedFd,
+    modes: &std::sync::RwLock<super::modes::Shared>,
 ) -> Result<super::ModeChange, Error> {
     use std::os::fd::AsFd as _;
     let fd = descriptor.as_fd();
-    let socket = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) == FileType::Socket;
-    if !socket || is_nonblocking(fd)? {
+    let stat = rustix::fs::fstat(fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
         return Ok(super::ModeChange::Kept);
     }
-    set_nonblocking(fd, true)?;
-    #[cfg(any(target_os = "linux", kqueue))]
-    return Ok(super::ModeChange::Nonblocking);
-    #[cfg(not(any(target_os = "linux", kqueue)))]
-    Ok(super::ModeChange::Kept)
+    let key = socket_key(&stat);
+    // The mode is read and changed under the lock, so another engine
+    // cannot restore it between the two.
+    let mut shared = modes.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let blocking = !is_nonblocking(fd)?;
+    if !blocking && !shared.listed(key) {
+        return Ok(super::ModeChange::Kept);
+    }
+    shared.join(key).ok_or(Error::new(ErrorKind::LimitReached))?;
+    if blocking && let Err(error) = set_nonblocking(fd, true) {
+        let _: super::modes::Leave = shared.leave(key);
+        return Err(error);
+    }
+    Ok(super::ModeChange::Nonblocking(key))
+}
+
+/// Counts one registration of the socket `key` fewer, and restores
+/// blocking mode on `descriptor` if it was the last.
+///
+/// # Errors
+///
+/// If `fcntl` fails; the registration is then counted again.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn restore_blocking(
+    descriptor: &std::os::fd::OwnedFd,
+    key: super::modes::SocketKey,
+    modes: &std::sync::RwLock<super::modes::Shared>,
+) -> Result<(), Error> {
+    use std::os::fd::AsFd as _;
+    let mut shared = modes.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match shared.leave(key) {
+        super::modes::Leave::Others | super::modes::Leave::Absent => Ok(()),
+        super::modes::Leave::Last => set_nonblocking(descriptor.as_fd(), false).inspect_err(|_| {
+            // Back to one, as it was: it was just unlisted.
+            let _: Option<()> = shared.join(key);
+        }),
+    }
+}
+
+/// A socket's identity from its `fstat`.
+#[cfg(any(target_os = "linux", kqueue))]
+#[expect(
+    clippy::useless_conversion,
+    reason = "`u64` on most systems; `dev_t` is `i32` on Apple's, `u32` on DragonFly"
+)]
+fn socket_key(stat: &rustix::fs::Stat) -> super::modes::SocketKey {
+    #[cfg(target_vendor = "apple")]
+    let device = u64::from(stat.st_dev.cast_unsigned());
+    #[cfg(not(target_vendor = "apple"))]
+    let device = u64::from(stat.st_dev);
+    super::modes::SocketKey { device, inode: u64::from(stat.st_ino) }
 }
 
 /// Starts connecting a non-blocking socket. `Ok` means connected already;
@@ -1475,6 +1528,24 @@ mod tests {
         assert!(intact(whole), "named again when reserved again");
         // SAFETY: as above.
         unsafe { unmap(base, 3 * page) }.expect("release");
+    }
+
+    /// The key that counts a socket's registrations names its open file
+    /// description: duplicates share it, another socket, even of another
+    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
+    #[test]
+    #[cfg(not(miri))]
+    fn socket_keys_name_the_open_file_description() {
+        use rustix::net::{AddressFamily, SocketType};
+        let key = |fd: &std::os::fd::OwnedFd| socket_key(&rustix::fs::fstat(fd).expect("fstat"));
+        let socket =
+            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
+        let first = socket(AddressFamily::INET);
+        let duplicate = first.try_clone().expect("dup");
+        assert_eq!(key(&first), key(&duplicate));
+        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
+            assert_ne!(key(&first), key(&other));
+        }
     }
 
     #[test]

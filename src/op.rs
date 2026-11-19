@@ -809,8 +809,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         descriptor: OwnedDescriptor,
     },
     /// Describe the file at `path` (`statx`). An empty path describes `dir`
-    /// itself, or the current directory (`AT_EMPTY_PATH`). The result
-    /// comes back in [`Done::Statx`]. Linux only so far.
+    /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
+    /// directory, so describing an open file of another kind this way is
+    /// not possible yet (decision 38). The result comes back in
+    /// [`Done::Statx`]. Linux only so far.
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,

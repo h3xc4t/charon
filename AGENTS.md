@@ -53,6 +53,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
 | `src/sys/lookup.rs` | The pure halves of `ResolveDns` on IOCP: hosts as UTF-16, Windows' socket addresses read at their offsets (tested on every target); `Winsock`, the `ProcessControlBlock`'s start-up flag (Windows) |
+| `src/sys/modes.rs` | `Shared`: the sockets registration made non-blocking for a readiness primary and the registrations that need them so, keyed by `SocketKey`; the `ProcessControlBlock`'s, so the mode is restored only by the last (decision 38, Q8; proven), compiled on every target |
 | `src/sys/maps.rs` | Whether `/proc/self/maps` shows a reservation's granules intact after a failed map (`Cover`, proven; decision 37), compiled on every target |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
@@ -539,8 +540,9 @@ message or wakeup mechanism, not shared mutable state.
   party, not because user threads share them.
 - **No implicit global state** (guide §10). What belongs to the whole
   process, not to one engine (today: the Windows console handler's
-  blocked and pending signals, armed waits and ports, and whether
-  Winsock is started), lives in a
+  blocked and pending signals, armed waits and ports, whether
+  Winsock is started, and the sockets registration made non-blocking
+  with how many registrations need them so), lives in a
   `ProcessControlBlock`: private interior-mutable fields, `const fn
   new()`, allocated by the user (a `static`, or the stack) and passed to
   every engine by shared reference (`Engine::scope`). Its documentation

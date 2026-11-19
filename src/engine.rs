@@ -978,9 +978,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// A readiness primary (epoll, kqueue) needs a socket non-blocking for
     /// `Accept` and `Connect`; registering one in blocking mode there sets
     /// `O_NONBLOCK`, and [`unregister`](Self::unregister), or the end of
-    /// the scope, clears it again. The mode belongs to the open file
-    /// description, so a duplicate the caller kept is non-blocking
-    /// meanwhile. io_uring and completion ports leave every mode as
+    /// the scope, clears it again once no other registration of the
+    /// socket, in this engine or another on the same
+    /// [`ProcessControlBlock`], needs it. The mode belongs to the open
+    /// file description, so a duplicate the caller kept is non-blocking
+    /// meanwhile (`docs/quirks.md`, Q8). io_uring and completion ports leave every mode as
     /// found, as readiness primaries do for pipes and terminals.
     ///
     /// On Windows this associates the handle with the engine's completion
@@ -1041,7 +1043,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
-        let mode = match self.primary.adopt_mode(&descriptor, kind) {
+        let mode = match self.primary.adopt_mode(&descriptor, kind, self.pcb) {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
@@ -1050,7 +1052,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the
                 // registration's error is still the one to report.
-                mode.undo(&descriptor).ok();
+                mode.undo(&descriptor, self.pcb).ok();
                 return Err((error, descriptor));
             }
         };
@@ -1096,12 +1098,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         // Restore the mode first, so a failure leaves it registered as
         // it was; a failed unregistration makes the change again.
-        registered.mode.undo(&registered.descriptor)?;
+        registered.mode.undo(&registered.descriptor, self.pcb)?;
         if let Err(error) = self.primary.unregister(registered.attachment) {
-            // The registration's error is the one to report; should this
-            // fail too, the readiness driver refuses `accept` and
-            // `connect` on the descriptor rather than block.
-            registered.mode.redo(&registered.descriptor).ok();
+            // The registration's error is the one to report.
+            registered.mode = registered.mode.redo(&registered.descriptor, self.pcb);
             return Err(error);
         }
         self.files
@@ -1712,7 +1712,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
         // Duplicates the caller kept see the mode registration found.
         // Nothing can report a failure here; the descriptor closes anyway.
         for (_, _, registered) in self.files.iter() {
-            registered.mode.undo(&registered.descriptor).ok();
+            registered.mode.undo(&registered.descriptor, self.pcb).ok();
         }
     }
 }
@@ -5874,6 +5874,73 @@ mod tests {
                 kept_socket
             })
             .map(|kept| assert!(!nonblocking(&kept), "the scope's end restores the mode"))
+            .expect("engine");
+        }
+    }
+
+    fn stream_socket() -> OwnedFd {
+        use rustix::net::{AddressFamily, SocketType};
+        rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
+    }
+
+    /// Registrations of one socket share its mode, which belongs to the
+    /// open file description: duplicates in one engine, or in two
+    /// engines on one block. It is restored only when the last of them
+    /// lets go, by `unregister` or the end of a scope (journal
+    /// `COMPLETION-ENGINE:0108`), and a mode charon did not set is never
+    /// cleared.
+    #[test]
+    fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
+        for backends in ALL {
+            let readiness = backends == EPOLL;
+            for first_goes_first in [true, false] {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                    let socket = stream_socket();
+                    let kept = socket.try_clone().expect("dup");
+                    let other = socket.try_clone().expect("dup");
+                    let first = engine.register(socket).expect("register");
+                    let second = engine.register(other).expect("register");
+                    assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                    let (early, late) =
+                        if first_goes_first { (first, second) } else { (second, first) };
+                    drop(engine.unregister(early).expect("unregister"));
+                    assert_eq!(nonblocking(&kept), readiness, "another registration remains");
+                    drop(engine.unregister(late).expect("unregister"));
+                    assert!(!nonblocking(&kept), "the last one restores the mode");
+                })
+                .expect("engine");
+            }
+
+            Engine::<Heap>::scope(&PCB, &config(backends), |outer| {
+                let socket = stream_socket();
+                let kept = socket.try_clone().expect("dup");
+                let [first, second] = [(); 2].map(|()| socket.try_clone().expect("dup"));
+                let id = outer.register(socket).expect("register");
+                Engine::<Heap>::scope(&PCB, &config(backends), |inner| {
+                    let id = inner.register(first).expect("register");
+                    drop(inner.unregister(id).expect("unregister"));
+                    assert_eq!(nonblocking(&kept), readiness, "the other engine's remains");
+                    // Still registered when the inner scope ends.
+                    inner.register(second).expect("register");
+                })
+                .expect("engine");
+                assert_eq!(nonblocking(&kept), readiness, "the inner scope's end leaves it");
+                drop(outer.unregister(id).expect("unregister"));
+                assert!(!nonblocking(&kept), "the last one restores the mode");
+            })
+            .expect("engine");
+
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let socket = stream_socket();
+                rustix::io::ioctl_fionbio(&socket, true).expect("non-blocking");
+                let kept = socket.try_clone().expect("dup");
+                let other = socket.try_clone().expect("dup");
+                let first = engine.register(socket).expect("register");
+                let second = engine.register(other).expect("register");
+                drop(engine.unregister(first).expect("unregister"));
+                drop(engine.unregister(second).expect("unregister"));
+                assert!(nonblocking(&kept), "a mode charon did not set stays");
+            })
             .expect("engine");
         }
     }

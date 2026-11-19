@@ -24,6 +24,7 @@ use crate::op::{
     BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
     Symlinks, SyscallOpKind, UnlinkKind,
 };
+use crate::process::ProcessControlBlock;
 use crate::resource::ResourceKind;
 
 /// A descriptor's number, owned elsewhere.
@@ -47,6 +48,8 @@ pub(crate) mod kqueue;
 pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", test, kani))]
 pub(crate) mod maps;
+#[cfg(any(target_os = "linux", kqueue, test, kani))]
+pub(crate) mod modes;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -240,19 +243,26 @@ pub(crate) struct RegisteredFile {
 
 /// What registration changed in a descriptor's mode, to undo when the
 /// engine lets go of it (decision 38). The mode belongs to the open file
-/// description, which duplicates the caller kept share meanwhile.
+/// description, which duplicates share, in this engine and others; the
+/// [`ProcessControlBlock`] counts the registrations that need it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ModeChange {
     /// Nothing: the primary works with the mode found.
     Kept,
-    /// `O_NONBLOCK` set on a socket, which a readiness driver needs for
-    /// `accept` and `connect` (`unix::ready_check`).
+    /// A socket non-blocking by charon's doing, which a readiness driver
+    /// needs for `accept` and `connect` (`unix::ready_check`), counted
+    /// under its key until this registration lets go.
     #[cfg(any(target_os = "linux", kqueue))]
-    Nonblocking,
+    Nonblocking(modes::SocketKey),
 }
 
 impl ModeChange {
-    /// Restores the mode registration found.
+    /// Lets go of the change: restores the mode registration found,
+    /// unless another registration of the socket still needs it.
+    ///
+    /// # Errors
+    ///
+    /// If `fcntl` refuses; the registration then still counts.
     #[cfg_attr(
         not(any(target_os = "linux", kqueue)),
         expect(
@@ -262,30 +272,38 @@ impl ModeChange {
             reason = "only readiness drivers change the mode"
         )
     )]
-    pub(crate) fn undo(self, descriptor: &OwnedDescriptor) -> Result<(), Error> {
+    pub(crate) fn undo(
+        self,
+        descriptor: &OwnedDescriptor,
+        pcb: &ProcessControlBlock,
+    ) -> Result<(), Error> {
         match self {
             Self::Kept => Ok(()),
             #[cfg(any(target_os = "linux", kqueue))]
-            Self::Nonblocking => os::set_nonblocking(std::os::fd::AsFd::as_fd(descriptor), false),
+            Self::Nonblocking(key) => os::restore_blocking(descriptor, key, pcb.modes()),
         }
     }
 
     /// Makes the change again, after an [`undo`](Self::undo) whose
-    /// unregistration failed.
+    /// unregistration failed, and returns what now stands.
     #[cfg_attr(
         not(any(target_os = "linux", kqueue)),
         expect(
             unused_variables,
-            clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
             reason = "only readiness drivers change the mode"
         )
     )]
-    pub(crate) fn redo(self, descriptor: &OwnedDescriptor) -> Result<(), Error> {
+    pub(crate) fn redo(self, descriptor: &OwnedDescriptor, pcb: &ProcessControlBlock) -> Self {
         match self {
-            Self::Kept => Ok(()),
+            Self::Kept => Self::Kept,
+            // Should this fail, nothing is counted, and the readiness
+            // driver refuses `accept` and `connect` on the descriptor
+            // rather than block.
             #[cfg(any(target_os = "linux", kqueue))]
-            Self::Nonblocking => os::set_nonblocking(std::os::fd::AsFd::as_fd(descriptor), true),
+            Self::Nonblocking(_) => {
+                os::nonblocking_socket(descriptor, pcb.modes()).unwrap_or(Self::Kept)
+            }
         }
     }
 }
@@ -989,7 +1007,7 @@ impl<'env> Primary<'env> {
         capacity: usize,
         notifier: &'env Notifier,
         #[cfg_attr(not(windows), expect(unused_variables, reason = "only IOCP serves it"))]
-        pcb: &'env crate::process::ProcessControlBlock,
+        pcb: &'env ProcessControlBlock,
     ) -> Self {
         match notifier {
             Notifier::None => Self::None,
@@ -1186,6 +1204,7 @@ impl<'env> Primary<'env> {
         &self,
         descriptor: &OwnedDescriptor,
         kind: ResourceKind,
+        pcb: &ProcessControlBlock,
     ) -> Result<ModeChange, Error> {
         let socket_kind = match kind {
             ResourceKind::Seekable | ResourceKind::Directory => false,
@@ -1193,11 +1212,12 @@ impl<'env> Primary<'env> {
         };
         match self {
             #[cfg(target_os = "linux")]
-            Self::Epoll(_) if socket_kind => os::nonblocking_socket(descriptor),
+            Self::Epoll(_) if socket_kind => os::nonblocking_socket(descriptor, pcb.modes()),
             #[cfg(kqueue)]
-            Self::Kqueue(_) if socket_kind => os::nonblocking_socket(descriptor),
+            Self::Kqueue(_) if socket_kind => os::nonblocking_socket(descriptor, pcb.modes()),
             _ => {
-                let _: (&OwnedDescriptor, bool) = (descriptor, socket_kind);
+                let _: (&OwnedDescriptor, bool, &ProcessControlBlock) =
+                    (descriptor, socket_kind, pcb);
                 Ok(ModeChange::Kept)
             }
         }

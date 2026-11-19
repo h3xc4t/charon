@@ -748,3 +748,58 @@ limit of descriptors and the data limit on each primary, and the
 locked-memory limit on io_uring; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof
 `intact_means_every_address_is_ours`.
+
+## Q8: a socket's blocking mode is shared by its duplicates
+
+**Backend:** the readiness primaries, epoll (Linux) and kqueue (macOS,
+FreeBSD, DragonFly). io_uring, completion ports and the pool leave every
+mode as found.
+
+**What the system does.** `O_NONBLOCK` belongs to the open file
+description, not to the descriptor: every duplicate (`dup`,
+`try_clone`, one inherited across `fork`) sees the same mode, and
+changing it through one changes it for all. epoll and kqueue refuse
+`accept` and `connect` on a blocking socket (they would block the
+engine's thread), so registering a blocking socket with a readiness
+primary sets `O_NONBLOCK` (decision 38).
+
+**What it threatens.** That registration does not change what the
+caller holds: a duplicate the caller kept is non-blocking while the
+socket is registered, so a blocking `read` on it returns `WouldBlock`
+instead. And two registrations of one socket (duplicates registered in
+one engine, or in two engines) share the mode: the first to let go
+would make the socket blocking under the other, whose `Accept` and
+`Connect` would then be refused.
+
+**What charon does.** Registration records whether it set the mode, and
+`unregister`, or the end of the scope, restores it (ruled "Restore",
+journal `COMPLETION-ENGINE:0104`). The `ProcessControlBlock` counts,
+per socket, the registrations that need the change, in every engine on
+the block; the mode is restored only when the last of them lets go
+(ruled: "not restoring while another reg exists", journal
+`COMPLETION-ENGINE:0108`). A socket that was non-blocking already, by
+nobody's registration, is never cleared. Pipes and terminals are never
+changed: a terminal shared with the shell must not turn non-blocking.
+There is no flag: no alternative keeps `Accept` and `Connect` working
+on a readiness primary.
+
+Not covered: engines on different `ProcessControlBlock`s (which the
+block's documentation already rules out) and duplicates in another
+process (after `fork`), which cannot see the count. A socket is
+identified by the device and inode `fstat` reports; on Linux each
+socket has its own `sockfs` inode, which the test below pins. On kqueue
+systems that identity is **unverified**: if two sockets reported the
+same pair, one's mode could stay non-blocking after its last
+registration, or be cleared while the other is registered.
+
+**Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
+on epoll, left on io_uring and the pool; restored by `unregister` and
+by the scope's end; a mode it did not set stays),
+`a_shared_socket_keeps_its_mode_until_the_last_registration_goes`
+(duplicates in one engine in both orders, two engines with the inner
+one's scope ending first, an already non-blocking socket; controls:
+restoring on every unregistration, and not counting a registration that
+found the mode set, each fail it) and
+`socket_keys_name_the_open_file_description`, with the Kani proof
+`join_and_leave_count` and unit tests of the count under Miri.
+**Not pinned:** kqueue (type-checked only).

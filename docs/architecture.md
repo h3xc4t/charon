@@ -1037,7 +1037,8 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
 - **The rest of decision 38:** offsets only on `Seekable`, by type
   (with `Transfer`, decision 39); copying adapters behind features;
   registering Windows sockets (a descriptor type that closes with
-  `closesocket`).
+  `closesocket`); `Statx` of an open file that is not a directory
+  (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
@@ -1922,14 +1923,22 @@ The questions previously open here are settled by Design decisions 6,
     feature is added only for a type with no route into `OwnedFd`.
     The id is `Registered<'e, K>`: branded with the engine scope's
     invariant lifetime, so it cannot cross engines or outlive the
-    scope (replaces the unbranded `FileId`; the API is unreleased),
-    with a kind `K` fixed once at registration from `fstat` and
+    scope (replaces the unbranded `FileId`; the API is unreleased).
+    An operation naming a registered id carries the brand too:
+    `SyscallOp<'e, 'fd, S>` is invariant in `'e`, so an operation is
+    built for one engine, and a helper that builds one is generic over
+    `'e`. An operation naming no registered id could in principle be
+    re-branded for another engine by a checked conversion; none exists
+    yet. The kind `K` is fixed once at registration from `fstat` and
     `SO_TYPE`: `Seekable` (regular file, block device; positional
     offsets), `Sequential` (stream socket, pipe, FIFO, character
     device, and what `fstat` names no type for, such as eventfd and
     epoll descriptors; no offset), `Datagram` (also sequenced-packet sockets,
     which keep message boundaries), `Listener` and `Directory` (the
     only kind a path operation may start from: `DirectoryDescriptor`).
+    That rules out `Statx` with an empty path (`AT_EMPTY_PATH`) on an
+    open file of another kind, which the kernel allows: an `fstat` of a
+    registered file is not built yet.
     `register` returns `Resource<'e>`, an enum of the typed ids;
     `register_as::<K>` checks for one kind and hands the descriptor
     back with `InvalidInput` on a mismatch. Apple systems lack
@@ -1956,7 +1965,11 @@ The questions previously open here are settled by Design decisions 6,
     readiness primary sets `O_NONBLOCK` on sockets only, and nothing
     else changes a mode; pipes and terminals are left alone (a terminal
     shared with the shell must not turn non-blocking). A duplicate the
-    caller kept shares the mode meanwhile. Adapters to borrowed-buffer traits (`AsyncRead`,
+    caller kept shares the mode meanwhile, and so do other
+    registrations of the socket, in this engine or another: the
+    `ProcessControlBlock` counts them, and the mode is restored only
+    when the last lets go (ruled: "not restoring while another reg
+    exists", journal `COMPLETION-ENGINE:0108`; `docs/quirks.md` Q8). Adapters to borrowed-buffer traits (`AsyncRead`,
     `AsyncWrite`, `futures-io`) copy through an engine-owned buffer,
     since completion I/O must own its memory; they are feature-gated,
     documented as copying (a degraded route, §8), and charon's own
