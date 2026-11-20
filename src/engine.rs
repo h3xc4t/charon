@@ -2967,6 +2967,19 @@ mod tests {
     /// blocking signals needs `&'static`.
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
+    /// Held by each test that pins a `STALLED_LEN` zero-copy buffer.
+    /// The pages count against `RLIMIT_MEMLOCK`, 8 MiB on GitHub's hosted
+    /// runners: two such tests at once already meet it, and the send
+    /// fails with `LimitReached` instead of stalling.
+    static PINNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Waits for the other tests that pin a stalled zero-copy buffer.
+    fn pinning() -> std::sync::MutexGuard<'static, ()> {
+        // A test that panicked while holding it released its pages all
+        // the same.
+        PINNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
     const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
     const POOL: BackendMask = BackendMask::BLOCKING_POOL;
@@ -7153,7 +7166,8 @@ mod tests {
     fn until_held(engine: &mut Engine<'_, Heap>) {
         let start = Instant::now();
         while engine.held_back() != Some(1) {
-            assert!(engine.reap().is_none(), "completed while the peer reads nothing");
+            let early = engine.reap().map(|done| done.outcome);
+            assert!(early.is_none(), "completed while the peer reads nothing: {early:?}");
             assert!(start.elapsed() < Duration::from_secs(5), "the result never came");
             thread::sleep(Duration::from_millis(5));
         }
@@ -7161,6 +7175,7 @@ mod tests {
 
     #[test]
     fn zero_copy_holds_the_buffer_until_a_stalled_peer_reads() {
+        let _pinning = pinning();
         each(&[URING], |engine| {
             let (client, server) = stalled_pair();
             let ticket = send_zero_copy(engine, &client);
@@ -7190,6 +7205,7 @@ mod tests {
     #[test]
     fn teardown_waits_for_zero_copy_release_by_default() {
         const DELAY: Duration = Duration::from_millis(300);
+        let _pinning = pinning();
         // The sockets outlive the engine, so closing one cannot release
         // the buffer.
         let (client, server) = stalled_pair();
@@ -7215,6 +7231,7 @@ mod tests {
     #[test]
     fn teardown_can_leak_unreleased_zero_copy_buffers() {
         const GRACE: Duration = Duration::from_millis(200);
+        let _pinning = pinning();
         let (client, server) = stalled_pair();
         let leaky =
             config(URING).with_quirks(Quirks::LEAK_UNRELEASED_ZERO_COPY).with_release_grace(GRACE);

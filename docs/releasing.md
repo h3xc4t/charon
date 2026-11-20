@@ -12,11 +12,10 @@ the library is still imported as `charon`.
 | `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; runs CI; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
 | `publish.yml` | by hand, with a tag | Checks that the GitHub Release exists, dry-runs, then uploads to crates.io through trusted publishing |
 
-Two checks stay off hosted runners and run on development machines
-instead: `cargo kani --lib` (the proofs need more memory than a runner
-has; each commit names the proofs it ran) and
-`engine::tests::teardown_waits_for_zero_copy_release_by_default`, which
-never returns on a runner. Run both before tagging a release.
+One check stays off hosted runners and runs on development machines
+instead: `cargo kani --lib`, whose proofs need more memory than a runner
+has; each commit names the proofs it ran. Run all of them before tagging
+a release.
 
 A tag never uploads to crates.io by itself: a published version cannot be
 deleted, only yanked.

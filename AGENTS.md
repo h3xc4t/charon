@@ -97,9 +97,8 @@ actionlint                           # after changing .github/workflows
 ```
 
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
-`cargo kani`, whose proofs need more memory than a hosted runner has, and
-`engine::tests::teardown_waits_for_zero_copy_release_by_default`, which
-never returns there. Both run on the development machine: a commit that
+`cargo kani`, whose proofs need more memory than a hosted runner has. It
+runs on the development machine: a commit that
 touches proven code names the Kani harnesses it ran (all, or which ones)
 in its message. CI denies
 warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
