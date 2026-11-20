@@ -19,6 +19,11 @@ completions, with buffer ownership tracked in the type system.
 - **`docs/options.md`** catalogues the typed setup charon applies to
   what it creates (sockets, files, memory), by tier and system, with how
   each option's existence was checked (decision 43).
+- **`docs/sockets.md`** catalogues OS socket families (`AF_*`) and socket
+  types (`SOCK_*`) across the targeted systems, their three-tier `cfg`
+  gating, cross-process handle/fd and `HandleSource` buffer transfers
+  (`SendHandles`, `RecvHandles`, decision 48), operation boundaries and
+  non-emulation rules (decision 47).
 - **`docs/coverage.md`** shows `src/coverage.rs` as a matrix: what each
   backend does with each operation, with and without an opt-in.
 
@@ -351,7 +356,8 @@ states why it cannot lose information.
 - Hardware/SIMD/offload features (AVX2, NEON, AES-NI, KTLS SW/HW, RDMA) are
   probed once at `Engine::scope` startup into a `HardwareCaps` bitmask and
   dispatched via startup-resolved tables, never ad-hoc feature checks in hot
-  paths. High-level protocol ops (`Tcp`, `Udp`, `Quic`, `InfiniBand`) lower
+  paths. High-level protocol ops (`Tcp`, `Udp`, `Quic`, `InfiniBand`, plus
+  raw Layer-2 `AF_PACKET`/`AF_XDP` and `AF_CAN` where supported) lower
   through `(Protocol, BackendMask, HardwareCaps)` tables; per-socket kTLS
   falls back independently per TX/RX direction when `setsockopt` declines.
 - Listener reuse policy is modeled as an intent enum (`ReuseMode`, e.g.
@@ -372,6 +378,17 @@ states why it cannot lose information.
   (decision 44: `RawFcntl` T2 for commands in charon's table, else T3;
   `RawIoctl`, `RawUringCmd` T3); a feature they reach on several
   systems is a typed operation in the tiers above instead.
+- All OS socket families (`AF_*`) and socket types (`Stream`, `Datagram`,
+  `SeqPacket`, `Raw`, `Rdm`) follow the same three-tier `cfg` gating
+  (decision 47, `docs/sockets.md`). Pair each family with its valid
+  `(SocketType, protocol, address)` at the type-system rung (§1–§3), and
+  never emulate an absent socket family over a non-socket interface such
+  as `/dev/bpf*` or STREAMS `DLPI` (P10). Cross-process handle/fd and
+  `HandleSource` buffer passing uses dedicated `SendHandles` and
+  `RecvHandles` kinds (decision 48), lowering to `IORING_OP_SENDMSG`/
+  `IORING_OP_RECVMSG` (`SCM_RIGHTS`), Unix readiness `sendmsg`/`recvmsg`,
+  or Windows `WSADuplicateSocketW`/`DuplicateHandle`, and never fakes
+  `SCM_RIGHTS` on Windows `AF_UNIX`.
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.
@@ -391,7 +408,15 @@ states why it cannot lose information.
   to the caller, through `unsafe`.
 - **Whatever the kernel dereferences after `submit` returns lives in the
   operation's slot.** No raw pointers in public operation types (paths,
-  addresses and out-structs are owned values).
+  addresses and out-structs are owned values). `SendHandles` and
+  `RecvHandles` keep `msghdr`/`msg_control`, `HandleBuf` and a live
+  reference to every sent descriptor in the slot until terminal
+  completion (fixed-file indices apply only to the transport socket,
+  never inside `SCM_RIGHTS`), adopt received descriptors as
+  `OwnedDescriptor`s in `finish` (with atomic `MSG_CMSG_CLOEXEC` where
+  supported), and transfer zero-copy cross-process buffers strictly
+  through `HandleSource` (never exposing peer-writable memory as safe
+  `CpuAccessible`/`CpuWritable`, P1).
 - **Handles are index + generation**, never pointers or references between
   entities. A stale handle must miss rather than alias a reused slot
   (`Slots`, `CompletionCookie`, `ResourceId`).
@@ -406,6 +431,10 @@ states why it cannot lose information.
 - **`Inline` ops must never block.** Probing for non-blocking, bounded
   runtime must be conservative (e.g. proven device numbers such as
   `/dev/null`, `/dev/zero`, `/dev/full`); unknown character devices decline.
+  `Bind` and `Listen` run `Inline` only on proven O(1) IP sockets
+  (`AF_INET`/`AF_INET6`); non-IP families (`AF_UNIX` filesystem paths,
+  `AF_XDP` NIC queue attach, `AF_ALG` kernel module load, `AF_PACKET`,
+  `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline` conservatively (P6).
   Outside an opt-in tier (§18): a `Quirks` flag naming P6 may lift it.
 - **Declining is side-effect free.** A driver returns `Start::Declined` only
   if nothing happened, so the next backend can be offered the same operation.
@@ -430,7 +459,10 @@ states why it cannot lose information.
 - **A backend takes an operation only if it keeps every guarantee the
   operation names.** An operation that names a mechanism (`SendZeroCopy`)
   runs only where that mechanism exists and is `Unsupported` elsewhere;
-  one that names a result (`MemAdvise`, a future `TlsSend`) may run on any
+  socket families and zero-copy socket modes (`SendZeroCopy`, `AF_XDP`,
+  `AF_PACKET`, `AF_CAN`, non-stream `AF_UNIX` on Windows) are `Unsupported`
+  or compile-gated where absent rather than degraded or emulated (P10).
+  One that names a result (`MemAdvise`, a future `TlsSend`) may run on any
   backend that delivers it. Degrading an operation (a copying send for a
   zero-copy one) needs the user's opt-in (§10, §18), on any backend.
   Silent is not hidden: `Engine::active_backends` and `Engine::supports`
@@ -456,7 +488,9 @@ states why it cannot lose information.
   dropped. Buffers handed between DAG nodes remain engine-owned inside the
   slot/resource table across edges.
 - **Keep allocator metadata separate from managed memory.** Virtual and
-  device memory allocators store all free lists, `GranuleOrder` extent
+  device memory allocators — as well as zero-copy socket rings such as
+  `AF_XDP` UMEM and `PACKET_MMAP` over `Slab`/`Reservation`/`KernelSource`
+  — store all free lists, `GranuleOrder` extent
   alignment, sparse bindings and generation tags (`RegionId`) in host
   metadata; never write allocator headers inside managed memory. Align
   commit/decommit and `MemAdvise` ranges to the region's `GranuleOrder` to
@@ -522,7 +556,13 @@ states why it cannot lose information.
 - Use `rustix` types and calls first; add `linux-raw-sys` or a hand-written
   `#[repr(C)]` layout only for what `rustix` lacks, with the kernel header it
   mirrors named in a comment. Assert layout assumptions with
-  `const _: () = assert!(size_of::<..>() == ..)`.
+  `const _: () = assert!(size_of::<..>() == ..)`. Non-IP `sockaddr_*`
+  layouts, CAN frame structs (`can_frame`, `canfd_frame`, `canxl_frame`),
+  Netlink/`AF_ROUTE` headers, `cmsg` control records (`cmsghdr`,
+  `SCM_RIGHTS` with `CMSG_SPACE`/`CMSG_LEN`, `SO_TIMESTAMPING`,
+  `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG`) and Windows `WSAPROTOCOL_INFOW`
+  follow the same rule (`rustix`/`windows-sys`/`libc` first, otherwise
+  `#[repr(C)]` integer layouts with size assertions, never Rust enums).
 - Bit-packed values are `bitbybit` bit fields with a layout test
   (`cookie.rs`); flag sets are `bitflags`, decoded from received data with
   `from_bits` (unknown bits rejected) unless a protocol says to ignore or keep
@@ -609,7 +649,7 @@ message or wakeup mechanism, not shared mutable state.
   storage descriptors or bounded unparallelizable work; a new pool operation
   must justify why it always terminates. Outside an opt-in tier (§18): a
   `Quirks` flag naming P8 may let the pool take work that can block
-  (sockets), and teardown then waits for it.
+  (all socket families, not only IP), and teardown then waits for it.
 - Never hold a `RefCell` borrow across a call into foreign code (wakers are
   called after the borrow ends).
 - New lock-free code beyond channels, `crossbeam` structures and
@@ -812,8 +852,8 @@ When a lint's setting changes, update this section and the override table
 - [ ] Every engine behaviour is tested on each Linux primary, in both
       profiles; kqueue and IOCP changes are type-checked for their targets
       (§15).
-- [ ] `docs/architecture.md`, `docs/quirks.md` and the lint section (§14)
-      are up to date.
+- [ ] `docs/architecture.md`, `docs/quirks.md`, `docs/options.md`,
+      `docs/sockets.md` and the lint section (§14) are up to date.
 
 ## 18. Opt-in tiers
 

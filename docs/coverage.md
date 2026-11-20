@@ -3,7 +3,10 @@
 What charon does with each operation on each backend, with no opt-in and
 with the worst opt-in the cell offers, and how charon's operations measure
 against each system's full interface. The policy is `AGENTS.md` §18; the
-opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". The matrix
+opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". Per-OS
+availability of socket families (`AF_*`) and socket types (`SOCK_*`) for
+the socket operations below is catalogued separately in
+`docs/sockets.md`. The matrix
 and the io_uring inventory are generated from `src/coverage.rs`, and the
 tests `the_matrix_in_the_docs_is_current` and
 `the_inventory_in_the_docs_is_current` fail until this file matches; on
@@ -289,3 +292,26 @@ for. Not checked by a test: no kqueue test runs here.
 | `EVFILT_LIO` | no | yes | no | no kind yet |
 | `EVFILT_SENDFILE` | no | yes | no | no kind yet |
 | `EVFILT_EMPTY` | no | yes | no | no kind yet |
+
+### Socket families and message I/O
+
+Full socket-family coverage (`docs/sockets.md`, decision 47) wires the
+existing "no kind yet" message and control entries in the inventories
+above:
+
+- **Linux io_uring:** `IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
+  `IORING_OP_SENDMSG_ZC`, `IORING_OP_URING_CMD` (`SOCKET_URING_OP_*`),
+  plus `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
+- **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
+  (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
+  `RIOReceiveEx`.
+- **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
+  dedicated planned operations (decision 48, `docs/sockets.md`) lowering
+  to `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` (`SCM_RIGHTS` +
+  `MSG_CMSG_CLOEXEC`) on `LinuxIoUring`, non-blocking `sendmsg`/`recvmsg`
+  on Unix readiness primaries, and `WSADuplicateSocketW`/`DuplicateHandle`
+  over IOCP IPC on Windows (joining `SyscallOpKind`, `OP_BACKEND_TABLE`
+  and the matrix above when built).
+- **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
+  (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
+  Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).

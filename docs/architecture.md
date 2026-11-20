@@ -260,7 +260,13 @@ registered for writability before `connect` is called, so declining stays
 side-effect free, and it succeeds only once `SO_ERROR` is clear and the
 socket has a peer. A cancelled connect is `CancelEffect::Uncertain`: the
 handshake runs on in the network stack (not pinned: a connect cannot be
-kept pending on loopback). Only IP addresses can be connected to so far.
+kept pending on loopback). Today `Socket`, `Bind`, `Listen`, `Connect`
+and `Accept` cover only IPv4 and IPv6 `SOCK_STREAM` and `SOCK_DGRAM`;
+full coverage of OS socket families (`AF_*`), all five socket types
+(`Stream`, `Datagram`, `SeqPacket`, `Raw`, `Rdm`), family-typed
+`SocketAddress`, `SendMsg`/`RecvMsg`, and dedicated cross-process
+handle/descriptor and `HandleSource` buffer transfer (`SendHandles`,
+`RecvHandles`) is planned (`docs/sockets.md`, decisions 47 and 48).
 
 **Paths.** `OpenAt`, `MkdirAt`, `UnlinkAt` and `RenameAt` take their paths as
 `path::KernelPath`, built from a `CString` (so no interior NUL) and handed
@@ -476,8 +482,10 @@ Planned backend tiers fit into this priority order (lowest bit wins):
    size threshold). Executes immediately and posts into the engine's ready
    queue without kernel ring overhead.
 2. **Native kernel async & RDMA:** `LinuxIoUring`, `WinIoRing`, `WinRio`,
-   `WinIocp`, `RdmaVerbs`, etc.
-3. **Readiness adapters:** `LinuxEpoll`, `DarwinKqueue`, `BsdKqueue`, etc.
+   `WinIocp`, `AF_XDP` (Linux zero-copy L2 socket rings), `RdmaVerbs`, etc.
+3. **Readiness adapters:** `LinuxEpoll`, `DarwinKqueue`, `BsdKqueue`
+   (including planned OpenBSD/NetBSD; OpenBSD lacks `EVFILT_USER` and
+   needs a self-pipe notifier), `SolarisEventPorts`, `SolarisDevPoll`, etc.
 4. **`CpuBound`:** unbounded-runtime parallelizable CPU/memory work (`buf ->
    buf` copies, SIMD transforms, hashing, userspace AEAD/TLS/QUIC framing)
    dispatched on Rayon, declining/falling back to `BlockingPool` when work
@@ -546,7 +554,8 @@ OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible -- CpuWritable
   memory (a `memfd`, a `dma-buf`, a file). Nothing about the contents or
   who else reaches the object; code adding `capacity` to `offset`
   checks the sum. No address, so no accessor, and no operation takes it
-  yet; mapping one (stage 2b) is the first planned.
+  yet; mapping one (stage 2b) and transferring handle-backed buffers
+  across processes (`SendHandles`, decision 48) are planned.
 - `KernelSource`: a stable address across moves, address space the value
   holds, no Rust reference into it, usable from any thread. Nothing about
   the bytes: they may be changed from outside (a shared file mapping) or
@@ -840,7 +849,13 @@ buffers.
 - **Unified data-driven crypto, zero-copy and network dispatch:** high-level
   operations (`TlsSend`/`TlsRecv`, `AeadEncrypt`/`AeadDecrypt`, `NetOp` over
   `Tcp`, `Udp` with GSO/GRO, `Quic` and `InfiniBand`/RDMA, plus `buf -> fd`,
-  `fd -> fd` and `buf -> buf` zero-copy transfers) share one data model.
+  `fd -> fd` and `buf -> buf` zero-copy transfers) and full OS socket-family
+  dispatch (`docs/sockets.md`, decision 47: `AF_PACKET`/`AF_XDP`, `AF_CAN`
+  raw/FD/XL/ISO-TP/J1939, `AF_NETLINK`, `AF_ROUTE`,
+  `AF_BLUETOOTH`/`AF_BTH`, `AF_VSOCK`/`AF_HYPERV`, `AF_IEEE802154`,
+  `AF_TIPC`, `AF_SYSTEM`, `AF_NDRV`, and `AF_ALG` as a Linux socket family
+  while `Aead*`/`Hash` stay on `CpuBound` RustCrypto crates under decision
+  22) share one data model.
   Dispatch consults `(Protocol / Op, BackendMask, HardwareCaps)`: for
   instance, Linux KTLS sockets lower `TlsSend`/`TlsRecv` directly to kernel
   `Send`/`Recv`/`SendZeroCopy`/`Splice`, while hosts or ciphers without KTLS
@@ -941,9 +956,14 @@ Insights from kernel TLS and NIC offloading
   listener only once it listens). Both run `Inline`, on every Unix
   primary, where they provably do not block: on an IP socket
   (`getsockname` names `AF_INET` or `AF_INET6`), whose `bind` and
-  `listen` take the socket's lock and touch no file system. Any other
-  socket (a Unix-domain path creates a file) is declined and, with no
-  other route built, rejected as `Unsupported`. `IORING_OP_BIND` and
+  `listen` take the socket's lock and touch no file system. All non-IP
+  socket families (`AF_UNIX` path creation, `AF_XDP` NIC queue attach,
+  `AF_ALG` kernel module load, `AF_PACKET`, `AF_CAN`, `AF_NETLINK`,
+  `AF_BLUETOOTH`, `AF_VSOCK`, `AF_IEEE802154`, `AF_TIPC`, `AF_NDRV`,
+  `AF_SYSTEM`) decline `Inline` under P6 and, with no other route built,
+  are rejected as `Unsupported`. `Listen` and `Accept` apply across any
+  connection-oriented socket family (`AF_UNIX` stream/seqpacket, `AF_VSOCK`,
+  `AF_HYPERV`, `AF_BLUETOOTH`/`AF_BTH`, `AF_TIPC`, `AF_ALG`). `IORING_OP_BIND` and
   `IORING_OP_LISTEN` (Linux 6.11) are planned for those; since `Inline`
   is bit 0, it keeps IP sockets even on io_uring. `Listen` on a
   registered socket is refused (`Unsupported`): it would leave a socket
@@ -993,7 +1013,8 @@ or socket setup and paired with a deterministic software fallback:
 | Async prefault & timers | `IORING_OP_MADVISE`, `IORING_OP_TIMEOUT`/`LINK_TIMEOUT` | `BlockingPool` `madvise`, `timers.rs` deadline queue |
 | Virtual/device memory & sparse bind | `mmap`/`mprotect`, `dma-buf`, Vulkan sparse bind, `VirtualAlloc` | `BlockingPool` commit/map/flush, `Inline` metadata sub-alloc |
 | Signal & futex completions | `signalfd` / `EVFILT_SIGNAL`, `IORING_OP_FUTEX_*` | Console/signal handler -> `Notifier`, `BlockingPool` / channel |
-| Kernel-bypass & QUIC | `RdmaVerbs` / `AF_XDP` (future) | Kernel TCP/UDP + userspace QUIC/crypto DAG on `CpuBound` |
+| Kernel-bypass & QUIC | `RdmaVerbs` / `AF_XDP` (UMEM rings) / `AF_PACKET` (`PACKET_MMAP`/`TPACKET_V3`) | Kernel TCP/UDP + userspace QUIC/crypto DAG on `CpuBound`; no copying fallback for `AF_XDP`/`PACKET_MMAP` without a T1 opt-in |
+| Non-IP & raw socket families | Native per OS (`docs/sockets.md`: `AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_BLUETOOTH`/`AF_BTH`, `AF_VSOCK`/`AF_HYPERV`, `AF_IEEE802154`, `AF_TIPC`, `AF_ALG`, `AF_SYSTEM`, `AF_NDRV`) | None: compile-gated in tiers 2–3 or `Unsupported` where absent (e.g. Windows `AF_UNIX` `SOCK_DGRAM`), never emulated over non-socket interfaces (`/dev/bpf*`, STREAMS `DLPI`) (P10) |
 
 ### Async virtual and device memory management
 
@@ -1127,6 +1148,21 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   socket-array insert after `Listen` and the load counter (refused
   `Unsupported` until then), Windows, and the io_uring `IORING_OP_BIND`
   and `IORING_OP_LISTEN` routes.
+- **All socket families, socket types and message I/O (`docs/sockets.md`,
+  decisions 47 and 48):** tiered `SocketDomain`, `SocketType` (`Stream`,
+  `Datagram`, `SeqPacket`, `Raw`, `Rdm`), `SocketProtocol` and
+  `SocketAddress` pairings across Linux, macOS, Windows, the four BSDs
+  and Solaris/illumos; `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` with typed
+  `cmsg` (`SCM_RIGHTS`, `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`,
+  `AF_ALG`); dedicated `SendHandles`/`RecvHandles` (`HandleBuf`,
+  `HandleSource` buffer passing, Unix `SCM_RIGHTS` over
+  `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` and readiness drivers, Windows
+  `WSADuplicateSocketW`/`DuplicateHandle`, and Tier 3 `pidfd_getfd` and
+  macOS Mach ports); `GetSockName`/`GetPeerName` and peer-address return on
+  `Accept`; `AF_XDP` UMEM and `PACKET_MMAP`/`TPACKET_V3` rings over
+  `Slab`/`Reservation`; Windows `OwnedSocket` registration in
+  `OwnedDescriptor` for all Winsock families; OpenBSD/NetBSD and
+  Solaris/illumos socket drivers.
 - **`RawFcntl` (decision 44):** the closed command table and its guards
   exist (`src/sys/fcntl.rs`, unwired); the operation does not.
 - **Unified crypto, zero-copy and protocol ops:** `Tls*` (KTLS offload with
@@ -1274,7 +1310,10 @@ Each phase unlocks the next without breaking earlier invariants:
       on connected sockets, with `ErrorKind::BrokenPipe`; `Socket`/`Accept`/
       `Connect`/`Shutdown` on Unix, with the `Connection*` and
       `NotConnected` error kinds; *open there:* IOCP `AcceptEx`/`ConnectEx`,
-      Unix-domain addresses, returning the peer address; `MkdirAt`/
+      Windows `OwnedSocket` registration, non-IP `SocketDomain`/`SocketType`/
+      `SocketAddress`, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` with typed
+      `cmsg`, `SendHandles`/`RecvHandles` (`HandleBuf`, `HandleSource`),
+      `GetSockName`/`GetPeerName`, returning the peer address; `MkdirAt`/
       `UnlinkAt`/`RenameAt` on Unix with `KernelPath`, per-slot directory
       holds in io_uring, and the `AlreadyExists`, `NotADirectory`,
       `IsADirectory` and `DirectoryNotEmpty` error kinds; `OpenAt` and
@@ -1326,14 +1365,20 @@ Each phase unlocks the next without breaking earlier invariants:
        `[Aead <-> Send/Recv]` DAG fallback on `CpuBound` / `Inline`.
    13. Add high-level `NetOp` protocol dispatch (`Tcp`, `Udp` GSO/GRO,
        userspace `Quic` DAG over UDP, and optional `InfiniBand`/RDMA
-       `RdmaVerbs` over pinned `MemorySource` slabs).
+       `RdmaVerbs` over pinned `MemorySource` slabs) and full OS
+       socket-family dispatch (`AF_PACKET`, `AF_XDP`, `AF_CAN`, `AF_NETLINK`,
+       `AF_BLUETOOTH`/`AF_BTH`, `AF_VSOCK`/`AF_HYPERV`, `AF_IEEE802154`,
+       `AF_TIPC`, `AF_ALG`, `AF_ROUTE`, `AF_SYSTEM`, `AF_NDRV`;
+       `docs/sockets.md`, decision 47).
 6. **Executor adapters & additional OS drivers:**
    14. Expose the primary readiness handle and ship feature-gated runtime
        integrations (`tokio`, `async-io`/`smol`) over the stabilised
        engine/DAG API.
    15. Add Windows `IoRing`/`RIO` (with `RIORegisterBuffer` and
-       `BuildIoRingRegisterBuffers` for slabs), FreeBSD `BsdKernelAio` and
-       `libaio` drivers.
+       `BuildIoRingRegisterBuffers` for slabs), Linux `AF_XDP`, FreeBSD
+       `BsdKernelAio`, OpenBSD/NetBSD kqueue (self-pipe notifier where
+       `EVFILT_USER` is absent), Solaris/illumos (`SolarisEventPorts`,
+       `SolarisDevPoll`) and `libaio` drivers.
 
 ### Order from here
 
@@ -1386,7 +1431,10 @@ it needs:
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
-9. kTLS and protocols (items 12 and 13), then items 14 and 15.
+9. Full OS socket families, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` (typed
+   `cmsg`), `SendHandles`/`RecvHandles` (decisions 47 and 48,
+   `docs/sockets.md`) and Windows socket registration alongside kTLS and
+   protocols (items 12 and 13), then items 14 and 15.
 
 Decisions 35, 36 and 45 are built (see item 7).
 
@@ -1398,6 +1446,35 @@ Decisions 35, 36 and 45 are built (see item 7).
   reuses the handle's value). The alternative is an opt-in. Deferred by
   the user until charon runs on Windows, where the residual can be
   probed; until then the cell stays native.
+- **Tier placement of Bluetooth and VM sockets (`docs/sockets.md`).**
+  Whether Bluetooth (`AF_BLUETOOTH` on Unix vs `AF_BTH` on Windows) and
+  VM sockets (`AF_VSOCK` on Linux/macOS/FreeBSD vs `AF_HYPERV` on
+  Windows) share Tier-1 intent/address wrappers or stay separated in
+  Tier 2 (`cfg(unix)` vs `cfg(windows)`) because their wire address
+  structures and protocol constants diverge.
+- **Q8 identity keys for non-IP kqueue sockets.** Whether FreeBSD's
+  `fcntl(F_KINFO)` (`kf_sock_pcb`) and macOS's
+  `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`soi_so`) return unique,
+  non-zero keys across non-IP families (`AF_ROUTE`, `AF_BLUETOOTH`,
+  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Unverified until charon executes
+  on FreeBSD and macOS.
+- **Non-IP Winsock extension support on IOCP.** Which IOCP socket
+  extensions (`AcceptEx`, `ConnectEx`, `RIO`) support Windows' non-IP
+  families (`AF_UNIX` stream, `AF_BTH`, `AF_HYPERV`) versus falling back
+  to plain `WSASend`/`WSARecv` or `ConnectByName`/pool routes. Unverified
+  until charon executes on Windows.
+- **Move-and-close vs share-duplicate ergonomics on `SendHandles`.**
+  Whether `SendHandles` (decision 48) offers both sharing (keeping the
+  sender's descriptor) and consuming move (closing on `Completed`,
+  handing back intact on a `NoEffect` cancel or failure, as `Close`
+  does), and how `Uncertain` outcomes dispose of moved descriptors.
+- **Windows `DuplicateHandle` T2 adoption API and macOS/Solaris
+  `CLOEXEC`/truncation opt-ins.** The exact `unsafe` vouch shape for
+  adopting a peer-supplied Windows handle value (versus
+  `WSADuplicateSocketW` protocol-info blobs), and how `HandleBuf` bounds
+  interact with macOS XNU's `msg_control` truncation behaviour
+  (`docs/quirks.md`). Unverified until charon executes on Windows and
+  macOS.
 
 The questions previously open here are settled by Design decisions 6,
 14–17, 21–23 and 43.
@@ -2418,3 +2495,113 @@ The questions previously open here are settled by Design decisions 6,
     a completion from leaving the scope whole. The caller keeps the
     range (it is `Copy`). Ruled by the user ("Unit variants", journal
     `COMPLETION-ENGINE:0115`).
+47. **All OS socket families and socket types are covered in three tiers
+    (`docs/sockets.md`, planned).** Ruled by the user ("cover all socket
+    types in this library"): charon aims to cover every socket family
+    (`AF_*`) across its target operating systems (Linux, macOS, Windows,
+    FreeBSD, OpenBSD, NetBSD, DragonFlyBSD, Solaris, illumos; catalogued
+    in `docs/sockets.md`) and all five socket types (`Stream`,
+    `Datagram`, `SeqPacket`, `Raw`, `Rdm`) rather than stopping at IPv4
+    and IPv6.
+    - **Three-tier `cfg` gating (mirroring decision 43):** Tier 1 covers
+      families on both Unix and Windows (`AF_INET`, `AF_INET6`,
+      `AF_UNIX` — `SOCK_STREAM` only on Windows; `SOCK_DGRAM` and
+      `SOCK_SEQPACKET` report `Unsupported` there); Tier 2 covers
+      family-scoped modules (`cfg(unix)`: `AF_ROUTE`, `AF_CAN`,
+      `AF_BLUETOOTH`, `AF_VSOCK`; `cfg(windows)`: `AF_BTH`, `AF_HYPERV`);
+      Tier 3 covers single-system modules (`cfg(target_os = ..)` /
+      `cfg(target_vendor = "apple")`: Linux `AF_PACKET`, `AF_XDP`,
+      `AF_NETLINK`, `AF_IEEE802154`, `AF_TIPC`, `AF_ALG`, and Linux
+      `AF_CAN` sub-protocols `CAN_BCM`/`CAN_ISOTP`/`CAN_J1939`; Apple
+      `AF_SYSTEM` and `AF_NDRV`).
+    - **Compile-time `(Family, Type, Protocol, Address)` pairing:**
+      operations and typed setup (`SocketSetup`, `AcceptSetup`,
+      `ConnectSetup`, `SetOption`) pair each family with its valid
+      socket types, protocol constants and `SocketAddress` layouts so
+      impossible combinations fail at compile time (`AGENTS.md` §1–§3).
+    - **Message I/O and control data:** `SendMsg`, `RecvMsg` and
+      `SendMsgZeroCopy` carry peer addresses and typed `cmsg` payloads
+      (`SCM_RIGHTS`, `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`,
+      `AF_ALG`), decoded through explicit integer layouts (`AGENTS.md`
+      §10).
+    - **Registration, execution and ring boundaries:** `ResourceKind`
+      classifies `Stream` as `Sequential` (or `Listener` once
+      listening) and `Datagram`/`SeqPacket`/`Raw`/`Rdm` as `Datagram`
+      (or `Listener` for listening `SeqPacket`), with Windows
+      `OwnedSocket` joining `OwnedDescriptor` (decision 38) and Q8
+      blocking-mode tracking covering all families. `Bind`/`Listen` run
+      `Inline` only on proven O(1) IP sockets; non-IP families decline
+      `Inline` (P6) and sockets never run on `BlockingPool` without the
+      P8 opt-in. `AF_XDP` UMEM and `PACKET_MMAP`/`TPACKET_V3` rings keep
+      host-side ring metadata over `Slab`/`Reservation`/`KernelSource`.
+    - **Non-emulation boundary (P10):** charon covers kernel socket
+      APIs, not non-socket character devices or userspace protocol
+      stacks; absent socket families (such as `AF_PACKET`/`AF_XDP` or
+      `AF_CAN` on BSDs, macOS, Windows, Solaris or illumos) are
+      compile-gated or `Unsupported`, never emulated over `/dev/bpf*`,
+      FreeBSD `Netmap` or STREAMS `DLPI`.
+48. **Cross-process handle, descriptor and buffer transfer has dedicated
+    operation kinds (`SendHandles`, `RecvHandles`; planned,
+    `docs/sockets.md`).** Ruled by the user ("transfer Handle types/fds
+    and buffers to other processes, to the extend that each OS allows it,
+    with a dedicated OperationKind for it"):
+    - **Distinct from intra-process primitives:** `Transfer` (decision
+      39) moves bytes inside one process; `parcel::Descriptor` and
+      `parcel::Operation` (decision 46) move registered descriptors and
+      operations between engines of one process; `SendMsg`/`RecvMsg`
+      carry general scatter-gather payloads and `cmsg`. Dedicated
+      `SyscallOpKind::SendHandles` and `SyscallOpKind::RecvHandles` give
+      cross-process handle and buffer passing explicit routing,
+      ownership, coverage and quirk tracking.
+    - **Per-OS lowering:**
+      - *Linux:* `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`,
+        `SOCK_SEQPACKET`) `SCM_RIGHTS` via native `io_uring`
+        (`IORING_OP_SENDMSG` / `IORING_OP_RECVMSG` with atomic
+        `MSG_CMSG_CLOEXEC`) and `epoll` readiness + non-blocking
+        `sendmsg`/`recvmsg`; `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`)
+        as a Tier 3 Linux pull extension.
+      - *FreeBSD, OpenBSD, NetBSD, DragonFlyBSD:* `AF_UNIX` `SCM_RIGHTS`
+        over `kqueue` + non-blocking `sendmsg`/`recvmsg` with atomic
+        `MSG_CMSG_CLOEXEC` (and `MSG_CMSG_CLOFORK` on OpenBSD).
+      - *macOS, Solaris, illumos:* `AF_UNIX` `SCM_RIGHTS` over `kqueue`
+        or planned Solaris/illumos readiness drivers; all three lack
+        `MSG_CMSG_CLOEXEC`, so setting `FD_CLOEXEC` via `fcntl` after
+        `recvmsg` has a concurrent `fork`+`exec` inheritance race (T1
+        quirk). macOS also has XNU's `msg_control` truncation leak
+        (T1 quirk) and Tier 3 native Mach port rights /
+        `MACH_MSG_OOL_DESCRIPTOR`.
+      - *Windows:* `AF_UNIX` has no `SCM_RIGHTS` and is never faked over
+        control bytes. Winsock sockets lower via `WSADuplicateSocketW`
+        (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over an IPC
+        channel (`AF_UNIX` stream or named pipe) -> `WSASocketW`
+        (`FROM_PROTOCOL_INFO`, `WSA_FLAG_NO_HANDLE_INHERIT`, Native);
+        general handles and `CreateFileMappingW` sections lower via
+        `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target
+        process handle with `PROCESS_DUP_HANDLE`) + raw handle integer
+        over IPC, whose receiver adoption is a T2 (`unsafe`) trust
+        boundary because the peer supplies a raw handle value. Handles
+        already bound to IOCP cannot be cleanly detached on the sender
+        (decisions 16, 46).
+    - **Slot ownership and reusable `HandleBuf`:** `msghdr`,
+      `msg_control` and a reference to every sent descriptor stay in the
+      sender's engine slot until terminal completion (fixed-file indices
+      `IOSQE_FIXED_FILE` apply only to the transport socket, never
+      inside `SCM_RIGHTS`). Received descriptors are adopted as
+      `OwnedDescriptor`s in `finish` into a reusable preallocated
+      `HandleBuf` (sized like `AddrBuf`, no per-operation heap
+      allocation).
+    - **Buffer transfer without breaking P1:** plain `Heap`, anonymous
+      `SlabSlice` and `VmSlice<ReadWrite>` have no OS object handle and
+      only copy bytes in the IPC payload; zero-copy cross-process
+      buffer sharing takes a `HandleSource` (decision 34: `memfd`,
+      `dma-buf`, `shm_open` / `SHM_ANON`, Windows file-mapping section)
+      plus caller-framed `(offset, len)` payload metadata. On the
+      receiver, viewing the buffer goes through `MemMap` into a
+      `KernelOnly` reservation (Native), write+shrink-sealed `ReadOnly`
+      (Native, decision 35), or `vm::Vouch` (T2 `unsafe`, decision 45),
+      never exposing peer-writable memory as safe
+      `CpuAccessible`/`CpuWritable`.
+    - **Kernel limits and restrictions:** `SCM_MAX_FD` (253 on Linux)
+      per message; `SOCK_STREAM` requiring ≥1 payload byte; Linux
+      `io_uring` fd/GC restrictions and `IORING_OP_SENDMSG_ZC` excluding
+      `SCM_RIGHTS`; receiver `EMFILE`/`ENFILE` (`LimitReached`).

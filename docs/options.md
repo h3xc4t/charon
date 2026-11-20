@@ -7,9 +7,14 @@ caller's (`std`, rustix, socket2). The socket types and Linux reuseport
 steering exist in `src/options.rs`. `SocketSetup` is wired: a `Socket`
 that carries one is created and set up by `Inline` during `submit`, on
 Unix, and a setup that fails rejects the operation with the socket
-closed (`docs/architecture.md`, "Order from here", step 4). Not wired
-yet: `AcceptSetup` and `ConnectSetup` (no `Accept` or `Connect` carries
-them), the eBPF socket-array insert after `Listen` and the load counter
+closed (`docs/architecture.md`, "Order from here", step 4). When charon
+expands beyond IPv4/IPv6 to all OS socket families (`docs/sockets.md`,
+decision 47), `SocketSetup`, `AcceptSetup`, `ConnectSetup` and `SetOption`
+cover those families in the same three tiers with family matching
+enforced at compile time or at submit, and OpenBSD, NetBSD, Solaris and
+illumos join the tables alongside Linux, FreeBSD, DragonFly, macOS and
+Windows. Not wired yet: `AcceptSetup` and `ConnectSetup` (no `Accept` or
+`Connect` carries them), non-IP family options, the eBPF socket-array insert after `Listen` and the load counter
 (a setup naming either map is refused `Unsupported`), and Windows. The
 raw `fcntl` table and its guards exist in `src/sys/fcntl.rs`, unwired. This file is the catalogue the types
 are written from, and the research behind it.
@@ -48,7 +53,10 @@ options are tier 2.
   `SO_UPDATE_ACCEPT_CONTEXT` and `SO_UPDATE_CONNECT_CONTEXT` (Windows,
   after `AcceptEx`/`ConnectEx`), `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
   (IOCP), `SO_ZEROCOPY` (`SendZeroCopy`), `TCP_ULP` `"tls"` and FreeBSD's
-  `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec.
+  `TCP_TXTLS_ENABLE` (kTLS), `SO_NOSIGPIPE` / `MSG_NOSIGNAL`, close-on-exec,
+  and zero-copy packet/XDP ring setup (`XDP_UMEM_REG`, `XDP_UMEM_FILL_RING`,
+  `XDP_UMEM_COMPLETION_RING`, `XDP_RX_RING`, `XDP_TX_RING`,
+  `PACKET_RX_RING`, `PACKET_TX_RING`) once charon owns those rings.
 - **Order.** Setup runs between `Socket` and `Bind` (options the kernel
   reads at bind or listen time must be set first); options that only
   apply after connect or accept, or change later, go through "After
@@ -107,6 +115,7 @@ verified by the tests that come with each field (AGENTS §9).
 | Packet timestamps | `SO_TIMESTAMPING` | *unverified* | *unverified* | *unverified* | `SIO_TIMESTAMPING` | libc (`linux_uapi`), windows-sys; one result only if the two report the same clocks: *unverified* |
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
+| `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `SIO_AF_UNIX_GETPEERPID` | *unverified* |
 
 The two UDP rows feed planned `NetOp` work (Build order 13), which needs
 the segment size in each completion, so they are tier 1 and engine
@@ -123,6 +132,8 @@ features at once.
 | Maximum segment size | `TCP_MAXSEG` | same | same | same | libc |
 | Bind to an address not (yet) local | `IP_FREEBIND`, `IP_TRANSPARENT` | `IP_BINDANY` | not in libc | not in libc | libc |
 | Received-on address | `IP_PKTINFO` | `IP_RECVDSTADDR` | `IP_RECVDSTADDR` | `IP_PKTINFO` | libc |
+| `AF_UNIX` credential passing | `SO_PASSCRED` | `LOCAL_CREDS` | `LOCAL_CREDS` | — | *unverified* |
+| `AF_CAN` raw filters & loopback | `CAN_RAW_FILTER`, `CAN_RAW_ERR_FILTER`, `CAN_RAW_LOOPBACK`, `CAN_RAW_RECV_OWN_MSGS` | — | — | — (limited NetBSD) | *unverified* |
 
 ### Tier 2: Windows
 
@@ -135,6 +146,8 @@ features at once.
 | `TCP_TIMESTAMPS` | TCP timestamp option | windows-sys |
 | `SIO_LOOPBACK_FAST_PATH` | Loopback fast path; deprecated by Microsoft *unverified* | windows-sys |
 | `SIO_KEEPALIVE_VALS` | Older route for keepalive timing (tier 1 uses `TCP_KEEPIDLE` where present) | windows-sys |
+| `AF_BTH`: `SO_BTH_AUTHENTICATE`, `SO_BTH_ENCRYPT`, `SO_BTH_MTU` | Bluetooth RFCOMM authentication, encryption and MTU negotiation | *unverified* |
+| `AF_HYPERV`: `HVSOCKET_CONNECT_TIMEOUT`, `HVSOCKET_CONNECTED_SUSPEND` | Hyper-V socket connect timeout and VM suspend behaviour | *unverified* |
 
 ### Tier 3: one system
 
@@ -149,6 +162,15 @@ features at once.
 | Pacing | `SO_MAX_PACING_RATE`, `SO_TXTIME` | libc (`linux_uapi`), rustix |
 | Routing marks | `SO_MARK`, `SO_PRIORITY`, `SO_BINDTODEVICE` | libc (`linux_uapi`) |
 | TCP timing | `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_CORK` | libc |
+| `AF_PACKET` options | `PACKET_ADD_MEMBERSHIP`, `PACKET_DROP_MEMBERSHIP`, `PACKET_VERSION`, `PACKET_QDISC_BYPASS`, `PACKET_LOSS`, `PACKET_TIMESTAMP`, `PACKET_FANOUT`, `PACKET_AUXDATA` | *unverified* |
+| `AF_XDP` options | Non-ring policy options (UMEM/fill/completion/RX/TX ring `setsockopt`s stay engine-owned) | *unverified* |
+| `AF_CAN` Linux extensions | `CAN_RAW_FD_FRAMES`, `CAN_RAW_XL_FRAMES`, `CAN_RAW_JOIN_FILTERS`, `CAN_ISOTP_*`, `SO_J1939_*` | *unverified* |
+| `AF_NETLINK` options | `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_PKTINFO`, `NETLINK_EXT_ACK`, `NETLINK_CAP_ACK`, `NETLINK_GET_STRICT_CHK`, `NETLINK_NO_ENOBUFS` | *unverified* |
+| `AF_VSOCK` options | `SO_VM_SOCKETS_BUFFER_SIZE`, `SO_VM_SOCKETS_BUFFER_MIN_SIZE`, `SO_VM_SOCKETS_BUFFER_MAX_SIZE`, `SO_VM_SOCKETS_CONNECT_TIMEOUT` | *unverified* |
+| `AF_BLUETOOTH` options | `BT_SECURITY`, `BT_DEFER_SETUP`, `BT_RCVMTU`, `BT_SNDMTU`, `L2CAP_OPTIONS` | *unverified* |
+| `AF_IEEE802154` options | `WPAN_WANTACK`, `WPAN_SECURITY`, `WPAN_SECURITY_LEVEL` | *unverified* |
+| `AF_TIPC` options | `TIPC_IMPORTANCE`, `TIPC_DEST_DROPPABLE`, `TIPC_CONN_TIMEOUT` | *unverified* |
+| `AF_ALG` options | `ALG_SET_KEY`, `ALG_SET_AEAD_AUTHSIZE` | *unverified* |
 
 **FreeBSD**
 
@@ -158,6 +180,8 @@ features at once.
 | `TCP_FUNCTION_BLK` | Choose the TCP stack (e.g. RACK, BBR) | libc |
 | `SO_SETFIB` | Routing table | libc |
 | `SO_USER_COOKIE` | Tag for packet filters | libc |
+| `AF_BLUETOOTH` options | `SO_L2CAP_*`, `SO_RFCOMM_*` | *unverified* |
+| `AF_VSOCK` (guest) options | Guest socket options | *unverified* |
 
 **DragonFly:** `SO_REUSEPORT` is the route of `SharedPort` (decision 42);
 no option of its own catalogued yet.
@@ -168,6 +192,9 @@ no option of its own catalogued yet.
 |---|---|---|
 | `TCP_CONNECTIONTIMEOUT` | Connect timeout | *unverified* |
 | `SO_NET_SERVICE_TYPE` | Service class | *unverified* |
+| `AF_SYSTEM` options | `SYSPROTO_CONTROL` control-socket setup | *unverified* |
+| `AF_NDRV` options | `NDRV_SETDMXSPEC` demux filter setup | *unverified* |
+| `AF_VSOCK` options | Host/guest vsock options | *unverified* |
 
 ### Least-loaded steering (Linux, eBPF)
 

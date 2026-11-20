@@ -45,7 +45,13 @@ The test suite runs only on Linux, once on each primary (io_uring, epoll,
 and the pool alone). The kqueue and IOCP drivers are type-checked for their
 targets but have not yet been executed. [`docs/coverage.md`](docs/coverage.md)
 shows, for each operation and backend, whether it runs natively, needs an
-opt-in, is planned, or has no mechanism there.
+opt-in, is planned, or has no mechanism there. Socket operations today
+cover IPv4/IPv6 stream and datagram sockets; planned coverage of all OS
+socket families (`AF_*`), socket types (`SOCK_*`), typed setup, and
+cross-process handle/descriptor and `HandleSource` buffer transfers
+(`SendHandles`/`RecvHandles`) is catalogued in
+[`docs/sockets.md`](docs/sockets.md) and
+[`docs/options.md`](docs/options.md).
 
 ## Example
 
