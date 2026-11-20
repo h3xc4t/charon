@@ -1491,7 +1491,7 @@ mod tests {
             let forbidden = setfl_forbidden(os).expect("Unix OS has a forbidden mask");
             let mut bits = forbidden;
             while bits != 0 {
-                let bit = bits & bits.wrapping_neg();
+                let bit = bits.isolate_lowest_one();
                 assert_eq!(
                     classify(os, 4, FcntlArg::Int(nonblock | bit)),
                     FcntlVerdict::GuardedEngineState,

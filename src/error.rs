@@ -151,6 +151,10 @@ impl From<rustix::io::Errno> for Error {
     fn from(errno: rustix::io::Errno) -> Self {
         use rustix::io::Errno;
 
+        /// The kernel's internal restart code (`include/linux/errno.h`).
+        #[cfg(target_os = "linux")]
+        const ERESTARTSYS: Errno = Errno::from_raw_os_error(512);
+
         let kind = match errno {
             Errno::CANCELED => ErrorKind::Canceled,
             Errno::TIMEDOUT => ErrorKind::TimedOut,
@@ -158,6 +162,12 @@ impl From<rustix::io::Errno> for Error {
             Errno::TIME => ErrorKind::TimedOut,
             Errno::AGAIN => ErrorKind::WouldBlock,
             Errno::INTR => ErrorKind::Interrupted,
+            // `ERESTARTSYS`, which never reaches user space through a
+            // system call. Some kernels (7.0.0-aws on GitHub's runners)
+            // leak it in the completion of an io_uring operation
+            // interrupted in a worker thread, where others report `EINTR`.
+            #[cfg(target_os = "linux")]
+            ERESTARTSYS => ErrorKind::Interrupted,
             Errno::NOENT => ErrorKind::NotFound,
             Errno::ACCESS | Errno::PERM => ErrorKind::PermissionDenied,
             Errno::BADF => ErrorKind::BadDescriptor,
@@ -291,5 +301,20 @@ impl From<std::io::Error> for Error {
             _ => ErrorKind::Other,
         };
         Self::new(kind)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use rustix::io::Errno;
+
+    use super::{Error, ErrorKind};
+
+    #[test]
+    fn a_leaked_restart_is_an_interruption() {
+        assert_eq!(Error::from(Errno::from_raw_os_error(512)).kind(), ErrorKind::Interrupted);
+        assert_eq!(Error::from(Errno::from_raw_os_error(512)).os_code(), 512);
+        // The neighbouring internal codes stay unclassified.
+        assert_eq!(Error::from(Errno::from_raw_os_error(513)).kind(), ErrorKind::Other);
     }
 }

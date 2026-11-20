@@ -1,0 +1,165 @@
+# The AGENTS.md "Commands" list, one job per command, except Kani: its
+# proofs need more memory than a hosted runner has, so they run on
+# development machines and each commit names the proofs it ran. Toolchains other than
+# the pinned stable are named with `+toolchain` on every command, because
+# rust-toolchain.toml overrides whatever a setup step installs. Warnings are
+# denied per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
+# `RUSTFLAGS`, which would replace the hardening flags in .cargo/config.toml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # rust-version in Cargo.toml.
+  MSRV: "1.100"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # Clippy for every target with a driver: kqueue and IOCP are type-checked
+  # here, not executed.
+  check-targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check-targets --locked -- -D warnings
+
+  # Engine tests run on every Linux primary and assert that exactly the
+  # requested backends passed their probes, so a runner without io_uring
+  # fails here instead of skipping it.
+  test:
+    name: test (${{ matrix.profile }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [dev, release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.profile }}
+      - name: kernel
+        run: uname -a && ulimit -a
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm
+      - if: matrix.profile == 'release'
+        run: cargo build --locked --release
+
+  doc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # Stable rustdoc does not check compile_fail error codes; nightly does.
+  doctest-nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo +nightly test --locked --doc
+
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: cargo +nightly miri setup
+      - run: cargo +nightly miri test --locked --lib
+
+  loom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: >-
+          cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']"
+          test --locked --release --lib console::model
+
+  # The declared floor, on every target with a driver. Warnings are allowed:
+  # older toolchains differ in which lint expectations they fulfil.
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: >-
+          rustup toolchain install ${{ env.MSRV }} --profile minimal
+          --target x86_64-pc-windows-msvc,aarch64-apple-darwin,x86_64-unknown-freebsd
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets
+      - run: >-
+          cargo +${{ env.MSRV }} check --locked --lib
+          --target x86_64-pc-windows-msvc
+          --target aarch64-apple-darwin
+          --target x86_64-unknown-freebsd
+
+  # Licences, advisories, duplicate versions and sources (deny.toml).
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          command: check
+          arguments: --all-features
+
+  # What crates.io would receive: the include list, the metadata, and a
+  # build of the packaged sources.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo package --locked --list
+      - run: cargo publish --locked --dry-run

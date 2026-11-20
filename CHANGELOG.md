@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
+1.0, a minor version may break the API.
+
+The release workflow takes a version's notes from its section here, so a
+section `## [x.y.z] - YYYY-MM-DD` must exist before the tag `vx.y.z` is
+pushed (docs/releasing.md).
+
+## [Unreleased]
+
+### Added
+
+- The engine: a completion-based syscall router with typestated buffers,
+  one completion per accepted operation, cancellation, staged and linked
+  submission, registered descriptors, and a `Future` layer.
+- Drivers: io_uring and epoll on Linux, kqueue on macOS and FreeBSD
+  (DragonFly compiles it but is not checked), I/O completion ports on Windows, a blocking pool of scoped
+  threads, and `Inline` for proven never-blocking devices. Only the Linux
+  drivers are tested; kqueue and IOCP are type-checked.
+- Operations for files, sockets, memory (slabs, reservations, mappings),
+  signals, timers, name lookups and `Transfer` between endpoints; the
+  per-backend coverage is in docs/coverage.md.
+- Typed setup for sockets charon creates (decision 43), and the
+  operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
+- Kani proofs of the bookkeeping, Miri for code without system calls, and
+  loom models of the console signal state.

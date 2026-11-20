@@ -1,9 +1,48 @@
 [package]
-name = "charon"
+# `charon` on crates.io belongs to an unrelated, yanked 0.0.0 (2019); the
+# library keeps the name `charon` through `[lib]`.
+name = "charon-io"
 version = "0.1.0"
 edition = "2024"
-# `if let` chains need 1.88.
-rust-version = "1.88"
+# Language and library features up to 1.100 are permitted, and preferred
+# where they give better ergonomics, type safety or shorter syntax
+# (AGENTS.md §0). Clippy reads this as its MSRV.
+rust-version = "1.100"
+description = "A completion-based (proactor) syscall router: operations as a flat enum, buffer ownership in the type system, io_uring, epoll, kqueue, IOCP and a blocking pool behind one contract"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/h3xc4t/charon"
+readme = "README.md"
+keywords = ["io-uring", "iocp", "kqueue", "proactor", "completion"]
+categories = ["asynchronous", "os", "network-programming", "filesystem", "concurrency"]
+# What the published crate holds: the source, the tests, the design
+# documents the crate docs refer to, the licences. Agent instructions,
+# editor and CI configuration stay in the repository.
+include = [
+    "/src/**",
+    "/tests/**",
+    "/build.rs",
+    "/docs/architecture.md",
+    "/docs/coverage.md",
+    "/docs/options.md",
+    "/docs/quirks.md",
+    "/docs/verification.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "charon"
+
+# docs.rs builds one page per target with a driver.
+[package.metadata.docs.rs]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-freebsd",
+]
 
 [dependencies]
 # Bit fields with width-checked integer types (cookie layout); no native
