@@ -239,6 +239,10 @@ pub(crate) struct RegisteredFile {
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
+    /// How many operations in flight name it, counted once per operand:
+    /// `Engine::detach` refuses while any does, on every primary
+    /// (decision 46). Bounded by the slot table, two per slot.
+    pub(crate) flights: u32,
 }
 
 /// What registration changed in a descriptor's mode, to undo when the

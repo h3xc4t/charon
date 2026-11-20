@@ -656,6 +656,10 @@ struct Flight<S: KernelSource> {
     /// look a link's file up only when the link starts (assumed, not
     /// pinned; holding is safe either way).
     hold: Option<Arc<OwnedDescriptor>>,
+    /// The registrations it names, each counted in its `flights` until
+    /// the completion (decision 46). Unbranded: a slot outlives no
+    /// engine, and the generation keeps a reused registration apart.
+    on: [Option<ResourceId<'static>>; 2],
 }
 
 /// Whether a [`SyscallOp::LinkTimeout`] bounds an operation.
@@ -1124,6 +1128,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
+            flights: 0,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -1185,10 +1190,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// [`ErrorKind::InvalidInput`] if `pcb` is not this engine's block;
     /// otherwise as for [`unregister`](Self::unregister): `BadDescriptor`,
-    /// `Busy` while an operation holds the descriptor, or the kernel's
-    /// error. On io_uring an operation in flight holds the kernel's own
-    /// reference instead, so it does not refuse a detach: the operation
-    /// still ends in this engine. On Windows, a handle associated with
+    /// `Busy` while an operation in flight names the descriptor, on every
+    /// primary (io_uring's hold the kernel's reference, which
+    /// `unregister` does not wait for; a detach does, so no operation of
+    /// this engine runs on it once another engine has it), or the
+    /// kernel's error. On Windows, a handle associated with
     /// the completion port stays with it ([`ErrorKind::Unsupported`]):
     /// the association is permanent. The descriptor then stays registered.
     pub fn detach<'p, K: Kind>(
@@ -1208,7 +1214,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
-        if Arc::get_mut(&mut registered.descriptor).is_none() {
+        // io_uring's operations hold the kernel's reference, not the
+        // engine's, so the count is what sees them.
+        if registered.flights != 0 || Arc::get_mut(&mut registered.descriptor).is_none() {
             return Err(Error::new(ErrorKind::Busy));
         }
         #[cfg(windows)]
@@ -1289,6 +1297,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor: Arc::new(contents.descriptor),
             attachment,
             mode,
+            flights: 0,
         });
         Ok(ResourceId::new(index, generation))
     }
@@ -1475,6 +1484,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let holds = requests.each_ref().map(registration);
         for ((op, cookie), hold) in ops.into_iter().zip(cookies).zip(holds) {
+            let on = count_flights(&mut self.files, &op);
             let phase = FlightPhase::Running(Held::submit(op));
             let Some(vacant) = self.slots.vacant() else {
                 // `next_keys` found room and nothing was inserted since.
@@ -1484,7 +1494,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
-            vacant.insert(Flight { backend, phase, hold });
+            vacant.insert(Flight { backend, phase, hold, on });
         }
         Ok(cookies.map(Ticket::new))
     }
@@ -1528,11 +1538,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             match lanes.offer(backend, cookie, &request, entry) {
                 Start::Accepted => {
                     begin_change(&self.reservations, &op);
+                    let on = count_flights(&mut self.files, &op);
                     let phase = FlightPhase::Running(Held::submit(op));
                     // Backends that act after `submit` returns hold their own
                     // reference (the kernel's, or `Target::persist`), and
                     // `unregister` hands staged entries over first.
-                    vacant.insert(Flight { backend, phase, hold: None });
+                    vacant.insert(Flight { backend, phase, hold: None, on });
                     return Ok(Ticket::new(cookie));
                 }
                 Start::Declined => {}
@@ -1583,6 +1594,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 limbo @ FlightPhase::Canceling(_) => limbo,
             },
             hold: flight.hold,
+            on: flight.on,
         });
     }
 
@@ -1680,6 +1692,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             debug_assert!(false, "completion for an unknown operation: {cookie:?}");
             return None;
         };
+        uncount_flights(&mut self.files, flight.on);
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -2069,6 +2082,32 @@ fn describe_all<'a, S: KernelSource, const N: usize>(
         *request = describe(op, files, reservations, primary, pcb)?;
     }
     Ok(requests)
+}
+
+/// Counts an accepted operation in the registrations it names, and
+/// returns them for its slot.
+fn count_flights<S: KernelSource>(
+    files: &mut Slots<RegisteredFile>,
+    op: &SyscallOp<'_, '_, S>,
+) -> [Option<ResourceId<'static>>; 2] {
+    op.registrations().map(|id| {
+        let id = id?;
+        let registered = files.get_mut(id.index, id.generation)?;
+        // The slot table bounds it far below `u32::MAX`.
+        registered.flights = registered.flights.saturating_add(1);
+        Some(ResourceId::new(id.index, id.generation))
+    })
+}
+
+/// Lets go of what [`count_flights`] counted. A registration let go of
+/// meanwhile (io_uring allows `unregister` then) is not found again: its
+/// slot's generation moved on.
+fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'static>>; 2]) {
+    for id in on.into_iter().flatten() {
+        if let Some(registered) = files.get_mut(id.index, id.generation) {
+            registered.flights = registered.flights.saturating_sub(1);
+        }
+    }
 }
 
 /// The registration a request's target belongs to, if any.
@@ -7075,7 +7114,7 @@ mod tests {
     /// the engine's; the descriptor then stays registered.
     #[test]
     fn detach_refuses_and_leaves_the_registration() {
-        use crate::resource::Sequential;
+        use crate::resource::{Seekable, Sequential};
         static OTHER: ProcessControlBlock = ProcessControlBlock::new();
         for backends in ALL {
             Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
@@ -7083,15 +7122,24 @@ mod tests {
                 let id = engine.register_as::<Sequential>(reader).expect("register");
                 let wrong = engine.detach(&OTHER, id).expect_err("another block");
                 assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
-                // On epoll the operation holds the registration; io_uring's
-                // holds the kernel's own reference, as for `unregister`.
-                if backends == EPOLL {
+                // Every primary refuses while an operation names it, also
+                // io_uring, whose operations hold the kernel's reference
+                // (which `unregister` does not wait for): running, ...
+                if backends != POOL {
                     let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
                     let busy = engine.detach(&PCB, id).expect_err("in flight");
                     assert_eq!(busy.kind(), ErrorKind::Busy);
                     let _canceling = engine.cancel(ticket);
                     let _ = only(engine);
                 }
+                // ... or finished but not reaped. An operation on another
+                // registration does not count.
+                let file = engine.register_as::<Seekable>(memfd()).expect("register");
+                let _ticket = engine.submit(read_op(file.into(), 8)).expect("submit");
+                let busy = engine.detach(&PCB, file).expect_err("not reaped");
+                assert_eq!(busy.kind(), ErrorKind::Busy);
+                let _ = only(engine);
+                drop(engine.detach(&PCB, file).expect("reaped"));
                 let parcel = engine.detach(&PCB, id).expect("detach");
                 let stale = engine.detach(&PCB, id).expect_err("gone");
                 assert_eq!(stale.kind(), ErrorKind::BadDescriptor);

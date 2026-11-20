@@ -1242,6 +1242,14 @@ const fn unbranded<'b, 'fd>(
     }
 }
 
+/// The registration `target` names, if it names one.
+const fn registered<'e>(target: Option<TargetDescriptor<'e, '_>>) -> Option<ResourceId<'e>> {
+    match target {
+        Some(TargetDescriptor::Registered(id)) => Some(id),
+        Some(TargetDescriptor::Borrowed(_)) | None => None,
+    }
+}
+
 /// An operand names its engine's state, so it cannot move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Branded;
@@ -1380,6 +1388,45 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::ResolveDns { host, port, family, buf }
             }
         })
+    }
+
+    /// Every registered descriptor the operation names, at most two: what
+    /// [`Engine::detach`](crate::engine::Engine::detach) waits for while
+    /// the operation is in flight (decision 46).
+    pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
+        let second = match self {
+            Self::Splice { from, .. }
+            | Self::Tee { from, .. }
+            | Self::CopyFileRange { from, .. } => Some(*from),
+            Self::RenameAt { to_dir: Some(dir), .. } => Some(dir.as_target()),
+            Self::RenameAt { to_dir: None, .. }
+            | Self::Read { .. }
+            | Self::Write { .. }
+            | Self::Recv { .. }
+            | Self::Send { .. }
+            | Self::SendZeroCopy { .. }
+            | Self::Socket { .. }
+            | Self::Accept { .. }
+            | Self::Connect { .. }
+            | Self::Shutdown { .. }
+            | Self::OpenAt { .. }
+            | Self::Close { .. }
+            | Self::Statx { .. }
+            | Self::MkdirAt { .. }
+            | Self::UnlinkAt { .. }
+            | Self::FsSync { .. }
+            | Self::Fallocate { .. }
+            | Self::MemAdvise { .. }
+            | Self::VmCommit { .. }
+            | Self::VmDecommit { .. }
+            | Self::MemMap { .. }
+            | Self::MemUnmap { .. }
+            | Self::Timeout { .. }
+            | Self::LinkTimeout { .. }
+            | Self::SignalWait { .. }
+            | Self::ResolveDns { .. } => None,
+        };
+        [registered(self.target()), registered(second)]
     }
 
     /// What the operation acts on, if anything: for a path operation, the
@@ -1732,6 +1779,35 @@ impl<'e> Ticket<'e, Running> {
 #[cfg(test)]
 mod tests {
     use super::{AnySignal, RealtimeSignal, Signal, SignalSet};
+
+    /// An operation reports every registration it names, its output's
+    /// first: what `Engine::detach` waits for (decision 46).
+    #[test]
+    fn operations_report_the_registrations_they_name() {
+        use core::time::Duration;
+
+        use super::{DirectoryDescriptor, SyscallOp, TargetDescriptor};
+        use crate::buf::Heap;
+        use crate::resource::{Registered, ResourceId};
+
+        type Op<'e> = SyscallOp<'e, 'static, Heap>;
+        let (a, b) = (ResourceId::new(0, 1), ResourceId::new(1, 1));
+        let tee: Op<'_> = SyscallOp::Tee {
+            from: TargetDescriptor::Registered(a),
+            to: TargetDescriptor::Registered(b),
+            len: 1,
+        };
+        assert_eq!(tee.registrations(), [Some(b), Some(a)]);
+        let rename: Op<'_> = SyscallOp::RenameAt {
+            from_dir: None,
+            from: c"f".to_owned().into(),
+            to_dir: Some(DirectoryDescriptor::Registered(Registered::new(a))),
+            to: c"t".to_owned().into(),
+        };
+        assert_eq!(rename.registrations(), [None, Some(a)]);
+        let timeout: Op<'_> = SyscallOp::Timeout { duration: Duration::ZERO };
+        assert_eq!(timeout.registrations(), [None, None]);
+    }
 
     /// Only an operation that names nothing of its engine takes another
     /// brand; one that does comes back as it was (decision 46).

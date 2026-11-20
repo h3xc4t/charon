@@ -2264,11 +2264,15 @@ The questions previously open here are settled by Design decisions 6,
       outlive any borrow (`'fd = 'static`) and it names no registered
       id, or the descriptors it names are detached with it in one
       parcel, which adopt registers before it re-brands the
-      operation. A registered descriptor is detached only while nothing
-      in flight holds it (`Busy` otherwise, as `unregister`; on
-      io_uring an operation holds the kernel's own reference to a fixed
-      file instead, so it does not refuse a detach and still ends in the
-      sending engine), leaves
+      operation. A registered descriptor is detached only while no
+      operation in flight names it, finished or not, until its
+      completion is reaped (`Busy` otherwise), on every primary: each
+      registration counts the operations naming it. Ruled by the user
+      over the alternative of allowing it on io_uring, whose
+      operations hold the kernel's own reference to a fixed file, so
+      `unregister` does not wait for them; a detach does, so no
+      operation of the sending engine runs on a descriptor another
+      engine has. It leaves
       every subsystem of the sending engine (io_uring's file table,
       epoll or kqueue interest), and keeps the kind it was classified
       as: adopt does not classify it again. Its blocking mode does not
