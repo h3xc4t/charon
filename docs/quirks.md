@@ -57,8 +57,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively, a tier that is an open decision until charon runs on Windows: `docs/architecture.md`, "Open decisions"); its pool does not resolve |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
-| A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing | T1 | P10 | Planned |
-| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and sockets) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
+| Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
+| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
@@ -718,6 +719,31 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
 
+### Socket families and privileges
+
+Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)
+it supports (`docs/sockets.md`, decision 47):
+
+- **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
+  `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
+  `Unsupported`.
+- **Privileged socket creation and binding:** `SOCK_RAW` (across IP,
+  `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`), `AF_XDP`,
+  and privileged `AF_NETLINK` multicast/protocol sockets fail with
+  `PermissionDenied` and `NoEffect` when required capabilities
+  (`CAP_NET_RAW`, `CAP_NET_ADMIN`, `CAP_BPF`, root or `Administrator`)
+  are missing.
+- **No non-socket emulation:** an absent socket family (such as
+  `AF_PACKET`/`AF_XDP` or `AF_CAN` on BSDs, macOS, Windows, Solaris or
+  illumos) is compile-gated in Tiers 2–3 or refused as `Unsupported`,
+  never emulated over `/dev/bpf*`, FreeBSD `Netmap` or STREAMS `DLPI`
+  (P10).
+- **`SendZeroCopy` per family:** `IORING_OP_SEND_ZC` does not run on
+  every socket family (pinned as `Unsupported` for `AF_UNIX`; `AF_CAN`,
+  `AF_NETLINK` and `AF_ALG` *unverified* until built) and returns
+  `Unsupported` rather than falling back to a copying send unless the
+  planned T1 opt-in is set.
+
 ## Q7: a map refused at the limit may lose its granules
 
 **Behaviour.** `mremap(2)` refuses a move at the limit of mappings
@@ -795,31 +821,34 @@ Not covered: engines on different `ProcessControlBlock`s (which the
 block's documentation already rules out) and duplicates in another
 process (after `fork`), which cannot see the count. A socket is
 identified by the device and inode `fstat` reports. Linux gives each
-socket its own `sockfs` inode, which the test below pins; DragonFly
-numbers each socket in `soalloc` (`so_inum`, read from its source).
-FreeBSD's `fstat` reports device and inode 0 for every socket
-(`soo_stat` zeroes the record), so there the key is the address of the
-socket's protocol control block, which `fcntl(F_KINFO)` reports as
-`kf_sock_pcb`. Where `F_KINFO` is missing (`EINVAL`) or refused
-(`ECAPMODE`, in Capsicum's capability mode), registering a blocking
-socket on kqueue fails; an `Accept` or `Connect` on a socket the caller
-made non-blocking still runs (ruled: keep, no fallback, journal
-`COMPLETION-ENGINE:0117`). macOS also reports 0 for internet sockets
-(XNU's `soo_stat` zeroes the record; only unix-domain sockets get an
-inode, in `uipc_sense`), so there the key is the socket's handle,
-`soi_so`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` reports
-(XNU's `struct socket_fdinfo`, which `libc` does not describe,
-mirrored by hand). XNU fills it with `VM_KERNEL_ADDRHASH`: the first
-64 bits of a SHA-256 of the socket's address under a salt fixed at
-boot. A socket keeps it while open; two open sockets share one only by
-a hash collision, about `n² / 2⁶⁵` among `n` sockets, which no test
-can rule out. Where a sandbox refuses process information (`EPERM`),
-registering a blocking socket fails, as on FreeBSD. Apple's other
-systems (iOS and the rest) have no `proc_pidfdinfo` in `libc`: there
-registering a blocking socket on kqueue is `Unsupported`. On kqueue
-systems the identity is **unverified** by test: if two open sockets
-share a key, one's mode can stay non-blocking after its last
-registration, or be cleared while the other is registered.
+socket its own `sockfs` inode across all `socket(2)` families (pinned by
+the test below for IP and Unix sockets; *unverified* by test for the
+remaining Linux families); DragonFly numbers each socket in `soalloc`
+(`so_inum`, read from its source). FreeBSD's `fstat` reports device and
+inode 0 for every socket (`soo_stat` zeroes the record), so there the
+key is the address of the socket's protocol control block, which
+`fcntl(F_KINFO)` reports as `kf_sock_pcb`. Where `F_KINFO` is missing
+(`EINVAL`) or refused (`ECAPMODE`, in Capsicum's capability mode),
+registering a blocking socket on kqueue fails; an `Accept` or `Connect`
+on a socket the caller made non-blocking still runs (ruled: keep, no
+fallback, journal `COMPLETION-ENGINE:0117`). macOS also reports 0 for
+internet sockets (XNU's `soo_stat` zeroes the record; only unix-domain
+sockets get an inode, in `uipc_sense`), so there the key is the socket's
+handle, `soi_so`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` reports
+(XNU's `struct socket_fdinfo`, which `libc` does not describe, mirrored
+by hand). XNU fills it with `VM_KERNEL_ADDRHASH`: the first 64 bits of a
+SHA-256 of the socket's address under a salt fixed at boot. A socket
+keeps it while open; two open sockets share one only by a hash
+collision, about `n² / 2⁶⁵` among `n` sockets, which no test can rule
+out. Where a sandbox refuses process information (`EPERM`), registering
+a blocking socket fails, as on FreeBSD. Apple's other systems (iOS and
+the rest) have no `proc_pidfdinfo` in `libc`: there registering a
+blocking socket on kqueue is `Unsupported`. On kqueue systems the
+identity is **unverified** by test (including whether `F_KINFO` and
+`proc_pidfdinfo` return unique non-zero keys for non-IP families such as
+`AF_ROUTE`, `AF_BLUETOOTH`, `AF_VSOCK`, `AF_SYSTEM` and `AF_NDRV`): if
+two open sockets share a key, one's mode can stay non-blocking after its
+last registration, or be cleared while the other is registered.
 
 **Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
 on epoll, left on io_uring and the pool; restored by `unregister` and

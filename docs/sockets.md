@@ -1,0 +1,115 @@
+# Sockets per system (planned)
+
+Catalogue of operating-system socket families (`AF_*`) and socket types
+(`SOCK_*`) that charon aims to cover, mapped onto charon's three-tier
+configuration model, operations, resource kinds and quirks
+(`docs/architecture.md`, decision 47).
+
+**Built today:** `Socket`, `Bind`, `Listen`, `Connect` and `Accept` cover
+IPv4 and IPv6 (`SocketDomain::Ipv4`, `Ipv6`) with `SOCK_STREAM` and
+`SOCK_DGRAM` (`SocketType::Stream`, `Datagram`), plus `Send`, `Recv`,
+`Shutdown` and `SendZeroCopy` on connected or registered descriptors.
+All other families and socket types below are planned.
+
+## 1. Socket families by operating system
+
+| OS | Supported socket families (`AF_*`) | Raw Layer-2 sockets | CAN sockets | Notes |
+|---|---|---|---|---|
+| **Linux** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_PACKET`, `AF_NETLINK`, `AF_CAN` (SocketCAN: raw/FD/XL, ISO-TP, J1939), `AF_BLUETOOTH`, `AF_XDP`, `AF_VSOCK`, `AF_IEEE802154`, `AF_TIPC`, `AF_ALG` | `AF_PACKET`, `AF_XDP` | `AF_CAN` | First-class kernel socket families for IPC, L2/packet, CAN, kernel netlink, wireless, VM, cluster and crypto |
+| **macOS** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_SYSTEM`, `AF_NDRV`, `AF_VSOCK` | `AF_NDRV` | None | Raw Layer-2 beyond `AF_NDRV` uses `/dev/bpf*` character devices, which are not sockets |
+| **Windows** | `AF_INET`, `AF_INET6`, `AF_UNIX` (`SOCK_STREAM` only), `AF_BTH`, `AF_HYPERV` | None | None | Winsock `SOCKET` descriptors close with `closesocket` (not `CloseHandle`); `AF_UNIX` lacks `SOCK_DGRAM` and `SOCK_SEQPACKET` |
+| **FreeBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_VSOCK` (guest) | None | None in mainline | Raw Layer-2 uses `/dev/bpf*` and `Netmap` character devices, which are not sockets |
+| **OpenBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE` | None | None | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
+| **NetBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH`, `AF_CAN` (limited / experimental) | None | `AF_CAN` (limited) | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
+| **DragonFlyBSD** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE`, `AF_BLUETOOTH` | None | None | Raw Layer-2 uses `/dev/bpf*` character devices, which are not sockets |
+| **Solaris** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE` | None | None | Raw Layer-2 uses STREAMS `DLPI` (`/dev/net/*`), which are not sockets |
+| **illumos** | `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_ROUTE` | None | None | Raw Layer-2 uses STREAMS `DLPI` (`/dev/net/*`), which are not sockets |
+
+## 2. Architectural summary
+
+- **Linux:** treats IPC, raw Layer-2 (`AF_PACKET`, `AF_XDP`), kernel
+  control (`AF_NETLINK`), CAN (`AF_CAN`), wireless (`AF_BLUETOOTH`,
+  `AF_IEEE802154`), VM (`AF_VSOCK`), cluster (`AF_TIPC`) and kernel crypto
+  (`AF_ALG`) as first-class families in the socket stack.
+- **BSDs and macOS:** keep IP, IPC (`AF_UNIX`) and routing (`AF_ROUTE`)
+  in `socket(2)`, with per-system additions (`AF_BLUETOOTH` on
+  FreeBSD/NetBSD/DragonFlyBSD; `AF_VSOCK` on macOS and FreeBSD guest;
+  limited `AF_CAN` on NetBSD; `AF_SYSTEM` and `AF_NDRV` on macOS), while
+  raw Layer-2 otherwise sits on character devices (`/dev/bpf*`, FreeBSD
+  `Netmap`).
+- **Windows and Solaris/illumos:** restrict `socket()` mostly to IP and
+  local IPC (plus `AF_BTH`/`AF_HYPERV` on Windows and `AF_ROUTE` on
+  Solaris/illumos; Windows `AF_UNIX` is stream-only), with no raw Layer-2
+  or CAN socket families.
+
+## 3. Socket types (`SOCK_*`)
+
+| Type | Semantics | Families where used | `ResourceKind` | Notes |
+|---|---|---|---|---|
+| `Stream` (`SOCK_STREAM`) | Connection-oriented, reliable byte stream | `AF_INET`/`AF_INET6` (TCP), `AF_UNIX`, `AF_VSOCK`, `AF_HYPERV`, `AF_BLUETOOTH`/`AF_BTH` (RFCOMM), `AF_TIPC` | `Sequential` (or `Listener` once listening) | Ordered stream without message boundaries |
+| `Datagram` (`SOCK_DGRAM`) | Connectionless messages keeping boundaries | `AF_INET`/`AF_INET6` (UDP), `AF_UNIX` (Unix only), `AF_PACKET` (cooked L2), `AF_NETLINK`, `AF_CAN` (ISO-TP/J1939 where applicable), `AF_IEEE802154`, `AF_BLUETOOTH` (L2CAP dgram), `AF_TIPC` | `Datagram` | Windows `AF_UNIX` refuses `SOCK_DGRAM` (`Unsupported`) |
+| `SeqPacket` (`SOCK_SEQPACKET`) | Connection-oriented messages keeping boundaries | `AF_UNIX` (Unix only), `AF_INET`/`AF_INET6` (SCTP), `AF_VSOCK`, `AF_BLUETOOTH` (L2CAP), `AF_TIPC`, `AF_ALG` (operation sockets) | `Datagram` (or `Listener` once listening) | Preserves record boundaries across `Accept`/`Connect` |
+| `Raw` (`SOCK_RAW`) | Uncooked network, link or bus frames | `AF_INET`/`AF_INET6`, `AF_PACKET` (raw L2), `AF_CAN` (`CAN_RAW`), `AF_NETLINK`, `AF_ROUTE`, `AF_NDRV`, `AF_XDP`, `AF_IEEE802154` | `Datagram` | Typically needs OS privilege (`CAP_NET_RAW`, root, `Administrator`), else `PermissionDenied` (`NoEffect`) |
+| `Rdm` (`SOCK_RDM`) | Reliably delivered connectionless messages | `AF_TIPC` (Linux) | `Datagram` | `Unsupported` where absent |
+
+## 4. Three-tier design and operations in charon
+
+- **Three-tier `cfg` gating (decision 47, matching decision 43):**
+  - **Tier 1 (both Unix and Windows):** `AF_INET`, `AF_INET6`, `AF_UNIX`
+    (`SOCK_STREAM` only on Windows; `SOCK_DGRAM`/`SOCK_SEQPACKET` report
+    `Unsupported` there).
+  - **Tier 2 (`cfg(unix)` / `cfg(windows)`):** on Unix, `AF_ROUTE`,
+    `AF_CAN` (Linux + limited NetBSD), `AF_BLUETOOTH` (Linux, FreeBSD,
+    NetBSD, DragonFlyBSD) and `AF_VSOCK` (Linux, macOS, FreeBSD guest),
+    returning `Unsupported` at submit on Unix systems that lack the
+    family; on Windows, `AF_BTH` and `AF_HYPERV`. Whether Bluetooth and
+    VM sockets gain shared Tier-1 intent/address wrappers is an open
+    decision (`docs/architecture.md`, "Open decisions").
+  - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
+    Linux-only `AF_PACKET`, `AF_XDP`, `AF_NETLINK`, `AF_IEEE802154`,
+    `AF_TIPC`, `AF_ALG`, and Linux-specific `AF_CAN` sub-protocols
+    (`CAN_BCM`, `CAN_ISOTP`, `CAN_J1939`); Apple-only `AF_SYSTEM` and
+    `AF_NDRV`. Naming a system-only family on another target fails to
+    compile (`AGENTS.md` §1).
+- **Compile-time `(Family, Type, Protocol, Address)` pairing:** socket
+  creation, `Bind`, `Connect`, `Accept`, `SendMsg`/`RecvMsg` and
+  `SocketSetup`/`AcceptSetup`/`ConnectSetup` pair each family with its
+  valid socket types, sub-protocols and `SocketAddress` variants so
+  invalid combinations (such as an IPv4 address on `AF_CAN` or `SOCK_RDM`
+  on `AF_UNIX`) are rejected at compile time rather than only at submit
+  (`AGENTS.md` §1–§3).
+- **Operations and backend boundaries:**
+  - `Socket`, `Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `Send`,
+    `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
+    kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
+    `AF_ALG`; copying fallback is a planned T1 opt-in).
+  - Planned message and address operations: `SendMsg`, `RecvMsg`,
+    `SendMsgZeroCopy` (`IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
+    `IORING_OP_SENDMSG_ZC`, Windows `WSASendMsg`/`LPFN_WSARECVMSG`/
+    `WSASendTo`/`WSARecvFrom`, RIO `RIOSendEx`/`RIOReceiveEx`) carrying
+    peer addresses and typed control messages (`cmsg`: `SCM_RIGHTS`,
+    `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
+    decoded through integer layouts (`AGENTS.md` §10), plus
+    `GetSockName`, `GetPeerName`, and peer-address return on `Accept`.
+  - `Bind` and `Listen` run `Inline` only where provably O(1) and
+    non-blocking (`AF_INET`/`AF_INET6`); non-IP sockets (`AF_UNIX`
+    filesystem paths, `AF_XDP` NIC queue attach, `AF_ALG` kernel module
+    loads, `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline`
+    under P6 (`AGENTS.md` §8). No socket family runs on `BlockingPool`
+    without the planned P8 T1 opt-in (`AGENTS.md` §11).
+  - Zero-copy L2 packet rings (`AF_XDP` UMEM/fill/completion/RX/TX rings
+    and `AF_PACKET` `PACKET_MMAP`/`TPACKET_V3`) integrate with
+    `Slab`/`Reservation`/`KernelSource` with host-side ring metadata,
+    staying engine-owned until terminal release (`AGENTS.md` §8).
+- **Registration and non-emulation boundary (P10):**
+  - `ResourceKind` classifies `Stream` sockets as `Sequential` (or
+    `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
+    sockets as `Datagram` (or `Listener` for listening `SeqPacket`), and
+    will carry Windows `OwnedSocket` alongside `OwnedHandle` in
+    `OwnedDescriptor` (`docs/architecture.md`, decision 38). Blocking-mode
+    tracking (`docs/quirks.md`, Q8) applies across all socket families.
+  - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
+    `Netmap` on FreeBSD, STREAMS `DLPI` on Solaris/illumos) are never
+    emulated as `AF_PACKET`, `AF_XDP` or `AF_CAN` sockets (`AGENTS.md`
+    §8, promise P10): absent socket families are compile-gated or report
+    `Unsupported`.
