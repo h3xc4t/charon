@@ -126,7 +126,7 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 `mmap(2)` with `MAP_FIXED`, on Linux only so far).
 
 <!-- uring:begin -->
-29 of 63 opcodes have a kind.
+31 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -186,8 +186,8 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 | 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | no kind yet |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | no kind yet |
 | 55 | `IORING_OP_FTRUNCATE` | truncate a file | no kind yet |
-| 56 | `IORING_OP_BIND` | bind a socket | no kind yet |
-| 57 | `IORING_OP_LISTEN` | listen on a socket | no kind yet |
+| 56 | `IORING_OP_BIND` | bind a socket | `Bind` |
+| 57 | `IORING_OP_LISTEN` | listen on a socket | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | `RecvZeroCopy` |
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | no kind yet |
 | 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | no kind yet |

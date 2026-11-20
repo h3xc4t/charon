@@ -280,6 +280,8 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::ConnectionReset => ErrorKind::ConnectionReset,
             std::io::ErrorKind::ConnectionAborted => ErrorKind::ConnectionAborted,
             std::io::ErrorKind::NotConnected => ErrorKind::NotConnected,
+            std::io::ErrorKind::AddrInUse => ErrorKind::AddressInUse,
+            std::io::ErrorKind::AddrNotAvailable => ErrorKind::AddressNotAvailable,
             std::io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
             std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
             std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,

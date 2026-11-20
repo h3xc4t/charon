@@ -52,9 +52,10 @@ mod linux {
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
     use charon::op::{
-        Allocation, Disposition, Done, FailureEffect, FileAccess, SyscallOp, SyscallOpKind,
-        TerminalOutcome,
+        Allocation, Disposition, Done, FailureEffect, FileAccess, SocketDomain, SocketType,
+        SyscallOp, SyscallOpKind, TerminalOutcome,
     };
+    use charon::options::SocketSetup;
     use charon::path::KernelPath;
     use charon::process::ProcessControlBlock;
     use charon::quirks::Quirks;
@@ -102,6 +103,8 @@ mod linux {
             println!("limits: map past the address-space limit on {name} ... ok");
             descriptors(name, backends);
             println!("limits: open at the limit of descriptors on {name} ... ok");
+            failed_setups(name, backends);
+            println!("limits: a failed socket setup closes its socket on {name} ... ok");
             data(name, backends);
             println!("limits: commit past the data limit on {name} ... ok");
             file_size(name, backends);
@@ -617,6 +620,45 @@ mod linux {
         })
         .expect("engine");
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// With one descriptor to spare, a setup the socket refuses is
+    /// rejected again and again: each rejection closed the socket it made,
+    /// or the next would find no descriptor and complete as a failure.
+    /// The spare is still there afterwards for a socket without a setup.
+    fn failed_setups(name: &str, backends: BackendMask) {
+        fn socket<'e, 'f>(setup: Option<&'f SocketSetup<'f>>) -> SyscallOp<'e, 'f, Heap> {
+            SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream, setup }
+        }
+        let mut refused = SocketSetup::new();
+        // An IPv6 option on an IPv4 socket.
+        refused.common.ipv6_v6only = Some(true);
+        // Keeps the lowest free number above 3 (`lowest_free_descriptor`).
+        let _held = memfd();
+        let inline = config(backends.union(BackendMask::INLINE));
+        Engine::<Heap>::scope(&PCB, &inline, |engine| {
+            let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor() + 1);
+            let rejections: Vec<_> = (0..4)
+                .map(|_| {
+                    engine.submit(socket(Some(&refused))).map(drop).map_err(|r| r.error.kind())
+                })
+                .collect();
+            let spare = engine.submit(socket(None)).map(drop);
+            let done = spare.is_ok().then(|| engine.wait().expect("wait").expect("in flight"));
+            set_limit(libc::RLIMIT_NOFILE, old);
+
+            for rejection in rejections {
+                let kind = rejection.expect_err(name);
+                assert!(
+                    matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput),
+                    "{name}: {kind:?}"
+                );
+            }
+            let done = done.expect("the spare descriptor is free");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}");
+            assert!(matches!(done.done, Done::Socket(Some(_))), "{name}");
+        })
+        .expect("engine");
     }
 
     /// Mapping the file where the kernel chooses needs 64 MiB of address

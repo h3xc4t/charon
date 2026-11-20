@@ -773,7 +773,8 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
     /// backend takes it, [`ErrorKind::Busy`] if the engine is full,
     /// [`ErrorKind::LimitReached`] if no descriptor was left for the
-    /// duplicate the backend keeps.
+    /// duplicate the backend keeps, or whatever error a
+    /// [`Socket`](SyscallOp::Socket)'s setup met (the socket closed).
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
     pub op: SyscallOp<'e, 'fd, S>,
@@ -6983,6 +6984,46 @@ mod tests {
         });
     }
 
+    /// A registered socket binds like a borrowed one.
+    #[test]
+    fn a_registered_socket_binds() {
+        use crate::resource::Sequential;
+        each(&WITH_INLINE, |engine| {
+            let fd = new_socket(engine);
+            let kept = fd.try_clone().expect("dup");
+            let id = engine.register_as::<Sequential>(fd).expect("register");
+            let address = "127.0.0.1:0".parse().expect("address");
+            let _ticket =
+                engine.submit(SyscallOp::Bind { target: id.into(), address }).expect("bind");
+            let done = only(engine);
+            assert!(matches!(done.done, Done::Bind));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let bound = rustix::net::getsockname(&kept).expect("address");
+            let bound = core::net::SocketAddr::try_from(bound).expect("an IP address");
+            assert_ne!(bound.port(), 0, "bound");
+        });
+    }
+
+    /// A registered socket keeps the kind it was registered as, so it is
+    /// refused `Listen`, intact; the same socket borrowed listens.
+    #[test]
+    fn listen_refuses_a_registered_socket() {
+        use crate::resource::Sequential;
+        each(&WITH_INLINE, |engine| {
+            let fd = new_socket(engine);
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            let kept = fd.try_clone().expect("dup");
+            let id = engine.register_as::<Sequential>(fd).expect("register");
+            let rejected = engine
+                .submit(SyscallOp::Listen { target: id.into(), backlog: 7 })
+                .expect_err("registered");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 7, .. }));
+            // Control: the refusal is the registration's, not the socket's.
+            assert_eq!(listen(engine, &kept), TerminalOutcome::Completed(0));
+        });
+    }
+
     fn set_up_socket(
         engine: &mut Engine<'_, Heap>,
         setup: &SocketSetup<'_>,
@@ -7073,6 +7114,40 @@ mod tests {
                 shard_index: 0,
             }));
             assert_eq!(set_up_socket(engine, &setup).expect_err("refused"), ErrorKind::Unsupported);
+        });
+    }
+
+    /// A staged socket takes a `'static` setup: applied inline at `queue`,
+    /// a refusal rejected there, intact, with nothing left to flush.
+    #[test]
+    fn a_staged_socket_is_set_up_or_rejected() {
+        const fn v6_only() -> SocketSetup<'static> {
+            let mut setup = SocketSetup::new();
+            setup.common.ipv6_v6only = Some(true);
+            setup
+        }
+        static SHARED: SocketSetup<'static> = shared_port();
+        static REFUSED: SocketSetup<'static> = v6_only();
+        fn socket<'env>(setup: &'static SocketSetup<'static>) -> SyscallOp<'env, 'static, Heap> {
+            SyscallOp::Socket {
+                domain: SocketDomain::Ipv4,
+                kind: SocketType::Stream,
+                setup: Some(setup),
+            }
+        }
+        each(&WITH_INLINE, |engine| {
+            let _ticket = engine.queue(socket(&SHARED)).expect("staged");
+            engine.flush().expect("flush");
+            let fd = created(only(engine));
+            assert!(rustix::net::sockopt::socket_reuseport(&fd).expect("SO_REUSEPORT"));
+
+            let rejected = engine.queue(socket(&REFUSED)).expect_err("refused");
+            let kind = rejected.error.kind();
+            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
+            assert!(matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                if core::ptr::eq(s, &raw const REFUSED)));
+            engine.flush().expect("nothing staged");
+            assert!(engine.reap().is_none(), "no completion for a rejection");
         });
     }
 

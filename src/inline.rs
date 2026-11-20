@@ -60,6 +60,12 @@ impl Inline {
         if !sys::os::ip_socket(target.descriptor) {
             return Start::Declined;
         }
+        // A registered socket keeps the kind it was registered as; one
+        // that starts listening would be a listener typed as something
+        // else (decision 38).
+        if matches!(request, Request::Listen { .. }) && target.registered.is_some() {
+            return Start::Declined;
+        }
         let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
         self.ready.push_back(Event::new(cookie, result));
         Start::Accepted

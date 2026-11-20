@@ -808,7 +808,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
     /// IP socket, as [`Bind`](Self::Bind) does. A listening socket can then
     /// be registered as a
-    /// [`Listener`](crate::resource::Listener). Unix only so far.
+    /// [`Listener`](crate::resource::Listener). A registered socket is
+    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
+    /// it would listen under the kind it was registered as. Unix only so
+    /// far.
     Listen {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
