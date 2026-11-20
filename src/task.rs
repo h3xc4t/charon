@@ -228,7 +228,7 @@ impl Wake for Signal {
 pub struct Operation<'e, 'env, S: KernelSource> {
     shared: Rc<RefCell<Shared<'e, 'env, S>>>,
     /// `None` once the completion has been handed out.
-    ticket: Option<Ticket<Running>>,
+    ticket: Option<Ticket<'env, Running>>,
 }
 
 /// `Future` lets an implementation panic when polled after completion; this

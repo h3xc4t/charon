@@ -56,6 +56,7 @@ use crate::op::{
     FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor,
     TerminalOutcome, Ticket,
 };
+use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
@@ -65,11 +66,11 @@ use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile, Request, Start,
-    Target, Wait,
+    Driver as _, Event, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile,
+    Request, Start, Target, Wait,
 };
 use crate::vm::{
-    Assurance, Change, Ended, Registration, Reservation, View, VmId, VmRange, VmSlice,
+    Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
 };
 
 /// How to set up an engine. Start from [`Config::default`].
@@ -230,10 +231,10 @@ enum Held<S: KernelSource, P: Phase> {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
     },
-    VmCommit(VmRange),
-    VmDecommit(VmRange),
-    MemMap(VmRange),
-    MemUnmap(VmRange),
+    VmCommit(HeldRange),
+    VmDecommit(HeldRange),
+    MemMap(HeldRange),
+    MemUnmap(HeldRange),
     Timeout,
     LinkTimeout,
     SignalWait(SignalBuf),
@@ -268,10 +269,10 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
-            SyscallOp::VmCommit { range } => Self::VmCommit(range),
-            SyscallOp::VmDecommit { range } => Self::VmDecommit(range),
-            SyscallOp::MemMap { range, .. } => Self::MemMap(range),
-            SyscallOp::MemUnmap { range } => Self::MemUnmap(range),
+            SyscallOp::VmCommit { range } => Self::VmCommit(range.unbranded()),
+            SyscallOp::VmDecommit { range } => Self::VmDecommit(range.unbranded()),
+            SyscallOp::MemMap { range, .. } => Self::MemMap(range.unbranded()),
+            SyscallOp::MemUnmap { range } => Self::MemUnmap(range.unbranded()),
             SyscallOp::Timeout { .. } => Self::Timeout,
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
@@ -315,6 +316,42 @@ impl<S: KernelSource> Held<S, Running> {
 }
 
 impl<S: KernelSource, P: Phase> Held<S, P> {
+    /// The granules the operation changes and how, if it changes a
+    /// reservation's.
+    const fn change(&self) -> Option<(HeldRange, Change)> {
+        match *self {
+            Self::VmCommit(range) => Some((range, Change::Commit)),
+            Self::VmDecommit(range) => Some((range, Change::Decommit)),
+            Self::MemMap(range) => Some((range, Change::Map)),
+            Self::MemUnmap(range) => Some((range, Change::Unmap)),
+            Self::Read(_)
+            | Self::Write(_)
+            | Self::Recv(_)
+            | Self::Send(_)
+            | Self::SendZeroCopy(_)
+            | Self::Socket
+            | Self::Accept
+            | Self::Connect
+            | Self::Shutdown
+            | Self::OpenAt { .. }
+            | Self::Close(_)
+            | Self::Statx { .. }
+            | Self::MkdirAt(_)
+            | Self::UnlinkAt(_)
+            | Self::RenameAt { .. }
+            | Self::FsSync
+            | Self::Fallocate
+            | Self::Splice
+            | Self::Tee
+            | Self::CopyFileRange
+            | Self::MemAdvise { .. }
+            | Self::Timeout
+            | Self::LinkTimeout
+            | Self::SignalWait(_)
+            | Self::ResolveDns { .. } => None,
+        }
+    }
+
     const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read(_) => SyscallOpKind::Read,
@@ -550,10 +587,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::CopyFileRange => Done::CopyFileRange,
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
-            Self::VmCommit(range) => Done::VmCommit(range),
-            Self::VmDecommit(range) => Done::VmDecommit(range),
-            Self::MemMap(range) => Done::MemMap(range),
-            Self::MemUnmap(range) => Done::MemUnmap(range),
+            Self::VmCommit(_) => Done::VmCommit,
+            Self::VmDecommit(_) => Done::VmDecommit,
+            Self::MemMap(_) => Done::MemMap,
+            Self::MemUnmap(_) => Done::MemUnmap,
             Self::Timeout => Done::Timeout,
             Self::LinkTimeout => Done::LinkTimeout,
             Self::SignalWait(buf) => {
@@ -619,6 +656,10 @@ struct Flight<S: KernelSource> {
     /// look a link's file up only when the link starts (assumed, not
     /// pinned; holding is safe either way).
     hold: Option<Arc<OwnedDescriptor>>,
+    /// The registrations it names, each counted in its `flights` until
+    /// the completion (decision 46). Unbranded: a slot outlives no
+    /// engine, and the generation keeps a reused registration apart.
+    on: [Option<ResourceId<'static>>; 2],
 }
 
 /// Whether a [`SyscallOp::LinkTimeout`] bounds an operation.
@@ -674,6 +715,15 @@ impl<S: KernelSource> FlightPhase<S> {
         )
     }
 
+    /// The granules the operation changes and how, if it changes a
+    /// reservation's.
+    const fn change(&self) -> Option<(HeldRange, Change)> {
+        match self {
+            Self::Running(held) => held.change(),
+            Self::Canceling(held) => held.change(),
+        }
+    }
+
     /// # Safety
     ///
     /// As for [`Held::complete`].
@@ -685,6 +735,18 @@ impl<S: KernelSource> FlightPhase<S> {
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
         }
     }
+}
+
+/// An operation parcel names nothing of any engine, since `detach_op`
+/// admits only such operations; one that does is a broken invariant of
+/// this crate, which no result could report.
+#[expect(
+    clippy::panic,
+    reason = "broken internal invariant: detach_op admits only unbranded operations"
+)]
+#[cold]
+fn branded_parcel() -> ! {
+    panic!("an operation parcel names an engine")
 }
 
 /// An operation the engine did not accept, handed back intact.
@@ -1066,6 +1128,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
+            flights: 0,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -1112,6 +1175,171 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .ok_or(Error::new(ErrorKind::Busy))
     }
 
+    /// Takes a registered descriptor out of this engine as a
+    /// [`parcel::Descriptor`], for another engine on the same block to
+    /// [`adopt`](Self::adopt) (decision 46). It leaves the engine as by
+    /// [`unregister`](Self::unregister), except that the blocking mode
+    /// registration set stays, counted by the parcel (`docs/quirks.md`,
+    /// Q8), and the kind stays known.
+    ///
+    /// `pcb` is the block this engine was opened on, passed again so the
+    /// parcel can outlive the engine's scope: with a `static` block it is
+    /// `'static`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] if `pcb` is not this engine's block;
+    /// otherwise as for [`unregister`](Self::unregister): `BadDescriptor`,
+    /// `Busy` while an operation in flight names the descriptor, on every
+    /// primary (io_uring's hold the kernel's reference, which
+    /// `unregister` does not wait for; a detach does, so no operation of
+    /// this engine runs on it once another engine has it), or the
+    /// kernel's error. On Windows, a handle associated with
+    /// the completion port stays with it ([`ErrorKind::Unsupported`]):
+    /// the association is permanent. The descriptor then stays registered.
+    pub fn detach<'p, K: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        id: Registered<'env, K>,
+    ) -> Result<parcel::Descriptor<'p, K>, Error> {
+        if !core::ptr::eq(pcb, self.pcb) {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let id = id.id();
+        if self.files.get(id.index, id.generation).is_none() {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        }
+        // As in `unregister`: staged operations reach the kernel first.
+        self.primary.flush()?;
+        let Some(registered) = self.files.get_mut(id.index, id.generation) else {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        };
+        // io_uring's operations hold the kernel's reference, not the
+        // engine's, so the count is what sees them.
+        if registered.flights != 0 || Arc::get_mut(&mut registered.descriptor).is_none() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        #[cfg(windows)]
+        if registered.attachment == crate::sys::Attachment::Associated {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        self.primary.unregister(registered.attachment)?;
+        let registered =
+            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
+        let (mode, inline) = (registered.mode, registered.inline);
+        let descriptor =
+            Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
+        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline }, pcb))
+    }
+
+    /// Registers a descriptor another engine [`detach`](Self::detach)ed,
+    /// as the kind it was classified as there, and returns its id here.
+    /// A blocking mode the parcel counts carries over as it is, whatever
+    /// this engine's primary: the socket stays non-blocking until this
+    /// registration lets go (Q8). A socket the parcel left as found gets
+    /// what this primary needs, as at [`register`](Self::register).
+    ///
+    /// # Errors
+    ///
+    /// Returns the parcel intact if it was detached under another
+    /// [`ProcessControlBlock`] ([`ErrorKind::InvalidInput`]), the table is
+    /// full ([`ErrorKind::Busy`]), or the mode or the backend refuses it,
+    /// as for [`register`](Self::register).
+    pub fn adopt<'p, K: Kind>(
+        &mut self,
+        parcel: parcel::Descriptor<'p, K>,
+    ) -> Result<Registered<'env, K>, (Error, parcel::Descriptor<'p, K>)> {
+        let pcb = parcel.pcb();
+        if !core::ptr::eq(pcb, self.pcb) {
+            return Err((Error::new(ErrorKind::InvalidInput), parcel));
+        }
+        let contents = match parcel.take() {
+            Ok(contents) => contents,
+            Err(empty) => return Err((Error::new(ErrorKind::BadDescriptor), empty)),
+        };
+        match self.adopt_contents(contents, K::KIND) {
+            Ok(id) => Ok(Registered::new(id)),
+            Err((error, contents)) => Err((error, parcel::Descriptor::new(contents, pcb))),
+        }
+    }
+
+    /// Registers what a parcel held; hands it back unchanged on failure.
+    fn adopt_contents(
+        &mut self,
+        contents: parcel::Contents,
+        kind: ResourceKind,
+    ) -> Result<ResourceId<'env>, (Error, parcel::Contents)> {
+        let Some(vacant) = self.files.vacant() else {
+            return Err((Error::new(ErrorKind::Busy), contents));
+        };
+        let carried = contents.mode != ModeChange::Kept;
+        let mode = if carried {
+            contents.mode
+        } else {
+            match self.primary.adopt_mode(&contents.descriptor, kind, self.pcb) {
+                Ok(mode) => mode,
+                Err(error) => return Err((error, contents)),
+            }
+        };
+        let attachment = match self.primary.register(vacant.key().0, &contents.descriptor) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                // Only what this adoption set is undone; a count the
+                // parcel carried goes back with it.
+                if !carried {
+                    mode.undo(&contents.descriptor, self.pcb).ok();
+                }
+                return Err((error, contents));
+            }
+        };
+        let (index, generation) = vacant.insert(RegisteredFile {
+            inline: contents.inline,
+            descriptor: Arc::new(contents.descriptor),
+            attachment,
+            mode,
+            flights: 0,
+        });
+        Ok(ResourceId::new(index, generation))
+    }
+
+    /// Takes an unsubmitted operation out of this engine's brand as a
+    /// [`parcel::Operation`], for another engine to
+    /// [`adopt_op`](Self::adopt_op) (decision 46). Only an operation that
+    /// names nothing of this engine moves: no registered descriptor (move
+    /// it with [`detach`](Self::detach)) and no reservation's range.
+    /// Nothing in the engine changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation intact with [`ErrorKind::InvalidInput`] if
+    /// it names a registered descriptor or a reservation's range.
+    pub fn detach_op(
+        &self,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::Operation<S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        op.rebrand()
+            .map(parcel::Operation::new)
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })
+    }
+
+    /// Brands an operation another engine
+    /// [`detach_op`](Self::detach_op)ed with this engine, ready to
+    /// [`submit`](Self::submit).
+    #[must_use]
+    pub fn adopt_op(&self, parcel: parcel::Operation<S>) -> SyscallOp<'env, 'static, S>
+    where
+        S: parcel::Portable,
+    {
+        match parcel.into_op().rebrand() {
+            Ok(op) => op,
+            // It names nothing of any engine: rebranding cannot refuse.
+            Err(_) => branded_parcel(),
+        }
+    }
+
     /// Hands `op` to the first active backend that accepts it.
     ///
     /// Backends are offered the operation while it is still unsubmitted;
@@ -1131,7 +1359,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
         self.admit(op, Entry::Now)
     }
 
@@ -1163,7 +1391,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn queue(
         &mut self,
         op: SyscallOp<'env, 'static, S>,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'static, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'static, S>> {
         self.admit(op, Entry::Staged)
     }
 
@@ -1217,7 +1445,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn submit_chain<const N: usize>(
         &mut self,
         ops: [SyscallOp<'env, 'static, S>; N],
-    ) -> Result<[Ticket<Running>; N], RejectedChain<'env, S, N>> {
+    ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
         // A signal wait is retried by the driver when the kernel gives up
         // on it (`uring::Driver::terminal`), which a link cannot follow.
         if !self.primary.links()
@@ -1256,6 +1484,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let holds = requests.each_ref().map(registration);
         for ((op, cookie), hold) in ops.into_iter().zip(cookies).zip(holds) {
+            let on = count_flights(&mut self.files, &op);
             let phase = FlightPhase::Running(Held::submit(op));
             let Some(vacant) = self.slots.vacant() else {
                 // `next_keys` found room and nothing was inserted since.
@@ -1265,7 +1494,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
-            vacant.insert(Flight { backend, phase, hold });
+            vacant.insert(Flight { backend, phase, hold, on });
         }
         Ok(cookies.map(Ticket::new))
     }
@@ -1274,7 +1503,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
         entry: Entry,
-    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
         let kind = op.kind();
         // Checked before capacity, so a full engine still says "never"
         // rather than "retry" for an operation no backend takes.
@@ -1309,11 +1538,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             match lanes.offer(backend, cookie, &request, entry) {
                 Start::Accepted => {
                     begin_change(&self.reservations, &op);
+                    let on = count_flights(&mut self.files, &op);
                     let phase = FlightPhase::Running(Held::submit(op));
                     // Backends that act after `submit` returns hold their own
                     // reference (the kernel's, or `Target::persist`), and
                     // `unregister` hands staged entries over first.
-                    vacant.insert(Flight { backend, phase, hold: None });
+                    vacant.insert(Flight { backend, phase, hold: None, on });
                     return Ok(Ticket::new(cookie));
                 }
                 Start::Declined => {}
@@ -1333,7 +1563,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// or with its real result if it finished first. Its buffer stays with
     /// the engine until then. Cancelling an operation whose completion was
     /// already reaped does nothing.
-    pub fn cancel(&mut self, ticket: Ticket<Running>) -> Ticket<Canceling> {
+    pub fn cancel(&mut self, ticket: Ticket<'env, Running>) -> Ticket<'env, Canceling> {
         self.request_cancel(ticket.cookie());
         ticket.into_canceling()
     }
@@ -1364,6 +1594,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 limbo @ FlightPhase::Canceling(_) => limbo,
             },
             hold: flight.hold,
+            on: flight.on,
         });
     }
 
@@ -1461,6 +1692,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             debug_assert!(false, "completion for an unknown operation: {cookie:?}");
             return None;
         };
+        uncount_flights(&mut self.files, flight.on);
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -1494,12 +1726,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
         }
         let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
+        let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let done = unsafe { flight.phase.complete(outcome, created) };
-        self.end_change(&done, outcome);
+        self.end_change(change, outcome);
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1644,7 +1877,7 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
 /// Reservations, for an engine whose buffers are their committed granules.
 /// One engine takes reservations of one [`Access`](crate::state::Access),
 /// the one its buffer type names.
-impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
+impl<'env, 'r, A: crate::state::Access> Engine<'env, VmSlice<'r, A>> {
     /// Registers `reservation`, so that [`SyscallOp::VmCommit`],
     /// [`SyscallOp::VmDecommit`], [`SyscallOp::MemMap`] and
     /// [`SyscallOp::MemUnmap`] can change its granules through the
@@ -1671,34 +1904,27 @@ impl<'r, A: crate::state::Access> Engine<'_, VmSlice<'r, A>> {
     ///
     /// [`ErrorKind::Busy`] if the table is full
     /// ([`Config::registered_reservations`]).
-    pub fn register_reservation(&mut self, reservation: &'r Reservation<A>) -> Result<VmId, Error> {
+    pub fn register_reservation(
+        &mut self,
+        reservation: &'r Reservation<A>,
+    ) -> Result<VmId<'env>, Error> {
         let vacant = self.reservations.vacant().ok_or(Error::new(ErrorKind::Busy))?;
         // SAFETY: the engine holds `VmSlice<'r>`s, so `'r` outlives it and
         // its table, which never hands the registration out.
         let registration = unsafe { Registration::new(reservation) };
         let (index, generation) = vacant.insert(registration);
-        Ok(VmId { index, generation })
+        Ok(VmId::new(index, generation))
     }
 }
 
 impl<S: KernelSource> Engine<'_, S> {
     /// Marks the granules a finished change of them left, as its
     /// outcome says it left them (`vm::settle`).
-    fn end_change(&self, done: &Done<S>, outcome: TerminalOutcome) {
-        let (range, change) = if let Done::VmCommit(range) = *done {
-            (range, Change::Commit)
-        } else if let Done::VmDecommit(range) = *done {
-            (range, Change::Decommit)
-        } else if let Done::MemMap(range) = *done {
-            (range, Change::Map)
-        } else if let Done::MemUnmap(range) = *done {
-            (range, Change::Unmap)
-        } else {
+    fn end_change(&self, change: Option<(HeldRange, Change)>, outcome: TerminalOutcome) {
+        let Some((range, change)) = change else {
             return;
         };
-        if let Some(registration) =
-            self.reservations.get(range.region.index, range.region.generation)
-        {
+        if let Some(registration) = self.reservations.get(range.index, range.generation) {
             registration.get().end(range.first, range.count, change, Ended::from(outcome));
         }
     }
@@ -1856,6 +2082,32 @@ fn describe_all<'a, S: KernelSource, const N: usize>(
         *request = describe(op, files, reservations, primary, pcb)?;
     }
     Ok(requests)
+}
+
+/// Counts an accepted operation in the registrations it names, and
+/// returns them for its slot.
+fn count_flights<S: KernelSource>(
+    files: &mut Slots<RegisteredFile>,
+    op: &SyscallOp<'_, '_, S>,
+) -> [Option<ResourceId<'static>>; 2] {
+    op.registrations().map(|id| {
+        let id = id?;
+        let registered = files.get_mut(id.index, id.generation)?;
+        // The slot table bounds it far below `u32::MAX`.
+        registered.flights = registered.flights.saturating_add(1);
+        Some(ResourceId::new(id.index, id.generation))
+    })
+}
+
+/// Lets go of what [`count_flights`] counted. A registration let go of
+/// meanwhile (io_uring allows `unregister` then) is not found again: its
+/// slot's generation moved on.
+fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'static>>; 2]) {
+    for id in on.into_iter().flatten() {
+        if let Some(registered) = files.get_mut(id.index, id.generation) {
+            registered.flights = registered.flights.saturating_sub(1);
+        }
+    }
 }
 
 /// The registration a request's target belongs to, if any.
@@ -2078,7 +2330,7 @@ fn vm_request<'a, S: KernelSource>(
     } else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    let VmId { index, generation } = range.region;
+    let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
@@ -2110,7 +2362,7 @@ fn map_request<'a>(
     if offset.checked_rem(page) != Some(0) {
         return Err(invalid());
     }
-    let VmId { index, generation } = range.region;
+    let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
@@ -2450,8 +2702,8 @@ mod outcome_tests {
     fn maps_fail_quietly_and_unmaps_uncertainly() {
         use crate::buf::Heap;
         use crate::vm::{VmId, VmRange};
-        let region = VmId { index: 0, generation: 0 };
-        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        let region = VmId::new(0, 0);
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN }.unbranded();
         let (map, unmap) = (Held::<Heap, Running>::MemMap(range), Held::MemUnmap(range));
         assert_eq!(map.quiet_failure(), FailureEffect::NoEffect);
         assert_eq!(unmap.quiet_failure(), FailureEffect::Uncertain);
@@ -2466,8 +2718,8 @@ mod outcome_tests {
     fn reservation_changes_fail_quietly() {
         use crate::buf::Heap;
         use crate::vm::{VmId, VmRange};
-        let region = VmId { index: 0, generation: 0 };
-        let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+        let region = VmId::new(0, 0);
+        let range = VmRange { region, first: 0, count: NonZeroU32::MIN }.unbranded();
         for held in [Held::<Heap, Running>::VmCommit(range), Held::VmDecommit(range)] {
             assert_eq!(held.quiet_failure(), FailureEffect::NoEffect);
             assert_eq!(held.quiet_cancel(), CancelEffect::NoEffect);
@@ -2626,7 +2878,7 @@ mod tests {
     #[test]
     fn unproven_work_is_not_inline() {
         each(&WITH_INLINE, |engine| {
-            let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<Running>| {
+            let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<'_, Running>| {
                 assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
             };
             // A pipe can block.
@@ -4115,9 +4367,9 @@ mod tests {
 
     /// Submits a commit, decommit or unmap of `range` and returns its
     /// outcome.
-    fn change<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
-        range: VmRange,
+    fn change<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
+        range: VmRange<'e>,
         change: Change,
     ) -> TerminalOutcome {
         let op = match change {
@@ -4132,11 +4384,10 @@ mod tests {
         };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        let back = matches!(
-            done.done,
-            Done::VmCommit(back) | Done::VmDecommit(back) | Done::MemUnmap(back) if back == range
+        assert!(
+            matches!(done.done, Done::VmCommit | Done::VmDecommit | Done::MemUnmap),
+            "a change of granules completes as one"
         );
-        assert!(back, "the range comes back");
         done.outcome
     }
 
@@ -4212,7 +4463,7 @@ mod tests {
                 (SyscallOp::VmCommit { range: granules(id, 3, 2) }, ErrorKind::InvalidInput),
                 (SyscallOp::VmCommit { range: granules(id, u32::MAX, 1) }, ErrorKind::InvalidInput),
                 (
-                    SyscallOp::VmCommit { range: granules(VmId { index: 1, generation: 0 }, 0, 1) },
+                    SyscallOp::VmCommit { range: granules(VmId::new(1, 0), 0, 1) },
                     ErrorKind::BadDescriptor,
                 ),
             ];
@@ -4412,16 +4663,16 @@ mod tests {
     }
 
     /// Maps `file` from `offset` into `range` and returns the outcome.
-    fn map<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
+    fn map<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
         file: &impl AsFd,
         offset: u64,
-        range: VmRange,
+        range: VmRange<'e>,
     ) -> TerminalOutcome {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
         done.outcome
     }
 
@@ -4681,11 +4932,11 @@ mod tests {
 
     /// Maps `file` from `offset` into `range` on the caller's word and
     /// returns the outcome.
-    fn map_vouched<A: crate::state::Access>(
-        engine: &mut Engine<'_, VmSlice<'_, A>>,
+    fn map_vouched<'e, A: crate::state::Access>(
+        engine: &mut Engine<'e, VmSlice<'_, A>>,
         file: &impl AsFd,
         offset: u64,
-        range: VmRange,
+        range: VmRange<'e>,
     ) -> TerminalOutcome {
         // SAFETY: each test's file is its own; nothing but the
         // reservation's slices reads, writes or shrinks it while the
@@ -4694,7 +4945,7 @@ mod tests {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
         done.outcome
     }
 
@@ -5314,7 +5565,7 @@ mod tests {
     /// order.
     fn outcomes<const N: usize>(
         engine: &mut Engine<'_, Heap>,
-        tickets: &[Ticket<Running>; N],
+        tickets: &[Ticket<'_, Running>; N],
     ) -> [Option<TerminalOutcome>; N] {
         let mut outcomes = [None; N];
         while let Some(done) = engine.wait().expect("wait") {
@@ -6073,10 +6324,10 @@ mod tests {
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
                     | Done::MemAdvise(_)
-                    | Done::VmCommit(_)
-                    | Done::VmDecommit(_)
-                    | Done::MemMap(_)
-                    | Done::MemUnmap(_)
+                    | Done::VmCommit
+                    | Done::VmDecommit
+                    | Done::MemMap
+                    | Done::MemUnmap
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
@@ -6162,10 +6413,10 @@ mod tests {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
             | Done::MemAdvise(_)
-            | Done::VmCommit(_)
-            | Done::VmDecommit(_)
-            | Done::MemMap(_)
-            | Done::MemUnmap(_)
+            | Done::VmCommit
+            | Done::VmDecommit
+            | Done::MemMap
+            | Done::MemUnmap
             | Done::Write(_)
             | Done::Recv(_)
             | Done::Send(_)
@@ -6260,10 +6511,10 @@ mod tests {
 
     const STALLED_LEN: usize = 4 << 20;
 
-    fn send_zero_copy(
-        engine: &mut Engine<'_, Heap>,
+    fn send_zero_copy<'e>(
+        engine: &mut Engine<'e, Heap>,
         client: &std::net::TcpStream,
-    ) -> Ticket<Running> {
+    ) -> Ticket<'e, Running> {
         engine
             .submit(SyscallOp::SendZeroCopy {
                 target: client.as_fd().into(),
@@ -6746,6 +6997,216 @@ mod tests {
             let _ = only(engine);
             engine.unregister(id).expect("unregister");
         });
+    }
+
+    /// A detached descriptor moves to an engine on another thread, of any
+    /// primary, keeps its kind, and works there; the blocking mode the
+    /// sender set stays counted on the way and is restored by the
+    /// receiver's last registration (decision 46, Q8).
+    #[test]
+    fn detached_descriptors_move_between_engines() {
+        use crate::resource::Listener;
+        use std::net::{TcpListener, TcpStream};
+        // Let go by `unregister`, or by the receiving scope's end.
+        for (from, to, unregister) in ALL
+            .into_iter()
+            .flat_map(|f| ALL.into_iter().flat_map(move |t| [(f, t, true), (f, t, false)]))
+        {
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let address = listener.local_addr().expect("address");
+                let listener: OwnedFd = listener.into();
+                let kept = listener.try_clone().expect("dup");
+                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+                    let id = engine.register_as::<Listener>(listener).expect("register");
+                    engine.detach(&PCB, id).expect("detach")
+                })
+                .expect("engine");
+                // Detached, the mode is as the sender left it.
+                assert_eq!(nonblocking(&kept), from == EPOLL, "{from:?} -> {to:?}");
+                thread::scope(|threads| {
+                    threads
+                        .spawn(move || {
+                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
+                                let id = engine.adopt(parcel).expect("adopt");
+                                assert_eq!(
+                                    nonblocking(&kept),
+                                    from == EPOLL || to == EPOLL,
+                                    "{from:?} -> {to:?}"
+                                );
+                                if engine.supports(SyscallOpKind::Accept) {
+                                    let _ticket = engine
+                                        .submit(SyscallOp::Accept { target: id.into() })
+                                        .expect("submit");
+                                    let _client = TcpStream::connect(address).expect("connect");
+                                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                                }
+                                if unregister {
+                                    drop(engine.unregister(id).expect("unregister"));
+                                    assert!(!nonblocking(&kept), "{from:?} -> {to:?}: restored");
+                                }
+                            })
+                            .expect("engine");
+                            assert!(!nonblocking(&kept), "{from:?} -> {to:?}: the scope's end");
+                        })
+                        .join()
+                        .expect("thread");
+                });
+            }
+        }
+    }
+
+    /// An unsubmitted operation, its buffer with it, moves to an engine
+    /// on another thread, of any primary, and runs there; one naming a
+    /// registered descriptor stays, handed back intact (decision 46).
+    #[test]
+    fn detached_operations_move_between_engines() {
+        // A `'static` borrow, as a detached operation needs.
+        let file: &'static OwnedFd = {
+            static mut FILE: Option<OwnedFd> = None;
+            let pointer = &raw mut FILE;
+            // SAFETY: `pointer` is `FILE`'s, valid for `'static`, and the
+            // harness runs this test function once, so this is the only
+            // reference to `FILE` ever made.
+            let slot = unsafe { &mut *pointer };
+            slot.insert(memfd())
+        };
+        for from in ALL {
+            for to in ALL {
+                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+                    let mut buf = IoBuf::new(Heap::new(5));
+                    buf.fill_from(b"moved");
+                    let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
+                    let (reader, _writer) = std::io::pipe().expect("pipe");
+                    let id = engine.register(reader).expect("register");
+                    let named = read_op(id.into(), 8);
+                    let refused = engine.detach_op(named).expect_err("names a registration");
+                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                    let Some(TargetDescriptor::Registered(back)) = refused.op.target() else {
+                        panic!("handed back changed");
+                    };
+                    assert_eq!(back, id.id());
+                    engine.detach_op(op).expect("detach")
+                })
+                .expect("engine");
+                thread::scope(|threads| {
+                    threads
+                        .spawn(move || {
+                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
+                                let op = engine.adopt_op(parcel);
+                                let _ticket = engine.submit(op).expect("submit");
+                                let done = only(engine);
+                                assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+                            })
+                            .expect("engine");
+                        })
+                        .join()
+                        .expect("thread");
+                });
+                let mut bytes = [0_u8; 5];
+                assert_eq!(rustix::io::pread(file, &mut bytes, 0).expect("pread"), 5);
+                assert_eq!(&bytes, b"moved", "{from:?} -> {to:?}");
+            }
+        }
+    }
+
+    /// Detach refuses what `unregister` refuses, and a block that is not
+    /// the engine's; the descriptor then stays registered.
+    #[test]
+    fn detach_refuses_and_leaves_the_registration() {
+        use crate::resource::{Seekable, Sequential};
+        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+        for backends in ALL {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let (reader, _writer) = std::io::pipe().expect("pipe");
+                let id = engine.register_as::<Sequential>(reader).expect("register");
+                let wrong = engine.detach(&OTHER, id).expect_err("another block");
+                assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
+                // Every primary refuses while an operation names it, also
+                // io_uring, whose operations hold the kernel's reference
+                // (which `unregister` does not wait for): running, ...
+                if backends != POOL {
+                    let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
+                    let busy = engine.detach(&PCB, id).expect_err("in flight");
+                    assert_eq!(busy.kind(), ErrorKind::Busy);
+                    let _canceling = engine.cancel(ticket);
+                    let _ = only(engine);
+                }
+                // ... or finished but not reaped. An operation on another
+                // registration does not count.
+                let file = engine.register_as::<Seekable>(memfd()).expect("register");
+                let _ticket = engine.submit(read_op(file.into(), 8)).expect("submit");
+                let busy = engine.detach(&PCB, file).expect_err("not reaped");
+                assert_eq!(busy.kind(), ErrorKind::Busy);
+                let _ = only(engine);
+                drop(engine.detach(&PCB, file).expect("reaped"));
+                let parcel = engine.detach(&PCB, id).expect("detach");
+                let stale = engine.detach(&PCB, id).expect_err("gone");
+                assert_eq!(stale.kind(), ErrorKind::BadDescriptor);
+                drop(parcel);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A refused adoption hands the parcel back intact, to be adopted
+    /// later: from an engine on another block, or with a full table.
+    #[test]
+    fn a_refused_adoption_hands_the_parcel_back() {
+        use crate::resource::Sequential;
+        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+        for backends in ALL {
+            let socket = stream_socket();
+            let kept = socket.try_clone().expect("dup");
+            let parcel = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_as::<Sequential>(socket).expect("register");
+                engine.detach(&PCB, id).expect("detach")
+            })
+            .expect("engine");
+            let parcel = Engine::<Heap>::scope(&OTHER, &config(backends), |engine| {
+                let (error, parcel) = engine.adopt(parcel).expect_err("another block");
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                parcel
+            })
+            .expect("engine");
+            let full = config(backends).with_registered_files(1);
+            Engine::<Heap>::scope(&PCB, &full, |engine| {
+                let other = engine.register(memfd()).expect("register");
+                let (error, parcel) = engine.adopt(parcel).expect_err("full");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                assert_eq!(nonblocking(&kept), backends == EPOLL, "the count is still held");
+                drop(engine.unregister(other).expect("unregister"));
+                let id = engine.adopt(parcel).expect("adopt");
+                drop(engine.unregister(id).expect("unregister"));
+            })
+            .expect("engine");
+            assert!(!nonblocking(&kept), "{backends:?}");
+        }
+    }
+
+    /// A parcel dropped unadopted lets go of its count, restoring the
+    /// mode if no other registration needs it, and closes the descriptor.
+    #[test]
+    fn an_unadopted_parcel_restores_the_mode_and_closes() {
+        use crate::resource::Sequential;
+        Engine::<Heap>::scope(&PCB, &config(EPOLL), |engine| {
+            let socket = stream_socket();
+            let kept = socket.try_clone().expect("dup");
+            let first = engine.register(socket.try_clone().expect("dup")).expect("register");
+            let second = engine.register_as::<Sequential>(socket).expect("register");
+            let parcel = engine.detach(&PCB, second).expect("detach");
+            drop(engine.unregister(first).expect("unregister"));
+            assert!(nonblocking(&kept), "the parcel still counts");
+            drop(parcel);
+            assert!(!nonblocking(&kept), "its drop restores the mode");
+
+            let (ours, peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+            let id = engine.register_as::<Sequential>(ours).expect("register");
+            drop(engine.detach(&PCB, id).expect("detach"));
+            let mut byte = [0_u8; 1];
+            assert_eq!(std::io::Read::read(&mut &peer, &mut byte).expect("read"), 0, "closed");
+        })
+        .expect("engine");
     }
 
     #[test]

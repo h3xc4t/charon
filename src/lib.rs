@@ -82,6 +82,7 @@ mod inline;
 mod num;
 pub mod op;
 pub mod options;
+pub mod parcel;
 pub mod path;
 mod pool;
 pub mod process;

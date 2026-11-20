@@ -977,7 +977,8 @@ allocator metadata from backing memory:
     30.)* A `Reservation` (`src/vm.rs`) is reserved before the scope
     (`mmap` with `PROT_NONE`, `VirtualAlloc` `MEM_RESERVE`) and released
     by dropping it, like a slab; `Engine::register_reservation` borrows
-    it and returns a generation-checked `VmId`. `VmCommit` / `VmDecommit`
+    it and returns a generation-checked `VmId<'e>`, branded with the
+    engine (decision 46). `VmCommit` / `VmDecommit`
     change its granules on the pool (`mprotect` + `MADV_POPULATE_WRITE`,
     Q6; `mprotect` + `MADV_DONTNEED`; `VirtualAlloc` `MEM_COMMIT` /
     `VirtualFree` `MEM_DECOMMIT`), with each granule's state (reserved,
@@ -1040,6 +1041,10 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   `closesocket`); `Statx` of an open file that is not a directory
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **`Transfer`, data ports and planning (decisions 39–41).**
+- **Bundled hand-over (decision 46):** an operation and the registered
+  descriptors it names in one parcel, which adopt registers before it
+  re-brands the operation. Descriptors and operations that name none
+  move apart today (`parcel::Descriptor`, `parcel::Operation`).
 - **Hard links and engine-side linking:** `IOSQE_IO_HARDLINK`, and chains
   on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
@@ -1274,7 +1279,7 @@ Each phase unlocks the next without breaking earlier invariants:
 ### Order from here
 
 Adopted by the user on 2026-11-19 (journal `COMPLETION-ENGINE:0096`).
-It places decisions 37–45 among the items above, each step after what
+It places decisions 37–46 among the items above, each step after what
 it needs:
 
 1. *(Done.)* Decision 37, limits as refusals, including `SIGXFSZ`
@@ -1288,6 +1293,20 @@ it needs:
    directories, the blocking mode. Offsets by type move to item 5. It comes first because graph edges that hand
    descriptors along (40), listener steering (the listener's descriptor)
    and `RawFcntl` (44 guards engine-owned descriptors) all rest on it.
+
+3a. *(Done, branch `feature/engine-handoff`, stacked on
+   `feature/registered-resources`.)* `Ticket` and `VmId` branded with
+   the engine's `'e`, each in a commit of its own: a foreign ticket
+   cancelled another engine's operation (decision 46, prerequisite).
+
+3b. Hand-over between engines (decision 46): `Parcel`,
+   `Engine::detach` and `Engine::adopt` for unsubmitted operations and
+   registered descriptors, the mode count held across the move.
+   *(Done: `parcel::Descriptor`, `parcel::Operation`; an operation
+   bundled with its descriptors is deferred.)* It
+   follows 3 because a registered descriptor is what it moves, and
+   comes before 4 so that a listener can be moved once it is built.
+
 4. `Bind`, `Listen` and `SocketSetup` (the front of item 11, decisions
    42 and 43), which wire `options.rs`. No new option types before
    these consume the existing ones.
@@ -2220,3 +2239,112 @@ The questions previously open here are settled by Design decisions 6,
     engine while in flight. Ruled by the user: "continue, that state is
     reserved for the T3 cases and possibly some T2 we encounter in the
     future".
+46. **Engines hand a closed set of objects to each other through
+    types, not a mailbox.** Charon is thread-per-core: an
+    engine stays on its thread, `!Send + !Sync`, and an object moves
+    to another engine only by an explicit hand-over, never by sharing
+    one runtime between threads. Ruled by the user (journal
+    `COMPLETION-ENGINE:0111`): a closed set of API objects, operations
+    included. What can move is decided by what an object names, not by
+    whether it is `Send`: a value branded with one engine's `'e` names
+    that engine and cannot travel, since two engines' brands are
+    unrelated lifetimes. Measured and probed on Linux 7.3 (journal
+    `COMPLETION-ENGINE:0112`):
+    - **Moves as it is:** `IoBuf<Heap, _>` outside the engine,
+      `KernelPath`, `MetadataBuf`, `SignalBuf`, `AddrBuf`, an
+      unregistered `OwnedDescriptor`, and a `Completion`'s buffer and
+      outcome (its cookie means nothing to another engine). They are
+      `Send` and name no engine; the user's own channel carries them.
+    - **Moves by a checked detach and adopt:** an unsubmitted
+      `SyscallOp`, and a registered descriptor. `Engine::detach` turns
+      one into a parcel that names no engine and is `Send`;
+      `Engine::adopt` on the receiving engine brands it again. A refused
+      detach or adopt returns the object intact (`Rejected`), as
+      `submit` does. An operation is detached only if its descriptors
+      outlive any borrow (`'fd = 'static`) and it names no registered
+      id, or the descriptors it names are detached with it in one
+      parcel, which adopt registers before it re-brands the
+      operation. A registered descriptor is detached only while no
+      operation in flight names it, finished or not, until its
+      completion is reaped (`Busy` otherwise), on every primary: each
+      registration counts the operations naming it. Ruled by the user
+      over the alternative of allowing it on io_uring, whose
+      operations hold the kernel's own reference to a fixed file, so
+      `unregister` does not wait for them; a detach does, so no
+      operation of the sending engine runs on a descriptor another
+      engine has. It leaves
+      every subsystem of the sending engine (io_uring's file table,
+      epoll or kqueue interest), and keeps the kind it was classified
+      as: adopt does not classify it again. Its blocking mode does not
+      flap on the way: the parcel holds one count in the
+      `ProcessControlBlock`'s mode table (Q8) from detach until adopt
+      has joined the receiving engine's count, and a parcel dropped
+      unadopted releases its count (restoring the mode if it was the
+      last) and closes the descriptor. A count the parcel holds carries
+      over into the receiving registration whatever its primary, so a
+      socket moved from epoll to io_uring stays non-blocking until that
+      registration lets go; a socket the parcel left as found gets what
+      the receiving primary needs, as at `register`. A parcel names the
+      `ProcessControlBlock` it was detached under: `detach` takes the
+      block again (`InvalidInput` unless it is the engine's), so the
+      parcel borrows it beyond the engine's scope (`'static` for a
+      `static` block), and adopt on an engine of another block refuses
+      it with `InvalidInput`.
+      *Built for descriptors* (`src/parcel.rs`, `Engine::detach`,
+      `Engine::adopt`), tested on io_uring, epoll and the pool, every
+      pair across threads. *Built for operations* that name nothing of
+      their engine (`Engine::detach_op`, `Engine::adopt_op`,
+      `parcel::Operation<S>`): a registered descriptor or a
+      reservation's range is refused with `InvalidInput`, the operation
+      handed back, and the buffer source must be `parcel::Portable`
+      (sealed; `Heap` only), so a slab's buffer does not compile.
+      Bundling an operation with its descriptors is deferred.
+      Parcels are a sealed trait (`Parcel`) with a `compile_fail`
+      doctest against an outside implementation, and each member has
+      a `const` assertion that it is `Send`.
+    - **Never moves:** the `Engine`, `Remote` aside (it already crosses
+      threads to wake its engine); `Ticket<Running>`,
+      `Ticket<Canceling>` and `StreamTicket`; buffers in flight; `task`
+      futures. Each names an operation one engine's kernel state is
+      running: cancel it or let it complete, then move the result.
+    - **Stays bound to its engine:** `Slab`, `SlabSlice`,
+      `Reservation` and `VmSlice`. Their metadata is a `RefCell` in the
+      engine's scope and their memory may be registered with its
+      kernel state (io_uring's fixed buffers). Ruled by the user: "The
+      slab and reservation memory stay bound to the engine they are
+      from" (journal `COMPLETION-ENGINE:0113`). Bytes leave them by a
+      copy into a `Heap` buffer, which moves.
+    - **Windows:** associating a handle with a completion port is
+      permanent (decision 16), so a registered handle the port knows
+      cannot be detached; detach answers `Unsupported` on IOCP for
+      it. `FileReplaceCompletionInformation` (`NtSetInformationFile`)
+      may lift that; it is unverified and needs probing on Windows.
+    - **io_uring:** `IORING_OP_MSG_RING` with `IORING_MSG_SEND_FD`
+      could install a fixed file straight into another ring. It is a
+      candidate fast path for adopt between two io_uring engines, not
+      probed; the parcel path above is the baseline.
+
+    Charon provides the types, not a mailbox. Ruled by the user:
+    "charon should only provide the types" (journal
+    `COMPLETION-ENGINE:0113`). The user moves a parcel over a channel
+    of their choice and wakes the receiving engine with its `Remote`
+    (`Remote::wake`, seen by `wait_or_wake`), posting before waking
+    (§11 of `AGENTS.md`, "post, then notify"). Charon adds no queue,
+    so it adds no capacity of its own to bound.
+
+    *Prerequisite:* every value that names one engine's state must be
+    branded with that engine, or a hand-over cannot keep them apart.
+    `Ticket` was not: it is now `Ticket<'e, P>`, invariant in `'e` like
+    `ResourceId`, and a ticket from another engine does not compile
+    (`compile_fail` doctest on `Ticket`). Measured before the fix:
+    engine A's ticket passed to engine B's `cancel` ended B's unrelated
+    operation in the same slot and generation (`Canceled(NoEffect)` on
+    B's read, on io_uring and epoll; journal `COMPLETION-ENGINE:0112`).
+    `VmId<'e>` and `VmRange<'e>` are branded the same way (a foreign
+    one was not tried at run time; the brand closes it by type). The
+    four changes of granules (`Done::VmCommit`, `VmDecommit`, `MemMap`,
+    `MemUnmap`) no longer hand the range back: a branded range there
+    would brand `Done`, `Completion` and `Wakeup` with `'e`, and keep
+    a completion from leaving the scope whole. The caller keeps the
+    range (it is `Copy`). Ruled by the user ("Unit variants", journal
+    `COMPLETION-ENGINE:0115`).

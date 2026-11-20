@@ -998,7 +998,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// it.
     VmCommit {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Return the memory behind committed granules of a
     /// [`Reservation`](crate::vm::Reservation) registered with this
@@ -1020,7 +1020,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// may keep the pages.
     VmDecommit {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Map `range.count` granules of `target`, from `offset`, into
     /// reserved granules of a
@@ -1096,7 +1096,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the mapping starts in the file.
         offset: u64,
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
         /// The caller's word that nothing else changes the file while
         /// the view lives, for a view user code reads (and writes) where
         /// charon cannot check it; `None` for the routes that need none.
@@ -1115,7 +1115,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// the blocking pool of Linux.
     MemUnmap {
         /// The granules.
-        range: VmRange,
+        range: VmRange<'e>,
     },
     /// Complete after `duration`. Uses no descriptor.
     Timeout {
@@ -1231,7 +1231,204 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
 }
 
+/// `target` under another engine's brand, if it names no registered
+/// descriptor.
+const fn unbranded<'b, 'fd>(
+    target: TargetDescriptor<'_, 'fd>,
+) -> Option<TargetDescriptor<'b, 'fd>> {
+    match target {
+        TargetDescriptor::Borrowed(descriptor) => Some(TargetDescriptor::Borrowed(descriptor)),
+        TargetDescriptor::Registered(_) => None,
+    }
+}
+
+/// The registration `target` names, if it names one.
+const fn registered<'e>(target: Option<TargetDescriptor<'e, '_>>) -> Option<ResourceId<'e>> {
+    match target {
+        Some(TargetDescriptor::Registered(id)) => Some(id),
+        Some(TargetDescriptor::Borrowed(_)) | None => None,
+    }
+}
+
+/// An operand names its engine's state, so it cannot move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Branded;
+
+/// `dir` under another engine's brand, if it names no registered
+/// directory.
+const fn unbranded_dir<'b, 'fd>(
+    dir: Option<DirectoryDescriptor<'_, 'fd>>,
+) -> Result<Option<DirectoryDescriptor<'b, 'fd>>, Branded> {
+    match dir {
+        None => Ok(None),
+        Some(DirectoryDescriptor::Borrowed(descriptor)) => {
+            Ok(Some(DirectoryDescriptor::Borrowed(descriptor)))
+        }
+        Some(DirectoryDescriptor::Registered(_)) => Err(Branded),
+    }
+}
+
 impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
+    /// The same operation under the brand `'b`, if it names nothing of
+    /// its engine: no registered descriptor and no reservation's range
+    /// (decision 46). Otherwise hands it back unchanged.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
+    pub(crate) fn rebrand<'b>(self) -> Result<SyscallOp<'b, 'fd, S>, Self> {
+        Ok(match self {
+            Self::Read { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Read { target, buf, offset });
+                };
+                SyscallOp::Read { target: t, buf, offset }
+            }
+            Self::Write { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Write { target, buf, offset });
+                };
+                SyscallOp::Write { target: t, buf, offset }
+            }
+            Self::Recv { target, buf } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
+                SyscallOp::Recv { target: t, buf }
+            }
+            Self::Send { target, buf } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
+                SyscallOp::Send { target: t, buf }
+            }
+            Self::SendZeroCopy { target, buf } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::SendZeroCopy { target, buf });
+                };
+                SyscallOp::SendZeroCopy { target: t, buf }
+            }
+            Self::Socket { domain, kind } => SyscallOp::Socket { domain, kind },
+            Self::Accept { target } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
+                SyscallOp::Accept { target: t }
+            }
+            Self::Connect { target, address } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Connect { target, address });
+                };
+                SyscallOp::Connect { target: t, address }
+            }
+            Self::Shutdown { target, how } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
+                SyscallOp::Shutdown { target: t, how }
+            }
+            Self::OpenAt { dir, path, access, disposition } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::OpenAt { dir, path, access, disposition });
+                };
+                SyscallOp::OpenAt { dir: d, path, access, disposition }
+            }
+            Self::Close { descriptor } => SyscallOp::Close { descriptor },
+            Self::Statx { dir, path, symlinks, buf } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::Statx { dir, path, symlinks, buf });
+                };
+                SyscallOp::Statx { dir: d, path, symlinks, buf }
+            }
+            Self::MkdirAt { dir, path } => {
+                let Ok(d) = unbranded_dir(dir) else { return Err(Self::MkdirAt { dir, path }) };
+                SyscallOp::MkdirAt { dir: d, path }
+            }
+            Self::UnlinkAt { dir, path, kind } => {
+                let Ok(d) = unbranded_dir(dir) else {
+                    return Err(Self::UnlinkAt { dir, path, kind });
+                };
+                SyscallOp::UnlinkAt { dir: d, path, kind }
+            }
+            Self::RenameAt { from_dir, from, to_dir, to } => {
+                let (Ok(f), Ok(t)) = (unbranded_dir(from_dir), unbranded_dir(to_dir)) else {
+                    return Err(Self::RenameAt { from_dir, from, to_dir, to });
+                };
+                SyscallOp::RenameAt { from_dir: f, from, to_dir: t, to }
+            }
+            Self::FsSync { target, data_only } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::FsSync { target, data_only });
+                };
+                SyscallOp::FsSync { target: t, data_only }
+            }
+            Self::Fallocate { target, offset, len, mode } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Fallocate { target, offset, len, mode });
+                };
+                SyscallOp::Fallocate { target: t, offset, len, mode }
+            }
+            Self::Splice { from, from_offset, to, to_offset, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::Splice { from, from_offset, to, to_offset, len });
+                };
+                SyscallOp::Splice { from: f, from_offset, to: t, to_offset, len }
+            }
+            Self::Tee { from, to, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::Tee { from, to, len });
+                };
+                SyscallOp::Tee { from: f, to: t, len }
+            }
+            Self::CopyFileRange { from, from_offset, to, to_offset, len } => {
+                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                    return Err(Self::CopyFileRange { from, from_offset, to, to_offset, len });
+                };
+                SyscallOp::CopyFileRange { from: f, from_offset, to: t, to_offset, len }
+            }
+            Self::MemAdvise { buf, advice } => SyscallOp::MemAdvise { buf, advice },
+            // A reservation's range is its engine's.
+            op @ (Self::VmCommit { .. }
+            | Self::VmDecommit { .. }
+            | Self::MemMap { .. }
+            | Self::MemUnmap { .. }) => return Err(op),
+            Self::Timeout { duration } => SyscallOp::Timeout { duration },
+            Self::LinkTimeout { duration } => SyscallOp::LinkTimeout { duration },
+            Self::SignalWait { buf } => SyscallOp::SignalWait { buf },
+            Self::ResolveDns { host, port, family, buf } => {
+                SyscallOp::ResolveDns { host, port, family, buf }
+            }
+        })
+    }
+
+    /// Every registered descriptor the operation names, at most two: what
+    /// [`Engine::detach`](crate::engine::Engine::detach) waits for while
+    /// the operation is in flight (decision 46).
+    pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
+        let second = match self {
+            Self::Splice { from, .. }
+            | Self::Tee { from, .. }
+            | Self::CopyFileRange { from, .. } => Some(*from),
+            Self::RenameAt { to_dir: Some(dir), .. } => Some(dir.as_target()),
+            Self::RenameAt { to_dir: None, .. }
+            | Self::Read { .. }
+            | Self::Write { .. }
+            | Self::Recv { .. }
+            | Self::Send { .. }
+            | Self::SendZeroCopy { .. }
+            | Self::Socket { .. }
+            | Self::Accept { .. }
+            | Self::Connect { .. }
+            | Self::Shutdown { .. }
+            | Self::OpenAt { .. }
+            | Self::Close { .. }
+            | Self::Statx { .. }
+            | Self::MkdirAt { .. }
+            | Self::UnlinkAt { .. }
+            | Self::FsSync { .. }
+            | Self::Fallocate { .. }
+            | Self::MemAdvise { .. }
+            | Self::VmCommit { .. }
+            | Self::VmDecommit { .. }
+            | Self::MemMap { .. }
+            | Self::MemUnmap { .. }
+            | Self::Timeout { .. }
+            | Self::LinkTimeout { .. }
+            | Self::SignalWait { .. }
+            | Self::ResolveDns { .. } => None,
+        };
+        [registered(self.target()), registered(second)]
+    }
+
     /// What the operation acts on, if anything: for a path operation, the
     /// directory its (first) path is resolved in.
     #[must_use]
@@ -1383,14 +1580,17 @@ pub enum Done<S: KernelSource> {
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),
-    /// The granules committed, or reserved again if the commit failed.
-    VmCommit(VmRange),
-    /// The granules decommitted.
-    VmDecommit(VmRange),
-    /// The granules mapping the file, or as the outcome left them.
-    MemMap(VmRange),
-    /// The granules reserved again, or as the outcome left them.
-    MemUnmap(VmRange),
+    /// Nothing to return: the caller keeps the range (it is `Copy`). The
+    /// granules are committed, or reserved again if the commit failed.
+    VmCommit,
+    /// Nothing to return; the granules are decommitted.
+    VmDecommit,
+    /// Nothing to return; the granules map the file, or are as the
+    /// outcome left them.
+    MemMap,
+    /// Nothing to return; the granules are reserved again, or as the
+    /// outcome left them.
+    MemUnmap,
     /// Nothing to return.
     Timeout,
     /// Nothing to return. `Completed(0)`: the time ran out, and the
@@ -1510,7 +1710,8 @@ pub struct Completion<S: KernelSource> {
     pub done: Done<S>,
 }
 
-/// Proof that an operation was submitted, in phase `P`.
+/// Proof that an operation was submitted to the engine of lifetime `'e`,
+/// in phase `P`.
 ///
 /// The ticket is a plain token: dropping it neither cancels the operation
 /// nor loses its completion. Cancelling consumes a `Ticket<Running>` and
@@ -1518,19 +1719,46 @@ pub struct Completion<S: KernelSource> {
 ///
 /// ```compile_fail,E0382
 /// # use charon::{buf::Heap, engine::Engine, op::Ticket, state::Running};
-/// fn twice(engine: &mut Engine<'_, Heap>, ticket: Ticket<Running>) {
+/// fn twice<'e>(engine: &mut Engine<'e, Heap>, ticket: Ticket<'e, Running>) {
 ///     let _ = engine.cancel(ticket);
 ///     let _ = engine.cancel(ticket); // use of moved value
 /// }
 /// ```
+///
+/// The ticket is branded with its engine's invariant lifetime, as a
+/// registered id is ([`crate::resource`]): another engine's slot of the
+/// same index and generation is a different operation, so a ticket from
+/// another engine does not compile:
+///
+/// ```compile_fail,E0521
+/// # use std::os::fd::AsFd;
+/// # use charon::{buf::{Heap, IoBuf}, engine::{Config, Engine}, op::SyscallOp};
+/// # use charon::process::ProcessControlBlock;
+/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
+/// let config = Config::default();
+/// let (reader, _writer) = std::io::pipe().unwrap();
+/// Engine::<Heap>::scope(&PCB, &config, |outer| {
+///     let buf = IoBuf::new(Heap::new(8));
+///     let read = SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None };
+///     let ticket = outer.submit(read).unwrap();
+///     Engine::<Heap>::scope(&PCB, &config, |inner| {
+///         let _ = inner.cancel(ticket); // `ticket` is branded with `outer`
+///     })
+///     .ok();
+/// })
+/// .ok();
+/// ```
 #[derive(Debug)]
 #[must_use = "the cookie is needed to match the completion"]
-pub struct Ticket<P: Phase> {
+pub struct Ticket<'e, P: Phase> {
     cookie: CompletionCookie,
     phase: PhantomData<fn() -> P>,
+    /// Makes `'e` invariant, so no other engine's lifetime may stand in
+    /// for it.
+    brand: PhantomData<fn(&'e ()) -> &'e ()>,
 }
 
-impl<P: Phase> Ticket<P> {
+impl<P: Phase> Ticket<'_, P> {
     /// The value that the matching [`Completion`] will carry.
     #[must_use]
     pub const fn cookie(&self) -> CompletionCookie {
@@ -1538,19 +1766,96 @@ impl<P: Phase> Ticket<P> {
     }
 }
 
-impl Ticket<Running> {
+impl<'e> Ticket<'e, Running> {
     pub(crate) const fn new(cookie: CompletionCookie) -> Self {
-        Self { cookie, phase: PhantomData }
+        Self { cookie, phase: PhantomData, brand: PhantomData }
     }
 
-    pub(crate) const fn into_canceling(self) -> Ticket<Canceling> {
-        Ticket { cookie: self.cookie, phase: PhantomData }
+    pub(crate) const fn into_canceling(self) -> Ticket<'e, Canceling> {
+        Ticket { cookie: self.cookie, phase: PhantomData, brand: PhantomData }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AnySignal, RealtimeSignal, Signal, SignalSet};
+
+    /// An operation reports every registration it names, its output's
+    /// first: what `Engine::detach` waits for (decision 46).
+    #[test]
+    fn operations_report_the_registrations_they_name() {
+        use core::time::Duration;
+
+        use super::{DirectoryDescriptor, SyscallOp, TargetDescriptor};
+        use crate::buf::Heap;
+        use crate::resource::{Registered, ResourceId};
+
+        type Op<'e> = SyscallOp<'e, 'static, Heap>;
+        let (a, b) = (ResourceId::new(0, 1), ResourceId::new(1, 1));
+        let tee: Op<'_> = SyscallOp::Tee {
+            from: TargetDescriptor::Registered(a),
+            to: TargetDescriptor::Registered(b),
+            len: 1,
+        };
+        assert_eq!(tee.registrations(), [Some(b), Some(a)]);
+        let rename: Op<'_> = SyscallOp::RenameAt {
+            from_dir: None,
+            from: c"f".to_owned().into(),
+            to_dir: Some(DirectoryDescriptor::Registered(Registered::new(a))),
+            to: c"t".to_owned().into(),
+        };
+        assert_eq!(rename.registrations(), [None, Some(a)]);
+        let timeout: Op<'_> = SyscallOp::Timeout { duration: Duration::ZERO };
+        assert_eq!(timeout.registrations(), [None, None]);
+    }
+
+    /// Only an operation that names nothing of its engine takes another
+    /// brand; one that does comes back as it was (decision 46).
+    #[test]
+    fn rebranding_refuses_what_names_an_engine() {
+        use core::num::NonZeroU32;
+        use core::time::Duration;
+
+        use super::{DirectoryDescriptor, SyscallOp, TargetDescriptor};
+        use crate::buf::{Heap, IoBuf};
+        use crate::resource::{Registered, ResourceId};
+        use crate::vm::{VmId, VmRange};
+
+        type Op<'e> = SyscallOp<'e, 'static, Heap>;
+        let id = ResourceId::new(0, 1);
+        let range = VmRange { region: VmId::new(0, 1), first: 0, count: NonZeroU32::MIN };
+        let refused: [Op<'_>; 4] = [
+            SyscallOp::Read {
+                target: TargetDescriptor::Registered(id),
+                buf: IoBuf::new(Heap::new(8)),
+                offset: None,
+            },
+            SyscallOp::Tee {
+                from: TargetDescriptor::Registered(id),
+                to: TargetDescriptor::Registered(id),
+                len: 1,
+            },
+            SyscallOp::MkdirAt {
+                dir: Some(DirectoryDescriptor::Registered(Registered::new(id))),
+                path: c"d".to_owned().into(),
+            },
+            SyscallOp::VmCommit { range },
+        ];
+        for op in refused {
+            let kind = op.kind();
+            let back = op.rebrand::<'_>().expect_err("names an engine");
+            assert_eq!(back.kind(), kind);
+        }
+        let moved: [Op<'_>; 2] = [
+            SyscallOp::Timeout { duration: Duration::from_secs(1) },
+            SyscallOp::MemAdvise { buf: IoBuf::new(Heap::new(8)), advice: super::Advice::WillNeed },
+        ];
+        for op in moved {
+            let kind = op.kind();
+            let op: Op<'_> = op.rebrand().expect("names no engine");
+            assert_eq!(op.kind(), kind);
+        }
+    }
 
     fn realtime(offset: u8) -> RealtimeSignal {
         RealtimeSignal::new(offset).expect("in range")

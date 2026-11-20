@@ -421,27 +421,27 @@ mod linux {
         Reservation::with_access(order, COUNT).expect("reserve")
     }
 
-    fn range<'r>(
-        engine: &mut Engine<'_, VmSlice<'r, KernelOnly>>,
+    fn range<'e, 'r>(
+        engine: &mut Engine<'e, VmSlice<'r, KernelOnly>>,
         r: &'r Reservation<KernelOnly>,
-    ) -> VmRange {
+    ) -> VmRange<'e> {
         let region = engine.register_reservation(r).expect("register");
         VmRange { region, first: 0, count: COUNT.try_into().expect("count") }
     }
 
-    fn map(
-        engine: &mut Engine<'_, VmSlice<'_, KernelOnly>>,
+    fn map<'e>(
+        engine: &mut Engine<'e, VmSlice<'_, KernelOnly>>,
         file: &File,
-        range: VmRange,
+        range: VmRange<'e>,
     ) -> TerminalOutcome {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = engine.wait().expect("wait").expect("in flight");
-        assert!(matches!(done.done, Done::MemMap(back) if back == range), "the range comes back");
+        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
         done.outcome
     }
 
-    fn unmap(engine: &mut Engine<'_, VmSlice<'_, KernelOnly>>, range: VmRange) {
+    fn unmap<'e>(engine: &mut Engine<'e, VmSlice<'_, KernelOnly>>, range: VmRange<'e>) {
         let _ticket = engine.submit(SyscallOp::MemUnmap { range }).expect("submit");
         let done = engine.wait().expect("wait").expect("in flight");
         assert_eq!(done.outcome, TerminalOutcome::Completed(0), "unmapped");
