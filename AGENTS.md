@@ -776,6 +776,11 @@ When a lint's setting changes, update this section and the override table
   shorter (let chains, `cast_signed`, `is_none_or`, inline `const`
   blocks, and the like); do not keep an older idiom for a lower MSRV.
 - Do not commit unless asked.
+- Major features go on `feature/<slug>`, branched from `main`. Push and
+  merge only when asked. A pull request opens as a draft
+  (`gh pr create --draft`) and is marked ready only when asked; after
+  the merge, the source branch is deleted, on GitHub and locally
+  (`gh pr merge --merge --delete-branch`).
 
 ## 17. Review checklist
 
