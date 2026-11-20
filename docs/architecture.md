@@ -388,38 +388,44 @@ registered only, so the kind is the type and offsets go by type; submit
 makes no system call to classify (ruled "Registered only", journal
 `COMPLETION-ENGINE:0129`). Registration also records what carries a
 descriptor's bytes (`sys::Medium`: socket, pipe, other, by `fstat`), and
-`describe` lowers the transfer to one existing request by a match over
-the two ends: `Write`/`Read` at the file's offset; `Send`/`Recv` on a
-socket (never `SIGPIPE`), `Write`/`Read` on a pipe or device;
-`CopyFileRange` between two files; `Splice` where one end is a pipe and
-the other a file, pipe or socket. Admission routes it as that request
-(`Request::kind`), so the drivers never see a transfer and
+the engine lowers each transfer by a match over the two ends and active
+backends: direct single-request cells (`Write`/`Read` at the file's
+offset, `Send`/`Recv` on a socket, `Write`/`Read` on a pipe or device,
+`CopyFileRange` between two files when supported, `Splice` where one end
+is a pipe and the other a file, pipe or socket when supported), or
+two-step copy through a preallocated engine bounce buffer (`src/bounce.rs`)
+for descriptor-to-descriptor cells with no single kernel route (file ↔
+socket, socket ↔ socket, device ends, or file/pipe/socket pairs when
+`CopyFileRange` or `Splice` is unavailable). Admission routes direct
+cells as `Request::kind`, so drivers never see `Transfer`, and
 `Engine::supports(Transfer)` asks whether any of `TRANSFER_ROUTES` runs.
-A buffer end is capped at `len` and comes back in `Done::Transfer`. A
-cell with no single request (two buffers, ruled "Planned for now"; a
-file or socket to a socket or file with no pipe between; a device in a
-splice, which may not splice at all) is rejected `Unsupported`: the
-routes through a bounce buffer or a pipe pair need per-operation stages,
-which the executable `OpGraph` brings (ruled "Single-step now"). A
-transfer in a chain is rejected too: the chain checks the primary's
-support by the operation's own kind. A transfer fails as the request
-it lowered to (`Uncertain` between files, `NoEffect` for a send that
-moved nothing); into a pipe it is a `Write` or `Splice`, so a pipe with
-no reader may raise `SIGPIPE` as those do, where a socket's `Send` never
-does. Both ends count as in flight in their registrations. In
-`charon::coverage`, `Transfer`'s cell is derived from its routes: native
-where one is, with the worst opt-in among them. Pinned by
-`transfer_lowers_by_kind_and_medium` (every cell),
-`transfer_between_a_buffer_and_a_file`,
-`transfer_between_a_buffer_and_a_stream`,
-`transfer_splices_where_a_pipe_is_an_end`,
-`transfer_splices_between_streams` (pipe to socket, socket to pipe, pipe
-to pipe, on io_uring), `transfer_copies_between_files`,
+A buffer end is capped at `len` and comes back in `Done::Transfer(Some(buf))`;
+descriptor-to-descriptor transfers report `Done::Transfer(None)`. Two-step
+bounce copies lease one buffer from `Config::handoff_buffers` (returning
+`Busy` if none is free) and cap Step 1 at `Config::handoff_buffer_size`,
+holding both endpoints until Step 2 completes; if a `Sequential` source
+had bytes read in Step 1 and Step 2 fails, cancels, or makes partial
+progress, `bounce::step` reports `CancelEffect::PartialLoss` /
+`FailureEffect::PartialLoss` (`TerminalOutcome::lost()`), whereas a
+`Seekable` source leaves unread/unwritten bytes at their file offset.
+Buffer-to-buffer transfers stay `Unsupported` (`"Planned for now"`), and
+a transfer in a chain (`submit_chain`) is rejected as `Unsupported` by the
+operation's own kind. In `charon::coverage`, `Transfer`'s cell is derived
+from its routes: native where one is, with the worst opt-in among them.
+Pinned by `transfer_lowers_by_kind_and_medium`,
+`transfer_between_a_buffer_and_a_file`, `transfer_between_a_buffer_and_a_stream`,
+`transfer_splices_where_a_pipe_is_an_end`, `transfer_splices_between_streams`,
+`transfer_copies_between_files`, `transfer_bounces_between_file_and_socket`,
+`transfer_bounces_between_sockets`,
+`transfer_bounces_between_files_without_copy_file_range`,
+`transfer_bounce_respects_budget_and_buffer_size`,
+`transfer_bounce_partial_loss_on_sequential_source`,
+`transfer_bounce_holds_both_ends_and_cancels_step2_with_partial_loss`,
+`transfer_bounce_via_queue_and_graph`,
 `a_failed_copy_between_files_is_uncertain`,
 `a_transfer_to_a_closed_peer_has_no_effect`,
 `a_refused_transfer_comes_back_intact`,
-`transfers_are_refused_without_a_route` (pool-only streams, chains),
-`detach_waits_for_a_transfer` and
+`transfers_are_refused_without_a_route`, `detach_waits_for_a_transfer` and
 `detach_waits_for_a_transfer_into_its_end`.
 
 **Memory advice.** `MemAdvise` hands the kernel an `Advice` about a
@@ -700,8 +706,12 @@ result channels and its per-slot state array, and on Windows the `OVERLAPPED`
 array and the name lookups' records (about 650 bytes per slot, most of it
 the UTF-16 host), the reservation table (`Config::registered_reservations`
 entries of one pointer each), the graph table (`Config::graphs` records
-of about 1.6 KiB each: a node's predecessor mask, cookie and expected
-byte count per node, and the stepper's state), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
+of about 3.5 KiB each: 3 624 bytes on 64-bit Linux — a node's predecessor
+mask, cookie, expected byte count, and optional intermediate `GraphBuf`
+slot per node, plus the stepper's state), the preallocated handoff/bounce
+buffer pool (`Config::handoff_buffers` heap buffers of
+`Config::handoff_buffer_size` bytes each — 16 buffers × 16 KiB = 256 KiB
+by default), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
 notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
@@ -1349,15 +1359,17 @@ Each phase unlocks the next without breaking earlier invariants:
       fallback for unparallelizable work) and size-threshold routing between
       `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
-   10. *(Planning model written: `Shape` in `src/graph.rs`. Slice 1 of
-       step 6 done: `OpGraph`, one `SyscallOp` per node, run by
-       `Engine::submit_graph` on every primary through the proven
-       stepper `graph/steps.rs`; decision 21.)* Build `OpGraph`
-       data structures (`src < dst` topological invariant),
-       atomic slot reservation, internal buffer handoff, fan-out/fan-in
-       dispatch, DAG cancellation, `Inline` / `IOSQE_IO_LINK` lowering, and
-       device-memory / sparse-binding sequences (`VmBindSparse`, `MemFlush`,
-       `MemInvalidate`).
+   10. *(Planning model written: `Shape` in `src/graph.rs`. Slices 1 and 2
+       of step 6 done: `OpGraph` / `OpBuilder` support standalone
+       `SyscallOp`s and typed graph-owned intermediate buffer handoff
+       (`read_seekable`, `recv_sequential`, `write_seekable`,
+       `send_sequential`, `GraphOp`, `Done::Handoff`), plus two-step
+       `Transfer` bounce lowering via `Config::handoff_buffers` and
+       `src/bounce.rs`, executed on every primary through the proven
+       stepper `graph/steps.rs`; decisions 21, 39, 40.)* Wire
+       `Shape::plan` at graph submission, `Inline` / `IOSQE_IO_LINK`
+       lowering, and device-memory / sparse-binding sequences
+       (`VmBindSparse`, `MemFlush`, `MemInvalidate`).
    11. Add bounded long-running / multishot stages (`StreamTicket`,
        `Bind` and `Listen` operations, `ListenerSetup` (`ReuseMode`,
        `Steering`; decision 42) as the first fields of `SocketSetup`
@@ -1433,9 +1445,10 @@ it needs:
    "Planned for now", journal `COMPLETION-ENGINE:0129`).
 6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
    per descriptor as modelled. In four slices (ruled, journal
-   `COMPLETION-ENGINE:0133`): ordered execution on every primary;
-   graph-owned buffer handoff; `plan` wired with `IOSQE_IO_LINK`
-   lowering on io_uring; multishot stages.
+   `COMPLETION-ENGINE:0133`): ordered execution on every primary
+   *(done)*; graph-owned buffer handoff and two-step `Transfer` bounce
+   cells *(done)*; `Shape::plan` wired with `IOSQE_IO_LINK` lowering on
+   io_uring *(next)*; multishot stages.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
@@ -2186,11 +2199,12 @@ The questions previously open here are settled by Design decisions 6,
     async layer stays owned-buffer (`read(buf) -> (buf, result)`).
     Agreed by the user.
 39. **Moving data is one operation that names a result, lowered by a
-    table (built for single-request cells).** `Transfer { src, dst, len }` moves bytes
-    between endpoints of three kinds, a buffer (`IoBuf`), a
-    `Seekable` and a `Sequential`, lowered through a `const` table
-    indexed by `(source kind, destination kind)` and the active
-    backends (§7):
+    table (built for direct requests and two-step bounce cells;
+    `Buffer <-> Buffer` deferred to `Inline` / `CpuBound`).**
+    `Transfer { from, to, len }` moves bytes between endpoints of three
+    kinds, a buffer (`IoBuf`), a `Seekable` and a `Sequential`, lowered
+    through routing rules indexed by `(source kind, destination kind)`
+    and the active backends (§7):
 
     | From \ To | Buffer | `Seekable` | `Sequential` |
     |---|---|---|---|
@@ -2201,25 +2215,29 @@ The questions previously open here are settled by Design decisions 6,
     Operations that name a mechanism (`Splice`, `Tee`,
     `CopyFileRange`, `SendZeroCopy`) stay, for a caller who needs that
     mechanism. Where a cell has no direct route, the lowering copies
-    through a bounce buffer: allowed by default, since `Transfer`
-    names the result, not zero copies. Bounce buffers come from a
-    budget sized in `Engine::scope`; with none free the transfer is
-    rejected (`Busy`). A two-step lowering reports what reached the
-    destination: if the source is `Sequential` and fewer bytes were
-    written than read, the rest have left the source, so the outcome
-    is `Partial` with the loss marked, never `NoEffect`. Agreed by the
-    user.
-40. **Graph edges carry data through typed ports (planned).**
-    Decision 21's builder orders nodes; data flow adds ports. A node
-    declares its input and output ports by endpoint kind, and an edge
-    hands a graph-owned buffer (or a registered descriptor) from one
-    port to the next inside the engine. Transforms (`Aead*`, `Hash`,
-    compression) are buffer-to-buffer nodes whose input port needs
-    `CpuAccessible` and whose output port needs `CpuWritable`, so a
-    pipeline is declared, not hand-wired: `Seekable` → `Read` →
-    compress → `AeadEncrypt` → `SendZeroCopy` → `Sequential`.
-    Mismatched ports do not type-check (the builder's brand already
-    carries node ids). Agreed by the user.
+    through a bounce buffer (`src/bounce.rs`): allowed by default, since
+    `Transfer` names the result, not zero copies. Bounce buffers come
+    from a budget sized in `Engine::scope` (`Config::handoff_buffers` ×
+    `Config::handoff_buffer_size`); with none free the transfer is
+    rejected (`Busy`), and Step 1 is capped at `handoff_buffer_size`. A
+    two-step lowering reports what reached the destination: if the
+    source is `Sequential` and fewer bytes were written than read, the
+    rest have left the source, so the outcome uses
+    `CancelEffect::PartialLoss` / `FailureEffect::PartialLoss`
+    (`TerminalOutcome::lost()`), never `NoEffect`. Agreed by the user.
+40. **Graph edges carry data through typed ports (buffer handoff built;
+    `CpuBound` transforms and descriptor handoff planned).**
+    Decision 21's builder orders nodes; data flow adds ports (`BufferPort`,
+    `SeekablePort`, `SequentialPort`). `OpBuilder` (`read_seekable`,
+    `recv_sequential`, `write_seekable`, `send_sequential`) leases a
+    preallocated buffer from `Config::handoff_buffers` for the producer,
+    passes the actual transferred byte count to downstream consumers, and
+    returns the buffer once the producer and every downstream consumer
+    have ended (`Progress::ended`). Mismatched ports do not type-check
+    (the builder's brand already carries node ids). Transforms (`Aead*`,
+    `Hash`, compression) are buffer-to-buffer nodes whose input port
+    needs `CpuAccessible` and whose output port needs `CpuWritable`
+    (item 9). Agreed by the user.
 41. **Rewriting runs in a planning step, by proven rules (planned).**
     `Shape::plan(&capabilities)` rewrites a graph's shape once, before
     submission; a graph value is planned once (ruling 0133), and `submit_graph`

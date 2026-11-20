@@ -109,6 +109,11 @@ impl Progress {
         self.ended == below(len)
     }
 
+    /// Mask of every node that has ended (finished or skipped).
+    pub(crate) const fn ended(self) -> u64 {
+        self.ended
+    }
+
     const fn running(self) -> u64 {
         self.started & !self.ended
     }
@@ -469,6 +474,44 @@ mod proofs {
         kani::cover!(progress.ended & !progress.started != 0);
         if progress.running() == 0 {
             assert!(progress.is_done(len));
+        }
+    }
+
+    /// A graph buffer whose holders (`producer | consumers`) have all ended has
+    /// neither running nor pending holders, can never see a holder start under
+    /// any later `finish` or `cancel`, and is always released once the graph
+    /// finishes.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn handoff_buffer_released_only_when_no_holder_can_run() {
+        let (preds, len) = any_preds();
+        let preds = &preds[..len];
+        let progress = any_valid(preds);
+        let producer: usize = kani::any_where(|&p| p < N);
+        if producer >= len {
+            return;
+        }
+        let mut holders = bit(producer);
+        for (node, &pred) in preds.iter().enumerate() {
+            if pred & bit(producer) != 0 {
+                holders |= bit(node);
+            }
+        }
+        if holders & !progress.ended() == 0 {
+            assert_eq!(holders & progress.running(), 0, "no running holder");
+            assert_eq!(holders & pending(progress, len), 0, "no pending holder");
+            let node: usize = kani::any_where(|&n| n < len);
+            let mut next = progress;
+            let step = if kani::any() {
+                let ending = if kani::any() { Ending::Succeeded } else { Ending::Failed };
+                next.finish(preds, node, ending)
+            } else {
+                next.cancel(preds, node)
+            };
+            assert_eq!(step.start & holders, 0, "no holder starts after release");
+        }
+        if progress.is_done(len) {
+            assert_eq!(holders & !progress.ended(), 0, "done implies released");
         }
     }
 }

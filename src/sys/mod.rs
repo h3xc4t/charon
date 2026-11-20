@@ -139,6 +139,20 @@ impl RawBuf {
         Self { ptr, len: u32::try_from(len).unwrap_or(u32::MAX) }
     }
 
+    /// Sub-slice starting `offset` bytes in for `len` bytes, or `None` if
+    /// `offset + len` exceeds `self.len`.
+    pub(crate) fn subrange(self, offset: u32, len: u32) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `offset + len <= self.len`, so `offset` stays within the
+        // allocation `self.ptr` points into (or one byte past the end when
+        // `len == 0` and `offset == self.len`).
+        let ptr = unsafe { self.ptr.byte_add(crate::num::usize_from(offset)) };
+        Some(Self { ptr, len })
+    }
+
     /// At most `limit` bytes from the front: the whole buffer for `None`.
     #[cfg(unix)]
     pub(crate) fn prefix(self, limit: Option<usize>) -> Self {
@@ -1346,5 +1360,37 @@ impl<'env> Primary<'env> {
             // holds anything.
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::NonNull;
+
+    use super::RawBuf;
+
+    #[test]
+    fn raw_buf_subrange_checks_bounds_and_offsets_pointer() {
+        let mut bytes = [10_u8, 20, 30, 40];
+        let Some(ptr) = NonNull::new(bytes.as_mut_ptr()) else {
+            panic!("non-null slice");
+        };
+        let raw = RawBuf::new(ptr, bytes.len());
+        let Some(mid) = raw.subrange(1, 2) else {
+            panic!("subrange in bounds");
+        };
+        assert_eq!(mid.len, 2);
+        // SAFETY: `mid` lies within `bytes` for 2 bytes.
+        let slice = unsafe {
+            core::slice::from_raw_parts(mid.ptr.as_ptr(), crate::num::usize_from(mid.len))
+        };
+        assert_eq!(slice, &[20, 30]);
+
+        let Some(empty_end) = raw.subrange(4, 0) else {
+            panic!("empty tail subrange in bounds");
+        };
+        assert_eq!(empty_end.len, 0);
+        assert!(raw.subrange(3, 2).is_none());
+        assert!(raw.subrange(u32::MAX, 1).is_none());
     }
 }

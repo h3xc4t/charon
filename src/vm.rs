@@ -347,9 +347,16 @@ impl From<TerminalOutcome> for Ended {
             }
             TerminalOutcome::Canceled(CancelEffect::NoEffect)
             | TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. } => Self::Undone,
-            TerminalOutcome::Canceled(CancelEffect::Partial(_) | CancelEffect::Uncertain)
+            TerminalOutcome::Canceled(
+                CancelEffect::Partial(_)
+                | CancelEffect::PartialLoss { .. }
+                | CancelEffect::Uncertain,
+            )
             | TerminalOutcome::Failed {
-                effect: FailureEffect::Partial(_) | FailureEffect::Uncertain,
+                effect:
+                    FailureEffect::Partial(_)
+                    | FailureEffect::PartialLoss { .. }
+                    | FailureEffect::Uncertain,
                 ..
             } => Self::Unknown,
         }

@@ -27,7 +27,17 @@ pushed (docs/releasing.md).
   dependencies, and `Engine::submit_graph` runs them on every primary.
   Each operation starts once its predecessors succeeded. A failed,
   cancelled, short or timed-out operation cancels the operations that
-  wait on it, which then complete without effect.
+  wait on it, which then complete without effect. `OpBuilder` also
+  supports graph-owned intermediate buffer handoff stages (`read_seekable`,
+  `recv_sequential`, `recv_sequential_after_stream`, `write_seekable`,
+  `send_sequential`, `send_sequential_after_stream`) backed by
+  preallocated `Config::handoff_buffers` (`Done::Handoff`), released when
+  the producer and all downstream consumers end.
+- Two-step `Transfer` bounce copies for descriptor-to-descriptor pairs
+  without a direct kernel route (`Config::handoff_buffers` ×
+  `Config::handoff_buffer_size`), tracking sequential-source losses in
+  `CancelEffect::PartialLoss` and `FailureEffect::PartialLoss`
+  (`TerminalOutcome::lost()`).
 - Typed setup for sockets charon creates (decision 43), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
 - Kani proofs of the bookkeeping, Miri for code without system calls, and

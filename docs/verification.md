@@ -103,11 +103,12 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 40 harnesses on the development machine
-(x86-64 Linux). The 32 outside `graph.rs` take about 100 seconds, most of
-it the four `slots.rs` operation proofs at 15–25 seconds each; the four
-`graph.rs` rewriter proofs take 20–33 seconds each (1.3 GB at most), the
-four `graph/steps.rs` proofs about 18 seconds together.
+Run with `cargo kani --lib`: 54 harnesses on the development machine
+(x86-64 Linux): two in `bounce.rs`, four in `graph.rs` (20–33 seconds
+each, 1.3 GB at most), five in `graph/steps.rs`, and 43 across the
+remaining modules (`cookie`, `num`, `slots`, `path`, `caps`, `options`,
+`slab`, `vm`, `sys::console`, `sys::fcntl`, `sys::maps`, `sys::modes`,
+`sys::signal`, `sys::uring`).
 
 | Module | Harness | Property |
 |---|---|---|
@@ -143,10 +144,13 @@ four `graph/steps.rs` proofs about 18 seconds together.
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
 | | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
 | | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
+| `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
+| | `seekable_source_never_reports_loss` | For a `Seekable` source, neither `step` nor `write_refused` emits `PartialLoss`, Step 2 finishes in one attempt, and reported transferred bytes never exceed `read`. Negative control: returning `PartialLoss` in `write_refused` for `Seekable` |
 | `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |
-| | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after all its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
+| | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
 | | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing. In both, the nodes ended are exactly the pending descendants: none is left pending, and none is ended that does not descend |
 | | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`), a running node's cancellation ending nothing (fails `cancel`), ending every pending node (fails `finish` and `cancel`) |
+| | `handoff_buffer_released_only_when_no_holder_can_run` | Whenever a buffer's holders (`producer \| consumers`) have all ended (`holders & !progress.ended() == 0`), none is running or pending and no later `finish` or `cancel` can start any holder, and `progress.is_done(len)` implies every buffer's holders have ended. Negative control: releasing when only the producer ended, ignoring consumer holders |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index

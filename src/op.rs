@@ -1748,6 +1748,9 @@ pub enum Done<S: KernelSource> {
     /// The buffer end, if there was one: a source unchanged, a
     /// destination with its `len` set to the bytes received.
     Transfer(Option<IoBuf<S, Completed>>),
+    /// A graph node whose buffer stayed inside the engine (decision 40):
+    /// nothing to return; `outcome` carries the bytes moved.
+    Handoff,
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),
@@ -1794,6 +1797,17 @@ pub enum CancelEffect {
     /// This many bytes moved before the operation stopped; for a read they
     /// are in the returned buffer.
     Partial(NonZeroU32),
+    /// A two-step transfer read from a [`Sequential`]
+    /// source and delivered only `transferred` bytes before stopping: the
+    /// remaining `lost` bytes left the source without reaching the
+    /// destination (decision 39).
+    PartialLoss {
+        /// Bytes that reached the destination (may be zero).
+        transferred: u32,
+        /// Bytes consumed from the sequential source that did not reach the
+        /// destination.
+        lost: NonZeroU32,
+    },
     /// The operation's effect took place and cannot be undone, but its
     /// result was not reported (for operations without a byte count).
     Committed,
@@ -1809,6 +1823,17 @@ pub enum FailureEffect {
     /// This many bytes moved before the failure; for a read they are in the
     /// returned buffer.
     Partial(NonZeroU32),
+    /// A two-step transfer read from a [`Sequential`]
+    /// source and delivered only `transferred` bytes before failing: the
+    /// remaining `lost` bytes left the source without reaching the
+    /// destination (decision 39).
+    PartialLoss {
+        /// Bytes that reached the destination (may be zero).
+        transferred: u32,
+        /// Bytes consumed from the sequential source that did not reach the
+        /// destination.
+        lost: NonZeroU32,
+    },
     /// Some of the effect may have taken place. A failed `FsSync` is always
     /// uncertain: some data may have reached storage and some not. So is
     /// every [`BadAddress`](crate::error::ErrorKind::BadAddress) failure
@@ -1847,10 +1872,37 @@ impl TerminalOutcome {
             Self::Completed(bytes) => bytes,
             Self::Canceled(CancelEffect::Partial(bytes))
             | Self::Failed { effect: FailureEffect::Partial(bytes), .. } => bytes.get(),
+            Self::Canceled(CancelEffect::PartialLoss { transferred, .. })
+            | Self::Failed { effect: FailureEffect::PartialLoss { transferred, .. }, .. } => {
+                transferred
+            }
             Self::Canceled(
                 CancelEffect::NoEffect | CancelEffect::Committed | CancelEffect::Uncertain,
             )
             | Self::Failed { effect: FailureEffect::NoEffect | FailureEffect::Uncertain, .. } => 0,
+        }
+    }
+
+    /// Bytes consumed from a sequential source that did not reach the
+    /// destination during a failed or cancelled two-step transfer, or zero
+    /// otherwise.
+    #[must_use]
+    pub const fn lost(&self) -> u32 {
+        match *self {
+            Self::Canceled(CancelEffect::PartialLoss { lost, .. })
+            | Self::Failed { effect: FailureEffect::PartialLoss { lost, .. }, .. } => lost.get(),
+            Self::Completed(_)
+            | Self::Canceled(
+                CancelEffect::NoEffect
+                | CancelEffect::Partial(_)
+                | CancelEffect::Committed
+                | CancelEffect::Uncertain,
+            )
+            | Self::Failed {
+                effect:
+                    FailureEffect::NoEffect | FailureEffect::Partial(_) | FailureEffect::Uncertain,
+                ..
+            } => 0,
         }
     }
 

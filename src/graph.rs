@@ -65,10 +65,11 @@
 //! });
 //! ```
 //!
-//! An [`OpGraph`] carries one [`SyscallOp`] per node and is built the same
-//! way, through [`OpGraph::build`] and an [`OpBuilder<'g, 'e, S>`]: its
-//! handles are branded alike, so one builder's node cannot order
-//! another's:
+//! An [`OpGraph`] carries one [`GraphOp`] per node (either a caller-supplied
+//! [`SyscallOp`] or a graph-owned intermediate buffer handoff stage) and is built
+//! through [`OpGraph::build`] and an [`OpBuilder<'g, 'e, S>`]: its handles are
+//! branded alike, so one builder's node cannot order another's or pass a
+//! buffer across graphs:
 //!
 //! ```compile_fail,E0521
 //! use core::time::Duration;
@@ -84,6 +85,78 @@
 //!     });
 //!     Ok::<_, Rejected<'_, '_, Heap>>(())
 //! });
+//! ```
+//!
+//! Passing a `BufferPort` handle across two [`OpGraph::build`] closures or
+//! returning one from [`OpGraph::build_with`] fails to compile:
+//!
+//! ```compile_fail,E0521
+//! use charon::{buf::Heap, error::Error, graph::OpGraph, resource::{Registered, Seekable}};
+//!
+//! fn cross<'e>(file: Registered<'e, Seekable>) {
+//!     let _ = OpGraph::<Heap>::build(|g1| {
+//!         let buf = g1.read_seekable(file, 0, 16, &[])?;
+//!         let _ = OpGraph::<Heap>::build(|g2| {
+//!             let _ = g2.write_seekable(file, 0, buf, &[])?;
+//!             Ok::<_, Error>(())
+//!         });
+//!         Ok::<_, Error>(())
+//!     });
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use charon::{buf::Heap, graph::OpGraph, resource::{Registered, Seekable}};
+//!
+//! fn escape<'e>(file: Registered<'e, Seekable>) {
+//!     let _ = OpGraph::<Heap>::build_with(|g| g.read_seekable(file, 0, 16, &[]));
+//! }
+//! ```
+//!
+//! Port and resource kinds are checked at compile time on [`OpBuilder`] as
+//! well:
+//!
+//! ```compile_fail,E0308
+//! use core::time::Duration;
+//! use charon::{
+//!     buf::Heap,
+//!     error::Error,
+//!     graph::OpGraph,
+//!     op::SyscallOp,
+//!     resource::{Registered, Seekable},
+//! };
+//!
+//! fn wrong_port<'e>(file: Registered<'e, Seekable>) {
+//!     let _ = OpGraph::<Heap>::build(|g| {
+//!         let dep = g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[])
+//!             .map_err(|r| r.error)?;
+//!         let _ = g.write_seekable(file, 0, dep, &[])?;
+//!         Ok::<_, Error>(())
+//!     });
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use charon::{buf::Heap, error::Error, graph::OpGraph, resource::{Registered, Sequential}};
+//!
+//! fn wrong_resource<'e>(stream: Registered<'e, Sequential>) {
+//!     let _ = OpGraph::<Heap>::build(|g| {
+//!         let _ = g.read_seekable(stream, 0, 16, &[])?;
+//!         Ok::<_, Error>(())
+//!     });
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use charon::{buf::Heap, error::Error, graph::OpGraph, resource::{Registered, Seekable}};
+//!
+//! fn wrong_sink_resource<'e>(file: Registered<'e, Seekable>) {
+//!     let _ = OpGraph::<Heap>::build(|g| {
+//!         let buf = g.read_seekable(file, 0, 16, &[])?;
+//!         let _ = g.send_sequential(file, buf, &[])?;
+//!         Ok::<_, Error>(())
+//!     });
+//! }
 //! ```
 //!
 //! A node may start long after it was added, so its target must be a
@@ -122,6 +195,7 @@ use crate::buf::KernelSource;
 use crate::engine::Rejected;
 use crate::error::{Error, ErrorKind};
 use crate::op::{CancelEffect, FailureEffect, SyscallOp, SyscallOpKind, TerminalOutcome};
+use crate::resource::{Registered, ResourceId, Seekable, Sequential};
 
 /// Maximum number of nodes in a single [`Shape`] or [`OpGraph`].
 pub const MAX_NODES: usize = 64;
@@ -1075,15 +1149,86 @@ impl Shape {
     }
 }
 
+/// One operation inside an [`OpGraph`]: either a caller-supplied
+/// [`SyscallOp`] or a graph-owned intermediate-buffer handoff stage added
+/// through [`OpBuilder`] (decision 40).
+#[derive(Debug)]
+pub enum GraphOp<'e, S: KernelSource> {
+    /// A standalone operation submitted as it is, with any buffer owned by the
+    /// operation itself.
+    Syscall(SyscallOp<'e, 'static, S>),
+    /// Reads up to `len` bytes from `file` at `offset` into a graph-owned
+    /// intermediate buffer handed to downstream consumers.
+    ReadSeekable {
+        /// Seekable descriptor to read from.
+        file: Registered<'e, Seekable>,
+        /// File offset where reading begins.
+        offset: u64,
+        /// Requested byte count (`<= Config::handoff_buffer_size`).
+        len: u32,
+    },
+    /// Receives or reads up to `len` bytes from `stream` into a graph-owned
+    /// intermediate buffer handed to downstream consumers.
+    RecvSequential {
+        /// Sequential descriptor (socket, pipe or device) to read from.
+        stream: Registered<'e, Sequential>,
+        /// Requested byte count (`<= Config::handoff_buffer_size`).
+        len: u32,
+    },
+    /// Writes the bytes produced by node `source` to `file` at `offset`.
+    WriteSeekable {
+        /// Seekable descriptor to write to.
+        file: Registered<'e, Seekable>,
+        /// File offset where writing begins.
+        offset: u64,
+        /// Index of the producer node providing the intermediate buffer.
+        source: u16,
+    },
+    /// Sends or writes the bytes produced by node `source` to `stream`.
+    SendSequential {
+        /// Sequential descriptor (socket, pipe or device) to write to.
+        stream: Registered<'e, Sequential>,
+        /// Index of the producer node providing the intermediate buffer.
+        source: u16,
+    },
+}
+
+impl<'e, S: KernelSource> GraphOp<'e, S> {
+    /// The kind stored in the operation's [`CompletionCookie`](crate::cookie::CompletionCookie).
+    pub(crate) const fn cookie_kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Syscall(op) => op.kind(),
+            Self::ReadSeekable { .. } => SyscallOpKind::Read,
+            Self::RecvSequential { .. } => SyscallOpKind::Recv,
+            Self::WriteSeekable { .. } => SyscallOpKind::Write,
+            Self::SendSequential { .. } => SyscallOpKind::Send,
+        }
+    }
+
+    /// The registered descriptors named by this node, for flight counting.
+    pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
+        match self {
+            Self::Syscall(op) => op.registrations(),
+            Self::ReadSeekable { file, .. } | Self::WriteSeekable { file, .. } => {
+                [Some(file.id()), None]
+            }
+            Self::RecvSequential { stream, .. } | Self::SendSequential { stream, .. } => {
+                [Some(stream.id()), None]
+            }
+        }
+    }
+}
+
 /// An operation graph the engine runs ([`Engine::submit_graph`](crate::engine::Engine::submit_graph)): up to
 /// [`MAX_NODES`] operations, each started once every operation it was
 /// added after has succeeded (decision 40).
 ///
 /// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
-/// [`OpBuilder::add`] takes one [`SyscallOp`] per node. The operations
-/// stay the caller's until the graph is submitted: dropping an
-/// unsubmitted graph drops them, buffers included, as dropping an
-/// unsubmitted operation does.
+/// [`OpBuilder`] accepts standalone [`SyscallOp`]s ([`OpBuilder::add`]) as well
+/// as graph-owned intermediate-buffer handoff stages (`read_seekable`,
+/// `recv_sequential`, `write_seekable`, `send_sequential`). The operations stay
+/// the caller's until the graph is submitted: dropping an unsubmitted graph
+/// drops them, buffers included, as dropping an unsubmitted operation does.
 ///
 /// ```
 /// use core::time::Duration;
@@ -1113,7 +1258,7 @@ impl Shape {
 pub struct OpGraph<'e, S: KernelSource> {
     shape: Shape,
     /// One per node of `shape`, in the same order.
-    ops: heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES>,
+    ops: heapless::Vec<GraphOp<'e, S>, MAX_NODES>,
 }
 
 /// Branded builder passed to the closure of [`OpGraph::build`] and
@@ -1121,7 +1266,7 @@ pub struct OpGraph<'e, S: KernelSource> {
 #[derive(Debug)]
 pub struct OpBuilder<'g, 'e, S: KernelSource> {
     shape: GraphBuilder<'g>,
-    ops: heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES>,
+    ops: heapless::Vec<GraphOp<'e, S>, MAX_NODES>,
 }
 
 impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
@@ -1135,6 +1280,20 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    fn push_handoff<P: PortKind>(
+        &mut self,
+        node_op: NodeOp,
+        op: GraphOp<'e, S>,
+        fixed_edges: &[(u16, Port, EdgeKind)],
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, P>, Error> {
+        let dst = self.shape.check(fixed_edges, after)?;
+        if self.ops.push(op).is_err() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        Ok(self.shape.commit(dst, node_op, P::PORT, fixed_edges, after))
     }
 
     /// Adds `op` as a node that starts once every node in `after` has
@@ -1158,16 +1317,155 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
+        if self.ops.is_full() {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
         let dst = match self.shape.check(&[], after) {
             Ok(dst) => dst,
             Err(error) => return Err(Rejected { error, op }),
         };
-        // The shape had room for one more node, and `ops` holds one per
-        // node, so this push cannot fail; were it to, nothing has changed.
-        if let Err(op) = self.ops.push(op) {
-            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
-        }
+        // `is_full()` was checked above, so the push cannot fail.
+        self.ops.push(GraphOp::Syscall(op)).ok();
         Ok(self.shape.commit(dst, NodeOp::Syscall(kind), Port::NoData, &[], after))
+    }
+
+    /// Reads up to `len` bytes from registered `file` at `offset` into an
+    /// engine-owned intermediate buffer (`BufferPort`) handed to downstream
+    /// consumers (decision 40).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `offset` exceeds `i64::MAX`, or
+    /// [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn read_seekable(
+        &mut self,
+        file: Registered<'e, Seekable>,
+        offset: u64,
+        len: u32,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        i64::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        self.push_handoff(
+            NodeOp::ReadSeekable { ownership: Ownership::Intermediate },
+            GraphOp::ReadSeekable { file, offset, len },
+            &[],
+            after,
+        )
+    }
+
+    /// Receives or reads up to `len` bytes from registered `stream` into an
+    /// engine-owned intermediate buffer (`BufferPort`) handed to downstream
+    /// consumers (decision 40).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn recv_sequential(
+        &mut self,
+        stream: Registered<'e, Sequential>,
+        len: u32,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::RecvSequential { ownership: Ownership::Intermediate },
+            GraphOp::RecvSequential { stream, len },
+            &[],
+            after,
+        )
+    }
+
+    /// Like [`recv_sequential`](Self::recv_sequential), additionally ordered
+    /// strictly after `stream_prev` via [`EdgeKind::StreamOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn recv_sequential_after_stream(
+        &mut self,
+        stream: Registered<'e, Sequential>,
+        len: u32,
+        stream_prev: NodeId<'g, NoData>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::RecvSequential { ownership: Ownership::Intermediate },
+            GraphOp::RecvSequential { stream, len },
+            &[(stream_prev.index, Port::NoData, EdgeKind::StreamOrder)],
+            after,
+        )
+    }
+
+    /// Writes the bytes produced by `data` into registered `file` at `offset`
+    /// (decision 40).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `offset` exceeds `i64::MAX`, or
+    /// [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn write_seekable(
+        &mut self,
+        file: Registered<'e, Seekable>,
+        offset: u64,
+        data: NodeId<'g, BufferPort>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        i64::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        self.push_handoff(
+            NodeOp::WriteSeekable { ownership: Ownership::Intermediate },
+            GraphOp::WriteSeekable { file, offset, source: data.index },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Sends or writes the bytes produced by `data` to registered `stream`
+    /// (decision 40).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn send_sequential(
+        &mut self,
+        stream: Registered<'e, Sequential>,
+        data: NodeId<'g, BufferPort>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_handoff(
+            NodeOp::SendSequential { ownership: Ownership::Intermediate },
+            GraphOp::SendSequential { stream, source: data.index },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Like [`send_sequential`](Self::send_sequential), additionally ordered
+    /// strictly after `stream_prev` via [`EdgeKind::StreamOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn send_sequential_after_stream(
+        &mut self,
+        stream: Registered<'e, Sequential>,
+        data: NodeId<'g, BufferPort>,
+        stream_prev: NodeId<'g, NoData>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_handoff(
+            NodeOp::SendSequential { ownership: Ownership::Intermediate },
+            GraphOp::SendSequential { stream, source: data.index },
+            &[
+                (data.index, Port::Buffer, EdgeKind::DataHandoff),
+                (stream_prev.index, Port::NoData, EdgeKind::StreamOrder),
+            ],
+            after,
+        )
     }
 }
 
@@ -1205,7 +1503,10 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
         Ok((Self { shape: Shape { nodes: shape.nodes, edges: shape.edges }, ops }, value))
     }
 
-    /// The graph's nodes and edges, every node a [`NodeOp::Syscall`].
+    /// The graph's nodes and edges, carrying [`NodeOp::ReadSeekable`],
+    /// [`NodeOp::RecvSequential`], [`NodeOp::WriteSeekable`],
+    /// [`NodeOp::SendSequential`] for buffer handoffs and [`NodeOp::Syscall`]
+    /// for standalone operations.
     #[must_use]
     pub const fn shape(&self) -> &Shape {
         &self.shape
@@ -1213,7 +1514,7 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
 
     /// The operations, in node order.
     #[must_use]
-    pub fn ops(&self) -> &[SyscallOp<'e, 'static, S>] {
+    pub fn ops(&self) -> &[GraphOp<'e, S>] {
         self.ops.as_slice()
     }
 
@@ -1243,8 +1544,28 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
         preds
     }
 
-    /// The operations, in node order, the graph taken apart.
-    pub(crate) fn into_ops(self) -> heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES> {
+    /// For each node, the mask of nodes that hold its leased intermediate
+    /// buffer: the producer itself plus every downstream consumer referencing it.
+    pub(crate) fn buffer_holders(&self) -> [u64; MAX_NODES] {
+        let mut holders = [0_u64; MAX_NODES];
+        for (node, op) in self.ops.iter().enumerate() {
+            let producer = match *op {
+                GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => node,
+                GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
+                    usize::from(source)
+                }
+                GraphOp::Syscall(_) => continue,
+            };
+            if let Some(slot) = holders.get_mut(producer) {
+                *slot |= steps::bit(node);
+            }
+        }
+        holders
+    }
+
+    /// The operations, in node order, taking the graph apart.
+    #[must_use]
+    pub fn into_ops(self) -> heapless::Vec<GraphOp<'e, S>, MAX_NODES> {
         self.ops
     }
 }
@@ -1951,6 +2272,13 @@ const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> NodeOutcome
             | TerminalOutcome::Canceled(CancelEffect::Partial(n)) => {
                 TerminalOutcome::Completed(n.get())
             }
+            TerminalOutcome::Failed {
+                effect: FailureEffect::PartialLoss { transferred, lost },
+                ..
+            }
+            | TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred, lost }) => {
+                TerminalOutcome::Completed(transferred.saturating_add(lost.get()))
+            }
             TerminalOutcome::Completed(_)
             | TerminalOutcome::Failed {
                 effect: FailureEffect::NoEffect | FailureEffect::Uncertain,
@@ -2224,6 +2552,17 @@ mod tests {
             ),
             (TerminalOutcome::Canceled(CancelEffect::Partial(n)), TerminalOutcome::Completed(7)),
             (
+                TerminalOutcome::Failed {
+                    error,
+                    effect: FailureEffect::PartialLoss { transferred: 3, lost: n },
+                },
+                TerminalOutcome::Completed(10),
+            ),
+            (
+                TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred: 2, lost: n }),
+                TerminalOutcome::Completed(9),
+            ),
+            (
                 TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect },
                 TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect },
             ),
@@ -2336,6 +2675,66 @@ mod tests {
         };
         assert_eq!(planned.resolve_outcomes(&[failed]).expect("ok").as_slice(), &[failed, failed]);
     }
+
+    #[test]
+    fn handoff_op_graph_shapes_match_planner_fusion_and_reject_bad_offsets() {
+        let file = Registered::<Seekable>::new(ResourceId::new(0, 1));
+        let other = Registered::<Seekable>::new(ResourceId::new(1, 1));
+        let stream = Registered::<Sequential>::new(ResourceId::new(2, 1));
+
+        // 1. ReadSeekable -> WriteSeekable fuses into CopyFileRange.
+        let copy_graph = OpGraph::<Heap>::build(|g| {
+            let buf = g.read_seekable(file, 0, 32, &[])?;
+            let _ = g.write_seekable(other, 8, buf, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("copy graph");
+        let planned_copy =
+            copy_graph.shape().plan(&PlanCaps { has_copy_file_range: true, ..PlanCaps::default() });
+        assert_eq!(planned_copy.len(), 1);
+        assert_eq!(planned_copy.nodes()[0].op, NodeOp::CopyFileRange);
+        assert_eq!(copy_graph.buffer_holders()[..2], [0b11, 0]);
+        assert_eq!(copy_graph.into_ops().len(), 2);
+
+        // 2. ReadSeekable -> SendSequential fuses into Splice, keeping StreamOrder.
+        let splice_graph = OpGraph::<Heap>::build(|g| {
+            let r1 = g.read_seekable(file, 0, 16, &[])?;
+            let s1 = g.send_sequential(stream, r1, &[])?;
+            let r2 = g.read_seekable(file, 16, 16, &[])?;
+            let _ = g.send_sequential_after_stream(stream, r2, s1, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("splice graph");
+        let planned_splice =
+            splice_graph.shape().plan(&PlanCaps { has_splice: true, ..PlanCaps::default() });
+        assert_eq!(planned_splice.len(), 2);
+        assert_eq!(planned_splice.nodes()[0].op, NodeOp::Splice);
+        assert_eq!(planned_splice.nodes()[1].op, NodeOp::Splice);
+        assert!(planned_splice.edges().contains(&GraphEdge {
+            src: 0,
+            dst: 1,
+            port: Port::NoData,
+            kind: EdgeKind::StreamOrder,
+        }));
+
+        // 3. Fan-out holders and offset validation (transactionally unchanged on error).
+        let graph = OpGraph::<Heap>::build(|g| {
+            let err = g.read_seekable(file, u64::MAX, 4, &[]).expect_err("offset > i64::MAX");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(g.is_empty());
+            let r = g.read_seekable(file, 0, 8, &[])?;
+            let bad = g.write_seekable(other, 1_u64 << 63_u32, r, &[]).expect_err("past i64::MAX");
+            assert_eq!(bad.kind(), ErrorKind::InvalidInput);
+            assert_eq!(g.len(), 1);
+            let _ = g.write_seekable(other, 0, r, &[])?;
+            let _ = g.send_sequential(stream, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("fanout graph");
+        assert_eq!(graph.len(), 3);
+        assert_eq!(graph.buffer_holders()[..3], [0b111, 0, 0]);
+        assert_eq!(graph.ops().len(), 3);
+    }
 }
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
@@ -2393,12 +2792,20 @@ mod proofs {
             0 => TerminalOutcome::Completed(kani::any()),
             1 => TerminalOutcome::Canceled(CancelEffect::NoEffect),
             2 => TerminalOutcome::Canceled(CancelEffect::Partial(nonzero)),
-            3 => TerminalOutcome::Canceled(CancelEffect::Committed),
-            4 => TerminalOutcome::Canceled(CancelEffect::Uncertain),
-            5 => TerminalOutcome::Failed { error: any_error(), effect: FailureEffect::NoEffect },
-            6 => TerminalOutcome::Failed {
+            3 => TerminalOutcome::Canceled(CancelEffect::PartialLoss {
+                transferred: kani::any(),
+                lost: nonzero,
+            }),
+            4 => TerminalOutcome::Canceled(CancelEffect::Committed),
+            5 => TerminalOutcome::Canceled(CancelEffect::Uncertain),
+            6 => TerminalOutcome::Failed { error: any_error(), effect: FailureEffect::NoEffect },
+            7 => TerminalOutcome::Failed {
                 error: any_error(),
                 effect: FailureEffect::Partial(nonzero),
+            },
+            8 => TerminalOutcome::Failed {
+                error: any_error(),
+                effect: FailureEffect::PartialLoss { transferred: kani::any(), lost: nonzero },
             },
             _ => TerminalOutcome::Failed { error: any_error(), effect: FailureEffect::Uncertain },
         }
@@ -2595,6 +3002,14 @@ mod proofs {
                     TerminalOutcome::Failed { effect: FailureEffect::Partial(n), .. }
                     | TerminalOutcome::Canceled(CancelEffect::Partial(n)),
                 ) => TerminalOutcome::Completed(n.get()),
+                (
+                    OutcomeTarget::FromFused { role: FusedRole::Producer, .. },
+                    TerminalOutcome::Failed {
+                        effect: FailureEffect::PartialLoss { transferred, lost },
+                        ..
+                    }
+                    | TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred, lost }),
+                ) => TerminalOutcome::Completed(transferred.saturating_add(lost.get())),
                 _ => fused,
             };
             assert_eq!(resolved.get(orig_idx).copied(), Some(expected));
