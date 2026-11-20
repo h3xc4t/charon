@@ -52,19 +52,20 @@ use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    Advice, CancelEffect, Completion, Disposition, Done, FailureEffect, FileAccess, FileId,
-    OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor, TerminalOutcome,
-    Ticket,
+    Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, FailureEffect,
+    FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor,
+    TerminalOutcome, Ticket,
 };
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
+use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind};
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, Registered, Request, Start,
+    Driver as _, Event, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile, Request, Start,
     Target, Wait,
 };
 use crate::vm::{
@@ -244,7 +245,7 @@ enum Held<S: KernelSource, P: Phase> {
 
 impl<S: KernelSource> Held<S, Running> {
     /// Moves an accepted operation's buffer into its in-flight state.
-    fn submit(op: SyscallOp<'_, S>) -> Self {
+    fn submit(op: SyscallOp<'_, '_, S>) -> Self {
         match op {
             SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
@@ -688,25 +689,25 @@ impl<S: KernelSource> FlightPhase<S> {
 
 /// An operation the engine did not accept, handed back intact.
 #[derive(Debug)]
-pub struct Rejected<'fd, S: KernelSource> {
+pub struct Rejected<'e, 'fd, S: KernelSource> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
     /// backend takes it, [`ErrorKind::Busy`] if the engine is full,
     /// [`ErrorKind::LimitReached`] if no descriptor was left for the
     /// duplicate the backend keeps.
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
-    pub op: SyscallOp<'fd, S>,
+    pub op: SyscallOp<'e, 'fd, S>,
 }
 
 /// A chain the engine did not accept, handed back intact.
 #[derive(Debug)]
-pub struct RejectedChain<S: KernelSource, const N: usize> {
+pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if the primary
     /// cannot link operations or run one of them, [`ErrorKind::Busy`] if
     /// fewer than `N` slots are free.
     pub error: Error,
     /// The operations, buffers included, exactly as submitted.
-    pub ops: [SyscallOp<'static, S>; N],
+    pub ops: [SyscallOp<'e, 'static, S>; N],
 }
 
 /// A completion engine: one primary backend (io_uring or epoll on Linux,
@@ -717,7 +718,7 @@ pub struct RejectedChain<S: KernelSource, const N: usize> {
 #[derive(Debug)]
 pub struct Engine<'env, S: KernelSource> {
     slots: Slots<Flight<S>>,
-    files: Slots<Registered>,
+    files: Slots<RegisteredFile>,
     /// Reservations registered for the engine's life; never removed.
     reservations: Slots<Registration>,
     active: BackendMask,
@@ -739,6 +740,9 @@ pub struct Engine<'env, S: KernelSource> {
     /// The process's state, shared with every other engine.
     pcb: &'env ProcessControlBlock,
     _thread: PhantomData<*const ()>,
+    /// Makes `'env` invariant: it brands the engine's ids
+    /// ([`ResourceId`]), so no other engine's lifetime may stand in for it.
+    _brand: PhantomData<fn(&'env ()) -> &'env ()>,
 }
 
 /// What [`Engine::wait_or_wake`] returned for.
@@ -902,6 +906,7 @@ impl<'env> Parts<'env> {
             release_grace: self.release_grace,
             pcb: self.pcb,
             _thread: PhantomData,
+            _brand: PhantomData,
         };
         // Dropping the engine drains it and disconnects the workers, also
         // while unwinding, so the scope's join cannot hang on them.
@@ -909,7 +914,7 @@ impl<'env> Parts<'env> {
     }
 }
 
-impl<S: KernelSource> Engine<'_, S> {
+impl<'env, S: KernelSource> Engine<'env, S> {
     /// Maximum number of operations in flight at once.
     /// [`submit`](Self::submit) rejects with [`ErrorKind::Busy`] beyond it.
     #[must_use]
@@ -951,8 +956,34 @@ impl<S: KernelSource> Engine<'_, S> {
         })
     }
 
-    /// Hands `descriptor` to the engine and returns a [`FileId`] that
-    /// operations can target.
+    /// Hands `descriptor` to the engine, which owns it from now on, and
+    /// returns its id, typed by what the descriptor is (decision 38): a
+    /// regular file or block device is [`Seekable`](Resource::Seekable),
+    /// a stream socket, pipe, FIFO, character device or other descriptor
+    /// with no offset (an eventfd) [`Sequential`](Resource::Sequential), a datagram or
+    /// sequenced-packet socket [`Datagram`](Resource::Datagram), a
+    /// listening socket [`Listener`](Resource::Listener) and a directory
+    /// [`Directory`](Resource::Directory). The id is branded with this
+    /// engine: it names nothing in another, and cannot leave the scope.
+    ///
+    /// Anything with a route into `OwnedFd` (`OwnedHandle` on Windows) is
+    /// accepted: `std`'s files, sockets and pipes, and through them
+    /// socket2, mio and tokio (`into_std`). Windows sockets cannot be
+    /// registered yet: they have no route into `OwnedHandle`, and closing
+    /// one needs `closesocket`, not `CloseHandle`. Apple systems cannot
+    /// tell a listening socket from another stream socket; one is
+    /// `Sequential` here, and [`register_as`](Self::register_as) takes it
+    /// as a [`Listener`](crate::resource::Listener) if it has no peer.
+    ///
+    /// A readiness primary (epoll, kqueue) needs a socket non-blocking for
+    /// `Accept` and `Connect`; registering one in blocking mode there sets
+    /// `O_NONBLOCK`, and [`unregister`](Self::unregister), or the end of
+    /// the scope, clears it again once no other registration of the
+    /// socket, in this engine or another on the same
+    /// [`ProcessControlBlock`], needs it. The mode belongs to the open
+    /// file description, so a duplicate the caller kept is non-blocking
+    /// meanwhile (`docs/quirks.md`, Q8). io_uring and completion ports leave every mode as
+    /// found, as readiness primaries do for pipes and terminals.
     ///
     /// On Windows this associates the handle with the engine's completion
     /// port, which is what lets that port serve it; the association is
@@ -960,25 +991,83 @@ impl<S: KernelSource> Engine<'_, S> {
     ///
     /// # Errors
     ///
-    /// Returns the descriptor if the table is full ([`ErrorKind::Busy`]) or
-    /// the backend refuses it.
+    /// Returns the descriptor if the table is full ([`ErrorKind::Busy`]),
+    /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
+    /// link opened with `O_PATH`, say), the system refuses to say what it
+    /// is, or the backend refuses it.
     pub fn register(
         &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        self.register_owned(descriptor.into(), None).map(|(id, kind)| Resource::new(id, kind))
+    }
+
+    /// Like [`register`](Self::register), for a descriptor the caller
+    /// expects to be of kind `K`, whose id it returns directly.
+    ///
+    /// # Errors
+    ///
+    /// As for [`register`](Self::register), and
+    /// [`ErrorKind::InvalidInput`] with the descriptor if it is not of
+    /// kind `K`.
+    pub fn register_as<K: Kind>(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
+        self.register_owned(descriptor.into(), Some(K::KIND)).map(|(id, _)| Registered::new(id))
+    }
+
+    /// Classifies `descriptor`, checks it is `expected` if one is given,
+    /// and registers it.
+    fn register_owned(
+        &mut self,
         descriptor: OwnedDescriptor,
-    ) -> Result<FileId, (Error, OwnedDescriptor)> {
+        expected: Option<ResourceKind>,
+    ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
+        #[cfg(unix)]
+        let borrowed = std::os::fd::AsFd::as_fd(&descriptor);
+        #[cfg(windows)]
+        let borrowed = std::os::windows::io::AsHandle::as_handle(&descriptor);
+        #[cfg(unix)]
+        let found = crate::sys::os::classify(borrowed);
+        // Telling a pipe from a socket needs Winsock started.
+        #[cfg(windows)]
+        let found = crate::sys::os::classify(borrowed, self.pcb.winsock());
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => return Err((error, descriptor)),
+        };
+        let kind = match expected {
+            None => found,
+            Some(wanted) => match crate::sys::os::accepts(borrowed, found, wanted) {
+                Ok(true) => wanted,
+                Ok(false) => return Err((Error::new(ErrorKind::InvalidInput), descriptor)),
+                Err(error) => return Err((error, descriptor)),
+            },
+        };
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
-        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
-            Ok(attachment) => attachment,
+        let mode = match self.primary.adopt_mode(&descriptor, kind, self.pcb) {
+            Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let (index, generation) = vacant.insert(Registered {
-            inline: Registered::classify(&descriptor),
+        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                // Handed back as it came. Should restoring fail, the
+                // registration's error is still the one to report.
+                mode.undo(&descriptor, self.pcb).ok();
+                return Err((error, descriptor));
+            }
+        };
+        let (index, generation) = vacant.insert(RegisteredFile {
+            inline: RegisteredFile::classify(&descriptor),
             descriptor: Arc::new(descriptor),
             attachment,
+            mode,
         });
-        Ok(FileId { index, generation })
+        Ok((ResourceId::new(index, generation), kind))
     }
 
     /// Takes a registered descriptor back.
@@ -989,9 +1078,14 @@ impl<S: KernelSource> Engine<'_, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight or while staged operations could not all be handed to the
     /// kernel (see [`flush`](Self::flush)), or the kernel's error if it
-    /// refuses to let go of the descriptor (io_uring's fixed-file table).
-    /// It then stays registered.
-    pub fn unregister(&mut self, id: FileId) -> Result<OwnedDescriptor, Error> {
+    /// refuses to let go of the descriptor (io_uring's fixed-file table),
+    /// or `fcntl` refuses to restore the mode registration found. It then
+    /// stays registered.
+    pub fn unregister(
+        &mut self,
+        id: impl Into<ResourceId<'env>>,
+    ) -> Result<OwnedDescriptor, Error> {
+        let id = id.into();
         if self.files.get(id.index, id.generation).is_none() {
             return Err(Error::new(ErrorKind::BadDescriptor));
         }
@@ -1007,6 +1101,10 @@ impl<S: KernelSource> Engine<'_, S> {
         if Arc::get_mut(&mut registered.descriptor).is_none() {
             return Err(Error::new(ErrorKind::Busy));
         }
+        // Restore the mode first, so a failure leaves it registered as
+        // it was. The primary's step can fail only on io_uring, which
+        // changes no mode, so nothing restored ever needs making again.
+        registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.primary.unregister(registered.attachment)?;
         self.files
             .remove(id.index, id.generation)
@@ -1032,8 +1130,8 @@ impl<S: KernelSource> Engine<'_, S> {
     /// right now.
     pub fn submit<'fd>(
         &mut self,
-        op: SyscallOp<'fd, S>,
-    ) -> Result<Ticket<Running>, Rejected<'fd, S>> {
+        op: SyscallOp<'env, 'fd, S>,
+    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
         self.admit(op, Entry::Now)
     }
 
@@ -1064,8 +1162,8 @@ impl<S: KernelSource> Engine<'_, S> {
     /// As for [`submit`](Self::submit).
     pub fn queue(
         &mut self,
-        op: SyscallOp<'static, S>,
-    ) -> Result<Ticket<Running>, Rejected<'static, S>> {
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<Ticket<Running>, Rejected<'env, 'static, S>> {
         self.admit(op, Entry::Staged)
     }
 
@@ -1118,8 +1216,8 @@ impl<S: KernelSource> Engine<'_, S> {
     /// ([`ErrorKind::BadDescriptor`]), or the kernel refuses the entries.
     pub fn submit_chain<const N: usize>(
         &mut self,
-        ops: [SyscallOp<'static, S>; N],
-    ) -> Result<[Ticket<Running>; N], RejectedChain<S, N>> {
+        ops: [SyscallOp<'env, 'static, S>; N],
+    ) -> Result<[Ticket<Running>; N], RejectedChain<'env, S, N>> {
         // A signal wait is retried by the driver when the kernel gives up
         // on it (`uring::Driver::terminal`), which a link cannot follow.
         if !self.primary.links()
@@ -1174,9 +1272,9 @@ impl<S: KernelSource> Engine<'_, S> {
 
     fn admit<'fd>(
         &mut self,
-        op: SyscallOp<'fd, S>,
+        op: SyscallOp<'env, 'fd, S>,
         entry: Entry,
-    ) -> Result<Ticket<Running>, Rejected<'fd, S>> {
+    ) -> Result<Ticket<Running>, Rejected<'env, 'fd, S>> {
         let kind = op.kind();
         // Checked before capacity, so a full engine still says "never"
         // rather than "retry" for an operation no backend takes.
@@ -1613,6 +1711,11 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             // them.
             self.slots.leak();
         }
+        // Duplicates the caller kept see the mode registration found.
+        // Nothing can report a failure here; the descriptor closes anyway.
+        for (_, _, registered) in self.files.iter() {
+            registered.mode.undo(&registered.descriptor, self.pcb).ok();
+        }
     }
 }
 
@@ -1677,8 +1780,8 @@ impl Lane {
 
 /// Resolves what an operation acts on.
 fn resolve<'a>(
-    files: &'a Slots<Registered>,
-    target: TargetDescriptor<'a>,
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
 ) -> Result<Target<'a>, Error> {
     match target {
         TargetDescriptor::Borrowed(descriptor) => Ok(Target { descriptor, registered: None }),
@@ -1704,10 +1807,10 @@ fn resolve<'a>(
 /// Resolves the directory a path operation starts from; `None` is the
 /// current directory.
 fn resolve_dir<'a>(
-    files: &'a Slots<Registered>,
-    dir: Option<TargetDescriptor<'a>>,
+    files: &'a Slots<RegisteredFile>,
+    dir: Option<DirectoryDescriptor<'_, 'a>>,
 ) -> Result<Option<Target<'a>>, Error> {
-    dir.map(|dir| resolve(files, dir)).transpose()
+    dir.map(|dir| resolve(files, dir.as_target())).transpose()
 }
 
 /// Which way an operation moves bytes through its buffer.
@@ -1741,8 +1844,8 @@ fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, flow: Flow) -> Result<RawBu
 /// parked.
 /// [`describe`] for every operation of a chain.
 fn describe_all<'a, S: KernelSource, const N: usize>(
-    ops: &[SyscallOp<'a, S>; N],
-    files: &'a Slots<Registered>,
+    ops: &[SyscallOp<'_, 'a, S>; N],
+    files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
@@ -1797,7 +1900,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
 /// before each [`SyscallOp::LinkTimeout`]. `None` if a link timeout comes
 /// first or follows another, with nothing to bound.
 fn deadlines<S: KernelSource, const N: usize>(
-    ops: &[SyscallOp<'_, S>; N],
+    ops: &[SyscallOp<'_, '_, S>; N],
 ) -> Option<[Deadline; N]> {
     let mut deadlines = [Deadline::None; N];
     let mut before: Option<&mut Deadline> = None;
@@ -1813,7 +1916,7 @@ fn deadlines<S: KernelSource, const N: usize>(
 
 /// The cookies a chain's operations get in the slots `keys`.
 fn chain_cookies<S: KernelSource, const N: usize>(
-    ops: &[SyscallOp<'_, S>; N],
+    ops: &[SyscallOp<'_, '_, S>; N],
     keys: [(u32, u16); N],
 ) -> Option<[CompletionCookie; N]> {
     let mut cookies = [CompletionCookie::new_with_raw_value(0); N];
@@ -1824,8 +1927,8 @@ fn chain_cookies<S: KernelSource, const N: usize>(
 }
 
 fn describe<'a, S: KernelSource>(
-    op: &SyscallOp<'a, S>,
-    files: &'a Slots<Registered>,
+    op: &SyscallOp<'_, 'a, S>,
+    files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
@@ -1936,7 +2039,7 @@ fn describe<'a, S: KernelSource>(
 }
 
 /// Marks the granules an accepted change of them changes.
-fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, S>) {
+fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &SyscallOp<'_, '_, S>) {
     let (SyscallOp::VmCommit { range }
     | SyscallOp::VmDecommit { range }
     | SyscallOp::MemMap { range, .. }
@@ -1958,8 +2061,8 @@ fn begin_change<S: KernelSource>(reservations: &Slots<Registration>, op: &Syscal
 /// engine; otherwise as [`Granules::check`](crate::vm::Granules::check),
 /// and for a map as [`map_request`].
 fn vm_request<'a, S: KernelSource>(
-    op: &SyscallOp<'a, S>,
-    files: &'a Slots<Registered>,
+    op: &SyscallOp<'_, 'a, S>,
+    files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
 ) -> Result<Request<'a>, Error> {
     if let SyscallOp::MemMap { target, offset, range, ref vouch } = *op {
@@ -2178,7 +2281,7 @@ const fn advised<S: KernelSource>(
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
-impl<S: KernelSource> Engine<'_, S> {
+impl<'env, S: KernelSource> Engine<'env, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
         self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
@@ -2206,7 +2309,8 @@ impl<S: KernelSource> Engine<'_, S> {
     }
 
     /// How the primary holds a registered file.
-    fn attachment_of(&self, id: FileId) -> Option<crate::sys::Attachment> {
+    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<crate::sys::Attachment> {
+        let id = id.into();
         self.files.get(id.index, id.generation).map(|registered| registered.attachment)
     }
 }
@@ -2391,6 +2495,7 @@ mod tests {
 
     use super::*;
     use crate::buf::{Heap, OpaqueSource};
+    use crate::resource::Directory;
     use core::num::NonZeroU64;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
@@ -2444,7 +2549,7 @@ mod tests {
         rustix::fs::memfd_create("charon-test", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd")
     }
 
-    fn read_op(target: TargetDescriptor<'_>, len: usize) -> SyscallOp<'_, Heap> {
+    fn read_op<'e, 'fd>(target: TargetDescriptor<'e, 'fd>, len: usize) -> SyscallOp<'e, 'fd, Heap> {
         SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
     }
 
@@ -2460,8 +2565,11 @@ mod tests {
     }
 
     /// `path`, registered: only registered devices are classified inline.
-    fn registered_device<S: KernelSource>(engine: &mut Engine<'_, S>, path: &str) -> FileId {
-        engine.register(device(path).into()).expect("register")
+    fn registered_device<'e, S: KernelSource>(
+        engine: &mut Engine<'e, S>,
+        path: &str,
+    ) -> Resource<'e> {
+        engine.register(device(path)).expect("register")
     }
 
     #[test]
@@ -2532,7 +2640,7 @@ mod tests {
             }
             // An unknown character device declines, even a harmless one.
             let urandom = File::open("/dev/urandom").expect("/dev/urandom");
-            let urandom = engine.register(urandom.into()).expect("register");
+            let urandom = engine.register(urandom).expect("register");
             if let Ok(ticket) = engine.submit(read_op(urandom.into(), 8)) {
                 not_inline(engine, &ticket);
             }
@@ -2739,8 +2847,24 @@ mod tests {
         }
     }
 
+    /// Submits a lookup and waits for it alone.
+    #[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+    fn resolve<'e>(
+        engine: &mut Engine<'e, Heap>,
+        op: SyscallOp<'e, 'static, Heap>,
+    ) -> (TerminalOutcome, KernelPath, AddrBuf) {
+        let ticket = engine.submit(op).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        let Done::ResolveDns { host, buf } = done.done else { panic!("a lookup") };
+        (done.outcome, host, buf)
+    }
+
     /// A lookup of `host` for port 8080, into a fresh buffer.
-    fn lookup(host: &core::ffi::CStr, family: Option<SocketDomain>) -> SyscallOp<'static, Heap> {
+    fn lookup<'e>(
+        host: &core::ffi::CStr,
+        family: Option<SocketDomain>,
+    ) -> SyscallOp<'e, 'static, Heap> {
         let host = KernelPath::from(alloc::ffi::CString::from(host));
         SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::new() }
     }
@@ -2769,13 +2893,6 @@ mod tests {
             let config = config(backends).with_quirks(Quirks::DNS_MAY_BLOCK);
             Engine::scope(&PCB, &config, |engine| {
                 assert!(engine.supports(SyscallOpKind::ResolveDns));
-                let resolve = |engine: &mut Engine<'_, Heap>, op| {
-                    let ticket = engine.submit(op).expect("submit");
-                    let done = only(engine);
-                    assert_eq!(done.cookie, ticket.cookie());
-                    let Done::ResolveDns { host, buf } = done.done else { panic!("a lookup") };
-                    (done.outcome, host, buf)
-                };
                 let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
                 let (outcome, host, buf) = resolve(engine, lookup(c"127.0.0.1", None));
                 assert_eq!(outcome, TerminalOutcome::Completed(1), "{backends:?}");
@@ -3010,22 +3127,22 @@ mod tests {
         });
     }
 
-    const fn allocate(
-        target: TargetDescriptor<'_>,
+    const fn allocate<'e, 'fd>(
+        target: TargetDescriptor<'e, 'fd>,
         offset: u64,
         len: u64,
         mode: Allocation,
-    ) -> SyscallOp<'_, Heap> {
+    ) -> SyscallOp<'e, 'fd, Heap> {
         let len = NonZeroU64::new(len).expect("non-zero");
         SyscallOp::Fallocate { target, offset, len, mode }
     }
 
-    const fn splice<'fd>(
-        from: TargetDescriptor<'fd>,
+    const fn splice<'e, 'fd>(
+        from: TargetDescriptor<'e, 'fd>,
         from_offset: Option<u64>,
-        to: TargetDescriptor<'fd>,
+        to: TargetDescriptor<'e, 'fd>,
         to_offset: Option<u64>,
-    ) -> SyscallOp<'fd, Heap> {
+    ) -> SyscallOp<'e, 'fd, Heap> {
         SyscallOp::Splice { from, from_offset, to, to_offset, len: 16 }
     }
 
@@ -3204,7 +3321,7 @@ mod tests {
             put(&source, b"charon");
             let (reader, writer) = std::io::pipe().expect("pipe");
             let source = engine.register(source).expect("register");
-            let writer = engine.register(OwnedFd::from(writer)).expect("register");
+            let writer = engine.register(writer).expect("register");
             let _ticket =
                 engine.submit(splice(source.into(), Some(0), writer.into(), None)).expect("submit");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(6));
@@ -3255,13 +3372,13 @@ mod tests {
         });
     }
 
-    const fn copy<'fd>(
-        from: TargetDescriptor<'fd>,
+    const fn copy<'e, 'fd>(
+        from: TargetDescriptor<'e, 'fd>,
         from_offset: Option<u64>,
-        to: TargetDescriptor<'fd>,
+        to: TargetDescriptor<'e, 'fd>,
         to_offset: Option<u64>,
         len: u32,
-    ) -> SyscallOp<'fd, Heap> {
+    ) -> SyscallOp<'e, 'fd, Heap> {
         SyscallOp::CopyFileRange { from, from_offset, to, to_offset, len }
     }
 
@@ -5148,7 +5265,7 @@ mod tests {
     fn a_failed_link_cancels_the_rest() {
         each(&[URING], |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let [write, timeout] = engine
                 .submit_chain([
                     SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: None },
@@ -5215,7 +5332,7 @@ mod tests {
     fn a_link_timeout_cancels_a_slow_operation() {
         each(&[URING], |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let started = std::time::Instant::now();
             let tickets = engine
                 .submit_chain([
@@ -5243,7 +5360,7 @@ mod tests {
         each(&[URING], |engine| {
             let (reader, mut writer) = std::io::pipe().expect("pipe");
             std::io::Write::write_all(&mut writer, b"obol").expect("fill");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let started = std::time::Instant::now();
             let tickets = engine
                 .submit_chain([
@@ -5319,8 +5436,8 @@ mod tests {
         each(&[URING], |engine| {
             let (a_reader, _a_writer) = std::io::pipe().expect("pipe");
             let (_b_reader, b_writer) = std::io::pipe().expect("pipe");
-            let from = engine.register(a_reader.into()).expect("register");
-            let to = engine.register(b_writer.into()).expect("register");
+            let from = engine.register(a_reader).expect("register");
+            let to = engine.register(b_writer).expect("register");
             let file = engine.register(memfd()).expect("register");
             let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_millis(1) };
 
@@ -5361,7 +5478,7 @@ mod tests {
             let (reader, mut writer) = std::io::pipe().expect("pipe");
             // Enough to fill the read: a short read ends a chain by itself.
             std::io::Write::write_all(&mut writer, b"abcdefgh").expect("fill");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let file = memfd();
             let out = engine.register(file.try_clone().expect("dup")).expect("register");
             let tickets = engine
@@ -5391,7 +5508,7 @@ mod tests {
     fn an_expired_link_timeout_ends_the_chain() {
         each(&[URING], |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let file = memfd();
             let out = engine.register(file.try_clone().expect("dup")).expect("register");
             let tickets = engine
@@ -5430,7 +5547,7 @@ mod tests {
             assert_eq!(staged.error.kind(), ErrorKind::InvalidInput);
 
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let read = || SyscallOp::Read {
                 target: id.into(),
                 buf: IoBuf::new(Heap::new(8)),
@@ -5457,7 +5574,7 @@ mod tests {
     fn cancelling_either_end_of_a_bounded_operation() {
         each(&[URING], |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let read = || SyscallOp::Read {
                 target: id.into(),
                 buf: IoBuf::new(Heap::new(8)),
@@ -5508,7 +5625,7 @@ mod tests {
         each(&[URING], |engine| {
             let (mut left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
             std::io::Write::write_all(&mut left, b"ab").expect("send");
-            let socket = engine.register(right.into()).expect("register socket");
+            let socket = engine.register(right).expect("register socket");
             let file = memfd();
             let id = engine.register(file.try_clone().expect("dup")).expect("register");
             let _tickets = engine
@@ -5530,7 +5647,7 @@ mod tests {
     fn linked_targets_stay_registered_until_they_run() {
         each(&[URING], |engine| {
             let (reader, mut writer) = std::io::pipe().expect("pipe");
-            let gate = engine.register(reader.into()).expect("register gate");
+            let gate = engine.register(reader).expect("register gate");
             let file = memfd();
             let id = engine.register(file.try_clone().expect("dup")).expect("register");
             let _tickets = engine
@@ -5572,7 +5689,7 @@ mod tests {
         });
         each(&[URING], |engine| {
             // More links than slots.
-            let too_long: [SyscallOp<'static, Heap>; 9] =
+            let too_long: [SyscallOp<'_, 'static, Heap>; 9] =
                 core::array::from_fn(|_| SyscallOp::Timeout { duration: Duration::ZERO });
             let rejected = engine.submit_chain(too_long).expect_err("8 slots");
             assert_eq!(rejected.error.kind(), ErrorKind::Busy);
@@ -5620,6 +5737,242 @@ mod tests {
             let stale = engine.submit(read_op(id.into(), 8)).expect_err("stale registration");
             assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
         });
+    }
+
+    /// Registration classifies what it is handed (decision 38), on every
+    /// primary: the kind comes from the descriptor, not from the backend.
+    #[test]
+    fn registration_classifies_descriptors() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::unix::net::UnixStream;
+
+        use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+        use crate::resource::ResourceKind;
+
+        each(&ALL, |engine| {
+            let scratch = Scratch::new("classify");
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let (stream, _peer) = UnixStream::pair().expect("socket pair");
+            let (packets, _other) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("seqpacket pair");
+            let events =
+                rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
+            let interest = rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .expect("epoll");
+            let cases: [(OwnedFd, ResourceKind); 10] = [
+                (memfd(), ResourceKind::Seekable),
+                (scratch.dir.try_clone().expect("dup"), ResourceKind::Directory),
+                (reader.into(), ResourceKind::Sequential),
+                (device("/dev/null").into(), ResourceKind::Sequential),
+                (stream.into(), ResourceKind::Sequential),
+                (packets, ResourceKind::Datagram),
+                (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
+                (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
+                // Anonymous inodes: `fstat` names no file type.
+                (events, ResourceKind::Sequential),
+                (interest, ResourceKind::Sequential),
+            ];
+            for (descriptor, kind) in cases {
+                let resource = engine.register(descriptor).expect("register");
+                assert_eq!(resource.kind(), kind);
+                drop(engine.unregister(resource).expect("unregister"));
+            }
+        });
+    }
+
+    /// `register_as` hands a descriptor of another kind back, unchanged
+    /// and unregistered; one of its kind gets the typed id.
+    #[test]
+    fn registering_as_the_wrong_kind_hands_the_descriptor_back() {
+        use std::os::fd::AsRawFd as _;
+
+        use crate::resource::{Directory, Seekable};
+
+        each(&ALL, |engine| {
+            let file = memfd();
+            let number = file.as_raw_fd();
+            let (error, back) = engine.register_as::<Directory>(file).expect_err("not a directory");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(back.as_raw_fd(), number, "the same descriptor comes back");
+            assert!(engine.files.iter().next().is_none(), "nothing stays registered");
+
+            let id = engine.register_as::<Seekable>(back).expect("a regular file");
+            let _ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            drop(engine.unregister(id).expect("unregister"));
+        });
+    }
+
+    fn nonblocking(fd: &OwnedFd) -> bool {
+        rustix::fs::fcntl_getfl(fd).expect("flags").contains(rustix::fs::OFlags::NONBLOCK)
+    }
+
+    /// Registration sets the mode the primary needs and puts back the one
+    /// it found (decision 38): a readiness driver gets blocking sockets
+    /// non-blocking, so `Accept` and `Connect` run where they were
+    /// refused before; io_uring and the pool leave the mode alone.
+    /// `unregister` and the end of the scope restore it, as a duplicate
+    /// the caller kept shows.
+    #[test]
+    fn registration_sets_and_restores_the_blocking_mode() {
+        use std::net::{TcpListener, TcpStream};
+
+        for backends in ALL {
+            let readiness = backends == EPOLL;
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let address = listener.local_addr().expect("address");
+                let listener: OwnedFd = listener.into();
+                let kept = listener.try_clone().expect("dup");
+                assert!(!nonblocking(&kept));
+                let id = engine.register(listener).expect("register");
+                assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                if engine.supports(SyscallOpKind::Accept) {
+                    let _ticket =
+                        engine.submit(SyscallOp::Accept { target: id.into() }).expect("submit");
+                    let _client = TcpStream::connect(address).expect("connect");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                }
+                drop(engine.unregister(id).expect("unregister"));
+                assert!(!nonblocking(&kept), "unregister restores the mode");
+
+                // Already non-blocking: nothing to undo.
+                let socket = rustix::net::socket(
+                    rustix::net::AddressFamily::INET,
+                    rustix::net::SocketType::STREAM,
+                    None,
+                )
+                .expect("socket");
+                rustix::io::ioctl_fionbio(&socket, true).expect("non-blocking");
+                let kept_socket = socket.try_clone().expect("dup");
+                let id = engine.register(socket).expect("register");
+                drop(engine.unregister(id).expect("unregister"));
+                assert!(nonblocking(&kept_socket), "a mode it did not set stays");
+
+                // Still registered when the scope ends.
+                let server = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let socket = rustix::net::socket(
+                    rustix::net::AddressFamily::INET,
+                    rustix::net::SocketType::STREAM,
+                    None,
+                )
+                .expect("socket");
+                let kept_socket = socket.try_clone().expect("dup");
+                let id = engine.register(socket).expect("register");
+                if engine.supports(SyscallOpKind::Connect) {
+                    let address = server.local_addr().expect("address");
+                    let _ticket = engine
+                        .submit(SyscallOp::Connect { target: id.into(), address })
+                        .expect("submit");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+                }
+                assert_eq!(nonblocking(&kept_socket), readiness);
+                kept_socket
+            })
+            .map(|kept| assert!(!nonblocking(&kept), "the scope's end restores the mode"))
+            .expect("engine");
+        }
+    }
+
+    fn stream_socket() -> OwnedFd {
+        use rustix::net::{AddressFamily, SocketType};
+        rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
+    }
+
+    /// Registrations of one socket share its mode, which belongs to the
+    /// open file description: duplicates in one engine, or in two
+    /// engines on one block. It is restored only when the last of them
+    /// lets go, by `unregister` or the end of a scope (journal
+    /// `COMPLETION-ENGINE:0108`), and a mode charon did not set is never
+    /// cleared.
+    #[test]
+    fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
+        for backends in ALL {
+            let readiness = backends == EPOLL;
+            for first_goes_first in [true, false] {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                    let socket = stream_socket();
+                    let kept = socket.try_clone().expect("dup");
+                    let other = socket.try_clone().expect("dup");
+                    let first = engine.register(socket).expect("register");
+                    let second = engine.register(other).expect("register");
+                    assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                    let (early, late) =
+                        if first_goes_first { (first, second) } else { (second, first) };
+                    drop(engine.unregister(early).expect("unregister"));
+                    assert_eq!(nonblocking(&kept), readiness, "another registration remains");
+                    drop(engine.unregister(late).expect("unregister"));
+                    assert!(!nonblocking(&kept), "the last one restores the mode");
+                })
+                .expect("engine");
+            }
+
+            Engine::<Heap>::scope(&PCB, &config(backends), |outer| {
+                let socket = stream_socket();
+                let kept = socket.try_clone().expect("dup");
+                let [first, second] = [(); 2].map(|()| socket.try_clone().expect("dup"));
+                let id = outer.register(socket).expect("register");
+                Engine::<Heap>::scope(&PCB, &config(backends), |inner| {
+                    let id = inner.register(first).expect("register");
+                    drop(inner.unregister(id).expect("unregister"));
+                    assert_eq!(nonblocking(&kept), readiness, "the other engine's remains");
+                    // Still registered when the inner scope ends.
+                    inner.register(second).expect("register");
+                })
+                .expect("engine");
+                assert_eq!(nonblocking(&kept), readiness, "the inner scope's end leaves it");
+                drop(outer.unregister(id).expect("unregister"));
+                assert!(!nonblocking(&kept), "the last one restores the mode");
+            })
+            .expect("engine");
+
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let socket = stream_socket();
+                rustix::io::ioctl_fionbio(&socket, true).expect("non-blocking");
+                let kept = socket.try_clone().expect("dup");
+                let other = socket.try_clone().expect("dup");
+                let first = engine.register(socket).expect("register");
+                let second = engine.register(other).expect("register");
+                drop(engine.unregister(first).expect("unregister"));
+                drop(engine.unregister(second).expect("unregister"));
+                assert!(nonblocking(&kept), "a mode charon did not set stays");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A borrowed `Accept` in flight on a readiness primary counts like
+    /// a registration: letting go of the registration that made the
+    /// socket non-blocking leaves it so until the accept ends, so `accept`
+    /// never runs on a blocking socket. (On the registered id, the
+    /// accept keeps `unregister` `Busy` instead.) io_uring changes no
+    /// mode at all.
+    #[test]
+    fn an_accept_in_flight_keeps_its_socket_non_blocking() {
+        for backends in [URING, EPOLL] {
+            let readiness = backends == EPOLL;
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let kept = OwnedFd::from(listener.try_clone().expect("dup"));
+                let id = engine.register(OwnedFd::from(listener)).expect("register");
+                assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
+                let ticket = engine
+                    .submit(SyscallOp::Accept { target: kept.as_fd().into() })
+                    .expect("submit");
+                drop(engine.unregister(id).expect("unregister"));
+                assert_eq!(nonblocking(&kept), readiness, "the accept still needs it");
+                let _canceling = engine.cancel(ticket);
+                assert!(matches!(only(engine).outcome, TerminalOutcome::Canceled(_)));
+                assert!(!nonblocking(&kept), "the accept's end restores the mode");
+            })
+            .expect("engine");
+        }
     }
 
     fn slab() -> Slab {
@@ -6134,7 +6487,7 @@ mod tests {
     fn staged_connects_on_registered_sockets() {
         each(&POLLERS, |engine| {
             let (listener, address) = listener();
-            let listening = engine.register(listener.into()).expect("register listener");
+            let listening = engine.register(listener).expect("register listener");
             let client = new_socket(engine);
             let client = engine.register(client).expect("register client");
             let _connect =
@@ -6254,7 +6607,7 @@ mod tests {
         each(&ALL, |engine| {
             let id = engine.register(memfd()).expect("register");
             let expected = if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
-                Attachment::Fixed(i32::try_from(id.index).expect("small index"))
+                Attachment::Fixed(i32::try_from(id.id().index).expect("small index"))
             } else {
                 Attachment::Plain
             };
@@ -6286,7 +6639,7 @@ mod tests {
     fn a_pending_operation_keeps_its_file_when_the_slot_is_reused() {
         each(&[URING], |engine| {
             let (reader, mut writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let _ticket = engine
                 .submit(SyscallOp::Read {
                     target: id.into(),
@@ -6297,7 +6650,7 @@ mod tests {
             drop(engine.unregister(id).expect("one-shot operations hold nothing"));
             let other = memfd();
             let reused = engine.register(other.try_clone().expect("dup")).expect("register");
-            assert_eq!(reused.index, id.index, "the slot is reused");
+            assert_eq!(reused.id().index, id.id().index, "the slot is reused");
             std::io::Write::write_all(&mut writer, b"!").expect("write");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(1));
@@ -6313,7 +6666,7 @@ mod tests {
         each(&ALL, |engine| {
             let (reader, writer) = std::io::pipe().expect("pipe");
             rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking");
-            let id = engine.register(writer.into()).expect("register");
+            let id = engine.register(writer).expect("register");
             let mut byte = [0_u8; 1];
             let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
             assert_eq!(open, rustix::io::Errno::AGAIN);
@@ -6331,7 +6684,7 @@ mod tests {
             let first = engine.register(old.try_clone().expect("dup")).expect("register");
             drop(engine.unregister(first).expect("unregister"));
             let second = engine.register(new.try_clone().expect("dup")).expect("register");
-            assert_eq!(second.index, first.index, "the slot is reused");
+            assert_eq!(second.id().index, first.id().index, "the slot is reused");
             let _ticket = engine
                 .submit(SyscallOp::Write {
                     target: second.into(),
@@ -6350,7 +6703,7 @@ mod tests {
     fn concurrent_operations_on_one_registered_descriptor() {
         each(&POLLERS, |engine| {
             let (reader, writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let first = engine.submit(read_op(id.into(), 4)).expect("first");
             let second = engine.submit(read_op(id.into(), 4)).expect("second");
             assert!(engine.reap().is_none());
@@ -6386,7 +6739,7 @@ mod tests {
     fn unregister_waits_for_operations_holding_the_descriptor() {
         each(&[EPOLL], |engine| {
             let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader.into()).expect("register");
+            let id = engine.register(reader).expect("register");
             let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
             assert_eq!(engine.unregister(id).expect_err("in use").kind(), ErrorKind::Busy);
             let _canceling = engine.cancel(ticket);
@@ -6530,7 +6883,9 @@ mod tests {
     fn directories_are_created_renamed_and_removed() {
         each(&ALL, |engine| {
             let scratch = Scratch::new("paths");
-            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let id = engine
+                .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+                .expect("register");
             let borrowed = Some(scratch.dir.as_fd().into());
             let registered = Some(id.into());
             let expected = if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
@@ -6628,7 +6983,9 @@ mod tests {
     fn path_operations_link() {
         each(&[URING], |engine| {
             let scratch = Scratch::new("chain");
-            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let id = engine
+                .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+                .expect("register");
             let dir = Some(id.into());
             let tickets = engine
                 .submit_chain([
@@ -6658,7 +7015,11 @@ mod tests {
         });
     }
 
-    fn open(name: &str, access: FileAccess, disposition: Disposition) -> SyscallOp<'_, Heap> {
+    fn open<'e>(
+        name: &str,
+        access: FileAccess,
+        disposition: Disposition,
+    ) -> SyscallOp<'e, 'static, Heap> {
         SyscallOp::OpenAt { dir: None, path: path(name), access, disposition }
     }
 
@@ -6806,9 +7167,9 @@ mod tests {
 
     /// Describes `name` in `dir`, checking the operation succeeded, and
     /// hands the buffer back.
-    fn describe_file(
-        engine: &mut Engine<'_, Heap>,
-        dir: Option<TargetDescriptor<'_>>,
+    fn describe_file<'e>(
+        engine: &mut Engine<'e, Heap>,
+        dir: Option<DirectoryDescriptor<'e, '_>>,
         name: &str,
         symlinks: Symlinks,
         buf: MetadataBuf,
@@ -6830,7 +7191,9 @@ mod tests {
             let scratch = Scratch::new("statx");
             std::fs::write(scratch.path.join("lethe"), b"forget").expect("write");
             std::os::unix::fs::symlink("lethe", scratch.path.join("river")).expect("symlink");
-            let id = engine.register(scratch.dir.try_clone().expect("dup")).expect("register");
+            let id = engine
+                .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+                .expect("register");
             let dir = Some(scratch.dir.as_fd().into());
 
             let (metadata, buf, outcome) =
@@ -6881,7 +7244,7 @@ mod tests {
             })
         }
 
-        fn wait_op(signal: Signal) -> SyscallOp<'static, Heap> {
+        fn wait_op<'e>(signal: Signal) -> SyscallOp<'e, 'static, Heap> {
             let buf = SignalBuf::new(SignalSet::of(signal)).expect("signalfd");
             SyscallOp::SignalWait { buf }
         }

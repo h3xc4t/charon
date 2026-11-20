@@ -22,6 +22,7 @@ use windows_sys::core::BOOL;
 
 use super::{RawBuf, RawRange, Request};
 use crate::error::{Error, ErrorKind};
+use crate::resource::ResourceKind;
 use crate::slab::PageSize;
 
 /// Commits `len` zeroed, readable and writable bytes for a slab.
@@ -144,6 +145,121 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
     // SAFETY: a socket is a valid file handle for as long as the socket
     // borrow lives, and the returned borrow carries that lifetime.
     unsafe { BorrowedHandle::borrow_raw(raw) }
+}
+
+/// What `handle` is, for registration (decision 38): `GetFileType`, the
+/// directory attribute of a disk file, and for a socket `SO_TYPE` and
+/// `SO_ACCEPTCONN`. A pipe that is not a socket is
+/// [`Sequential`](ResourceKind::Sequential), and so is a handle of no type
+/// Windows knows (`FILE_TYPE_UNKNOWN`: a device such as a TAP adapter),
+/// as on Unix. Asking whether a pipe is a socket starts Winsock
+/// (`winsock`): before `WSAStartup` every handle would answer
+/// `WSANOTINITIALISED`.
+///
+/// # Errors
+///
+/// If `GetFileType` or `GetFileInformationByHandle` fails, if Winsock
+/// cannot start, or if a socket's options cannot be read.
+pub(crate) fn classify(
+    handle: BorrowedHandle<'_>,
+    winsock: &super::lookup::Winsock,
+) -> Result<ResourceKind, Error> {
+    use windows_sys::Win32::Foundation::{NO_ERROR, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_TYPE_CHAR, FILE_TYPE_PIPE,
+        FILE_TYPE_UNKNOWN, GetFileInformationByHandle,
+    };
+    // SAFETY: writes thread-local state only. Cleared so that an unknown
+    // type is not mistaken for a failure left over from an earlier call.
+    unsafe { SetLastError(NO_ERROR) };
+    // SAFETY: the handle is valid for the duration of the borrow.
+    let file_type = unsafe { GetFileType(handle.as_raw_handle()) };
+    if file_type == FILE_TYPE_UNKNOWN {
+        // Unknown is also how `GetFileType` fails; only the last error
+        // tells the two apart.
+        let code = last_error();
+        return if code == NO_ERROR {
+            Ok(ResourceKind::Sequential)
+        } else {
+            Err(Error::from_win32(code))
+        };
+    }
+    if file_type == FILE_TYPE_DISK {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is valid for the duration of the borrow, and
+        // `info` is writable for the call.
+        check(unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) })
+            .map_err(Error::from_win32)?;
+        return Ok(if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            ResourceKind::Seekable
+        } else {
+            ResourceKind::Directory
+        });
+    }
+    if file_type == FILE_TYPE_CHAR {
+        return Ok(ResourceKind::Sequential);
+    }
+    if file_type == FILE_TYPE_PIPE {
+        winsock.start()?;
+        return classify_pipe(handle);
+    }
+    // `FILE_TYPE_REMOTE`, unused by Windows, or a type newer than this
+    // code: no offset is known, so no positional transfer is offered.
+    Ok(ResourceKind::Sequential)
+}
+
+/// A pipe, or a socket by `SO_TYPE` and `SO_ACCEPTCONN`.
+fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_ACCEPTCONN, SO_TYPE, SOCK_SEQPACKET, SOCK_STREAM, WSAENOTSOCK,
+    };
+    let socket_type = match socket_option(handle, SO_TYPE) {
+        Ok(value) => value,
+        Err(error) if error.os_code() == WSAENOTSOCK => return Ok(ResourceKind::Sequential),
+        Err(error) => return Err(error),
+    };
+    if socket_type != SOCK_STREAM && socket_type != SOCK_SEQPACKET {
+        return Ok(ResourceKind::Datagram);
+    }
+    if socket_option(handle, SO_ACCEPTCONN)? != 0 {
+        return Ok(ResourceKind::Listener);
+    }
+    Ok(if socket_type == SOCK_STREAM { ResourceKind::Sequential } else { ResourceKind::Datagram })
+}
+
+/// `getsockopt(SOL_SOCKET, option)` for an integer option.
+fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> {
+    use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, WSAGetLastError, getsockopt};
+    let mut value: i32 = 0;
+    let mut len = i32::try_from(size_of::<i32>()).unwrap_or(i32::MAX);
+    // SAFETY: the handle is valid for the duration of the borrow; `value`
+    // and `len` are writable for the call, and `len` is `value`'s size.
+    let result = unsafe {
+        getsockopt(
+            handle.as_raw_handle().addr(),
+            SOL_SOCKET,
+            option,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if result != 0 {
+        // SAFETY: reads Winsock's thread-local last error.
+        let code = unsafe { WSAGetLastError() };
+        return Err(Error::from_win32(code.cast_unsigned()));
+    }
+    Ok(value)
+}
+
+/// Whether `handle`, classified as `found`, may be registered as `wanted`:
+/// only the same kind, since Windows tells every kind apart.
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]
+pub(crate) fn accepts(
+    _handle: BorrowedHandle<'_>,
+    found: ResourceKind,
+    wanted: ResourceKind,
+) -> Result<bool, Error> {
+    Ok(found == wanted)
 }
 
 /// Nothing is mapped on Windows (planned), so no file reaches a view.

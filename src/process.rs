@@ -10,8 +10,11 @@ use crate::op::SignalSet;
 /// Today that is Windows' console handler: the signals it takes, the ones
 /// that came and no wait has taken, the waits that arm it and the engines'
 /// ports it wakes (`docs/quirks.md`, Q3 and Q4); and whether Winsock is
-/// started, for name lookups. On other systems the block
-/// holds nothing yet; pass it all the same, so code stays portable.
+/// started, for name lookups and for classifying a pipe at registration. On Linux and kqueue systems it is the
+/// sockets registration made non-blocking for a readiness primary, and
+/// how many registrations, in any engine, need them so: the mode is
+/// restored only when the last lets go. Pass it on every system, so code
+/// stays portable.
 ///
 /// Create it with [`new`](Self::new), which is `const`, where you like: a
 /// `static` (needed to block signals, [`block_signals`](Self::block_signals))
@@ -37,16 +40,22 @@ use crate::op::SignalSet;
 /// ```
 #[derive(Debug)]
 #[cfg_attr(
-    not(windows),
-    expect(missing_copy_implementations, reason = "holds state on Windows; not a value to copy")
+    not(any(windows, target_os = "linux", kqueue)),
+    expect(missing_copy_implementations, reason = "holds state elsewhere; not a value to copy")
 )]
 pub struct ProcessControlBlock {
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
-    /// Whether Winsock is started, for name lookups (`sys::lookup`).
+    /// Whether Winsock is started, for name lookups and for telling a
+    /// pipe from a socket at registration (`sys::lookup`).
     #[cfg(windows)]
     winsock: crate::sys::lookup::Winsock,
+    /// The sockets registration made non-blocking, and how many
+    /// registrations need them so (`sys::modes`). Read and changed with
+    /// the mode, under the lock.
+    #[cfg(any(target_os = "linux", kqueue))]
+    modes: crate::sys::modes::Lock,
     /// Keeps the fields private on every system.
     _private: (),
 }
@@ -72,6 +81,8 @@ impl ProcessControlBlock {
             console: crate::sys::console::Block::new(),
             #[cfg(windows)]
             winsock: crate::sys::lookup::Winsock::new(),
+            #[cfg(any(target_os = "linux", kqueue))]
+            modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
             _private: (),
         }
     }
@@ -143,6 +154,13 @@ impl ProcessControlBlock {
     #[expect(clippy::unnecessary_wraps, reason = "the signature of Unix's, which can fail")]
     pub(crate) fn blocked(&self, signals: SignalSet) -> Result<bool, Error> {
         Ok(self.console.blocked(signals))
+    }
+
+    /// The sockets registration made non-blocking, for readiness
+    /// primaries.
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(crate) const fn modes(&self) -> &crate::sys::modes::Lock {
+        &self.modes
     }
 
     /// The console handler's state, for the IOCP driver.

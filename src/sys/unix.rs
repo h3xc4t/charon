@@ -18,6 +18,7 @@ use crate::error::{Error, ErrorKind};
 use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 use crate::path::MetadataBuf;
+use crate::resource::ResourceKind;
 use crate::slab::PageSize;
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
@@ -572,6 +573,88 @@ pub(crate) const fn is_inline_device(_fd: BorrowedFd<'_>) -> Result<bool, Error>
     Ok(false)
 }
 
+/// What `fd` is, for registration (decision 38): `fstat`, then for a
+/// socket `SO_TYPE` and, outside Apple systems, `SO_ACCEPTCONN`.
+///
+/// Apple systems do not implement `SO_ACCEPTCONN`, so a stream socket is
+/// [`Sequential`](ResourceKind::Sequential) there unless
+/// [`accepts`] lets the caller name it a listener.
+pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile | FileType::BlockDevice => Ok(ResourceKind::Seekable),
+        FileType::Directory => Ok(ResourceKind::Directory),
+        // `Unknown` is an anonymous inode (eventfd, epoll, timerfd,
+        // signalfd, pidfd on Linux): no offset, so sequential.
+        FileType::Fifo | FileType::CharacterDevice | FileType::Unknown => {
+            Ok(ResourceKind::Sequential)
+        }
+        FileType::Socket => classify_socket(fd),
+        FileType::Symlink => Err(Error::new(ErrorKind::InvalidInput)),
+    }
+}
+
+/// What a socket is: by `SO_TYPE`, and listening or not.
+fn classify_socket(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
+    use rustix::net::SocketType;
+    let kind = rustix::net::sockopt::socket_type(fd)?;
+    if kind == SocketType::DGRAM || kind == SocketType::RAW || kind == SocketType::RDM {
+        return Ok(ResourceKind::Datagram);
+    }
+    if listening(fd)? {
+        return Ok(ResourceKind::Listener);
+    }
+    if kind == SocketType::SEQPACKET {
+        return Ok(ResourceKind::Datagram);
+    }
+    Ok(ResourceKind::Sequential)
+}
+
+/// Whether a socket listens (`SO_ACCEPTCONN`).
+#[cfg(not(target_vendor = "apple"))]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
+}
+
+/// Apple systems do not implement `SO_ACCEPTCONN`: unknown, so no.
+#[cfg(target_vendor = "apple")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
+const fn listening(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(false)
+}
+
+/// Whether `fd`, classified as `found`, may be registered as `wanted`:
+/// the same kind, or on Apple systems, which cannot tell, a stream socket
+/// with no peer named a listener.
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    expect(clippy::unnecessary_wraps, reason = "Apple systems ask the socket")
+)]
+pub(crate) fn accepts(
+    fd: BorrowedFd<'_>,
+    found: ResourceKind,
+    wanted: ResourceKind,
+) -> Result<bool, Error> {
+    if found == wanted {
+        return Ok(true);
+    }
+    #[cfg(target_vendor = "apple")]
+    if found == ResourceKind::Sequential
+        && wanted == ResourceKind::Listener
+        && rustix::fs::fstat(fd)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Socket)
+    {
+        return match rustix::net::getpeername(fd) {
+            Err(Errno::NOTCONN) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(errno) => Err(errno.into()),
+        };
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _: BorrowedFd<'_> = fd;
+    Ok(false)
+}
+
 /// Whether `fd` was opened for transfers in `direction`.
 #[cfg_attr(
     not(any(target_os = "linux", kqueue)),
@@ -983,21 +1066,96 @@ pub(crate) fn shutdown(fd: BorrowedFd<'_>, how: std::net::Shutdown) -> Result<()
     rustix::net::shutdown(fd, how)
 }
 
+/// Whether a readiness driver can run an attempt, from [`ready_check`].
+#[cfg(any(target_os = "linux", kqueue))]
+#[derive(Debug)]
+pub(crate) enum Readiness<'m> {
+    /// It can wait for readiness. An accept or connect on a socket that a
+    /// registration made non-blocking holds that mode until it ends.
+    Ready(Option<Hold<'m>>),
+    /// The descriptor's access mode forbids the transfer, which would
+    /// never become ready: it fails as the kernel would fail it (`EBADF`).
+    Forbidden,
+}
+
 /// Checks that a readiness driver can run `attempt` on `fd` without
-/// blocking. `Ok(false)`: the descriptor's access mode forbids the
-/// transfer, which would never become ready and fails as the kernel would
-/// fail it (`EBADF`). An accept or connect on a blocking socket is refused
-/// ([`ErrorKind::InvalidInput`]).
-#[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
-    expect(dead_code, reason = "no readiness driver on this target")
-)]
-pub(crate) fn ready_check(fd: BorrowedFd<'_>, attempt: Attempt) -> Result<bool, Error> {
+/// blocking. An accept or connect on a blocking socket is refused
+/// ([`ErrorKind::InvalidInput`]); on a socket a registration made
+/// non-blocking, it counts in `modes` as one more registration until the
+/// [`Hold`] is released, so letting go of the registration meanwhile
+/// cannot make the socket block under it (journal
+/// `COMPLETION-ENGINE:0108`).
+///
+/// # Errors
+///
+/// If `fcntl`, `fstat` or the socket's identity fails, the socket blocks,
+/// or the count would overflow; nothing is then counted.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn ready_check<'m>(
+    fd: BorrowedFd<'_>,
+    attempt: Attempt,
+    modes: &'m super::modes::Lock,
+) -> Result<Readiness<'m>, Error> {
     match attempt {
-        Attempt::Transfer(transfer, _) => allows(fd, transfer.direction()),
-        Attempt::Accept | Attempt::Connect if is_nonblocking(fd)? => Ok(true),
-        Attempt::Accept | Attempt::Connect => Err(Error::new(ErrorKind::InvalidInput)),
+        Attempt::Transfer(transfer, _) => Ok(if allows(fd, transfer.direction())? {
+            Readiness::Ready(None)
+        } else {
+            Readiness::Forbidden
+        }),
+        Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
+}
+
+/// An accept's or connect's share in charon's non-blocking mode of a
+/// socket: counted like a registration, released with [`Hold::release`].
+#[cfg(any(target_os = "linux", kqueue))]
+#[derive(Debug)]
+#[must_use = "a hold keeps the socket non-blocking until it is released"]
+pub(crate) struct Hold<'m> {
+    key: super::modes::SocketKey,
+    modes: &'m super::modes::Lock,
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+impl Hold<'_> {
+    /// Counts the hold out, restoring blocking mode on `fd` (the held
+    /// socket or a duplicate) if it was the last.
+    ///
+    /// # Errors
+    ///
+    /// If `fcntl` fails; the hold is then counted again.
+    pub(crate) fn release(self, fd: BorrowedFd<'_>) -> Result<(), Error> {
+        restore_blocking(fd, self.key, self.modes)
+    }
+}
+
+/// Checks that `fd` is non-blocking, under the lock of `modes`, and
+/// counts a hold if a registration made it so.
+#[cfg(any(target_os = "linux", kqueue))]
+fn hold_nonblocking<'m>(
+    fd: BorrowedFd<'_>,
+    modes: &'m super::modes::Lock,
+) -> Result<Option<Hold<'m>>, Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    // A socket whose identity cannot be read (FreeBSD in capability mode)
+    // can never have been listed, so it is checked like any other.
+    let key = if FileType::from_raw_mode(stat.st_mode) == FileType::Socket {
+        socket_key(fd, &stat).ok()
+    } else {
+        None
+    };
+    // The mode is read and counted under the lock, so a registration
+    // cannot restore it between the two.
+    let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !is_nonblocking(fd)? {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let Some(key) = key.filter(|key| shared.listed(*key)) else {
+        // Non-blocking by the caller's doing: theirs to keep.
+        return Ok(None);
+    };
+    shared.join(key).ok_or(Error::new(ErrorKind::LimitReached))?;
+    Ok(Some(Hold { key, modes }))
 }
 
 /// Whether `fd` is in non-blocking mode, which readiness drivers need for
@@ -1008,6 +1166,292 @@ pub(crate) fn ready_check(fd: BorrowedFd<'_>, attempt: Attempt) -> Result<bool, 
 )]
 pub(crate) fn is_nonblocking(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::fs::fcntl_getfl(fd)?.contains(rustix::fs::OFlags::NONBLOCK))
+}
+
+/// Sets or clears `O_NONBLOCK` on `fd`.
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error> {
+    use rustix::fs::OFlags;
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    let flags = if on { flags | OFlags::NONBLOCK } else { flags.difference(OFlags::NONBLOCK) };
+    Ok(rustix::fs::fcntl_setfl(fd, flags)?)
+}
+
+/// Makes `descriptor` non-blocking if it is a socket in blocking mode,
+/// for a readiness driver, and counts the registration in `modes` while
+/// charon's change stands: one it made now, or one an earlier
+/// registration of the same socket made (journal
+/// `COMPLETION-ENGINE:0108`). A socket that was non-blocking already,
+/// by nobody's registration, is left alone and not counted.
+///
+/// # Errors
+///
+/// If `fstat` or `fcntl` fails, the identity of a blocking socket cannot
+/// be read (`socket_key`), or the count would overflow
+/// ([`ErrorKind::LimitReached`]); nothing is then changed.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn nonblocking_socket(
+    fd: BorrowedFd<'_>,
+    modes: &super::modes::Lock,
+) -> Result<super::ModeChange, Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
+        return Ok(super::ModeChange::Kept);
+    }
+    let key = socket_key(fd, &stat);
+    // The mode is read and changed under the lock, so another engine
+    // cannot restore it between the two.
+    let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let blocking = !is_nonblocking(fd)?;
+    // Only a blocking socket needs its identity: one whose identity
+    // cannot be read (FreeBSD without `F_KINFO`, a sandbox on macOS)
+    // can never have been listed, so a non-blocking one is kept as is.
+    let key = match key {
+        Ok(key) => key,
+        Err(error) if blocking => return Err(error),
+        Err(_) => return Ok(super::ModeChange::Kept),
+    };
+    if !blocking && !shared.listed(key) {
+        return Ok(super::ModeChange::Kept);
+    }
+    shared.join(key).ok_or(Error::new(ErrorKind::LimitReached))?;
+    if blocking && let Err(error) = set_nonblocking(fd, true) {
+        let _: super::modes::Leave = shared.leave(key);
+        return Err(error);
+    }
+    Ok(super::ModeChange::Nonblocking(key))
+}
+
+/// Counts one registration (or [`Hold`]) of the socket `key` fewer, and
+/// restores blocking mode on `fd` if it was the last.
+///
+/// # Errors
+///
+/// If `fcntl` fails; the registration is then counted again.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn restore_blocking(
+    fd: BorrowedFd<'_>,
+    key: super::modes::SocketKey,
+    modes: &super::modes::Lock,
+) -> Result<(), Error> {
+    let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match shared.leave(key) {
+        super::modes::Leave::Others | super::modes::Leave::Absent => Ok(()),
+        super::modes::Leave::Last => set_nonblocking(fd, false).inspect_err(|_| {
+            // Back to one, as it was: it was just unlisted.
+            let _: Option<()> = shared.join(key);
+        }),
+    }
+}
+
+/// A socket's identity: the device and inode of its `fstat`, which Linux
+/// (a `sockfs` inode per socket) and DragonFly (`so_inum`, numbered per
+/// socket in `soalloc`) fill.
+///
+/// # Errors
+///
+/// None here; the signature is FreeBSD's and Apple's.
+#[cfg(any(
+    target_os = "linux",
+    all(kqueue, not(any(target_os = "freebsd", target_vendor = "apple")))
+))]
+#[expect(clippy::useless_conversion, reason = "`u64` on Linux; `dev_t` is `u32` on DragonFly")]
+#[expect(clippy::unnecessary_wraps, reason = "FreeBSD's and Apple's versions can fail")]
+fn socket_key(
+    _fd: BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    Ok(super::modes::SocketKey { device: u64::from(stat.st_dev), inode: u64::from(stat.st_ino) })
+}
+
+/// A socket's identity on Apple's systems, whose `fstat` reports device
+/// and inode 0 for internet sockets (XNU's `soo_stat` zeroes the record;
+/// only unix-domain sockets get an inode, in `uipc_sense`): the handle of
+/// its `struct socket`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`
+/// reports as `soi_so`. XNU fills it with `VM_KERNEL_ADDRHASH(so)`, the
+/// first 64 bits of a SHA-256 of the address under a salt fixed at boot
+/// (`vm_kernel_addrhash_internal`), so a socket keeps its handle while it
+/// is open and two open sockets share one only by a hash collision, about
+/// `n² / 2⁶⁵` among `n` of them; no test can pin that. Type-checked only:
+/// not run on macOS here.
+///
+/// # Errors
+///
+/// If `proc_pidfdinfo` fails (`EPERM` where a sandbox refuses process
+/// information) or reports a short record or no handle
+/// ([`ErrorKind::Unsupported`]).
+#[cfg(target_os = "macos")]
+fn socket_key(
+    fd: BorrowedFd<'_>,
+    _stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut info = SocketFdinfo::new();
+    // 792: fits.
+    let size = libc::c_int::try_from(size_of::<SocketFdinfo>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fd` is open for the call, and `info` is a writable
+    // `struct socket_fdinfo` of `size` bytes, as `PROC_PIDFDSOCKETINFO`
+    // requires.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            rustix::process::getpid().as_raw_pid(),
+            fd.as_raw_fd(),
+            PROC_PIDFDSOCKETINFO,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written <= 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    if written != size || info.so == 0 {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+}
+
+/// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
+/// visionOS): none, since `libc` declares `proc_pidfdinfo` for macOS only
+/// and `fstat` reports 0 for internet sockets, so registering a blocking
+/// socket on kqueue fails there.
+///
+/// # Errors
+///
+/// Always [`ErrorKind::Unsupported`].
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+fn socket_key(
+    _fd: BorrowedFd<'_>,
+    _stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    Err(Error::new(ErrorKind::Unsupported))
+}
+
+/// `PROC_PIDFDSOCKETINFO` in XNU's `sys/proc_info.h`, which `libc` lacks.
+#[cfg(target_os = "macos")]
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+
+/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the field
+/// read named: `libc` describes neither it nor `struct socket_info`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SocketFdinfo {
+    /// `pfi`, a `struct proc_fileinfo`: `fi_openflags`, `fi_status`,
+    /// `fi_offset`, `fi_type`, `fi_guardflags`.
+    file: [u64; 3],
+    /// `psi.soi_stat`.
+    stat: libc::vinfo_stat,
+    /// `psi.soi_so`: the socket's handle.
+    so: u64,
+    /// The rest of `psi`, `soi_pcb` to the end of `soi_proto`, whose
+    /// largest member is `un_sockinfo` (two `SOCK_MAXADDRLEN` addresses).
+    tail: [u64; 78],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    // `struct vinfo_stat`, as the header lays it out.
+    assert!(size_of::<libc::vinfo_stat>() == 136);
+    assert!(core::mem::offset_of!(SocketFdinfo, so) == 160);
+    // `PROC_PIDFDSOCKETINFO_SIZE`: the kernel refuses a smaller buffer
+    // (`ENOMEM`). 24 for the file, 768 for `socket_info`: 240 to the
+    // union, 528 for `un_sockinfo` (16 + 2 × 255, aligned to 8).
+    assert!(size_of::<SocketFdinfo>() == 792);
+};
+
+#[cfg(target_os = "macos")]
+impl SocketFdinfo {
+    const fn new() -> Self {
+        // SAFETY: `vinfo_stat` is integers only, for which zero is valid.
+        let stat = unsafe { core::mem::zeroed::<libc::vinfo_stat>() };
+        Self { file: [0; 3], stat, so: 0, tail: [0; 78] }
+    }
+}
+
+/// A socket's identity on FreeBSD, whose `fstat` reports device and inode
+/// 0 for every socket (`soo_stat` zeroes the record): the address of its
+/// protocol control block, `so_pcb`, which `fcntl(F_KINFO)` reports as
+/// `kf_sock_pcb`. Every socket gets its block when it is
+/// created and keeps it until it is closed, so no two open sockets share
+/// one, and a key is listed only while a registration holds the socket
+/// open. Type-checked only: not run on FreeBSD here.
+///
+/// # Errors
+///
+/// If `fcntl` fails (`EINVAL` on a release without `F_KINFO`,
+/// `ECAPMODE` in capability mode), or reports no block
+/// ([`ErrorKind::Unsupported`]).
+#[cfg(target_os = "freebsd")]
+fn socket_key(
+    fd: BorrowedFd<'_>,
+    _stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut info = KinfoFile::new();
+    // SAFETY: `fd` is open for the call, and `info` is a writable
+    // `struct kinfo_file` whose first field holds its size, as `F_KINFO`
+    // requires.
+    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_KINFO, &raw mut info) };
+    if result == -1 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    }
+    if info.sock_pcb == 0 {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(super::modes::SocketKey { device: 0, inode: info.sock_pcb })
+}
+
+/// FreeBSD's `struct kinfo_file` (`sys/user.h`), with only the fields
+/// read named: `libc` keeps its union private.
+#[cfg(target_os = "freebsd")]
+#[repr(C)]
+struct KinfoFile {
+    /// `kf_structsize`: the record's size, read by `F_KINFO`.
+    structsize: libc::c_int,
+    /// `kf_type` to `kf_pad0`.
+    head: [libc::c_int; 5],
+    /// `kf_offset`.
+    offset: i64,
+    /// The union's `kf_sock` up to `kf_sock_pcb`: `kf_sock_sendq`,
+    /// `kf_sock_domain0`, `kf_sock_type0`, `kf_sock_protocol0`, then two
+    /// `sockaddr_storage`s.
+    sock_head: [u8; 272],
+    /// `kf_sock_pcb`: the address of `so_pcb`.
+    sock_pcb: u64,
+    /// The rest of the union, `kf_status` to `kf_path`.
+    tail: [u8; KINFO_FILE_TAIL],
+}
+
+/// Bytes of `struct kinfo_file` after `kf_sock_pcb`.
+#[cfg(target_os = "freebsd")]
+const KINFO_FILE_TAIL: usize = size_of::<libc::kinfo_file>() - 312;
+
+#[cfg(target_os = "freebsd")]
+const _: () = {
+    assert!(size_of::<KinfoFile>() == size_of::<libc::kinfo_file>());
+    assert!(core::mem::offset_of!(KinfoFile, sock_pcb) == 304);
+    // `KINFO_FILE_SIZE` in `sys/user.h`, fixed for amd64.
+    #[cfg(target_arch = "x86_64")]
+    assert!(size_of::<KinfoFile>() == 1392);
+};
+
+#[cfg(target_os = "freebsd")]
+impl KinfoFile {
+    fn new() -> Self {
+        Self {
+            // 1392 on amd64: fits. Too large a size would be refused.
+            structsize: libc::c_int::try_from(size_of::<Self>()).unwrap_or(libc::c_int::MAX),
+            head: [0; 5],
+            offset: 0,
+            sock_head: [0; 272],
+            sock_pcb: 0,
+            tail: [0; KINFO_FILE_TAIL],
+        }
+    }
 }
 
 /// Starts connecting a non-blocking socket. `Ok` means connected already;
@@ -1358,6 +1802,27 @@ mod tests {
         assert!(intact(whole), "named again when reserved again");
         // SAFETY: as above.
         unsafe { unmap(base, 3 * page) }.expect("release");
+    }
+
+    /// The key that counts a socket's registrations names its open file
+    /// description: duplicates share it, another socket, even of another
+    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
+    #[test]
+    #[cfg(not(miri))]
+    fn socket_keys_name_the_open_file_description() {
+        use rustix::net::{AddressFamily, SocketType};
+        let key = |fd: &std::os::fd::OwnedFd| {
+            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
+                .expect("key")
+        };
+        let socket =
+            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
+        let first = socket(AddressFamily::INET);
+        let duplicate = first.try_clone().expect("dup");
+        assert_eq!(key(&first), key(&duplicate));
+        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
+            assert_ne!(key(&first), key(&other));
+        }
     }
 
     #[test]

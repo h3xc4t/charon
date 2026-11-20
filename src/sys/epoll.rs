@@ -19,6 +19,7 @@ use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
 
+use super::unix::Readiness;
 use super::{
     Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Request, Start, Wait,
 };
@@ -39,12 +40,25 @@ const EVENTS: usize = 64;
 
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
-struct Pending {
+struct Pending<'env> {
     descriptor: HeldDescriptor,
     attempt: Attempt,
+    /// An accept's or connect's share in the socket's non-blocking mode,
+    /// released when the operation ends, however it ends.
+    hold: Option<super::unix::Hold<'env>>,
 }
 
-impl Pending {
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            // Should restoring fail, the socket stays non-blocking and
+            // counted, as a registration's failed restore leaves it.
+            hold.release(self.descriptor.borrow()).ok();
+        }
+    }
+}
+
+impl Pending<'_> {
     fn flags(&self) -> EventFlags {
         let interest = match self.attempt.direction() {
             Direction::Read => EventFlags::IN,
@@ -63,10 +77,12 @@ pub(crate) struct Driver<'env> {
     epoll: OwnedFd,
     eventfd: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
-    pending: BySlot<Pending>,
+    pending: BySlot<Pending<'env>>,
     timers: Timers,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
+    /// The process's table of sockets charon made non-blocking.
+    modes: &'env super::modes::Lock,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -79,7 +95,11 @@ impl core::fmt::Debug for Driver<'_> {
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(eventfd: BorrowedFd<'env>, capacity: usize) -> Result<Self, Error> {
+    pub(crate) fn new(
+        eventfd: BorrowedFd<'env>,
+        capacity: usize,
+        modes: &'env super::modes::Lock,
+    ) -> Result<Self, Error> {
         let epoll = epoll::create(CreateFlags::CLOEXEC)?;
         epoll::add(
             &epoll,
@@ -93,6 +113,7 @@ impl<'env> Driver<'env> {
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
             ready: VecDeque::with_capacity(capacity),
+            modes,
         })
     }
 
@@ -102,7 +123,7 @@ impl<'env> Driver<'env> {
     }
 
     /// Ends a pending transfer: deregister, then close the duplicate.
-    fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending> {
+    fn finish(&mut self, cookie: CompletionCookie) -> Option<Pending<'env>> {
         let pending = self.pending.remove(cookie)?;
         // Failure means the registration is already gone; either way the
         // duplicate is closed next, with no entry left behind.
@@ -171,19 +192,21 @@ impl DriverTrait for Driver<'_> {
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
-        match super::unix::ready_check(target.descriptor, attempt) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
-                return Start::Accepted;
-            }
-            Err(error) => return Start::Rejected(error),
-        }
         let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt };
+        // On the duplicate the pending operation keeps, which its hold
+        // is released through; the mode is the same open file's.
+        let hold = match super::unix::ready_check(descriptor.borrow(), attempt, self.modes) {
+            Ok(Readiness::Ready(hold)) => hold,
+            Ok(Readiness::Forbidden) => {
+                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
+                return Start::Accepted;
+            }
+            Err(error) => return Start::Rejected(error),
+        };
+        let pending = Pending { descriptor, attempt, hold };
         let registered = epoll::add(
             &self.epoll,
             pending.descriptor.borrow(),

@@ -139,8 +139,8 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     /// As for [`Engine::submit`]: the operation comes back untouched.
     pub fn submit<'fd>(
         &self,
-        op: SyscallOp<'fd, S>,
-    ) -> Result<Operation<'e, 'env, S>, Rejected<'fd, S>> {
+        op: SyscallOp<'env, 'fd, S>,
+    ) -> Result<Operation<'e, 'env, S>, Rejected<'env, 'fd, S>> {
         let mut shared = self.shared.borrow_mut();
         let ticket = shared.engine.submit(op)?;
         shared.watch(ticket.cookie(), Watch::Pending(None));

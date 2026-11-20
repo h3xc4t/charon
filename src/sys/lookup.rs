@@ -88,7 +88,8 @@ pub(crate) fn address(family: i32, raw: &[u8], port: u16) -> Option<SocketAddr> 
     }
 }
 
-/// Whether this process started Winsock, which `GetAddrInfoExW` needs:
+/// Whether this process started Winsock, which `GetAddrInfoExW` needs, and
+/// `getsockopt` when registration asks whether a pipe is a socket:
 /// state of the process, so it lives in the
 /// [`ProcessControlBlock`](crate::process::ProcessControlBlock) (AGENTS §11).
 #[cfg(windows)]
@@ -103,9 +104,10 @@ impl Winsock {
         Self { started: portable_atomic::AtomicBool::new(false) }
     }
 
-    /// Starts Winsock 2.2 once, on the first lookup. `WSAStartup` counts
-    /// its calls, so two threads racing here start it twice, harmlessly.
-    /// It is never cleaned up: lookups may run until the process ends, and
+    /// Starts Winsock 2.2 once, on the first lookup or pipe registration.
+    /// `WSAStartup` counts its calls, so two threads racing here start it
+    /// twice, harmlessly. It is never cleaned up: lookups may run until the
+    /// process ends, and
     /// the system releases Winsock with the process.
     ///
     /// # Errors

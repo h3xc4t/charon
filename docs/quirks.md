@@ -748,3 +748,93 @@ limit of descriptors and the data limit on each primary, and the
 locked-memory limit on io_uring; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof
 `intact_means_every_address_is_ours`.
+
+## Q8: a socket's blocking mode is shared by its duplicates
+
+**Backend:** the readiness primaries, epoll (Linux) and kqueue (macOS,
+FreeBSD, DragonFly). io_uring, completion ports and the pool leave every
+mode as found.
+
+**What the system does.** `O_NONBLOCK` belongs to the open file
+description, not to the descriptor: every duplicate (`dup`,
+`try_clone`, one inherited across `fork`) sees the same mode, and
+changing it through one changes it for all. epoll and kqueue refuse
+`accept` and `connect` on a blocking socket (they would block the
+engine's thread), so registering a blocking socket with a readiness
+primary sets `O_NONBLOCK` (decision 38).
+
+**What it threatens.** That registration does not change what the
+caller holds: a duplicate the caller kept is non-blocking while the
+socket is registered, so a blocking `read` on it returns `WouldBlock`
+instead. And two registrations of one socket (duplicates registered in
+one engine, or in two engines) share the mode: the first to let go
+would make the socket blocking under the other, whose `Accept` and
+`Connect` would then be refused, and one already in flight would block
+the engine's thread inside `accept` should another acceptor take the
+connection first.
+
+**What charon does.** Registration records whether it set the mode, and
+`unregister`, or the end of the scope, restores it (ruled "Restore",
+journal `COMPLETION-ENGINE:0104`). The `ProcessControlBlock` counts,
+per socket, the registrations that need the change, in every engine on
+the block; the mode is restored only when the last of them lets go
+(ruled: "not restoring while another reg exists", journal
+`COMPLETION-ENGINE:0108`). An `Accept` or `Connect` in flight on a
+readiness primary counts like a registration, from submit until it
+ends, however it ends. A socket that was non-blocking already, by
+nobody's registration, is never cleared. Pipes and terminals are never
+changed: a terminal shared with the shell must not turn non-blocking.
+There is no flag: no alternative keeps `Accept` and `Connect` working
+on a readiness primary.
+
+Not covered: engines on different `ProcessControlBlock`s (which the
+block's documentation already rules out) and duplicates in another
+process (after `fork`), which cannot see the count. A socket is
+identified by the device and inode `fstat` reports. Linux gives each
+socket its own `sockfs` inode, which the test below pins; DragonFly
+numbers each socket in `soalloc` (`so_inum`, read from its source).
+FreeBSD's `fstat` reports device and inode 0 for every socket
+(`soo_stat` zeroes the record), so there the key is the address of the
+socket's protocol control block, which `fcntl(F_KINFO)` reports as
+`kf_sock_pcb`. Where `F_KINFO` is missing (`EINVAL`) or refused
+(`ECAPMODE`, in Capsicum's capability mode), registering a blocking
+socket on kqueue fails; an `Accept` or `Connect` on a socket the caller
+made non-blocking still runs (ruled: keep, no fallback, journal
+`COMPLETION-ENGINE:0117`). macOS also reports 0 for internet sockets
+(XNU's `soo_stat` zeroes the record; only unix-domain sockets get an
+inode, in `uipc_sense`), so there the key is the socket's handle,
+`soi_so`, which `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` reports
+(XNU's `struct socket_fdinfo`, which `libc` does not describe,
+mirrored by hand). XNU fills it with `VM_KERNEL_ADDRHASH`: the first
+64 bits of a SHA-256 of the socket's address under a salt fixed at
+boot. A socket keeps it while open; two open sockets share one only by
+a hash collision, about `n² / 2⁶⁵` among `n` sockets, which no test
+can rule out. Where a sandbox refuses process information (`EPERM`),
+registering a blocking socket fails, as on FreeBSD. Apple's other
+systems (iOS and the rest) have no `proc_pidfdinfo` in `libc`: there
+registering a blocking socket on kqueue is `Unsupported`. On kqueue
+systems the identity is **unverified** by test: if two open sockets
+share a key, one's mode can stay non-blocking after its last
+registration, or be cleared while the other is registered.
+
+**Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
+on epoll, left on io_uring and the pool; restored by `unregister` and
+by the scope's end; a mode it did not set stays),
+`a_shared_socket_keeps_its_mode_until_the_last_registration_goes`
+(duplicates in one engine in both orders, two engines with the inner
+one's scope ending first, an already non-blocking socket; controls:
+restoring on every unregistration, and not counting a registration that
+found the mode set, each fail it) and
+`socket_keys_name_the_open_file_description`,
+`an_accept_in_flight_keeps_its_socket_non_blocking` (a borrowed accept
+keeps the mode past `unregister` on epoll, and its end restores it;
+controls: not counting the accept, and not releasing it, each fail it),
+with the Kani proof
+`join_and_leave_count` and unit tests of the count under Miri.
+**Not pinned:** kqueue, including its accept and connect holds and
+FreeBSD's `F_KINFO` key and macOS's `proc_pidfdinfo` key
+(type-checked only; the `kinfo_file` mirror's size is checked against
+`libc`'s, its offset only against the header as read; the
+`socket_fdinfo` mirror's size and offset only against XNU's header as
+read, with `vinfo_stat` from `libc`; Apple's other systems are not
+type-checked).

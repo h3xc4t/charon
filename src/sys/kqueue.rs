@@ -32,6 +32,7 @@ use rustix::event::kqueue::{
 use rustix::io::Errno;
 
 use super::signal::{self, Taken};
+use super::unix::Readiness;
 use super::{
     Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
 };
@@ -135,12 +136,25 @@ fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
 
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
-struct Pending {
+struct Pending<'env> {
     descriptor: HeldDescriptor,
     attempt: Attempt,
+    /// An accept's or connect's share in the socket's non-blocking mode,
+    /// released when the operation ends, however it ends.
+    hold: Option<super::unix::Hold<'env>>,
 }
 
-impl Pending {
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            // Should restoring fail, the socket stays non-blocking and
+            // counted, as a registration's failed restore leaves it.
+            hold.release(self.descriptor.borrow()).ok();
+        }
+    }
+}
+
+impl Pending<'_> {
     fn filter(&self) -> EventFilter {
         let fd = self.descriptor.borrow().as_raw_fd();
         match self.attempt.direction() {
@@ -160,7 +174,7 @@ impl Pending {
 pub(crate) struct Driver<'env> {
     kq: BorrowedFd<'env>,
     /// Readiness transfers, by engine slot.
-    pending: BySlot<Pending>,
+    pending: BySlot<Pending<'env>>,
     /// Timers, by engine slot (also their kqueue identifier).
     timers: BySlot<()>,
     /// Signal waits, by engine slot.
@@ -170,6 +184,8 @@ pub(crate) struct Driver<'env> {
     watched: Box<[u32]>,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
+    /// The process's table of sockets charon made non-blocking.
+    modes: &'env super::modes::Lock,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
 }
@@ -186,7 +202,12 @@ impl core::fmt::Debug for Driver<'_> {
 }
 
 impl<'env> Driver<'env> {
-    pub(crate) fn new(kq: BorrowedFd<'env>, capacity: usize, quirks: Quirks) -> Self {
+    pub(crate) fn new(
+        kq: BorrowedFd<'env>,
+        capacity: usize,
+        quirks: Quirks,
+        modes: &'env super::modes::Lock,
+    ) -> Self {
         Self {
             kq,
             pending: BySlot::new(capacity),
@@ -194,6 +215,7 @@ impl<'env> Driver<'env> {
             waiters: BySlot::new(capacity),
             watched: vec![0; SIGNALS].into_boxed_slice(),
             quirks,
+            modes,
             ready: VecDeque::with_capacity(capacity),
         }
     }
@@ -412,19 +434,21 @@ impl DriverTrait for Driver<'_> {
             Ok(true) => return Start::Declined,
             Err(error) => return Start::Rejected(error),
         }
-        match super::unix::ready_check(target.descriptor, attempt) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
-                return Start::Accepted;
-            }
-            Err(error) => return Start::Rejected(error),
-        }
         let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt };
+        // On the duplicate the pending operation keeps, which its hold
+        // is released through; the mode is the same open file's.
+        let hold = match super::unix::ready_check(descriptor.borrow(), attempt, self.modes) {
+            Ok(Readiness::Ready(hold)) => hold,
+            Ok(Readiness::Forbidden) => {
+                self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));
+                return Start::Accepted;
+            }
+            Err(error) => return Start::Rejected(error),
+        };
+        let pending = Pending { descriptor, attempt, hold };
         let filter = pending.filter();
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));

@@ -86,6 +86,7 @@ pub mod path;
 mod pool;
 pub mod process;
 pub mod quirks;
+pub mod resource;
 pub mod slab;
 mod slots;
 pub mod state;

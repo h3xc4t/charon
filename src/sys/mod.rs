@@ -24,6 +24,8 @@ use crate::op::{
     BorrowedDescriptor, Disposition, FileAccess, OwnedDescriptor, SocketDomain, SocketType,
     Symlinks, SyscallOpKind, UnlinkKind,
 };
+use crate::process::ProcessControlBlock;
+use crate::resource::ResourceKind;
 
 /// A descriptor's number, owned elsewhere.
 #[cfg(unix)]
@@ -46,6 +48,8 @@ pub(crate) mod kqueue;
 pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", test, kani))]
 pub(crate) mod maps;
+#[cfg(any(target_os = "linux", kqueue, test, kani))]
+pub(crate) mod modes;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -225,13 +229,63 @@ impl Attempt {
 
 /// A descriptor registered with the engine.
 #[derive(Debug)]
-pub(crate) struct Registered {
+pub(crate) struct RegisteredFile {
     pub(crate) descriptor: Arc<OwnedDescriptor>,
     /// How the primary driver holds it.
     pub(crate) attachment: Attachment,
     /// A device the `Inline` backend may run transfers on, classified once
     /// at registration so submission needs no probe.
     pub(crate) inline: bool,
+    /// What registration changed in the descriptor's mode, undone when the
+    /// engine lets go of it.
+    pub(crate) mode: ModeChange,
+}
+
+/// What registration changed in a descriptor's mode, to undo when the
+/// engine lets go of it (decision 38). The mode belongs to the open file
+/// description, which duplicates share, in this engine and others; the
+/// [`ProcessControlBlock`] counts the registrations that need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ModeChange {
+    /// Nothing: the primary works with the mode found.
+    Kept,
+    /// A socket non-blocking by charon's doing, which a readiness driver
+    /// needs for `accept` and `connect` (`unix::ready_check`), counted
+    /// under its key until this registration lets go. An accept or
+    /// connect in flight counts too (`unix::Hold`).
+    #[cfg(any(target_os = "linux", kqueue))]
+    Nonblocking(modes::SocketKey),
+}
+
+impl ModeChange {
+    /// Lets go of the change: restores the mode registration found,
+    /// unless another registration of the socket still needs it.
+    ///
+    /// # Errors
+    ///
+    /// If `fcntl` refuses; the registration then still counts.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(
+            unused_variables,
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only readiness drivers change the mode"
+        )
+    )]
+    pub(crate) fn undo(
+        self,
+        descriptor: &OwnedDescriptor,
+        pcb: &ProcessControlBlock,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Kept => Ok(()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Nonblocking(key) => {
+                os::restore_blocking(std::os::fd::AsFd::as_fd(descriptor), key, pcb.modes())
+            }
+        }
+    }
 }
 
 /// How the primary driver holds a registered descriptor, decided once at
@@ -250,7 +304,7 @@ pub(crate) enum Attachment {
     Fixed(i32),
 }
 
-impl Registered {
+impl RegisteredFile {
     /// Whether `descriptor` is a device the `Inline` backend may run
     /// transfers on. A failed probe proves nothing, so it says no.
     pub(crate) fn classify(descriptor: &OwnedDescriptor) -> bool {
@@ -266,7 +320,7 @@ impl Registered {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Target<'a> {
     pub(crate) descriptor: BorrowedDescriptor<'a>,
-    pub(crate) registered: Option<&'a Registered>,
+    pub(crate) registered: Option<&'a RegisteredFile>,
 }
 
 impl Target<'_> {
@@ -932,20 +986,23 @@ impl<'env> Primary<'env> {
         config: &crate::engine::Config,
         capacity: usize,
         notifier: &'env Notifier,
-        #[cfg_attr(not(windows), expect(unused_variables, reason = "only IOCP serves it"))]
-        pcb: &'env crate::process::ProcessControlBlock,
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "only IOCP and the readiness drivers serve it")
+        )]
+        pcb: &'env ProcessControlBlock,
     ) -> Self {
         match notifier {
             Notifier::None => Self::None,
             #[cfg(target_os = "linux")]
             Notifier::EventFd(eventfd) => {
                 use std::os::fd::AsFd as _;
-                Self::open_linux(config, capacity, eventfd.as_fd())
+                Self::open_linux(config, capacity, eventfd.as_fd(), pcb.modes())
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
-                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks))
+                Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes()))
             }
             #[cfg(windows)]
             Notifier::Port(port) => {
@@ -967,6 +1024,7 @@ impl<'env> Primary<'env> {
         config: &crate::engine::Config,
         capacity: usize,
         eventfd: std::os::fd::BorrowedFd<'env>,
+        modes: &'env modes::Lock,
     ) -> Self {
         use crate::backend::BackendMask;
         if config.backends.contains(BackendMask::LINUX_IO_URING)
@@ -980,7 +1038,7 @@ impl<'env> Primary<'env> {
             return Self::Uring(driver);
         }
         if config.backends.contains(BackendMask::LINUX_EPOLL)
-            && let Ok(driver) = epoll::Driver::new(eventfd, capacity)
+            && let Ok(driver) = epoll::Driver::new(eventfd, capacity, modes)
         {
             return Self::Epoll(driver);
         }
@@ -1110,6 +1168,47 @@ impl<'env> Primary<'env> {
 
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
+    }
+
+    /// Sets the mode this primary needs on a descriptor of `kind`, and
+    /// says what it changed: readiness drivers need sockets non-blocking
+    /// for `accept` and `connect`; io_uring and completion ports work in
+    /// either mode, and transfers on pipes and terminals never wait on
+    /// a readiness driver (`RWF_NOWAIT`, or kqueue's reported amount), so
+    /// those are left alone.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::missing_const_for_fn,
+            reason = "only readiness drivers change the mode"
+        )
+    )]
+    pub(crate) fn adopt_mode(
+        &self,
+        descriptor: &OwnedDescriptor,
+        kind: ResourceKind,
+        pcb: &ProcessControlBlock,
+    ) -> Result<ModeChange, Error> {
+        let socket_kind = match kind {
+            ResourceKind::Seekable | ResourceKind::Directory => false,
+            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
+        };
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) if socket_kind => {
+                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
+            }
+            #[cfg(kqueue)]
+            Self::Kqueue(_) if socket_kind => {
+                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
+            }
+            _ => {
+                let _: (&OwnedDescriptor, bool, &ProcessControlBlock) =
+                    (descriptor, socket_kind, pcb);
+                Ok(ModeChange::Kept)
+            }
+        }
     }
 
     /// Prepares a descriptor for registration in the engine's file table

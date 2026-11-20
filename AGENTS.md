@@ -28,7 +28,8 @@ completions, with buffer ownership tracked in the type system.
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`, `ReadOnly`) with `Readable`, `Writable`: what user code may do with a reservation's memory, and what may back it (`Backs`) |
 | `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
-| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
+| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `TerminalOutcome`, `Ticket<P>` |
+| `src/resource.rs` | Registered descriptors (decision 38): `Resource<'e>`, `Registered<'e, K>`, `ResourceId<'e>`, branded with the engine's invariant lifetime; sealed kinds `Seekable`, `Sequential`, `Datagram`, `Listener`, `Directory` |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
@@ -44,7 +45,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
 | `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
-| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier` |
+| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier`; `RegisteredFile` and its `ModeChange` (the blocking mode set at registration, undone at `unregister`) |
 | `src/sys/uring.rs` | Linux io_uring driver |
 | `src/sys/epoll.rs` | Linux epoll driver (fallback) |
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
@@ -52,6 +53,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/unix.rs`, `src/sys/windows.rs` | Direct syscalls for the pool and readiness drivers |
 | `src/sys/signal.rs` | The signal mask and signal numbers through `libc` (Linux, kqueue), for `SignalWait`; `signal/linux.rs` the signalfd record, `signal/kqueue.rs` taking a pending signal (`sigtimedwait`) |
 | `src/sys/lookup.rs` | The pure halves of `ResolveDns` on IOCP: hosts as UTF-16, Windows' socket addresses read at their offsets (tested on every target); `Winsock`, the `ProcessControlBlock`'s start-up flag (Windows) |
+| `src/sys/modes.rs` | `Shared`: the sockets registration made non-blocking for a readiness primary and the registrations that need them so, keyed by `SocketKey`, behind a `Mutex` (`Lock`); the `ProcessControlBlock`'s, so the mode is restored only by the last (decision 38, Q8; proven), compiled on every target |
 | `src/sys/maps.rs` | Whether `/proc/self/maps` shows a reservation's granules intact after a failed map (`Cover`, proven; decision 37), compiled on every target |
 | `src/sys/resolve.rs` | `getaddrinfo` through `libc` for `ResolveDns` on the Unix pool (Q5), with the `EAI_*` mapping |
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
@@ -230,7 +232,7 @@ state that changes at run time in response to events (the slot table's
    add one for documentation value.
 
 Related type-level tools to reach for before a runtime check: newtypes for
-every id and unit (`FileId`, `CompletionCookie`), `NonZero*` for values that
+every id and unit (`ResourceId`, `CompletionCookie`), `NonZero*` for values that
 cannot be zero, zero-sized capability tokens, and branded indices
 (guide §3.4–§3.6).
 
@@ -375,7 +377,7 @@ states why it cannot lose information.
   addresses and out-structs are owned values).
 - **Handles are index + generation**, never pointers or references between
   entities. A stale handle must miss rather than alias a reused slot
-  (`Slots`, `CompletionCookie`, `FileId`).
+  (`Slots`, `CompletionCookie`, `ResourceId`).
 - **A borrowed descriptor is only used while its borrow is alive.** A backend
   that acts after `submit` returns holds its own reference: io_uring's file
   reference, a duplicate (`Target::persist`, `Target::duplicate`), or the
@@ -482,7 +484,11 @@ states why it cannot lose information.
 - Extern declarations come from `rustix` and `windows-sys`, and from `libc`
   on Linux and the kqueue targets only where `rustix` has no call
   (`signalfd`, `pthread_sigmask`, `sigtimedwait`, `sigpending`, `sigwait`,
-  `getaddrinfo`, `freeaddrinfo`, `prctl(PR_SET_VMA_ANON_NAME)`, whose
+  `getaddrinfo`, `freeaddrinfo`, `fcntl(F_KINFO)` on FreeBSD (a socket's
+  identity, `sys/user.h`'s `kinfo_file` mirrored in `unix.rs`),
+  `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` on macOS (the same, XNU's
+  `socket_fdinfo` mirrored in `unix.rs`),
+  `prctl(PR_SET_VMA_ANON_NAME)`, whose
   `rustix` wrapper takes the range as a slice, and `read`, `pread`, `write`, `pwrite`,
   `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices
   and a `KernelSource` must never become one);
@@ -538,8 +544,9 @@ message or wakeup mechanism, not shared mutable state.
   party, not because user threads share them.
 - **No implicit global state** (guide §10). What belongs to the whole
   process, not to one engine (today: the Windows console handler's
-  blocked and pending signals, armed waits and ports, and whether
-  Winsock is started), lives in a
+  blocked and pending signals, armed waits and ports, whether
+  Winsock is started, and the sockets registration made non-blocking
+  with how many registrations need them so), lives in a
   `ProcessControlBlock`: private interior-mutable fields, `const fn
   new()`, allocated by the user (a `static`, or the stack) and passed to
   every engine by shared reference (`Engine::scope`). Its documentation
@@ -625,7 +632,7 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
 | `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
-| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
+| `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); `fcntl(F_KINFO)` on FreeBSD and `proc_pidfdinfo(3)` on macOS, a socket's identity, which `rustix` lacks (decision 38, Q8); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
 feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
