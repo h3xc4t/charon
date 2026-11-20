@@ -113,3 +113,53 @@ All other families and socket types below are planned.
     emulated as `AF_PACKET`, `AF_XDP` or `AF_CAN` sockets (`AGENTS.md`
     §8, promise P10): absent socket families are compile-gated or report
     `Unsupported`.
+
+## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
+
+Planned cross-process transfer of OS handles/descriptors and
+`HandleSource`-backed buffers across processes (`docs/architecture.md`,
+decision 48; unexecuted and unverified by test here until built).
+
+- **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
+  - Distinct from `Transfer` (intra-process byte movement, decision 39),
+    `parcel::Descriptor` / `parcel::Operation` (intra-process
+    engine-to-engine handoff inside one process, decision 46), and raw
+    `SendMsg`/`RecvMsg` control bytes.
+  - Gives the router one explicit pair of kinds for cross-OS lowering
+    (Unix `AF_UNIX` `SCM_RIGHTS` vs Windows
+    `WSADuplicateSocketW`/`DuplicateHandle`), engine-owned slot retention
+    of sent descriptors and control headers until terminal completion,
+    atomic adoption of received `OwnedDescriptor`s into a reusable
+    preallocated `HandleBuf`, `HandleSource`-typed buffer sharing, and
+    explicit routing, coverage and quirk classification.
+
+| OS | Transport & mechanism | Async path | Close-on-exec & truncation | Cross-process buffer backing (`HandleSource`) | Tier 3 / OS limits & quirks |
+|---|---|---|---|---|---|
+| **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | Native `io_uring` `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG`; `epoll` readiness + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
+| **FreeBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open(SHM_ANON)`, `memfd_create`, regular files | Capsicum capability rights travel with the passed fd |
+| **OpenBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` (also `MSG_CMSG_CLOFORK`) | `shm_mkstemp`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
+| **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk); XNU `msg_control` truncation can leak excess fds into receiver fd table (T1 quirk / bounded buffer) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
+| **Windows** | `AF_UNIX` has **no `SCM_RIGHTS`**. (1) Sockets: `WSADuplicateSocketW` (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over IPC (`AF_UNIX` stream or named pipe) -> `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)`. (2) General handles / section handles: `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target handle with `PROCESS_DUP_HANDLE`) + raw handle value over IPC | `WinIocp` over the IPC channel (`AF_UNIX` stream or named pipe) | `WSA_FLAG_NO_HANDLE_INHERIT` / `bInheritHandle = FALSE`; `DuplicateHandle` receiver adoption is a **T2 (`unsafe`) trust boundary** (peer sends a raw handle integer rather than kernel allocating a fresh fd) | `CreateFileMappingW` file-mapping section handles, regular files | IOCP-associated handles cannot be cleanly detached on the sender (decisions 16, 46) |
+| **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned `SolarisEventPorts` / `SolarisDevPoll` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
+
+- **Buffer and ownership contract:**
+  - Plain `Heap`, anonymous `SlabSlice` and `VmSlice<ReadWrite>` buffers
+    have no OS object handle and travel only by copying bytes inside the
+    IPC payload. Zero-copy cross-process buffer sharing takes a
+    `HandleSource` (decision 34) alongside caller-framed `(offset, len)`
+    payload metadata.
+  - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
+    preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
+    heap allocation). To view a received memory handle's bytes, the
+    receiver maps it via `MemMap` into a `KernelOnly` reservation
+    (Native), a write+shrink-sealed `ReadOnly` reservation (Native,
+    decision 35), or via `vm::Vouch` (T2 `unsafe`, decision 45) — never
+    exposing peer-writable memory as `CpuAccessible` or `CpuWritable`
+    through safe APIs (`AGENTS.md` §8, promise P1).
+  - Sent descriptors and the `msghdr`/`msg_control` backing stay
+    owned/retained inside the operation's engine slot until terminal
+    completion. Fixed-file indices (`IOSQE_FIXED_FILE`) apply only to
+    the transport socket descriptor, never inside an `SCM_RIGHTS`
+    payload.

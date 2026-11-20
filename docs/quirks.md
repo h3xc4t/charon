@@ -59,7 +59,10 @@ pinning tests yet; until it lands, its route is refused as described.
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
-| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
+| `RecvHandles` on macOS and Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window) | Planned (decision 48) |
+| `RecvHandles` on macOS (XNU) when a peer sends more `SCM_RIGHTS` descriptors than fit in `msg_control` | T1 | P10 (on truncation, XNU may leak excess received descriptors into the receiver's descriptor table instead of closing them cleanly) | Planned (decision 48) |
+| `RecvHandles` on Windows adopting a `DuplicateHandle`-transferred handle value sent over IPC | T2 | P1 (the caller vouches the IPC peer duplicated a valid unaliased handle into this process rather than forging or aliasing an existing handle value) | Planned (decision 48) |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
@@ -744,6 +747,40 @@ it supports (`docs/sockets.md`, decision 47):
   `Unsupported` rather than falling back to a copying send unless the
   planned T1 opt-in is set.
 
+### Cross-process handle and buffer transfers
+
+`SendHandles` and `RecvHandles` (`docs/sockets.md`, decision 48; planned,
+unexecuted and unverified by test here):
+
+- **Linux `SCM_RIGHTS` and `io_uring` bounds:** `SCM_MAX_FD` caps each
+  message at 253 descriptors; `AF_UNIX` `SOCK_STREAM` requires at least
+  one payload byte alongside ancillary data; `IORING_OP_SENDMSG_ZC` does
+  not carry `SCM_RIGHTS` (`Unsupported` or `InvalidInput`); and `io_uring`
+  enforces fd/GC rules against passing `io_uring` ring fds or fixed-file
+  indices inside `SCM_RIGHTS` (`InvalidInput`).
+- **Receiver descriptor limits:** receiving `SCM_RIGHTS` past
+  `RLIMIT_NOFILE` / `fs.file-max` reports `LimitReached` (and truncates
+  or fails without adopting forged fds).
+- **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
+  lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
+  races a concurrent `fork`+`exec` (planned T1 opt-in).
+- **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
+  descriptors than fit in the receiver's control buffer can leak excess
+  descriptors into the receiver's descriptor table instead of closing
+  them (planned T1 opt-in).
+- **Windows `AF_UNIX` has no `SCM_RIGHTS`:** `WSADuplicateSocketW`
+  requires the target PID and creates a fresh socket via
+  `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)` (Native);
+  `DuplicateHandle` requires an open target process handle with
+  `PROCESS_DUP_HANDLE`, and adopting a raw handle value sent by an IPC
+  peer requires a T2 `unsafe` vouch; handles already bound to IOCP
+  cannot be cleanly detached on the sender (decisions 16, 46).
+- **Shared buffer views (`HandleSource`):** zero-copy cross-process
+  buffers pass as `HandleSource` and are viewed via `MemMap` into
+  `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native,
+  decision 35), or `vm::Vouch` (T2 `unsafe`, decision 45), never as safe
+  `CpuAccessible`/`CpuWritable` memory (P1).
+
 ## Q7: a map refused at the limit may lose its granules
 
 **Behaviour.** `mremap(2)` refuses a move at the limit of mappings
@@ -819,7 +856,9 @@ on a readiness primary.
 
 Not covered: engines on different `ProcessControlBlock`s (which the
 block's documentation already rules out) and duplicates in another
-process (after `fork`), which cannot see the count. A socket is
+process (after `fork`, or passed to another process via `SendHandles` /
+`SCM_RIGHTS`, which shares the open file description's `O_NONBLOCK` flag
+with that peer), which cannot see the count. A socket is
 identified by the device and inode `fstat` reports. Linux gives each
 socket its own `sockfs` inode across all `socket(2)` families (pinned by
 the test below for IP and Unix sockets; *unverified* by test for the

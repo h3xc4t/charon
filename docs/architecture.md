@@ -264,8 +264,9 @@ kept pending on loopback). Today `Socket`, `Bind`, `Listen`, `Connect`
 and `Accept` cover only IPv4 and IPv6 `SOCK_STREAM` and `SOCK_DGRAM`;
 full coverage of OS socket families (`AF_*`), all five socket types
 (`Stream`, `Datagram`, `SeqPacket`, `Raw`, `Rdm`), family-typed
-`SocketAddress` and `SendMsg`/`RecvMsg` is planned (`docs/sockets.md`,
-decision 47).
+`SocketAddress`, `SendMsg`/`RecvMsg`, and dedicated cross-process
+handle/descriptor and `HandleSource` buffer transfer (`SendHandles`,
+`RecvHandles`) is planned (`docs/sockets.md`, decisions 47 and 48).
 
 **Paths.** `OpenAt`, `MkdirAt`, `UnlinkAt` and `RenameAt` take their paths as
 `path::KernelPath`, built from a `CString` (so no interior NUL) and handed
@@ -553,7 +554,8 @@ OpaqueSource --+-- KernelSource -- MemorySource -- CpuAccessible -- CpuWritable
   memory (a `memfd`, a `dma-buf`, a file). Nothing about the contents or
   who else reaches the object; code adding `capacity` to `offset`
   checks the sum. No address, so no accessor, and no operation takes it
-  yet; mapping one (stage 2b) is the first planned.
+  yet; mapping one (stage 2b) and transferring handle-backed buffers
+  across processes (`SendHandles`, decision 48) are planned.
 - `KernelSource`: a stable address across moves, address space the value
   holds, no Rust reference into it, usable from any thread. Nothing about
   the bytes: they may be changed from outside (a shared file mapping) or
@@ -1147,12 +1149,16 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   `Unsupported` until then), Windows, and the io_uring `IORING_OP_BIND`
   and `IORING_OP_LISTEN` routes.
 - **All socket families, socket types and message I/O (`docs/sockets.md`,
-  decision 47):** tiered `SocketDomain`, `SocketType` (`Stream`,
+  decisions 47 and 48):** tiered `SocketDomain`, `SocketType` (`Stream`,
   `Datagram`, `SeqPacket`, `Raw`, `Rdm`), `SocketProtocol` and
   `SocketAddress` pairings across Linux, macOS, Windows, the four BSDs
   and Solaris/illumos; `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` with typed
   `cmsg` (`SCM_RIGHTS`, `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`,
-  `AF_ALG`); `GetSockName`/`GetPeerName` and peer-address return on
+  `AF_ALG`); dedicated `SendHandles`/`RecvHandles` (`HandleBuf`,
+  `HandleSource` buffer passing, Unix `SCM_RIGHTS` over
+  `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` and readiness drivers, Windows
+  `WSADuplicateSocketW`/`DuplicateHandle`, and Tier 3 `pidfd_getfd` and
+  macOS Mach ports); `GetSockName`/`GetPeerName` and peer-address return on
   `Accept`; `AF_XDP` UMEM and `PACKET_MMAP`/`TPACKET_V3` rings over
   `Slab`/`Reservation`; Windows `OwnedSocket` registration in
   `OwnedDescriptor` for all Winsock families; OpenBSD/NetBSD and
@@ -1306,7 +1312,8 @@ Each phase unlocks the next without breaking earlier invariants:
       `NotConnected` error kinds; *open there:* IOCP `AcceptEx`/`ConnectEx`,
       Windows `OwnedSocket` registration, non-IP `SocketDomain`/`SocketType`/
       `SocketAddress`, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` with typed
-      `cmsg`, `GetSockName`/`GetPeerName`, returning the peer address; `MkdirAt`/
+      `cmsg`, `SendHandles`/`RecvHandles` (`HandleBuf`, `HandleSource`),
+      `GetSockName`/`GetPeerName`, returning the peer address; `MkdirAt`/
       `UnlinkAt`/`RenameAt` on Unix with `KernelPath`, per-slot directory
       holds in io_uring, and the `AlreadyExists`, `NotADirectory`,
       `IsADirectory` and `DirectoryNotEmpty` error kinds; `OpenAt` and
@@ -1425,8 +1432,9 @@ it needs:
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
 9. Full OS socket families, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` (typed
-   `cmsg`) and Windows socket registration (decision 47, `docs/sockets.md`)
-   alongside kTLS and protocols (items 12 and 13), then items 14 and 15.
+   `cmsg`), `SendHandles`/`RecvHandles` (decisions 47 and 48,
+   `docs/sockets.md`) and Windows socket registration alongside kTLS and
+   protocols (items 12 and 13), then items 14 and 15.
 
 Decisions 35, 36 and 45 are built (see item 7).
 
@@ -1455,6 +1463,18 @@ Decisions 35, 36 and 45 are built (see item 7).
   families (`AF_UNIX` stream, `AF_BTH`, `AF_HYPERV`) versus falling back
   to plain `WSASend`/`WSARecv` or `ConnectByName`/pool routes. Unverified
   until charon executes on Windows.
+- **Move-and-close vs share-duplicate ergonomics on `SendHandles`.**
+  Whether `SendHandles` (decision 48) offers both sharing (keeping the
+  sender's descriptor) and consuming move (closing on `Completed`,
+  handing back intact on a `NoEffect` cancel or failure, as `Close`
+  does), and how `Uncertain` outcomes dispose of moved descriptors.
+- **Windows `DuplicateHandle` T2 adoption API and macOS/Solaris
+  `CLOEXEC`/truncation opt-ins.** The exact `unsafe` vouch shape for
+  adopting a peer-supplied Windows handle value (versus
+  `WSADuplicateSocketW` protocol-info blobs), and how `HandleBuf` bounds
+  interact with macOS XNU's `msg_control` truncation behaviour
+  (`docs/quirks.md`). Unverified until charon executes on Windows and
+  macOS.
 
 The questions previously open here are settled by Design decisions 6,
 14–17, 21–23 and 43.
@@ -2520,3 +2540,68 @@ The questions previously open here are settled by Design decisions 6,
       `AF_CAN` on BSDs, macOS, Windows, Solaris or illumos) are
       compile-gated or `Unsupported`, never emulated over `/dev/bpf*`,
       FreeBSD `Netmap` or STREAMS `DLPI`.
+48. **Cross-process handle, descriptor and buffer transfer has dedicated
+    operation kinds (`SendHandles`, `RecvHandles`; planned,
+    `docs/sockets.md`).** Ruled by the user ("transfer Handle types/fds
+    and buffers to other processes, to the extend that each OS allows it,
+    with a dedicated OperationKind for it"):
+    - **Distinct from intra-process primitives:** `Transfer` (decision
+      39) moves bytes inside one process; `parcel::Descriptor` and
+      `parcel::Operation` (decision 46) move registered descriptors and
+      operations between engines of one process; `SendMsg`/`RecvMsg`
+      carry general scatter-gather payloads and `cmsg`. Dedicated
+      `SyscallOpKind::SendHandles` and `SyscallOpKind::RecvHandles` give
+      cross-process handle and buffer passing explicit routing,
+      ownership, coverage and quirk tracking.
+    - **Per-OS lowering:**
+      - *Linux:* `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`,
+        `SOCK_SEQPACKET`) `SCM_RIGHTS` via native `io_uring`
+        (`IORING_OP_SENDMSG` / `IORING_OP_RECVMSG` with atomic
+        `MSG_CMSG_CLOEXEC`) and `epoll` readiness + non-blocking
+        `sendmsg`/`recvmsg`; `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`)
+        as a Tier 3 Linux pull extension.
+      - *FreeBSD, OpenBSD, NetBSD, DragonFlyBSD:* `AF_UNIX` `SCM_RIGHTS`
+        over `kqueue` + non-blocking `sendmsg`/`recvmsg` with atomic
+        `MSG_CMSG_CLOEXEC` (and `MSG_CMSG_CLOFORK` on OpenBSD).
+      - *macOS, Solaris, illumos:* `AF_UNIX` `SCM_RIGHTS` over `kqueue`
+        or planned Solaris/illumos readiness drivers; all three lack
+        `MSG_CMSG_CLOEXEC`, so setting `FD_CLOEXEC` via `fcntl` after
+        `recvmsg` has a concurrent `fork`+`exec` inheritance race (T1
+        quirk). macOS also has XNU's `msg_control` truncation leak
+        (T1 quirk) and Tier 3 native Mach port rights /
+        `MACH_MSG_OOL_DESCRIPTOR`.
+      - *Windows:* `AF_UNIX` has no `SCM_RIGHTS` and is never faked over
+        control bytes. Winsock sockets lower via `WSADuplicateSocketW`
+        (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over an IPC
+        channel (`AF_UNIX` stream or named pipe) -> `WSASocketW`
+        (`FROM_PROTOCOL_INFO`, `WSA_FLAG_NO_HANDLE_INHERIT`, Native);
+        general handles and `CreateFileMappingW` sections lower via
+        `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target
+        process handle with `PROCESS_DUP_HANDLE`) + raw handle integer
+        over IPC, whose receiver adoption is a T2 (`unsafe`) trust
+        boundary because the peer supplies a raw handle value. Handles
+        already bound to IOCP cannot be cleanly detached on the sender
+        (decisions 16, 46).
+    - **Slot ownership and reusable `HandleBuf`:** `msghdr`,
+      `msg_control` and a reference to every sent descriptor stay in the
+      sender's engine slot until terminal completion (fixed-file indices
+      `IOSQE_FIXED_FILE` apply only to the transport socket, never
+      inside `SCM_RIGHTS`). Received descriptors are adopted as
+      `OwnedDescriptor`s in `finish` into a reusable preallocated
+      `HandleBuf` (sized like `AddrBuf`, no per-operation heap
+      allocation).
+    - **Buffer transfer without breaking P1:** plain `Heap`, anonymous
+      `SlabSlice` and `VmSlice<ReadWrite>` have no OS object handle and
+      only copy bytes in the IPC payload; zero-copy cross-process
+      buffer sharing takes a `HandleSource` (decision 34: `memfd`,
+      `dma-buf`, `shm_open` / `SHM_ANON`, Windows file-mapping section)
+      plus caller-framed `(offset, len)` payload metadata. On the
+      receiver, viewing the buffer goes through `MemMap` into a
+      `KernelOnly` reservation (Native), write+shrink-sealed `ReadOnly`
+      (Native, decision 35), or `vm::Vouch` (T2 `unsafe`, decision 45),
+      never exposing peer-writable memory as safe
+      `CpuAccessible`/`CpuWritable`.
+    - **Kernel limits and restrictions:** `SCM_MAX_FD` (253 on Linux)
+      per message; `SOCK_STREAM` requiring ≥1 payload byte; Linux
+      `io_uring` fd/GC restrictions and `IORING_OP_SENDMSG_ZC` excluding
+      `SCM_RIGHTS`; receiver `EMFILE`/`ENFILE` (`LimitReached`).

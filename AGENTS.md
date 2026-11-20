@@ -21,7 +21,9 @@ completions, with buffer ownership tracked in the type system.
   each option's existence was checked (decision 43).
 - **`docs/sockets.md`** catalogues OS socket families (`AF_*`) and socket
   types (`SOCK_*`) across the targeted systems, their three-tier `cfg`
-  gating, operation boundaries and non-emulation rules (decision 47).
+  gating, cross-process handle/fd and `HandleSource` buffer transfers
+  (`SendHandles`, `RecvHandles`, decision 48), operation boundaries and
+  non-emulation rules (decision 47).
 - **`docs/coverage.md`** shows `src/coverage.rs` as a matrix: what each
   backend does with each operation, with and without an opt-in.
 
@@ -381,7 +383,12 @@ states why it cannot lose information.
   (decision 47, `docs/sockets.md`). Pair each family with its valid
   `(SocketType, protocol, address)` at the type-system rung (§1–§3), and
   never emulate an absent socket family over a non-socket interface such
-  as `/dev/bpf*` or STREAMS `DLPI` (P10).
+  as `/dev/bpf*` or STREAMS `DLPI` (P10). Cross-process handle/fd and
+  `HandleSource` buffer passing uses dedicated `SendHandles` and
+  `RecvHandles` kinds (decision 48), lowering to `IORING_OP_SENDMSG`/
+  `IORING_OP_RECVMSG` (`SCM_RIGHTS`), Unix readiness `sendmsg`/`recvmsg`,
+  or Windows `WSADuplicateSocketW`/`DuplicateHandle`, and never fakes
+  `SCM_RIGHTS` on Windows `AF_UNIX`.
 - The active set contains only backends that have a driver in this build
   **and** passed their runtime probe. Never mark a backend active because the
   operating system has it.
@@ -401,7 +408,15 @@ states why it cannot lose information.
   to the caller, through `unsafe`.
 - **Whatever the kernel dereferences after `submit` returns lives in the
   operation's slot.** No raw pointers in public operation types (paths,
-  addresses and out-structs are owned values).
+  addresses and out-structs are owned values). `SendHandles` and
+  `RecvHandles` keep `msghdr`/`msg_control`, `HandleBuf` and a live
+  reference to every sent descriptor in the slot until terminal
+  completion (fixed-file indices apply only to the transport socket,
+  never inside `SCM_RIGHTS`), adopt received descriptors as
+  `OwnedDescriptor`s in `finish` (with atomic `MSG_CMSG_CLOEXEC` where
+  supported), and transfer zero-copy cross-process buffers strictly
+  through `HandleSource` (never exposing peer-writable memory as safe
+  `CpuAccessible`/`CpuWritable`, P1).
 - **Handles are index + generation**, never pointers or references between
   entities. A stale handle must miss rather than alias a reused slot
   (`Slots`, `CompletionCookie`, `ResourceId`).
@@ -543,10 +558,11 @@ states why it cannot lose information.
   mirrors named in a comment. Assert layout assumptions with
   `const _: () = assert!(size_of::<..>() == ..)`. Non-IP `sockaddr_*`
   layouts, CAN frame structs (`can_frame`, `canfd_frame`, `canxl_frame`),
-  Netlink/`AF_ROUTE` headers and `cmsg` control records (`SCM_RIGHTS`,
-  `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG`) follow the same
-  rule (`rustix`/`windows-sys`/`libc` first, otherwise `#[repr(C)]` integer
-  layouts with size assertions, never Rust enums).
+  Netlink/`AF_ROUTE` headers, `cmsg` control records (`cmsghdr`,
+  `SCM_RIGHTS` with `CMSG_SPACE`/`CMSG_LEN`, `SO_TIMESTAMPING`,
+  `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG`) and Windows `WSAPROTOCOL_INFOW`
+  follow the same rule (`rustix`/`windows-sys`/`libc` first, otherwise
+  `#[repr(C)]` integer layouts with size assertions, never Rust enums).
 - Bit-packed values are `bitbybit` bit fields with a layout test
   (`cookie.rs`); flag sets are `bitflags`, decoded from received data with
   `from_bits` (unknown bits rejected) unless a protocol says to ignore or keep
