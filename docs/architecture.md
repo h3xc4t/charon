@@ -375,6 +375,35 @@ the system call reports a short count where it can, but a server-side copy
 on a network file system may have written part of the range before failing.
 Linux only; FreeBSD has the call too but is not routed yet.
 
+**Transfers.** `Transfer { from, to, len }` moves up to `len` bytes
+between two `Endpoint`s: a buffer, a registered `Seekable` at an offset,
+or a registered `Sequential` (decision 39). Descriptor ends are
+registered only, so the kind is the type and offsets go by type; submit
+makes no system call to classify (ruled "Registered only", journal
+`COMPLETION-ENGINE:0129`). Registration also records what carries a
+descriptor's bytes (`sys::Medium`: socket, pipe, other, by `fstat`), and
+`describe` lowers the transfer to one existing request by a match over
+the two ends: `Write`/`Read` at the file's offset; `Send`/`Recv` on a
+socket (never `SIGPIPE`), `Write`/`Read` on a pipe or device;
+`CopyFileRange` between two files; `Splice` where one end is a pipe and
+the other a file, pipe or socket. Admission routes it as that request
+(`Request::kind`), so the drivers never see a transfer and
+`Engine::supports(Transfer)` asks whether any of `TRANSFER_ROUTES` runs.
+A buffer end is capped at `len` and comes back in `Done::Transfer`. A
+cell with no single request (two buffers, ruled "Planned for now"; a
+file or socket to a socket or file with no pipe between; a device in a
+splice, which may not splice at all) is rejected `Unsupported`: the
+routes through a bounce buffer or a pipe pair need per-operation stages,
+which the executable `OpGraph` brings (ruled "Single-step now"). A
+transfer in a chain is rejected too: the chain checks the primary's
+support by the operation's own kind. Pinned by
+`transfer_lowers_by_kind_and_medium` (every cell),
+`transfer_between_a_buffer_and_a_file`,
+`transfer_between_a_buffer_and_a_stream`,
+`transfer_splices_where_a_pipe_is_an_end`,
+`transfer_copies_between_files`, `a_refused_transfer_comes_back_intact`
+and `detach_waits_for_a_transfer`.
+
 **Memory advice.** `MemAdvise` hands the kernel an `Advice` about a
 buffer's whole capacity (`madvise(2)`) and returns the buffer, `len`
 unchanged, completing with zero: through `IORING_OP_MADVISE` on io_uring,
@@ -904,7 +933,10 @@ Insights from kernel TLS and NIC offloading
   socket (a Unix-domain path creates a file) is declined and, with no
   other route built, rejected as `Unsupported`. `IORING_OP_BIND` and
   `IORING_OP_LISTEN` (Linux 6.11) are planned for those; since `Inline`
-  is bit 0, it keeps IP sockets even on io_uring. A failed `bind`
+  is bit 0, it keeps IP sockets even on io_uring. `Listen` on a
+  registered socket is refused (`Unsupported`): it would leave a socket
+  registered as `Sequential` listening; listen first, then register.
+  `Bind` on one is allowed (`listen_refuses_a_registered_socket`). A failed `bind`
   (`AddressInUse`, `AddressNotAvailable`) or `listen` leaves the socket
   as it was (`NoEffect`). Windows is planned (`bind` and `listen` on a
   socket are synchronous there too).
@@ -1043,12 +1075,16 @@ unwired modules where they let agents work on separate leaves in
 parallel (journal `COMPLETION-ENGINE:0096`, overriding 0078). Each says
 so in its `dead_code` reasons and its row in `AGENTS.md`.
 
-- **The rest of decision 38:** offsets only on `Seekable`, by type
-  (with `Transfer`, decision 39); copying adapters behind features;
+- **The rest of decision 38:** offsets only on `Seekable`, by type, for
+  `Read` and `Write` themselves (`Transfer` has them); copying adapters
+  behind features;
   registering Windows sockets (a descriptor type that closes with
   `closesocket`); `Statx` of an open file that is not a directory
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
-- **`Transfer`, data ports and planning (decisions 39–41).**
+- **The rest of `Transfer` (decision 39):** the routes through a bounce
+  buffer (with its budget sized in `Engine::scope`) or a pipe pair, and
+  their partial-with-loss outcome; buffer to buffer (`CpuBound`);
+  transfers in chains. Data ports and planning (decisions 40, 41).
 - **Bundled hand-over (decision 46):** an operation and the registered
   descriptors it names in one parcel, which adopt registers before it
   re-brands the operation. Descriptors and operations that name none
@@ -1327,7 +1363,12 @@ it needs:
    operation if it fails. *Deferred:* the eBPF socket-array insert and
    load counter (refused), `AcceptSetup`/`ConnectSetup`, Windows, the
    io_uring opcodes.
-5. `Transfer` (decision 39): the operands graph nodes need.
+5. *(Done in part, branch `feature/transfer`, stacked on
+   `feature/socket-setup`.)* `Transfer` (decision 39): the operands
+   graph nodes need. The single-request cells run; the two-step cells
+   (bounce buffer, pipe pair) and buffer to buffer are `Unsupported`
+   until steps 6 and 7 (ruled "Single-step now", "Registered only",
+   "Planned for now", journal `COMPLETION-ENGINE:0129`).
 6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
    per descriptor as modelled.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
@@ -2024,7 +2065,7 @@ The questions previously open here are settled by Design decisions 6,
     async layer stays owned-buffer (`read(buf) -> (buf, result)`).
     Agreed by the user.
 39. **Moving data is one operation that names a result, lowered by a
-    table (planned).** `Transfer { src, dst, len }` moves bytes
+    table (built for single-request cells).** `Transfer { src, dst, len }` moves bytes
     between endpoints of three kinds, a buffer (`IoBuf`), a
     `Seekable` and a `Sequential`, lowered through a `const` table
     indexed by `(source kind, destination kind)` and the active

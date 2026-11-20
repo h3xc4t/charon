@@ -9,7 +9,7 @@ use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::options::SocketSetup;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
-use crate::resource::{Directory, Kind, Registered, Resource, ResourceId};
+use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
 use crate::vm::{VmRange, Vouch};
 
@@ -95,6 +95,9 @@ flat_enum! {
         Tee,
         /// Copy a range of one file into another inside the kernel.
         CopyFileRange,
+        /// Move bytes between a buffer and registered descriptors, by
+        /// whichever route their kinds allow (decision 39).
+        Transfer,
         /// Advise the kernel how a buffer's memory will be used.
         MemAdvise,
         /// Back granules of a reservation with memory.
@@ -670,6 +673,49 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
     }
 }
 
+/// One end of a [`SyscallOp::Transfer`]: what the bytes come from or go
+/// to. A descriptor end is registered, and its kind picks the route
+/// (decision 39); only a [`Seekable`] has an offset.
+///
+/// A stream is not a file, so it has no offset to name:
+///
+/// ```compile_fail,E0308
+/// use charon::{buf::Heap, op::Endpoint, resource::{Registered, Sequential}};
+///
+/// fn at<'e>(stream: Registered<'e, Sequential>) -> Endpoint<'e, Heap> {
+///     Endpoint::Seekable { file: stream, offset: 0 }
+/// }
+/// ```
+#[derive(Debug)]
+pub enum Endpoint<'e, S: KernelSource> {
+    /// A buffer: as a source its first `len()` bytes, as a destination up
+    /// to its capacity. A read-only buffer is rejected as a destination
+    /// with [`ErrorKind::InvalidInput`].
+    Buffer(IoBuf<S, Unsubmitted>),
+    /// A regular file or block device, at `offset`, which must not exceed
+    /// `i64::MAX`. The file's own position is neither used nor moved.
+    Seekable {
+        /// The file.
+        file: Registered<'e, Seekable>,
+        /// Where to read or write in it.
+        offset: u64,
+    },
+    /// A stream socket, pipe or character device, at its current
+    /// position.
+    Sequential(Registered<'e, Sequential>),
+}
+
+impl<'e, S: KernelSource> Endpoint<'e, S> {
+    /// The registered descriptor this end names, if any.
+    const fn registration(&self) -> Option<ResourceId<'e>> {
+        match self {
+            Self::Buffer(_) => None,
+            Self::Seekable { file, .. } => Some(file.id()),
+            Self::Sequential(stream) => Some(stream.id()),
+        }
+    }
+}
+
 /// An operation, with everything the kernel needs to run it.
 ///
 /// Buffers are passed by value in the [`Unsubmitted`] state and come back in
@@ -988,6 +1034,31 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where to write in `to`.
         to_offset: Option<u64>,
         /// The most bytes to copy.
+        len: u32,
+    },
+    /// Move up to `len` bytes from `from` to `to`, by whichever route
+    /// their kinds and the active backends allow (decision 39):
+    ///
+    /// | From \\ To | Buffer | `Seekable` | `Sequential` |
+    /// |---|---|---|---|
+    /// | Buffer | planned | `Write` | `Send` to a socket, else `Write` |
+    /// | `Seekable` | `Read` | `CopyFileRange` | `Splice` into a pipe |
+    /// | `Sequential` | `Recv` from a socket, else `Read` | `Splice` from a pipe | `Splice` where either end is a pipe and neither a device |
+    ///
+    /// Completes with the bytes moved, zero at end of input, with the
+    /// outcome, errors and limits of the operation it lowered to. A cell
+    /// with no single-operation route (between two buffers; between a
+    /// file or socket and a socket or file with no pipe between them;
+    /// splices that would involve a device) is rejected with
+    /// [`ErrorKind::Unsupported`] until the routes through a bounce buffer
+    /// or a pipe are built, as is a cell whose operation no active backend
+    /// runs. A buffer end comes back in [`Done::Transfer`].
+    Transfer {
+        /// Where the bytes come from.
+        from: Endpoint<'e, S>,
+        /// Where they go.
+        to: Endpoint<'e, S>,
+        /// The most bytes to move; a buffer end may bound it further.
         len: u32,
     },
     /// Tell the kernel how `buf`'s memory will be used (`madvise(2)`),
@@ -1435,9 +1506,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::CopyFileRange { from: f, from_offset, to: t, to_offset, len }
             }
+            Self::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), len } => {
+                SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), len }
+            }
             Self::MemAdvise { buf, advice } => SyscallOp::MemAdvise { buf, advice },
-            // A reservation's range is its engine's.
-            op @ (Self::VmCommit { .. }
+            // A registered end is its engine's, as is a reservation's
+            // range.
+            op @ (Self::Transfer { .. }
+            | Self::VmCommit { .. }
             | Self::VmDecommit { .. }
             | Self::MemMap { .. }
             | Self::MemUnmap { .. }) => return Err(op),
@@ -1454,12 +1530,17 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// [`Engine::detach`](crate::engine::Engine::detach) waits for while
     /// the operation is in flight (decision 46).
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
+        if let Self::Transfer { from, to, .. } = self {
+            return [to.registration(), from.registration()];
+        }
         let second = match self {
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
             Self::RenameAt { to_dir: Some(dir), .. } => Some(dir.as_target()),
-            Self::RenameAt { to_dir: None, .. }
+            // Returned above.
+            Self::Transfer { .. }
+            | Self::RenameAt { to_dir: None, .. }
             | Self::Read { .. }
             | Self::Write { .. }
             | Self::Recv { .. }
@@ -1524,6 +1605,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 Some(dir) => Some(dir.as_target()),
                 None => None,
             },
+            // The destination's descriptor, else the source's.
+            Self::Transfer { from, to, .. } => match to.registration() {
+                Some(id) => Some(TargetDescriptor::Registered(id)),
+                None => match from.registration() {
+                    Some(id) => Some(TargetDescriptor::Registered(id)),
+                    None => None,
+                },
+            },
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }
@@ -1564,6 +1653,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::Transfer { .. } => SyscallOpKind::Transfer,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::VmCommit { .. } => SyscallOpKind::VmCommit,
             Self::VmDecommit { .. } => SyscallOpKind::VmDecommit,
@@ -1647,6 +1737,9 @@ pub enum Done<S: KernelSource> {
     Tee,
     /// Nothing to return; the outcome counts the bytes copied.
     CopyFileRange,
+    /// The buffer end, if there was one: a source unchanged, a
+    /// destination with its `len` set to the bytes received.
+    Transfer(Option<IoBuf<S, Completed>>),
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),

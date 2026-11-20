@@ -1312,13 +1312,14 @@ fn region<T>(offset: u32, count: u32) -> Result<usize, Errno> {
         .ok_or(Errno::OVERFLOW)
 }
 
-// The kinds with an opcode are the ones `docs/coverage.md` shows as native.
+// The kinds with an opcode are the ones `docs/coverage.md` shows as native,
+// but for `Transfer`, which is lowered to one of them before the driver.
 #[expect(
     clippy::indexing_slicing,
     reason = "const evaluation: an out-of-bounds index is a build error"
 )]
 const _: () = {
-    let native = coverage::native(Backend::LinuxIoUring, Os::Linux);
+    let native = coverage::lowered(Backend::LinuxIoUring, Os::Linux);
     let mut i = 0;
     while i < SyscallOpKind::COUNT {
         let kind = SyscallOpKind::ALL[i];
@@ -1421,6 +1422,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::MemUnmap
         // No opcode; the pool copies.
         | K::CopyFileRange
+        // Lowered at submit to one of the kinds above.
+        | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
         | K::Listen => None,

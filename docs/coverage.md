@@ -68,6 +68,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Splice` | – | – | N | P | P | – | – | P | – | P |
 | `Tee` | – | – | N | P | P | – | – | P | – | P |
 | `CopyFileRange` | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
+| `Transfer` | N | N | N | N | N | N | N | N | N | N |
 | `MemAdvise` | – | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `VmCommit` | – | – | – | – | N T1 | – | – | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | N | – | – | P | – | N |
@@ -85,19 +86,19 @@ allows, clamped) are in `docs/quirks.md` only.
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
 - `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `AsyncCancel`
-- `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `FsSync`, `AsyncCancel`
-- `WinRio`: `Send`, `Recv`, `SendZeroCopy`, `RecvZeroCopy`
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `Accept`, `Connect`, `Send`, `Recv`
-- `WinEventWait`: `Accept`, `Connect`, `Send`, `Recv`
-- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`
-- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `AsyncCancel`
-- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `AsyncCancel`
-- `SolarisEventPorts`: `Read`, `Write`, `WatchVnode`, `Accept`, `Connect`, `Send`, `Recv`, `MsgRing`, `Timeout`, `AsyncCancel`
-- `SolarisDevPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `AsyncCancel`
-- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `AsyncCancel`
-- `PosixPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `AsyncCancel`
-- `PosixSelect`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `AsyncCancel`
-- `PosixSigio`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `AsyncCancel`
+- `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `WinRio`: `Send`, `Recv`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
+- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`
+- `WinEventWait`: `Accept`, `Connect`, `Send`, `Recv`, `Transfer`
+- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `Transfer`
+- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `SolarisEventPorts`: `Read`, `Write`, `WatchVnode`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
+- `SolarisDevPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `PosixPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixSelect`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixSigio`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
 ## Inventory

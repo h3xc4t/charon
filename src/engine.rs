@@ -45,16 +45,16 @@ use std::time::Instant;
 use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::backend::{Backend, BackendMask, candidates};
+use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::buf::{IoBuf, KernelSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, FailureEffect,
-    FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind, TargetDescriptor,
-    TerminalOutcome, Ticket,
+    Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, Endpoint,
+    FailureEffect, FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind,
+    TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
@@ -66,8 +66,8 @@ use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange, RegisteredFile,
-    Request, Start, Target, Wait,
+    Driver as _, Event, Medium, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange,
+    RegisteredFile, Request, Start, Target, Wait,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -229,6 +229,12 @@ enum Held<S: KernelSource, P: Phase> {
     Splice,
     Tee,
     CopyFileRange,
+    /// A `Transfer` into its destination buffer.
+    TransferIn(IoBuf<S, InFlight<P>>),
+    /// A `Transfer` out of its source buffer.
+    TransferOut(IoBuf<S, InFlight<P>>),
+    /// A `Transfer` between two descriptors, lowered to the kind named.
+    Transfer(SyscallOpKind),
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
@@ -272,6 +278,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
             SyscallOp::CopyFileRange { .. } => Self::CopyFileRange,
+            SyscallOp::Transfer { from, to, .. } => Self::transfer(from, to),
             SyscallOp::MemAdvise { buf, advice } => Self::MemAdvise { buf: buf.submit(), advice },
             SyscallOp::VmCommit { range } => Self::VmCommit(range.unbranded()),
             SyscallOp::VmDecommit { range } => Self::VmDecommit(range.unbranded()),
@@ -281,6 +288,21 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
             SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
+        }
+    }
+
+    /// A `Transfer`'s buffer end, moved in flight, or the kind its two
+    /// descriptors lowered to (`describe` refuses two buffers).
+    fn transfer(from: Endpoint<'_, S>, to: Endpoint<'_, S>) -> Self {
+        match (from, to) {
+            (_, Endpoint::Buffer(buf)) => Self::TransferIn(buf.submit()),
+            (Endpoint::Buffer(buf), _) => Self::TransferOut(buf.submit()),
+            (Endpoint::Seekable { .. }, Endpoint::Seekable { .. }) => {
+                Self::Transfer(SyscallOpKind::CopyFileRange)
+            }
+            (Endpoint::Seekable { .. } | Endpoint::Sequential(_), _) => {
+                Self::Transfer(SyscallOpKind::Splice)
+            }
         }
     }
 
@@ -308,6 +330,9 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
             Self::CopyFileRange => Held::CopyFileRange,
+            Self::TransferIn(buf) => Held::TransferIn(buf.cancel()),
+            Self::TransferOut(buf) => Held::TransferOut(buf.cancel()),
+            Self::Transfer(via) => Held::Transfer(via),
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
@@ -352,6 +377,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::CopyFileRange
+            | Self::TransferIn(_)
+            | Self::TransferOut(_)
+            | Self::Transfer(_)
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -384,6 +412,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Splice => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
             Self::CopyFileRange => SyscallOpKind::CopyFileRange,
+            Self::TransferIn(_) | Self::TransferOut(_) | Self::Transfer(_) => {
+                SyscallOpKind::Transfer
+            }
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::VmCommit(_) => SyscallOpKind::VmCommit,
             Self::VmDecommit(_) => SyscallOpKind::VmDecommit,
@@ -420,6 +451,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::CopyFileRange
+            | Self::TransferIn(_)
+            | Self::TransferOut(_)
+            | Self::Transfer(_)
             | Self::MemAdvise { .. }
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
@@ -439,6 +473,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// `connect` (some systems refuse to retry on it).
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            // As for the operation it lowered to.
+            Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
+            Self::TransferIn(_) | Self::TransferOut(_) | Self::Transfer(_) => {
+                FailureEffect::NoEffect
+            }
             Self::Read(_)
             | Self::Write(_)
             | Self::Recv(_)
@@ -525,6 +564,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Splice
             | Self::Tee
             | Self::CopyFileRange
+            | Self::TransferIn(_)
+            | Self::TransferOut(_)
+            | Self::Transfer(_)
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -603,6 +645,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
             Self::CopyFileRange => Done::CopyFileRange,
+            Self::TransferIn(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller.
+                Done::Transfer(Some(unsafe { buf.complete_with_len(len) }))
+            }
+            // SAFETY: forwarded from the caller.
+            Self::TransferOut(buf) => Done::Transfer(Some(unsafe { buf.complete() })),
+            Self::Transfer(_) => Done::Transfer(None),
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(_) => Done::VmCommit,
@@ -1030,6 +1080,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// targets.
     #[must_use]
     pub fn supports(&self, kind: SyscallOpKind) -> bool {
+        if kind == SyscallOpKind::Transfer {
+            return TRANSFER_ROUTES.iter().any(|&route| self.supports(route));
+        }
         candidates(kind, self.active).any(|backend| match Lane::of(backend) {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
@@ -1118,6 +1171,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(found) => found,
             Err(error) => return Err((error, descriptor)),
         };
+        let medium = match crate::sys::os::medium(borrowed) {
+            Ok(medium) => medium,
+            Err(error) => return Err((error, descriptor)),
+        };
         let kind = match expected {
             None => found,
             Some(wanted) => match crate::sys::os::accepts(borrowed, found, wanted) {
@@ -1144,6 +1201,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let (index, generation) = vacant.insert(RegisteredFile {
             inline: RegisteredFile::classify(&descriptor),
+            medium,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
@@ -1245,10 +1303,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.primary.unregister(registered.attachment)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
-        let (mode, inline) = (registered.mode, registered.inline);
+        let (mode, inline, medium) = (registered.mode, registered.inline, registered.medium);
         let descriptor =
             Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
-        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline }, pcb))
+        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline, medium }, pcb))
     }
 
     /// Registers a descriptor another engine [`detach`](Self::detach)ed,
@@ -1313,6 +1371,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let (index, generation) = vacant.insert(RegisteredFile {
             inline: contents.inline,
+            medium: contents.medium,
             descriptor: Arc::new(contents.descriptor),
             attachment,
             mode,
@@ -1548,7 +1607,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let cookie = CompletionCookie::for_slot(kind, slot, generation);
 
         let mut error = Error::new(ErrorKind::Unsupported);
-        for backend in candidates(kind, self.active) {
+        // A `Transfer` is routed as the operation it lowered to.
+        for backend in candidates(request.kind(), self.active) {
             let lanes = Lanes {
                 inline: self.inline.as_mut(),
                 primary: &mut self.primary,
@@ -2302,6 +2362,7 @@ fn describe<'a, S: KernelSource>(
                 len,
             }
         }
+        SyscallOp::Transfer { ref from, ref to, len } => transfer(files, from, to, len)?,
         SyscallOp::MemAdvise { ref buf, advice } => {
             Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
         }
@@ -2316,6 +2377,118 @@ fn describe<'a, S: KernelSource>(
             Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
         }
     })
+}
+
+/// The single operation a `Transfer` lowers to (decision 39), by its
+/// endpoints' kinds and, for a `Sequential`, what carries its bytes.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for a cell with no single-operation route
+/// (two buffers; no pipe at either end of a splice, or a device at one);
+/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX` or a
+/// read-only destination buffer; [`ErrorKind::BadDescriptor`] for an id
+/// no longer registered.
+fn transfer<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    from: &Endpoint<'_, S>,
+    to: &Endpoint<'_, S>,
+    len: u32,
+) -> Result<Request<'a>, Error> {
+    let unsupported = || Error::new(ErrorKind::Unsupported);
+    let capped = |buf, flow| raw(buf, flow).map(|raw| RawBuf { len: raw.len.min(len), ..raw });
+    Ok(match (from, to) {
+        (Endpoint::Buffer(_), Endpoint::Buffer(_)) => return Err(unsupported()),
+        (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => Request::Write {
+            target: resolve(files, (*file).into())?,
+            buf: capped(buf, Flow::Out)?,
+            offset: Some(file_offset(*offset)?),
+        },
+        (Endpoint::Buffer(buf), Endpoint::Sequential(stream)) => {
+            let target = resolve(files, (*stream).into())?;
+            let buf = capped(buf, Flow::Out)?;
+            match medium(target) {
+                Medium::Socket => Request::Send { target, buf },
+                Medium::Pipe | Medium::Other => Request::Write { target, buf, offset: None },
+            }
+        }
+        (Endpoint::Seekable { file, offset }, Endpoint::Buffer(buf)) => Request::Read {
+            target: resolve(files, (*file).into())?,
+            buf: capped(buf, Flow::In)?,
+            offset: Some(file_offset(*offset)?),
+        },
+        (Endpoint::Sequential(stream), Endpoint::Buffer(buf)) => {
+            let target = resolve(files, (*stream).into())?;
+            let buf = capped(buf, Flow::In)?;
+            match medium(target) {
+                Medium::Socket => Request::Recv { target, buf },
+                Medium::Pipe | Medium::Other => Request::Read { target, buf, offset: None },
+            }
+        }
+        (
+            Endpoint::Seekable { file: from, offset: from_offset },
+            Endpoint::Seekable { file: to, offset: to_offset },
+        ) => Request::CopyFileRange {
+            from: resolve(files, (*from).into())?,
+            from_offset: Some(file_offset(*from_offset)?),
+            to: resolve(files, (*to).into())?,
+            to_offset: Some(file_offset(*to_offset)?),
+            len,
+        },
+        (Endpoint::Seekable { file, offset }, Endpoint::Sequential(stream)) => {
+            let to = resolve(files, (*stream).into())?;
+            if medium(to) != Medium::Pipe {
+                return Err(unsupported());
+            }
+            let from = resolve(files, (*file).into())?;
+            Request::Splice {
+                from,
+                from_offset: Some(file_offset(*offset)?),
+                to,
+                to_offset: None,
+                len,
+            }
+        }
+        (Endpoint::Sequential(stream), Endpoint::Seekable { file, offset }) => {
+            let from = resolve(files, (*stream).into())?;
+            if medium(from) != Medium::Pipe {
+                return Err(unsupported());
+            }
+            let to = resolve(files, (*file).into())?;
+            Request::Splice {
+                from,
+                from_offset: None,
+                to,
+                to_offset: Some(file_offset(*offset)?),
+                len,
+            }
+        }
+        (Endpoint::Sequential(from), Endpoint::Sequential(to)) => {
+            let (from, to) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
+            // A pipe at one end, and a pipe or socket at the other: a
+            // device may not splice at all.
+            match (medium(from), medium(to)) {
+                (Medium::Pipe, Medium::Pipe | Medium::Socket) | (Medium::Socket, Medium::Pipe) => {}
+                (Medium::Pipe | Medium::Socket | Medium::Other, _) => return Err(unsupported()),
+            }
+            Request::Splice { from, from_offset: None, to, to_offset: None, len }
+        }
+    })
+}
+
+/// What carries a registered target's bytes. A transfer's ends are always
+/// registered; a borrowed one would read as [`Medium::Other`].
+fn medium(target: Target<'_>) -> Medium {
+    target.registered.map_or(Medium::Other, |registered| registered.medium)
+}
+
+/// A file offset the kernel takes as `loff_t`.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] past `i64::MAX`, which would turn negative.
+fn file_offset(offset: u64) -> Result<u64, Error> {
+    i64::try_from(offset).map(|_| offset).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
 /// Marks the granules an accepted change of them changes.
@@ -3020,6 +3193,7 @@ mod tests {
     /// Maps only where the kernel names mappings, by default
     /// (`maps_need_names_or_q7`).
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one expected kind list per primary")]
     fn supported_kinds_follow_the_active_backends() {
         use SyscallOpKind as K;
         // Everything each primary routes, so a stranded or newly routed
@@ -3048,6 +3222,7 @@ mod tests {
                     K::Splice,
                     K::Tee,
                     K::CopyFileRange,
+                    K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
@@ -3082,6 +3257,7 @@ mod tests {
                     K::Recv,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
@@ -3108,6 +3284,7 @@ mod tests {
                     K::Socket,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
                     K::VmDecommit,
@@ -3793,6 +3970,261 @@ mod tests {
                 ));
             }
             assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    fn transfer<'e>(
+        engine: &mut Engine<'e, Heap>,
+        from: Endpoint<'e, Heap>,
+        to: Endpoint<'e, Heap>,
+        len: u32,
+    ) -> Completion<Heap> {
+        let _ticket = engine.submit(SyscallOp::Transfer { from, to, len }).expect("transfer");
+        only(engine)
+    }
+
+    /// The bytes of a transfer's buffer end.
+    #[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+    fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
+        let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
+        buf.as_slice().to_vec()
+    }
+
+    /// A buffer and a registered file trade bytes at the file's offset,
+    /// as `Write` and `Read`; `len` and the buffer bound the count.
+    #[test]
+    fn transfer_between_a_buffer_and_a_file() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let file = memfd();
+            let kept = file.try_clone().expect("dup");
+            let id = engine.register_as::<Seekable>(file).expect("register");
+
+            let to = Endpoint::Seekable { file: id, offset: 2 };
+            let done = transfer(engine, Endpoint::Buffer(filled(b"charon")), to, 4);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "len bounds it");
+            assert_eq!(transferred_bytes(done.done), b"charon", "the source unchanged");
+            assert_eq!(file_contents(&kept, 6), b"\0\0char");
+
+            let from = Endpoint::Seekable { file: id, offset: 2 };
+            let done = transfer(engine, from, Endpoint::Buffer(IoBuf::new(Heap::new(8))), 64);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "end of file bounds it");
+            assert_eq!(transferred_bytes(done.done), b"char");
+        });
+    }
+
+    /// A buffer and a stream trade bytes: `Send` and `Recv` on a socket,
+    /// `Write` and `Read` on a pipe.
+    #[test]
+    fn transfer_between_a_buffer_and_a_stream() {
+        use crate::resource::Sequential;
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
+            let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let left = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+            let right = engine.register_as::<Sequential>(OwnedFd::from(right)).expect("reg");
+            for (from, to) in [(writer, reader), (left, right)] {
+                let done = transfer(
+                    engine,
+                    Endpoint::Buffer(filled(b"obol")),
+                    Endpoint::Sequential(from),
+                    16,
+                );
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                let into = Endpoint::Buffer(IoBuf::new(Heap::new(16)));
+                let done = transfer(engine, Endpoint::Sequential(to), into, 16);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                assert_eq!(transferred_bytes(done.done), b"obol");
+            }
+        });
+    }
+
+    /// Each cell lowers to the operation decision 39 names, by the
+    /// endpoints' kinds and what carries a stream's bytes; a cell with no
+    /// single operation is refused.
+    #[test]
+    fn transfer_lowers_by_kind_and_medium() {
+        use crate::resource::{Seekable, Sequential};
+        use SyscallOpKind as K;
+        each(&[EPOLL], |engine| {
+            let file = engine.register_as::<Seekable>(memfd()).expect("file");
+            let other = engine.register_as::<Seekable>(memfd()).expect("file");
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let pipe_in = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
+            let pipe_out = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let socket = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+            let peer = engine.register_as::<Sequential>(OwnedFd::from(right)).expect("reg");
+            let null = File::open("/dev/null").expect("/dev/null");
+            let device = engine.register_as::<Sequential>(OwnedFd::from(null)).expect("reg");
+
+            let buffer = || Endpoint::<Heap>::Buffer(IoBuf::new(Heap::new(8)));
+            let at = |file, offset| Endpoint::<Heap>::Seekable { file, offset };
+            let lower = |from: &Endpoint<'_, Heap>, to: &Endpoint<'_, Heap>| {
+                super::transfer(&engine.files, from, to, 5).map(|request| request.kind())
+            };
+            let stream = Endpoint::<Heap>::Sequential;
+            let cells = [
+                (buffer(), at(file, 3), Ok(K::Write)),
+                (buffer(), stream(socket), Ok(K::Send)),
+                (buffer(), stream(pipe_in), Ok(K::Write)),
+                (buffer(), stream(device), Ok(K::Write)),
+                (at(file, 0), buffer(), Ok(K::Read)),
+                (stream(socket), buffer(), Ok(K::Recv)),
+                (stream(pipe_out), buffer(), Ok(K::Read)),
+                (at(file, 0), at(other, 0), Ok(K::CopyFileRange)),
+                (at(file, 0), stream(pipe_in), Ok(K::Splice)),
+                (stream(pipe_out), at(file, 0), Ok(K::Splice)),
+                (stream(pipe_out), stream(socket), Ok(K::Splice)),
+                (stream(socket), stream(pipe_in), Ok(K::Splice)),
+                (stream(pipe_out), stream(pipe_in), Ok(K::Splice)),
+                (buffer(), buffer(), Err(ErrorKind::Unsupported)),
+                (at(file, 0), stream(socket), Err(ErrorKind::Unsupported)),
+                (stream(socket), at(file, 0), Err(ErrorKind::Unsupported)),
+                (stream(socket), stream(peer), Err(ErrorKind::Unsupported)),
+                (stream(pipe_out), stream(device), Err(ErrorKind::Unsupported)),
+                (stream(device), stream(pipe_in), Err(ErrorKind::Unsupported)),
+                (at(file, 1 << 63_u32), buffer(), Err(ErrorKind::InvalidInput)),
+            ];
+            for (from, to, expected) in cells {
+                let lowered = lower(&from, &to).map_err(|error| error.kind());
+                assert_eq!(lowered, expected, "{from:?} -> {to:?}");
+            }
+            // `len` bounds a buffer end.
+            let full = Endpoint::Buffer(filled(b"charon!!"));
+            let Ok(Request::Write { buf, .. }) =
+                super::transfer(&engine.files, &full, &at(file, 0), 5)
+            else {
+                panic!("a write")
+            };
+            assert_eq!(buf.len, 5);
+        });
+    }
+
+    /// Where a pipe is one end, the transfer is a splice: io_uring runs
+    /// it; the other primaries have no splice and refuse it, intact.
+    #[test]
+    fn transfer_splices_where_a_pipe_is_an_end() {
+        use crate::resource::{Seekable, Sequential};
+        each(&ALL, |engine| {
+            let file = memfd();
+            put(&file, b"styx");
+            let kept = file.try_clone().expect("dup");
+            let file = engine.register_as::<Seekable>(file).expect("file");
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let reader_kept = reader.try_clone().expect("dup");
+            let writer_kept = writer.try_clone().expect("dup");
+            let pipe_in = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
+            let pipe_out = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
+
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file, offset: 1 },
+                to: Endpoint::Sequential(pipe_in),
+                len: 16,
+            };
+            if !engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
+                let rejected = engine.submit(op).expect_err("no splice");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                assert!(matches!(
+                    rejected.op,
+                    SyscallOp::Transfer { from: Endpoint::Seekable { offset: 1, .. }, len: 16, .. }
+                ));
+                return;
+            }
+            let _ticket = engine.submit(op).expect("splice");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(take(&reader_kept), b"tyx");
+
+            put(&writer_kept, b"obol");
+            let to = Endpoint::Seekable { file, offset: 4 };
+            let done = transfer(engine, Endpoint::Sequential(pipe_out), to, 16);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert_eq!(file_contents(&kept, 8), b"styxobol");
+        });
+    }
+
+    /// Between two registered files, the transfer copies in the kernel.
+    #[test]
+    fn transfer_copies_between_files() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let source = memfd();
+            put(&source, b"acheron");
+            let sink = memfd();
+            let kept = sink.try_clone().expect("dup");
+            let source = engine.register_as::<Seekable>(source).expect("file");
+            let sink = engine.register_as::<Seekable>(sink).expect("file");
+            let done = transfer(
+                engine,
+                Endpoint::Seekable { file: source, offset: 1 },
+                Endpoint::Seekable { file: sink, offset: 0 },
+                4,
+            );
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(file_contents(&kept, 4), b"cher");
+        });
+    }
+
+    /// A transfer the engine cannot start comes back intact: no route,
+    /// an offset past `i64::MAX`, an id no longer registered.
+    #[test]
+    fn a_refused_transfer_comes_back_intact() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"lethe")),
+                to: Endpoint::Buffer(IoBuf::new(Heap::new(8))),
+                len: 5,
+            };
+            let rejected = engine.submit(op).expect_err("two buffers");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. } = rejected.op else {
+                panic!("changed")
+            };
+            assert_eq!(buf.as_slice(), b"lethe");
+
+            let file = engine.register_as::<Seekable>(memfd()).expect("file");
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"lethe")),
+                to: Endpoint::Seekable { file, offset: 1 << 63_u32 },
+                len: 5,
+            };
+            let rejected = engine.submit(op).expect_err("past i64::MAX");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+            drop(engine.unregister(file).expect("unregister"));
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"lethe")),
+                to: Endpoint::Seekable { file, offset: 0 },
+                len: 5,
+            };
+            let rejected = engine.submit(op).expect_err("stale");
+            assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    /// A transfer in flight counts in its descriptor's registration, so
+    /// `detach` waits for it.
+    #[test]
+    fn detach_waits_for_a_transfer() {
+        use crate::resource::Sequential;
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
+            let into = Endpoint::Buffer(IoBuf::new(Heap::new(8)));
+            let op = SyscallOp::Transfer { from: Endpoint::Sequential(reader), to: into, len: 8 };
+            let _ticket = engine.submit(op).expect("waits on an empty pipe");
+            let error = engine.detach(&PCB, reader).expect_err("in flight");
+            assert_eq!(error.kind(), ErrorKind::Busy);
+            put(&writer, b"nyx");
+            assert_eq!(transferred_bytes(only(engine).done), b"nyx");
+            drop(engine.detach(&PCB, reader).expect("idle"));
         });
     }
 
@@ -6350,6 +6782,7 @@ mod tests {
                     Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                     Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
                     other @ (Done::Read(_)
+                    | Done::Transfer(_)
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
                     | Done::MemAdvise(_)
@@ -6443,6 +6876,7 @@ mod tests {
         let fd = match completion.done {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
+            | Done::Transfer(_)
             | Done::MemAdvise(_)
             | Done::VmCommit
             | Done::VmDecommit

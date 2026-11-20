@@ -10,7 +10,7 @@
 //! `docs/coverage.md` shows the table as a matrix, and a test keeps the
 //! two in step.
 
-use crate::backend::{Backend, BackendMask, capable};
+use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, capable};
 use crate::op::SyscallOpKind;
 
 /// How far an opt-in route departs from the contract (`AGENTS.md` §18).
@@ -167,8 +167,25 @@ impl KindSet {
 /// The kinds `backend`'s driver runs natively when built for `os`; empty
 /// for a backend with no driver there. The drivers answer `supports` from
 /// this (io_uring also asks its probe), so the two cannot disagree.
+///
+/// [`Transfer`](SyscallOpKind::Transfer) is native wherever one of the
+/// operations it lowers to is ([`TRANSFER_ROUTES`]): the drivers see only
+/// that operation.
 #[must_use]
 pub const fn native(backend: Backend, os: Os) -> KindSet {
+    let set = lowered(backend, os);
+    let mut rest = TRANSFER_ROUTES.as_slice();
+    while let [route, tail @ ..] = rest {
+        if set.contains(*route) {
+            return set.union(KindSet::of(&[SyscallOpKind::Transfer]));
+        }
+        rest = tail;
+    }
+    set
+}
+
+/// The kinds `backend`'s driver itself runs when built for `os`.
+pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     use SyscallOpKind as K;
     match (backend, os) {
         (Backend::Inline, _) => {
