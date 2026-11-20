@@ -66,6 +66,12 @@
 
 extern crate alloc;
 
+// The README's example is a doctest, so it cannot drift from the API. It
+// uses Unix descriptors.
+#[cfg(all(doctest, unix))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 #[macro_use]
 mod macros;
 

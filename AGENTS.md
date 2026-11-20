@@ -70,6 +70,9 @@ completions, with buffer ownership tracked in the type system.
 | `build.rs` | Emits `cfg(kqueue)` |
 | `clippy.toml` | Nesting threshold, test allowances, banned types and methods, doc identifiers |
 | `.cargo/config.toml` | Global rustflags (PIC, full RELRO, CFG), `check-targets` alias |
+| `.github/workflows/` | `ci.yml` (the command list below, plus MSRV, `cargo deny`, a publish dry run), `release.yml` (a tag `vX.Y.Z` becomes a GitHub Release, no upload), `publish.yml` (manual upload to crates.io); `docs/releasing.md` |
+| `deny.toml` | `cargo deny`: permitted licences, advisories, duplicate versions, sources, the crates §12 bans |
+| `Cargo.toml` `[package]` | Published as `charon-io` (`charon` is taken on crates.io), library name `charon`; MIT OR Apache-2.0; `include` lists what the crate ships |
 
 ## Commands
 
@@ -87,7 +90,15 @@ cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
 cargo kani --lib                    # proofs; needs: cargo install --locked kani-verifier && cargo kani setup
 cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib console::model   # loom models
+cargo +1.100 check --all-targets     # the declared rust-version
+cargo deny check                     # licences, advisories, bans; needs: cargo install --locked cargo-deny
+cargo publish --dry-run              # what crates.io would receive
+actionlint                           # after changing .github/workflows
 ```
+
+CI (`.github/workflows/ci.yml`) runs every one of these on Linux, denying
+warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
+`RUSTFLAGS`.
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
   evaluated by `build`, `clippy` and `test` (guide §4.2).
@@ -123,6 +134,7 @@ reason. Anything not listed here follows the guide.
 | Error enums via `thiserror` (§5.1) | `Error { kind: ErrorKind, os_code }` | One normalised kind plus the raw OS code across three platforms; no dependency needed. `ErrorKind` is `#[non_exhaustive]` |
 | `excessive-nesting-threshold = 3` (§2.2) | 4 | The lint counts an `impl` block as a level, so a method with a `match` arm block is already at 4; the guide's 3 is for free functions |
 | `allow-*-in-tests` keys cover test code (§2.2) | Plus one `#[expect(clippy::expect_used, clippy::excessive_nesting)]` per test module | The keys do not reach test helper functions, and engine test bodies run inside per-backend closures |
+| Language floor 1.88 (§2.1) | `rust-version = "1.100"`: language and library features up to Rust 1.100 are permitted, and used wherever they give better ergonomics, better type safety or shorter syntax | Ruled by the user; charon is unreleased and builds on current stable. Clippy reads `rust-version` as its MSRV, so its lints suggest the newer forms. CI checks the floor with `cargo +1.100` |
 | `rustfmt.toml` from §2.3 | Stable settings only | `imports_granularity` and `group_imports` are nightly-only and stable rustfmt warns about them |
 
 ## 1. The enforcement ladder
@@ -754,6 +766,10 @@ When a lint's setting changes, update this section and the override table
 ## 16. Style
 
 - `rustfmt` defaults plus `rustfmt.toml`; no manual formatting.
+- Language and library features up to Rust 1.100 are permitted (§0).
+  Prefer the newer form where it is more ergonomic, more type-safe or
+  shorter (let chains, `cast_signed`, `is_none_or`, inline `const`
+  blocks, and the like); do not keep an older idiom for a lower MSRV.
 - Do not commit unless asked.
 
 ## 17. Review checklist

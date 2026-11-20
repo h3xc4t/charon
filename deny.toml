@@ -1,0 +1,46 @@
+# cargo-deny: licences, advisories, duplicate versions and sources of every
+# dependency (CI job `deny`; locally `cargo deny check`).
+
+[graph]
+# Every target with a driver, so platform-only dependencies are checked too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-freebsd",
+]
+all-features = true
+
+[advisories]
+# Unmaintained and unsound crates fail the check like vulnerabilities.
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# Permissive licences compatible with MIT OR Apache-2.0. Derived from
+# `cargo deny list` over the current tree: Unicode-3.0 is unicode-ident's
+# data licence, the LLVM exception rustix's and linux-raw-sys's option.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Crates AGENTS.md §12 rules out.
+deny = [
+    { crate = "anyhow" },
+    { crate = "eyre" },
+    { crate = "lazy_static" },
+    { crate = "once_cell" },
+    { crate = "lockfree" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
