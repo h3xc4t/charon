@@ -331,10 +331,44 @@ const fn planned(tier: OptInTier) -> OptIn {
     OptIn { tier, status: Status::Planned }
 }
 
+/// The worse of two opt-ins: the higher tier, and at the same tier the
+/// planned one, so a cell never claims an opt-in exists that may not
+/// reach the inputs it covers.
+const fn worse(a: Option<OptIn>, b: Option<OptIn>) -> Option<OptIn> {
+    const fn rank(opt_in: OptIn) -> u8 {
+        let tier = match opt_in.tier {
+            OptInTier::T1 => 0,
+            OptInTier::T2 => 2,
+            OptInTier::T3 => 4,
+            OptInTier::T4 => 6,
+        };
+        match opt_in.status {
+            Status::Built => tier,
+            Status::Planned => tier | 1,
+        }
+    }
+    match (a, b) {
+        (Some(x), Some(y)) if rank(y) > rank(x) => b,
+        (Some(_), _) => a,
+        (None, _) => b,
+    }
+}
+
 /// The worst opt-in for `kind` on `backend` (`docs/quirks.md`, "Opt-ins").
+/// A [`Transfer`](SyscallOpKind::Transfer)'s is the worst among the
+/// operations it lowers to ([`TRANSFER_ROUTES`]), as its route is.
 const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> {
     use Backend as B;
     use SyscallOpKind as K;
+    if matches!(kind, K::Transfer) {
+        let mut worst = None;
+        let mut rest = TRANSFER_ROUTES.as_slice();
+        while let [route, tail @ ..] = rest {
+            worst = worse(worst, opt_in(*route, backend, os));
+            rest = tail;
+        }
+        return worst;
+    }
     match (kind, backend) {
         // Q1: leak zero-copy buffers a stalled peer never releases. Q2:
         // take a signal with `sigpending` and `sigwait`, which can block
@@ -480,6 +514,29 @@ mod tests {
     use core::fmt::Write as _;
 
     use super::*;
+
+    /// A higher tier is worse; at one tier, a planned opt-in is worse than
+    /// a built one; any opt-in is worse than none, in either order.
+    #[test]
+    fn worse_takes_the_tier_then_the_missing_one() {
+        let t1 = built(OptInTier::T1);
+        let t1_planned = planned(OptInTier::T1);
+        let t2 = built(OptInTier::T2);
+        for (a, b, expected) in [
+            (Some(t1), Some(t1_planned), t1_planned),
+            (Some(t1_planned), Some(t2), t2),
+            (None, Some(t1), t1),
+            (Some(t1), None, t1),
+        ] {
+            assert_eq!(worse(a, b), Some(expected));
+            assert_eq!(worse(b, a), Some(expected));
+        }
+        assert_eq!(worse(None, None), None);
+        // A transfer's opt-in is its routes' worst: on the pool, copying
+        // reads and writes and the user-space copy are planned T1.
+        let cell = cell(SyscallOpKind::Transfer, Backend::BlockingPool, Os::Linux);
+        assert_eq!(cell.opt_in, Some(t1_planned));
+    }
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.

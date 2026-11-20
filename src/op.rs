@@ -1053,6 +1053,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`] until the routes through a bounce buffer
     /// or a pipe are built, as is a cell whose operation no active backend
     /// runs. A buffer end comes back in [`Done::Transfer`].
+    ///
+    /// Into a socket the transfer is a `Send`, which never raises
+    /// `SIGPIPE`. Into a pipe it is a `Write` or a `Splice`, as the
+    /// system call would be: when the pipe has no reader it fails with
+    /// [`ErrorKind::BrokenPipe`], and the kernel may also raise `SIGPIPE`,
+    /// which ends a process that has not ignored it (Rust's runtime
+    /// ignores it before `main`).
     Transfer {
         /// Where the bytes come from.
         from: Endpoint<'e, S>,

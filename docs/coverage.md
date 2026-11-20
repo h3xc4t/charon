@@ -68,7 +68,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Splice` | – | – | N | P | P | – | – | P | – | P |
 | `Tee` | – | – | N | P | P | – | – | P | – | P |
 | `CopyFileRange` | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
-| `Transfer` | N | N | N | N | N | N | N | N | N | N |
+| `Transfer` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `VmCommit` | – | – | – | – | N T1 | – | – | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | N | – | – | P | – | N |

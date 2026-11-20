@@ -396,13 +396,25 @@ splice, which may not splice at all) is rejected `Unsupported`: the
 routes through a bounce buffer or a pipe pair need per-operation stages,
 which the executable `OpGraph` brings (ruled "Single-step now"). A
 transfer in a chain is rejected too: the chain checks the primary's
-support by the operation's own kind. Pinned by
+support by the operation's own kind. A transfer fails as the request
+it lowered to (`Uncertain` between files, `NoEffect` for a send that
+moved nothing); into a pipe it is a `Write` or `Splice`, so a pipe with
+no reader may raise `SIGPIPE` as those do, where a socket's `Send` never
+does. Both ends count as in flight in their registrations. In
+`charon::coverage`, `Transfer`'s cell is derived from its routes: native
+where one is, with the worst opt-in among them. Pinned by
 `transfer_lowers_by_kind_and_medium` (every cell),
 `transfer_between_a_buffer_and_a_file`,
 `transfer_between_a_buffer_and_a_stream`,
 `transfer_splices_where_a_pipe_is_an_end`,
-`transfer_copies_between_files`, `a_refused_transfer_comes_back_intact`
-and `detach_waits_for_a_transfer`.
+`transfer_splices_between_streams` (pipe to socket, socket to pipe, pipe
+to pipe, on io_uring), `transfer_copies_between_files`,
+`a_failed_copy_between_files_is_uncertain`,
+`a_transfer_to_a_closed_peer_has_no_effect`,
+`a_refused_transfer_comes_back_intact`,
+`transfers_are_refused_without_a_route` (pool-only streams, chains),
+`detach_waits_for_a_transfer` and
+`detach_waits_for_a_transfer_into_its_end`.
 
 **Memory advice.** `MemAdvise` hands the kernel an `Advice` about a
 buffer's whole capacity (`madvise(2)`) and returns the buffer, `len`

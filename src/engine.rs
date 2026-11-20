@@ -4147,6 +4147,46 @@ mod tests {
         });
     }
 
+    /// The stream cells the lowering splices run on io_uring: pipe to
+    /// socket, socket to pipe, pipe to pipe.
+    #[test]
+    fn transfer_splices_between_streams() {
+        use crate::resource::Sequential;
+        each(&[URING], |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let writer_kept = writer.try_clone().expect("dup");
+            let pipe_out = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
+            let (second_reader, second_writer) = std::io::pipe().expect("pipe");
+            let second_kept = second_reader.try_clone().expect("dup");
+            let pipe_in =
+                engine.register_as::<Sequential>(OwnedFd::from(second_writer)).expect("reg");
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let (left_kept, right_kept) =
+                (left.try_clone().expect("dup"), right.try_clone().expect("dup"));
+            let socket = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+            let peer = engine.register_as::<Sequential>(OwnedFd::from(right)).expect("reg");
+
+            put(&writer_kept, b"obol");
+            let done =
+                transfer(engine, Endpoint::Sequential(pipe_out), Endpoint::Sequential(socket), 16);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "pipe to socket");
+            assert_eq!(take(&right_kept), b"obol");
+
+            put(&left_kept, b"styx");
+            let done =
+                transfer(engine, Endpoint::Sequential(peer), Endpoint::Sequential(pipe_in), 16);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "socket to pipe");
+            assert_eq!(take(&second_kept), b"styx");
+
+            put(&writer_kept, b"lethe");
+            let done =
+                transfer(engine, Endpoint::Sequential(pipe_out), Endpoint::Sequential(pipe_in), 16);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5), "pipe to pipe");
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(take(&second_kept), b"lethe");
+        });
+    }
+
     /// Between two registered files, the transfer copies in the kernel.
     #[test]
     fn transfer_copies_between_files() {
@@ -4225,6 +4265,121 @@ mod tests {
             put(&writer, b"nyx");
             assert_eq!(transferred_bytes(only(engine).done), b"nyx");
             drop(engine.detach(&PCB, reader).expect("idle"));
+        });
+    }
+
+    /// The destination counts too: a write waiting on a full pipe keeps
+    /// `detach` of its write end waiting.
+    #[test]
+    fn detach_waits_for_a_transfer_into_its_end() {
+        use crate::resource::Sequential;
+        use rustix::fs::{OFlags, fcntl_setfl};
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            // Fill the pipe without blocking, whatever its capacity, then
+            // hand the engine the write end as it came.
+            fcntl_setfl(&writer, OFlags::NONBLOCK).expect("non-blocking");
+            while rustix::io::write(&writer, &[0_u8; 4096]).is_ok() {}
+            fcntl_setfl(&writer, OFlags::empty()).expect("blocking");
+            let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"nyx")),
+                to: Endpoint::Sequential(writer),
+                len: 3,
+            };
+            let _ticket = engine.submit(op).expect("waits on a full pipe");
+            let error = engine.detach(&PCB, writer).expect_err("in flight");
+            assert_eq!(error.kind(), ErrorKind::Busy);
+            let mut drain = vec![0_u8; 1 << 20_u32];
+            let drained = rustix::io::read(&reader, &mut drain).expect("drain");
+            assert!(drained > 0);
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
+            drop(engine.detach(&PCB, writer).expect("idle"));
+        });
+    }
+
+    /// A transfer fails as the operation it lowered to: a copy between
+    /// files is `Uncertain`, as `CopyFileRange` is.
+    #[test]
+    fn a_failed_copy_between_files_is_uncertain() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let source = memfd();
+            put(&source, b"x");
+            let source = engine.register_as::<Seekable>(source).expect("file");
+            // Read-only: the kernel refuses the copy into it.
+            let sink = File::open("/proc/self/exe").expect("open");
+            let sink = engine.register_as::<Seekable>(OwnedFd::from(sink)).expect("file");
+            let done = transfer(
+                engine,
+                Endpoint::Seekable { file: source, offset: 0 },
+                Endpoint::Seekable { file: sink, offset: 0 },
+                1,
+            );
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("read-only, yet {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(effect, FailureEffect::Uncertain);
+            assert!(matches!(done.done, Done::Transfer(None)));
+        });
+    }
+
+    /// A send that moved nothing fails with `NoEffect` and hands the
+    /// buffer back unchanged: a closed peer is `BrokenPipe`, not a signal.
+    #[test]
+    fn a_transfer_to_a_closed_peer_has_no_effect() {
+        use crate::resource::Sequential;
+        each(&POLLERS, |engine| {
+            let (left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            drop(right);
+            let left = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+            let done =
+                transfer(engine, Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(left), 4);
+            let TerminalOutcome::Failed { error, effect } = done.outcome else {
+                panic!("sent to nobody: {:?}", done.outcome)
+            };
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+            assert_eq!(effect, FailureEffect::NoEffect);
+            assert_eq!(transferred_bytes(done.done), b"obol");
+        });
+    }
+
+    /// Negative controls: the pool takes no stream, so pool-only refuses
+    /// a stream end while it still copies files; a chain checks its
+    /// operations by their own kind, and no primary links a transfer.
+    #[test]
+    fn transfers_are_refused_without_a_route() {
+        use crate::resource::{Seekable, Sequential};
+        each(&ALL, |engine| {
+            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let socket = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+            let file = engine.register_as::<Seekable>(memfd()).expect("file");
+            assert!(engine.supports(SyscallOpKind::Transfer), "files copy everywhere");
+            if engine.active_backends() == POOL {
+                for (from, to) in [
+                    (Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(socket)),
+                    (Endpoint::Sequential(socket), Endpoint::Buffer(IoBuf::new(Heap::new(4)))),
+                ] {
+                    let rejected = engine
+                        .submit(SyscallOp::Transfer { from, to, len: 4 })
+                        .expect_err("no poller");
+                    assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                    assert!(matches!(rejected.op, SyscallOp::Transfer { len: 4, .. }));
+                }
+            }
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"obol")),
+                to: Endpoint::Seekable { file, offset: 0 },
+                len: 4,
+            };
+            let rejected = engine.submit_chain([op]).expect_err("not linked");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let [SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. }] = rejected.ops else {
+                panic!("changed")
+            };
+            assert_eq!(buf.as_slice(), b"obol");
+            assert_eq!(engine.in_flight(), 0);
         });
     }
 
