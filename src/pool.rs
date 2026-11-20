@@ -439,7 +439,9 @@ fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
 #[cfg(unix)]
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let work = match *request {
-        Request::Socket { domain, kind } => Ok(Work::Socket { domain, kind }),
+        Request::Socket { domain, kind, setup: None } => Ok(Work::Socket { domain, kind }),
+        // `Inline` creates a socket with a setup, before anything sees it.
+        Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
             target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
         }

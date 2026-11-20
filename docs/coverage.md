@@ -55,7 +55,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RenameAt` | – | – | N | – | N | – | – | N | – | P |
 | `MkdirAt` | – | – | N | – | N | – | – | N | – | P |
 | `WatchVnode` | – | – | P | P | – | P | P | – | P | – |
-| `Socket` | – | – | N | – | N | – | – | N | – | P |
+| `Socket` | N | P | N | – | N | – | – | N | – | P |
 | `Accept` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
 | `Connect` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
 | `Bind` | N | P | P | – | – | – | – | – | – | – |

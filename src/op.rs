@@ -7,6 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::options::SocketSetup;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -743,11 +744,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
     /// [`Done::Socket`]. Unix only so far.
+    ///
+    /// With a `setup`, the socket is created and set up during `submit`
+    /// (`socket(2)` and `setsockopt(2)` never wait), before anything else
+    /// can see it (decision 43). A setup that fails (an option with no
+    /// route on this system, [`ErrorKind::Unsupported`]; a value the
+    /// system refuses, [`ErrorKind::InvalidInput`]; a privilege the
+    /// process lacks, [`ErrorKind::PermissionDenied`]) closes the socket
+    /// and rejects the operation, intact: nothing is left of it. Linux
+    /// eBPF steering that names a socket array or a load map is refused
+    /// with [`ErrorKind::Unsupported`] until `Listen` inserts the
+    /// listener into it.
     Socket {
         /// The address family.
         domain: SocketDomain,
         /// Stream or datagram.
         kind: SocketType,
+        /// Options to set before the socket is reported, borrowed for the
+        /// submission only.
+        setup: Option<&'fd SocketSetup<'fd>>,
     },
     /// Accept one connection on a listening socket. The new socket is
     /// non-blocking and closed on `exec`, and comes back in
@@ -1333,7 +1348,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
-            Self::Socket { domain, kind } => SyscallOp::Socket { domain, kind },
+            Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
             Self::Accept { target } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
                 SyscallOp::Accept { target: t }

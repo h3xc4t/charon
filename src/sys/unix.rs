@@ -1011,7 +1011,7 @@ pub(crate) unsafe fn adopt(raw: u32) -> Option<std::os::fd::OwnedFd> {
 
 /// Hands a created descriptor's ownership over to the engine, as a result
 /// the engine [`adopt`]s.
-fn release(fd: std::os::fd::OwnedFd) -> u32 {
+pub(crate) fn release(fd: std::os::fd::OwnedFd) -> u32 {
     use std::os::fd::IntoRawFd as _;
     // Descriptors are never negative, so this never saturates.
     u32::try_from(fd.into_raw_fd()).unwrap_or(u32::MAX)
@@ -1052,6 +1052,14 @@ pub(crate) const fn socket_parts(
 /// Creates a non-blocking, close-on-exec socket, and hands it over as a
 /// result ([`adopt`]). Never blocks.
 pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u32, Error> {
+    new_socket(domain, kind).map(release)
+}
+
+/// A socket as [`create_socket`] makes it, still owned.
+pub(crate) fn new_socket(
+    domain: SocketDomain,
+    kind: SocketType,
+) -> Result<std::os::fd::OwnedFd, Error> {
     let (family, kind) = socket_parts(domain, kind);
     #[cfg(not(target_vendor = "apple"))]
     let fd = rustix::net::socket_with(family, kind, socket_flags(), None)?;
@@ -1061,7 +1069,7 @@ pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u3
         set_socket_flags(&fd)?;
         fd
     };
-    Ok(release(fd))
+    Ok(fd)
 }
 
 /// Whether `fd` is an IP socket (IPv4 or IPv6), on which `bind` and

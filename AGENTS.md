@@ -38,7 +38,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
-| `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); unwired until `Listen` lands (ruling 0096) |
+| `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); `SocketSetup` applied by `Inline` to a `Socket` that carries one (`apply_socket`, `refused`); `AcceptSetup`, `ConnectSetup` and the eBPF map insert unwired |
 | `src/graph.rs` | Branded operation DAG builder (`OpGraph`, `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and proven one-pass topological rewriter (decisions 21, 40, 41); kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; a model without operands, unwired (ruling 0096) |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId<'e>`, `VmRange<'e>` (branded with the engine; decision 46): what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |

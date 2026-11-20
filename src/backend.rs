@@ -239,7 +239,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_FILE
 
         // Networking.
-        K::Socket => URING_OR_POOL,
+        // `Inline` creates the sockets that come with a setup.
+        K::Socket => URING_OR_POOL.union(B::INLINE),
         K::Accept | K::Connect => NET,
         // `bind` and `listen` on an IP socket never wait, so `Inline` runs
         // them; `IORING_OP_BIND` and `IORING_OP_LISTEN` (Linux 6.11) are

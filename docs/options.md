@@ -4,10 +4,14 @@ Typed setup charon applies to resources **it creates** (decision 43 in
 `docs/architecture.md`, amending decision 42): sockets first, then the
 other areas below. On a descriptor the caller owns, options stay the
 caller's (`std`, rustix, socket2). The socket types and Linux reuseport
-steering exist in `src/options.rs`, unwired: no operation applies them
-until `Bind` and `Listen` land (`docs/architecture.md`, "Order from
-here", step 4). The raw `fcntl` table and its guards exist in
-`src/sys/fcntl.rs`, also unwired. This file is the catalogue the types
+steering exist in `src/options.rs`. `SocketSetup` is wired: a `Socket`
+that carries one is created and set up by `Inline` during `submit`, on
+Unix, and a setup that fails rejects the operation with the socket
+closed (`docs/architecture.md`, "Order from here", step 4). Not wired
+yet: `AcceptSetup` and `ConnectSetup` (no `Accept` or `Connect` carries
+them), the eBPF socket-array insert after `Listen` and the load counter
+(a setup naming either map is refused `Unsupported`), and Windows. The
+raw `fcntl` table and its guards exist in `src/sys/fcntl.rs`, unwired. This file is the catalogue the types
 are written from, and the research behind it.
 
 ## Tiers

@@ -173,7 +173,12 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
     match (backend, os) {
         (Backend::Inline, _) => {
             let set = KindSet::of(&[K::Read, K::Write, K::Timeout]);
-            if os.is_unix() { set.union(KindSet::of(&[K::Bind, K::Listen])) } else { set }
+            // A socket with a setup, and `bind` and `listen` on IP sockets.
+            if os.is_unix() {
+                set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]))
+            } else {
+                set
+            }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,

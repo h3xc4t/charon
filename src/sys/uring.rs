@@ -756,7 +756,9 @@ impl<'env> Driver<'env> {
                 // A vanished peer is an `EPIPE` result, never a signal.
                 sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
             }
-            Request::Socket { domain, kind } => {
+            // `Inline` creates a socket with a setup, before anything sees it.
+            Request::Socket { setup: Some(_), .. } => return Err(Start::Declined),
+            Request::Socket { domain, kind, setup: None } => {
                 sqe.opcode = IoringOp::Socket;
                 let (family, kind) = super::unix::socket_parts(domain, kind);
                 sqe.fd = i32::from(family.as_raw());

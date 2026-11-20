@@ -2222,7 +2222,7 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
-        SyscallOp::Socket { domain, kind } => Request::Socket { domain, kind },
+        SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
         SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
             Request::Connect { target: resolve(files, target)?, address }
@@ -2783,6 +2783,7 @@ mod tests {
         Allocation, Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType,
         Symlinks, UnlinkKind,
     };
+    use crate::options::{ReuseMode, SocketSetup};
     use crate::path::MetadataBuf;
     use crate::state::{KernelOnly, ReadOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
@@ -6476,7 +6477,11 @@ mod tests {
 
     fn new_socket(engine: &mut Engine<'_, Heap>) -> OwnedFd {
         let _ticket = engine
-            .submit(SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream })
+            .submit(SyscallOp::Socket {
+                domain: SocketDomain::Ipv4,
+                kind: SocketType::Stream,
+                setup: None,
+            })
             .expect("submit");
         created(only(engine))
     }
@@ -6975,6 +6980,112 @@ mod tests {
                 .expect_err("not an IP socket");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
             assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. }));
+        });
+    }
+
+    fn set_up_socket(
+        engine: &mut Engine<'_, Heap>,
+        setup: &SocketSetup<'_>,
+    ) -> Result<OwnedFd, ErrorKind> {
+        let op = SyscallOp::Socket {
+            domain: SocketDomain::Ipv4,
+            kind: SocketType::Stream,
+            setup: Some(setup),
+        };
+        match engine.submit(op) {
+            Ok(_ticket) => Ok(created(only(engine))),
+            Err(rejected) => {
+                assert!(
+                    matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                        if core::ptr::eq(s, setup)),
+                    "handed back intact"
+                );
+                Err(rejected.error.kind())
+            }
+        }
+    }
+
+    const fn shared_port() -> SocketSetup<'static> {
+        let mut setup = SocketSetup::new();
+        setup.common.reuse = Some(ReuseMode::SharedPort);
+        setup
+    }
+
+    /// A socket with a setup comes back with its options set, and the
+    /// rest of the listener follows.
+    #[test]
+    fn a_socket_comes_set_up() {
+        each(&WITH_INLINE, |engine| {
+            let mut setup = SocketSetup::new();
+            setup.common.reuse = Some(ReuseMode::RestartSafe);
+            let fd = set_up_socket(engine, &setup).expect("set up");
+            assert!(rustix::net::sockopt::socket_reuseaddr(&fd).expect("SO_REUSEADDR"));
+            assert!(!rustix::net::sockopt::socket_reuseport(&fd).expect("SO_REUSEPORT"));
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &fd), TerminalOutcome::Completed(0));
+        });
+    }
+
+    /// `SharedPort` lets every shard's listener bind the same port; without
+    /// it the second bind fails.
+    #[test]
+    fn shared_port_lets_listeners_share_a_port() {
+        each(&WITH_INLINE, |engine| {
+            let setup = shared_port();
+            let first = set_up_socket(engine, &setup).expect("set up");
+            assert_eq!(bind(engine, &first, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &first), TerminalOutcome::Completed(0));
+            let address = rustix::net::getsockname(&first).expect("address");
+            let address = core::net::SocketAddr::try_from(address).expect("IP").to_string();
+
+            let second = set_up_socket(engine, &setup).expect("set up");
+            assert_eq!(bind(engine, &second, &address), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &second), TerminalOutcome::Completed(0));
+
+            let alone = new_socket(engine);
+            let outcome = bind(engine, &alone, &address);
+            assert!(
+                matches!(outcome, TerminalOutcome::Failed { error, .. }
+                    if error.kind() == ErrorKind::AddressInUse),
+                "{outcome:?}"
+            );
+        });
+    }
+
+    /// A setup the socket refuses rejects the operation, intact; so does
+    /// eBPF steering with maps, before any socket exists.
+    #[test]
+    fn a_failing_setup_rejects_the_socket() {
+        use crate::options::linux::{EbpfSteering, Steering};
+        each(&WITH_INLINE, |engine| {
+            // An IPv6 option on an IPv4 socket.
+            let mut setup = SocketSetup::new();
+            setup.common.ipv6_v6only = Some(true);
+            let kind = set_up_socket(engine, &setup).expect_err("refused");
+            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
+
+            let map = memfd();
+            let mut setup = SocketSetup::new();
+            setup.linux.steering = Some(Steering::Ebpf(EbpfSteering {
+                prog: map.as_fd(),
+                sockarray: Some(map.as_fd()),
+                load_map: None,
+                shard_index: 0,
+            }));
+            assert_eq!(set_up_socket(engine, &setup).expect_err("refused"), ErrorKind::Unsupported);
+        });
+    }
+
+    /// Only `Inline` sets a socket up; no other backend takes a setup.
+    #[test]
+    fn a_setup_needs_inline() {
+        each(&ALL, |engine| {
+            let setup = shared_port();
+            assert_eq!(
+                set_up_socket(engine, &setup).expect_err("no route"),
+                ErrorKind::Unsupported
+            );
+            drop(new_socket(engine));
         });
     }
 

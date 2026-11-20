@@ -866,8 +866,8 @@ Insights from kernel TLS and NIC offloading
   replenished. Stream sockets preserve CQE sequence ordering into downstream
   crypto/parse DAG nodes so parallel `CpuBound` tasks never reorder TLS
   records.
-- **Listeners are set up by charon (`ListenerSetup`, planned; decisions
-  42 and 43):** the options the shard model rests on are typed intents,
+- **Listeners are set up by charon (`ListenerSetup`; decisions 42 and
+  43; `SocketSetup` on `Socket` is built, see "Order from here", step 4):** the options the shard model rests on are typed intents,
   not raw flags, set in the order the kernel requires (before `bind`).
   They are the first fields of `SocketSetup`'s tiers (decision 43,
   `docs/options.md`):
@@ -1073,9 +1073,12 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   role. Its nodes carry no operands yet, so nothing runs. Still to come:
   operands (`Transfer`, decision 39), atomic slot reservation, internal
   buffer handoff, long-running / multishot stages and lowering.
-- **Socket setup and listener steering (decision 43):** the types exist
-  (`src/options.rs`, unwired); `Bind`, `Listen` and `Socket` do not yet
-  take them.
+- **Socket setup and listener steering (decision 43):** `SocketSetup`
+  rides on `Socket` (Unix, `Inline`); still to come: `AcceptSetup` and
+  `ConnectSetup` on `Accept` and `Connect`, `SetOption`, the eBPF
+  socket-array insert after `Listen` and the load counter (refused
+  `Unsupported` until then), Windows, and the io_uring `IORING_OP_BIND`
+  and `IORING_OP_LISTEN` routes.
 - **`RawFcntl` (decision 44):** the closed command table and its guards
   exist (`src/sys/fcntl.rs`, unwired); the operation does not.
 - **Unified crypto, zero-copy and protocol ops:** `Tls*` (KTLS offload with
@@ -1315,9 +1318,15 @@ it needs:
    follows 3 because a registered descriptor is what it moves, and
    comes before 4 so that a listener can be moved once it is built.
 
-4. `Bind`, `Listen` and `SocketSetup` (the front of item 11, decisions
-   42 and 43), which wire `options.rs`. No new option types before
-   these consume the existing ones.
+4. *(Done, branch `feature/socket-setup`.)* `Bind`, `Listen` and
+   `SocketSetup` (the front of item 11, decisions 42 and 43), which
+   wire `options.rs`. No new option types before these consume the
+   existing ones. `Bind` and `Listen` run `Inline` on IP sockets on
+   Unix; `Socket` carries `Option<&SocketSetup>`, which `Inline`
+   applies during `submit`, closing the socket and rejecting the
+   operation if it fails. *Deferred:* the eBPF socket-array insert and
+   load counter (refused), `AcceptSetup`/`ConnectSetup`, Windows, the
+   io_uring opcodes.
 5. `Transfer` (decision 39): the operands graph nodes need.
 6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
    per descriptor as modelled.
@@ -2095,7 +2104,7 @@ The questions previously open here are settled by Design decisions 6,
     depends on it. Agreed by the user. Amended by decisions 43
     (charon's own sockets) and 44 (raw controls).
 43. **Charon sets options on what it creates, in three tiers
-    (planned).** Amends decision 42: on a socket charon creates
+    (`SocketSetup` built; the rest planned).** Amends decision 42: on a socket charon creates
     (`Socket` → setup → `Bind` → `Listen`), charon applies typed setup,
     not only the options an engine feature rests on; on a descriptor
     the caller owns, options stay the caller's, as before. The setup

@@ -414,6 +414,9 @@ pub(crate) enum Request<'a> {
         domain: SocketDomain,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
         kind: SocketType,
+        /// Run by `Inline` alone, which sets the socket up before anything
+        /// else sees it; every other backend declines a setup.
+        setup: Option<&'a crate::options::SocketSetup<'a>>,
     },
     Accept {
         target: Target<'a>,
