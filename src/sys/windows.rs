@@ -361,6 +361,14 @@ fn new_event() -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
+/// What carries `handle`'s bytes: [`Other`](super::Medium::Other) for
+/// everything, since nothing splices on Windows and sockets do not
+/// register yet.
+#[expect(clippy::unnecessary_wraps, reason = "same signature as Unix's")]
+pub(crate) const fn medium(_handle: BorrowedHandle<'_>) -> Result<super::Medium, Error> {
+    Ok(super::Medium::Other)
+}
+
 /// Whether `handle` is a device whose transfers finish at once. None is
 /// proven on Windows yet (`NUL` would need its device object checked, not
 /// its name), so nothing runs inline here.

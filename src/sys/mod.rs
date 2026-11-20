@@ -239,10 +239,33 @@ pub(crate) struct RegisteredFile {
     /// What registration changed in the descriptor's mode, undone when the
     /// engine lets go of it.
     pub(crate) mode: ModeChange,
+    /// What carries its bytes, found at registration: what a
+    /// [`Transfer`](crate::op::SyscallOp::Transfer) lowers to.
+    pub(crate) medium: Medium,
     /// How many operations in flight name it, counted once per operand:
     /// `Engine::detach` refuses while any does, on every primary
     /// (decision 46). Bounded by the slot table, two per slot.
     pub(crate) flights: u32,
+}
+
+/// What carries a registered descriptor's bytes, as far as the route of a
+/// [`Transfer`](crate::op::SyscallOp::Transfer) depends on it (decision
+/// 39): a socket sends and receives, a pipe splices, anything else reads
+/// and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "Windows registers no socket and splices nothing yet")
+)]
+pub(crate) enum Medium {
+    /// A socket: `Send` and `Recv`, never `SIGPIPE`.
+    Socket,
+    /// A pipe or FIFO: one end of a splice.
+    Pipe,
+    /// A file, a character device, or a descriptor with no type (an
+    /// eventfd). On Windows, everything, since nothing there splices and
+    /// no socket registers yet.
+    Other,
 }
 
 /// What registration changed in a descriptor's mode, to undo when the
@@ -743,10 +766,8 @@ impl<'a> Request<'a> {
         Some((target, attempt))
     }
 
-    #[cfg_attr(
-        not(any(target_os = "linux", kqueue)),
-        expect(dead_code, reason = "only io_uring and kqueue inspect it")
-    )]
+    /// The kind the operation is routed as: for a `Transfer`, the one it
+    /// lowered to.
     pub(crate) const fn kind(&self) -> SyscallOpKind {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,

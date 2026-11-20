@@ -573,6 +573,24 @@ pub(crate) const fn is_inline_device(_fd: BorrowedFd<'_>) -> Result<bool, Error>
     Ok(false)
 }
 
+/// What carries `fd`'s bytes, by `fstat`.
+///
+/// # Errors
+///
+/// If `fstat` fails.
+pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
+    Ok(match FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) {
+        FileType::Socket => super::Medium::Socket,
+        FileType::Fifo => super::Medium::Pipe,
+        FileType::RegularFile
+        | FileType::Directory
+        | FileType::Symlink
+        | FileType::CharacterDevice
+        | FileType::BlockDevice
+        | FileType::Unknown => super::Medium::Other,
+    })
+}
+
 /// What `fd` is, for registration (decision 38): `fstat`, then for a
 /// socket `SO_TYPE` and, outside Apple systems, `SO_ACCEPTCONN`.
 ///

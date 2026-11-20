@@ -28,12 +28,12 @@ completions, with buffer ownership tracked in the type system.
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`, `ReadOnly`) with `Readable`, `Writable`: what user code may do with a reservation's memory, and what may back it (`Backs`) |
 | `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
-| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `TerminalOutcome`, `Ticket<'e, P>` (branded with its engine, decision 46) |
+| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Endpoint` (a `Transfer`'s ends: a buffer, a registered `Seekable` at an offset, a registered `Sequential`; decision 39), `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `TerminalOutcome`, `Ticket<'e, P>` (branded with its engine, decision 46) |
 | `src/resource.rs` | Registered descriptors (decision 38): `Resource<'e>`, `Registered<'e, K>`, `ResourceId<'e>`, branded with the engine's invariant lifetime; sealed kinds `Seekable`, `Sequential`, `Datagram`, `Listener`, `Directory` |
 | `src/parcel.rs` | Objects in transit between engines (decision 46): sealed `Parcel`; `Descriptor<'p, K>`, a registered descriptor `Engine::detach` took out, which holds its blocking-mode count until `Engine::adopt` or its drop; `Operation<S>`, an unsubmitted operation naming nothing of its engine (`Engine::detach_op`, `adopt_op`), its buffer source sealed `Portable` (`Heap`) |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
-| `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select` |
+| `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select`; `TRANSFER_ROUTES`, the kinds a `Transfer` lowers to |
 | `src/caps.rs` | `HardwareCaps`: CPU ISA and kernel offload capabilities attempted, never inferred (`KTLS` by a `TCP_ULP` attempt); unwired: `Engine::scope` does not call it yet (build order 8, ruling 0096) |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |

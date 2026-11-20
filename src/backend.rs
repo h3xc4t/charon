@@ -187,6 +187,17 @@ impl BackendMask {
     pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
 }
 
+/// The kinds a [`SyscallOp::Transfer`](crate::op::SyscallOp::Transfer)
+/// lowers to (decision 39): it is routed as the one its endpoints pick.
+pub const TRANSFER_ROUTES: [SyscallOpKind; 6] = [
+    SyscallOpKind::Read,
+    SyscallOpKind::Write,
+    SyscallOpKind::Recv,
+    SyscallOpKind::Send,
+    SyscallOpKind::Splice,
+    SyscallOpKind::CopyFileRange,
+];
+
 /// The backends structurally able to execute `kind`.
 ///
 /// "Able" means for at least some targets. A backend may still decline a
@@ -258,6 +269,16 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // io_uring has no opcode for it, and it only takes regular files,
         // so it never waits on a peer.
         K::CopyFileRange => B::BLOCKING_POOL,
+        // Lowered to one of these at submit, and routed as that one.
+        K::Transfer => {
+            let mut mask = B::empty();
+            let mut rest = TRANSFER_ROUTES.as_slice();
+            while let [route, tail @ ..] = rest {
+                mask = mask.union(capable(*route));
+                rest = tail;
+            }
+            mask
+        }
         K::MsgRing => B::LINUX_IO_URING // IORING_OP_MSG_RING
             .union(B::LINUX_EPOLL) // eventfd
             .union(B::WIN_IOCP) // PostQueuedCompletionStatus

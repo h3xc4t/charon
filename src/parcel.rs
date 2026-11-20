@@ -122,6 +122,8 @@ pub(crate) struct Contents {
     /// Whether the `Inline` backend may run transfers on it, as found at
     /// registration.
     pub(crate) inline: bool,
+    /// What carries its bytes, as found at registration.
+    pub(crate) medium: crate::sys::Medium,
 }
 
 /// A registered descriptor of kind `K`, detached from its engine by
