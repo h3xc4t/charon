@@ -404,6 +404,8 @@ pub(crate) fn perform_blocking(
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

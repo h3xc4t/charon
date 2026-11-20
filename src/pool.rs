@@ -470,6 +470,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        // `Inline` runs them.
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::FsSync { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
@@ -759,6 +762,8 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::Socket { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -824,6 +829,8 @@ impl Driver for Pool<'_> {
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }

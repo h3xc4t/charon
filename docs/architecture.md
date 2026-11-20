@@ -893,13 +893,21 @@ Insights from kernel TLS and NIC offloading
     connection counter per shard from an mmap-able BPF array, and each
     engine stores its own count there on every accept and close, with
     no system call per change (decision 43; `docs/options.md`).
-- **Planned socket operations:** `Bind` (`IORING_OP_BIND`, Linux 6.11)
-  and `Listen` (`IORING_OP_LISTEN`, 6.11) join `Socket` and `Accept`, so
-  a listener is built inside the engine: `Socket` → options → `Bind` →
-  `Listen`, ending in a `Registered<'e, Listener>` (decision 38). On
-  other backends both run `Inline` where they provably do not block
-  (an IP socket; a Unix-domain path creates a file and does not
-  qualify) and in the pool otherwise.
+- **Socket operations that build a listener:** `Bind` and `Listen`
+  join `Socket` and `Accept`, so a listener is built inside the engine:
+  `Socket` → options → `Bind` → `Listen`, then `register_as::<Listener>`
+  on the socket `Socket` returned (decision 38; a socket registers as a
+  listener only once it listens). Both run `Inline`, on every Unix
+  primary, where they provably do not block: on an IP socket
+  (`getsockname` names `AF_INET` or `AF_INET6`), whose `bind` and
+  `listen` take the socket's lock and touch no file system. Any other
+  socket (a Unix-domain path creates a file) is declined and, with no
+  other route built, rejected as `Unsupported`. `IORING_OP_BIND` and
+  `IORING_OP_LISTEN` (Linux 6.11) are planned for those; since `Inline`
+  is bit 0, it keeps IP sockets even on io_uring. A failed `bind`
+  (`AddressInUse`, `AddressNotAvailable`) or `listen` leaves the socket
+  as it was (`NoEffect`). Windows is planned (`bind` and `listen` on a
+  socket are synchronous there too).
 - **Per-shard multishot `Accept` with `SharedPort`:** because Charon is
   strictly shard-per-thread (`!Send + !Sync`), each shard sets up its
   own `SharedPort` listener and runs its own `AcceptMultishot`

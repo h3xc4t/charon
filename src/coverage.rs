@@ -171,7 +171,10 @@ impl KindSet {
 pub const fn native(backend: Backend, os: Os) -> KindSet {
     use SyscallOpKind as K;
     match (backend, os) {
-        (Backend::Inline, _) => KindSet::of(&[K::Read, K::Write, K::Timeout]),
+        (Backend::Inline, _) => {
+            let set = KindSet::of(&[K::Read, K::Write, K::Timeout]);
+            if os.is_unix() { set.union(KindSet::of(&[K::Bind, K::Listen])) } else { set }
+        }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,
             K::Write,
@@ -458,8 +461,9 @@ mod tests {
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.
-    const COLUMNS: [(&str, Backend, Os); 9] = [
-        ("Inline", Backend::Inline, Os::Linux),
+    const COLUMNS: [(&str, Backend, Os); 10] = [
+        ("Inline (Unix)", Backend::Inline, Os::Linux),
+        ("Inline (Windows)", Backend::Inline, Os::Windows),
         ("io_uring", Backend::LinuxIoUring, Os::Linux),
         ("epoll", Backend::LinuxEpoll, Os::Linux),
         ("pool (Linux)", Backend::BlockingPool, Os::Linux),

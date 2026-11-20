@@ -5,8 +5,9 @@
 //! registered character device whose behaviour the kernel fixes (Linux
 //! `/dev/null`, `/dev/zero`, `/dev/full`, recognised by device number when
 //! registered, not by path), and only up to [`MAX_BYTES`], so the copy is
-//! bounded. Borrowed descriptors are never probed and never run inline. A timeout runs inline
-//! only if its duration is zero. Everything else is declined, untouched, and
+//! bounded. Borrowed descriptors are never probed for transfers and never
+//! run them inline. `bind` and `listen` run inline on an IP socket, which
+//! they never block. A timeout runs inline only if its duration is zero. Everything else is declined, untouched, and
 //! the next backend is offered it.
 
 use alloc::collections::VecDeque;
@@ -38,6 +39,39 @@ impl Inline {
     }
 }
 
+impl Inline {
+    /// `bind` or `listen`, run at once on an IP socket and declined on
+    /// anything else ([`sys::os::ip_socket`]). Borrowed sockets are asked
+    /// too: one `getsockname` costs little beside the call itself, which
+    /// a socket makes once.
+    #[cfg(unix)]
+    fn socket_call(
+        &mut self,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+        target: sys::Target<'_>,
+    ) -> Start {
+        if !sys::os::ip_socket(target.descriptor) {
+            return Start::Declined;
+        }
+        let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
+        self.ready.push_back(Event::new(cookie, result));
+        Start::Accepted
+    }
+
+    /// No Windows socket is set up here yet.
+    #[cfg(windows)]
+    #[expect(clippy::unused_self, reason = "same signature as on Unix")]
+    const fn socket_call(
+        &mut self,
+        _cookie: CompletionCookie,
+        _request: &Request<'_>,
+        _target: sys::Target<'_>,
+    ) -> Start {
+        Start::Declined
+    }
+}
+
 impl Driver for Inline {
     fn backend(&self) -> Backend {
         Backend::Inline
@@ -54,6 +88,9 @@ impl Driver for Inline {
                 return Start::Accepted;
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
+            Request::Bind { target, .. } | Request::Listen { target, .. } => {
+                return self.socket_call(cookie, request, target);
+            }
             // Sockets can always block.
             Request::Timeout { .. }
             | Request::LinkTimeout { .. }

@@ -726,6 +726,16 @@ pub(crate) fn perform_blocking(
             shutdown(fd, how)?;
             0
         }
+        // Run by `Inline`, on an IP socket only (`inline_socket`).
+        Request::Bind { address, .. } => {
+            rustix::net::bind(fd, &address)?;
+            0
+        }
+        Request::Listen { backlog, .. } => {
+            // The system lowers a backlog past its limit to the limit.
+            rustix::net::listen(fd, i32::try_from(backlog).unwrap_or(i32::MAX))?;
+            0
+        }
         // The pool transfers on no socket, waits for no connection, and
         // creates sockets and resolves paths without a target
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
@@ -1052,6 +1062,18 @@ pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u3
         fd
     };
     Ok(release(fd))
+}
+
+/// Whether `fd` is an IP socket (IPv4 or IPv6), on which `bind` and
+/// `listen` never wait: they take the socket's lock, which no holder keeps
+/// across a sleep, and touch no file system (a Unix-domain path does).
+/// Anything that is not a socket, or whose address cannot be read, is not.
+pub(crate) fn ip_socket(fd: BorrowedFd<'_>) -> bool {
+    use rustix::net::AddressFamily;
+    rustix::net::getsockname(fd).is_ok_and(|address| {
+        let family = address.address_family();
+        family == AddressFamily::INET || family == AddressFamily::INET6
+    })
 }
 
 /// `shutdown(2)`. Never blocks: it queues a FIN or marks the socket, and
@@ -1642,6 +1664,8 @@ pub(crate) fn perform_ready(
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

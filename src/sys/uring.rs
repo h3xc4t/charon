@@ -824,7 +824,12 @@ impl<'env> Driver<'env> {
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
             // No opcode: the resolver runs in user space; none maps.
-            Request::ResolveDns { .. } | Request::Vm { .. } | Request::MemMap { .. } => {
+            // `Bind` and `Listen` run `Inline` (their opcodes are planned).
+            Request::ResolveDns { .. }
+            | Request::Vm { .. }
+            | Request::MemMap { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. } => {
                 return Err(Start::Declined);
             }
             Request::Timeout { duration } => {
@@ -1357,6 +1362,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Vm { .. } | Request::MemMap { .. }
         // Not io_uring work, or nothing to bound.
         | Request::CopyFileRange { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::LinkTimeout { .. }
         // Never linked: `submit_chain` refuses it, since `terminal` may
         // submit it again.
@@ -1411,7 +1418,10 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::MemMap
         | K::MemUnmap
         // No opcode; the pool copies.
-        | K::CopyFileRange => None,
+        | K::CopyFileRange
+        // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
+        | K::Bind
+        | K::Listen => None,
     }
 }
 
@@ -1484,6 +1494,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
@@ -1546,6 +1558,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
