@@ -1946,8 +1946,88 @@ const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> NodeOutcome
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU32;
+    use core::time::Duration;
 
     use super::*;
+    use crate::buf::Heap;
+
+    fn wait(ms: u64) -> SyscallOp<'static, 'static, Heap> {
+        SyscallOp::Timeout { duration: Duration::from_millis(ms) }
+    }
+
+    type Refusal = Rejected<'static, 'static, Heap>;
+
+    #[test]
+    fn a_full_graph_hands_the_operation_back() {
+        let graph = OpGraph::build(|g| {
+            for _ in 0..MAX_NODES {
+                g.add(wait(1), &[])?;
+            }
+            let refused = g.add(wait(7), &[]).expect_err("full");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert!(
+                matches!(refused.op, SyscallOp::Timeout { duration } if duration.as_millis() == 7)
+            );
+            assert_eq!(g.len(), MAX_NODES);
+            Ok::<_, Refusal>(())
+        })
+        .expect("64 nodes fit");
+        assert_eq!(graph.len(), MAX_NODES);
+        assert_eq!(graph.shape().len(), MAX_NODES);
+    }
+
+    #[test]
+    fn a_link_timeout_is_refused_and_returned() {
+        let graph = OpGraph::build(|g| {
+            let first = g.add(wait(1), &[])?;
+            let link = SyscallOp::LinkTimeout { duration: Duration::from_millis(3) };
+            let refused = g.add(link, &[first]).expect_err("no chain");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+            assert!(matches!(refused.op, SyscallOp::LinkTimeout { .. }));
+            assert_eq!(g.len(), 1);
+            Ok::<_, Refusal>(())
+        })
+        .expect("one node");
+        assert_eq!(graph.shape().edges().len(), 0);
+    }
+
+    #[test]
+    fn too_many_edges_change_nothing() {
+        let graph = OpGraph::build(|g| {
+            let mut nodes = heapless::Vec::<_, 9>::new();
+            for _ in 0..9 {
+                nodes.push(g.add(wait(1), &[])?).ok();
+            }
+            // Each node after all nine adds 9 edges: 28 fit in 256, a 29th
+            // does not.
+            for _ in 0..28 {
+                g.add(wait(1), &nodes)?;
+            }
+            let (count, edges) = (g.len(), g.shape.edge_count());
+            let refused = g.add(wait(2), &nodes).expect_err("too many edges");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert_eq!((g.len(), g.shape.edge_count()), (count, edges));
+            // Room for a node with fewer edges remains.
+            g.add(wait(3), &nodes[..1])?;
+            Ok::<_, Refusal>(())
+        })
+        .expect("graph");
+        assert_eq!(graph.len(), 9 + 28 + 1);
+        assert_eq!(graph.shape().edges().len(), 28 * 9 + 1);
+        assert_eq!(graph.ops().len(), graph.shape().len());
+    }
+
+    #[test]
+    fn a_closure_error_is_propagated() {
+        let failed = OpGraph::<Heap>::build(|g| {
+            g.add(wait(1), &[]).map_err(|refused| refused.error)?;
+            Err(Error::new(ErrorKind::TimedOut))
+        });
+        assert_eq!(
+            failed.map(|graph| graph.len()).map_err(|error| error.kind()),
+            Err(ErrorKind::TimedOut)
+        );
+    }
 
     #[test]
     fn empty_graph_plans_to_empty() {

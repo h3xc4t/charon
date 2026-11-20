@@ -139,8 +139,8 @@ four `graph/steps.rs` proofs about 18 seconds together.
 | | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
 | `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |
 | | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after all its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
-| | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing |
-| | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`) |
+| | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing. In both, the nodes ended are exactly the pending descendants: none is left pending, and none is ended that does not descend |
+| | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`), a running node's cancellation ending nothing (fails `cancel`), ending every pending node (fails `finish` and `cancel`) |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index

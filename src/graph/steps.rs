@@ -386,6 +386,22 @@ mod proofs {
         }
     }
 
+    /// `step.end` is exactly the pending descendants of `node` (and
+    /// `node` itself, if it was pending): none is left behind, and each
+    /// ended node descends from `node` through ended nodes.
+    fn ends_exactly_the_descendants(after: Progress, step: Step, preds: &[u64], node: usize) {
+        let seed = step.end | bit(node);
+        for (next, &pred) in preds.iter().enumerate() {
+            let me = bit(next);
+            if after.is_pending(me) {
+                assert_eq!(pred & bit(node), 0, "a descendant left pending");
+            }
+            if step.end & me != 0 && next != node {
+                assert_ne!(pred & seed, 0, "ended a node that does not descend");
+            }
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(6)]
     fn begin_is_valid() {
@@ -409,6 +425,13 @@ mod proofs {
         let step = after.finish(preds, node, ending);
         if node < len && before.running() & bit(node) != 0 {
             keeps_every_rule(before, after, step, preds, bit(node));
+            match ending {
+                Ending::Succeeded => assert_eq!(step.end, 0),
+                Ending::Failed => {
+                    assert_eq!(step.start, 0);
+                    ends_exactly_the_descendants(after, step, preds, node);
+                }
+            }
         } else {
             assert_eq!((after, step), (before, Step::default()));
         }
@@ -424,6 +447,10 @@ mod proofs {
         let mut after = before;
         let step = after.cancel(preds, node);
         keeps_every_rule(before, after, step, preds, 0);
+        assert_eq!(step.start, 0);
+        if node < len && before.ended & bit(node) == 0 {
+            ends_exactly_the_descendants(after, step, preds, node);
+        }
         if node < len && pending(before, len) & bit(node) != 0 {
             assert_ne!(step.end & bit(node), 0, "a cancelled pending node ends");
         }
