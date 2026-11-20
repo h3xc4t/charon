@@ -7,6 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::options::SocketSetup;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -74,6 +75,10 @@ flat_enum! {
         Accept,
         /// Connect a socket.
         Connect,
+        /// Give a socket its local address.
+        Bind,
+        /// Make a stream socket accept connections.
+        Listen,
         /// Send on a socket.
         Send,
         /// Receive on a socket.
@@ -739,11 +744,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
     /// [`Done::Socket`]. Unix only so far.
+    ///
+    /// With a `setup`, the socket is created and set up during `submit`
+    /// (`socket(2)` and `setsockopt(2)` never wait), before anything else
+    /// can see it (decision 43). A setup that fails (an option with no
+    /// route on this system, [`ErrorKind::Unsupported`]; a value the
+    /// system refuses, [`ErrorKind::InvalidInput`]; a privilege the
+    /// process lacks, [`ErrorKind::PermissionDenied`]) closes the socket
+    /// and rejects the operation, intact: nothing is left of it. Linux
+    /// eBPF steering that names a socket array or a load map is refused
+    /// with [`ErrorKind::Unsupported`] until `Listen` inserts the
+    /// listener into it.
     Socket {
         /// The address family.
         domain: SocketDomain,
         /// Stream or datagram.
         kind: SocketType,
+        /// Options to set before the socket is reported, borrowed for the
+        /// submission only.
+        setup: Option<&'fd SocketSetup<'fd>>,
     },
     /// Accept one connection on a listening socket. The new socket is
     /// non-blocking and closed on `exec`, and comes back in
@@ -767,6 +786,37 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to. Copied into the engine at submission.
         address: core::net::SocketAddr,
+    },
+    /// Give a socket its local address (`bind(2)`). Runs during `submit`
+    /// on an IP socket, which `bind` never blocks; any other socket has no
+    /// route yet and is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind). An address
+    /// another socket holds fails with
+    /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local
+    /// interface has with
+    /// [`ErrorKind::AddressNotAvailable`](crate::error::ErrorKind); a
+    /// failed bind leaves the socket as it was. Unix only so far.
+    Bind {
+        /// The socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The local address; port 0 lets the system pick one. Copied into
+        /// the engine at submission.
+        address: core::net::SocketAddr,
+    },
+    /// Make a stream socket accept connections (`listen(2)`), queueing up
+    /// to `backlog` of them; the system lowers a larger backlog to its own
+    /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
+    /// IP socket, as [`Bind`](Self::Bind) does. A listening socket can then
+    /// be registered as a
+    /// [`Listener`](crate::resource::Listener). A registered socket is
+    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
+    /// it would listen under the kind it was registered as. Unix only so
+    /// far.
+    Listen {
+        /// The socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// How many connections may wait to be accepted.
+        backlog: u32,
     },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. Unix only so far.
@@ -1301,7 +1351,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
-            Self::Socket { domain, kind } => SyscallOp::Socket { domain, kind },
+            Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
             Self::Accept { target } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
                 SyscallOp::Accept { target: t }
@@ -1311,6 +1361,16 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     return Err(Self::Connect { target, address });
                 };
                 SyscallOp::Connect { target: t, address }
+            }
+            Self::Bind { target, address } => {
+                let Some(t) = unbranded(target) else { return Err(Self::Bind { target, address }) };
+                SyscallOp::Bind { target: t, address }
+            }
+            Self::Listen { target, backlog } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Listen { target, backlog });
+                };
+                SyscallOp::Listen { target: t, backlog }
             }
             Self::Shutdown { target, how } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
@@ -1408,6 +1468,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
+            | Self::Bind { .. }
+            | Self::Listen { .. }
             | Self::Shutdown { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -1441,6 +1503,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SendZeroCopy { target, .. }
             | Self::Accept { target }
             | Self::Connect { target, .. }
+            | Self::Bind { target, .. }
+            | Self::Listen { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. }
             | Self::Fallocate { target, .. }
@@ -1486,6 +1550,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
+            Self::Bind { .. } => SyscallOpKind::Bind,
+            Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
@@ -1533,6 +1599,10 @@ pub enum Done<S: KernelSource> {
     Accept(Option<OwnedDescriptor>),
     /// Nothing to return.
     Connect,
+    /// Nothing to return.
+    Bind,
+    /// Nothing to return.
+    Listen,
     /// Nothing to return.
     Shutdown,
     /// The opened file, or `None` if the operation failed or was cancelled

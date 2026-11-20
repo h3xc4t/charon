@@ -439,7 +439,9 @@ fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
 #[cfg(unix)]
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let work = match *request {
-        Request::Socket { domain, kind } => Ok(Work::Socket { domain, kind }),
+        Request::Socket { domain, kind, setup: None } => Ok(Work::Socket { domain, kind }),
+        // `Inline` creates a socket with a setup, before anything sees it.
+        Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
             target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
         }
@@ -470,6 +472,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        // `Inline` runs them.
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::FsSync { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
@@ -759,6 +764,8 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::Socket { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -824,6 +831,8 @@ impl Driver for Pool<'_> {
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::Connect { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }

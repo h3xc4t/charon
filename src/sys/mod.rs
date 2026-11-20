@@ -414,6 +414,9 @@ pub(crate) enum Request<'a> {
         domain: SocketDomain,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
         kind: SocketType,
+        /// Run by `Inline` alone, which sets the socket up before anything
+        /// else sees it; every other backend declines a setup.
+        setup: Option<&'a crate::options::SocketSetup<'a>>,
     },
     Accept {
         target: Target<'a>,
@@ -422,6 +425,16 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend connects yet"))]
         address: core::net::SocketAddr,
+    },
+    Bind {
+        target: Target<'a>,
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend binds yet"))]
+        address: core::net::SocketAddr,
+    },
+    Listen {
+        target: Target<'a>,
+        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend listens yet"))]
+        backlog: u32,
     },
     Shutdown {
         target: Target<'a>,
@@ -705,6 +718,8 @@ impl<'a> Request<'a> {
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
+            | Self::Bind { .. }
+            | Self::Listen { .. }
             | Self::Shutdown { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -742,6 +757,8 @@ impl<'a> Request<'a> {
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } => SyscallOpKind::Connect,
+            Self::Bind { .. } => SyscallOpKind::Bind,
+            Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,

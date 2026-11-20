@@ -37,6 +37,12 @@ pub enum ErrorKind {
     ConnectionAborted,
     /// The socket is not connected.
     NotConnected,
+    /// Another socket holds the local address
+    /// ([`Bind`](crate::op::SyscallOp::Bind)), or no local port was free.
+    AddressInUse,
+    /// No local interface has the address
+    /// ([`Bind`](crate::op::SyscallOp::Bind)).
+    AddressNotAvailable,
     /// The path names an existing entry where none may exist.
     AlreadyExists,
     /// A path component that must be a directory is not one.
@@ -168,6 +174,8 @@ impl From<rustix::io::Errno> for Error {
             Errno::CONNRESET => ErrorKind::ConnectionReset,
             Errno::CONNABORTED => ErrorKind::ConnectionAborted,
             Errno::NOTCONN => ErrorKind::NotConnected,
+            Errno::ADDRINUSE => ErrorKind::AddressInUse,
+            Errno::ADDRNOTAVAIL => ErrorKind::AddressNotAvailable,
             Errno::EXIST => ErrorKind::AlreadyExists,
             Errno::NOTDIR => ErrorKind::NotADirectory,
             Errno::ISDIR => ErrorKind::IsADirectory,
@@ -198,6 +206,8 @@ impl Error {
         const WSAEINVAL: u32 = W::WSAEINVAL.cast_unsigned();
         const WSAEFAULT: u32 = W::WSAEFAULT.cast_unsigned();
         const WSAEMFILE: u32 = W::WSAEMFILE.cast_unsigned();
+        const WSAEADDRINUSE: u32 = W::WSAEADDRINUSE.cast_unsigned();
+        const WSAEADDRNOTAVAIL: u32 = W::WSAEADDRNOTAVAIL.cast_unsigned();
 
         let kind = match code {
             // Winsock's two for a cancelled name lookup (`GetAddrInfoExW`).
@@ -223,6 +233,8 @@ impl Error {
             F::ERROR_NETNAME_DELETED => ErrorKind::ConnectionReset,
             F::ERROR_CONNECTION_ABORTED => ErrorKind::ConnectionAborted,
             F::ERROR_NOT_CONNECTED => ErrorKind::NotConnected,
+            F::ERROR_ADDRESS_ALREADY_ASSOCIATED | WSAEADDRINUSE => ErrorKind::AddressInUse,
+            WSAEADDRNOTAVAIL => ErrorKind::AddressNotAvailable,
             F::ERROR_ALREADY_EXISTS | F::ERROR_FILE_EXISTS => ErrorKind::AlreadyExists,
             F::ERROR_DIRECTORY => ErrorKind::NotADirectory,
             F::ERROR_DIR_NOT_EMPTY => ErrorKind::DirectoryNotEmpty,
@@ -268,6 +280,8 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::ConnectionReset => ErrorKind::ConnectionReset,
             std::io::ErrorKind::ConnectionAborted => ErrorKind::ConnectionAborted,
             std::io::ErrorKind::NotConnected => ErrorKind::NotConnected,
+            std::io::ErrorKind::AddrInUse => ErrorKind::AddressInUse,
+            std::io::ErrorKind::AddrNotAvailable => ErrorKind::AddressNotAvailable,
             std::io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
             std::io::ErrorKind::NotADirectory => ErrorKind::NotADirectory,
             std::io::ErrorKind::IsADirectory => ErrorKind::IsADirectory,

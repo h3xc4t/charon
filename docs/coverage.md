@@ -38,47 +38,49 @@ allows, clamped) are in `docs/quirks.md` only.
 ## Matrix
 
 <!-- matrix:begin -->
-| Operation | Inline | io_uring | epoll | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple, BSD) | IOCP | pool (Windows) |
-|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `Write` | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `ReadFixed` | – | P | – | P | – | – | P | – | P |
-| `WriteFixed` | – | P | – | P | – | – | P | – | P |
-| `ReadDirect` | – | P | – | P | – | – | P | P | P |
-| `WriteDirect` | – | P | – | P | – | – | P | P | P |
-| `FsSync` | – | N | – | N | – | – | N | P | N |
-| `Fallocate` | – | N | – | N | – | – | P | – | P |
-| `OpenAt` | – | N | – | N | – | – | N | – | P |
-| `Close` | – | N | – | N | – | – | N | – | P |
-| `Statx` | – | N | – | N | – | – | P | – | P |
-| `UnlinkAt` | – | N | – | N | – | – | N | – | P |
-| `RenameAt` | – | N | – | N | – | – | N | – | P |
-| `MkdirAt` | – | N | – | N | – | – | N | – | P |
-| `WatchVnode` | – | P | P | – | P | P | – | P | – |
-| `Socket` | – | N | – | N | – | – | N | – | P |
-| `Accept` | – | N | N | R T1? | N | N | R T1? | P | R T1? |
-| `Connect` | – | N | N | R T1? | N | N | R T1? | P | R T1? |
-| `Send` | – | N | N | R T1? | P | N | R T1? | N | R T1? |
-| `Recv` | – | N | N | R T1? | N | N | R T1? | N | R T1? |
-| `SendZeroCopy` | – | N T1 | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
-| `RecvZeroCopy` | – | P | – | – | – | – | – | – | – |
-| `Shutdown` | – | N | – | N | – | – | N | P | P |
-| `Splice` | – | N | P | P | – | – | P | – | P |
-| `Tee` | – | N | P | P | – | – | P | – | P |
-| `CopyFileRange` | – | – | – | N T1? | – | – | P T1? | – | P T1? |
-| `MemAdvise` | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
-| `VmCommit` | – | – | – | N T1 | – | – | R T1 | – | N |
-| `VmDecommit` | – | – | – | N | – | – | P | – | N |
-| `MemMap` | – | – | – | N T2 | – | – | P T2? | – | P T2? |
-| `MemUnmap` | – | – | – | N | – | – | P | – | P |
-| `MsgRing` | – | P | P | – | P | P | – | P | – |
-| `Timeout` | N | N | N | R T1? | N | N | R T1? | N | R T1? |
-| `LinkTimeout` | – | N | – | – | – | – | – | – | – |
-| `SignalWait` | – | N | N | – | R T1 | N | – | N T1 | – |
-| `FutexWait` | – | P | – | P | – | – | P | – | P |
-| `FutexWake` | – | P | – | P | – | – | P | – | P |
-| `AsyncCancel` | – | N | N | N | N | N | N | N | N |
-| `ResolveDns` | – | – | – | R T1 | – | – | R T1 | N | R T1? |
+| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple, BSD) | IOCP | pool (Windows) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Read` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
+| `Write` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
+| `ReadFixed` | – | – | P | – | P | – | – | P | – | P |
+| `WriteFixed` | – | – | P | – | P | – | – | P | – | P |
+| `ReadDirect` | – | – | P | – | P | – | – | P | P | P |
+| `WriteDirect` | – | – | P | – | P | – | – | P | P | P |
+| `FsSync` | – | – | N | – | N | – | – | N | P | N |
+| `Fallocate` | – | – | N | – | N | – | – | P | – | P |
+| `OpenAt` | – | – | N | – | N | – | – | N | – | P |
+| `Close` | – | – | N | – | N | – | – | N | – | P |
+| `Statx` | – | – | N | – | N | – | – | P | – | P |
+| `UnlinkAt` | – | – | N | – | N | – | – | N | – | P |
+| `RenameAt` | – | – | N | – | N | – | – | N | – | P |
+| `MkdirAt` | – | – | N | – | N | – | – | N | – | P |
+| `WatchVnode` | – | – | P | P | – | P | P | – | P | – |
+| `Socket` | N | P | N | – | N | – | – | N | – | P |
+| `Accept` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
+| `Connect` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
+| `Bind` | N | P | P | – | – | – | – | – | – | – |
+| `Listen` | N | P | P | – | – | – | – | – | – | – |
+| `Send` | – | – | N | N | R T1? | P | N | R T1? | N | R T1? |
+| `Recv` | – | – | N | N | R T1? | N | N | R T1? | N | R T1? |
+| `SendZeroCopy` | – | – | N T1 | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – |
+| `Shutdown` | – | – | N | – | N | – | – | N | P | P |
+| `Splice` | – | – | N | P | P | – | – | P | – | P |
+| `Tee` | – | – | N | P | P | – | – | P | – | P |
+| `CopyFileRange` | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
+| `MemAdvise` | – | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
+| `VmCommit` | – | – | – | – | N T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | N | – | – | P | – | N |
+| `MemMap` | – | – | – | – | N T2 | – | – | P T2? | – | P T2? |
+| `MemUnmap` | – | – | – | – | N | – | – | P | – | P |
+| `MsgRing` | – | – | P | P | – | P | P | – | P | – |
+| `Timeout` | N | N | N | N | R T1? | N | N | R T1? | N | R T1? |
+| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – |
+| `SignalWait` | – | – | N | N | – | R T1 | N | – | N T1 | – |
+| `FutexWait` | – | – | P | – | P | – | – | P | – | P |
+| `FutexWake` | – | – | P | – | P | – | – | P | – | P |
+| `AsyncCancel` | – | – | N | N | N | N | N | N | N | N |
+| `ResolveDns` | – | – | – | – | R T1 | – | – | R T1 | N | R T1? |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -124,7 +126,7 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 `mmap(2)` with `MAP_FIXED`, on Linux only so far).
 
 <!-- uring:begin -->
-29 of 63 opcodes have a kind.
+31 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -184,8 +186,8 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 | 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | no kind yet |
 | 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | no kind yet |
 | 55 | `IORING_OP_FTRUNCATE` | truncate a file | no kind yet |
-| 56 | `IORING_OP_BIND` | bind a socket | no kind yet |
-| 57 | `IORING_OP_LISTEN` | listen on a socket | no kind yet |
+| 56 | `IORING_OP_BIND` | bind a socket | `Bind` |
+| 57 | `IORING_OP_LISTEN` | listen on a socket | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | `RecvZeroCopy` |
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | no kind yet |
 | 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | no kind yet |

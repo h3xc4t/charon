@@ -203,6 +203,8 @@ enum Held<S: KernelSource, P: Phase> {
     Socket,
     Accept,
     Connect,
+    Bind,
+    Listen,
     Shutdown,
     OpenAt {
         path: KernelPath,
@@ -256,6 +258,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { .. } => Self::Accept,
             SyscallOp::Connect { .. } => Self::Connect,
+            SyscallOp::Bind { .. } => Self::Bind,
+            SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
@@ -290,6 +294,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Socket => Held::Socket,
             Self::Accept => Held::Accept,
             Self::Connect => Held::Connect,
+            Self::Bind => Held::Bind,
+            Self::Listen => Held::Listen,
             Self::Shutdown => Held::Shutdown,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
@@ -332,6 +338,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Socket
             | Self::Accept
             | Self::Connect
+            | Self::Bind
+            | Self::Listen
             | Self::Shutdown
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -362,6 +370,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
+            Self::Bind => SyscallOpKind::Bind,
+            Self::Listen => SyscallOpKind::Listen,
             Self::Shutdown => SyscallOpKind::Shutdown,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
@@ -397,6 +407,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Connect
+            | Self::Bind
+            | Self::Listen
             | Self::Shutdown
             | Self::Close(_)
             | Self::Statx { .. }
@@ -434,6 +446,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept
+            | Self::Bind
+            | Self::Listen
             | Self::Shutdown
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -497,6 +511,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept
+            | Self::Bind
+            | Self::Listen
             | Self::Shutdown
             | Self::OpenAt { .. }
             | Self::Close(_)
@@ -559,6 +575,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Socket => Done::Socket(adopt()),
             Self::Accept => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
+            Self::Bind => Done::Bind,
+            Self::Listen => Done::Listen,
             Self::Shutdown => Done::Shutdown,
             Self::OpenAt { path, .. } => Done::OpenAt { file: adopt(), path },
             // Only a cancellation reported before the close leaves the
@@ -755,7 +773,8 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
     /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
     /// backend takes it, [`ErrorKind::Busy`] if the engine is full,
     /// [`ErrorKind::LimitReached`] if no descriptor was left for the
-    /// duplicate the backend keeps.
+    /// duplicate the backend keeps, or whatever error a
+    /// [`Socket`](SyscallOp::Socket)'s setup met (the socket closed).
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
     pub op: SyscallOp<'e, 'fd, S>,
@@ -2120,6 +2139,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::SendZeroCopy { target, .. }
         | Request::Accept { target }
         | Request::Connect { target, .. }
+        | Request::Bind { target, .. }
+        | Request::Listen { target, .. }
         | Request::Shutdown { target, .. }
         | Request::FsSync { target, .. }
         | Request::Fallocate { target, .. }
@@ -2178,6 +2199,7 @@ fn chain_cookies<S: KernelSource, const N: usize>(
     Some(cookies)
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
 fn describe<'a, S: KernelSource>(
     op: &SyscallOp<'_, 'a, S>,
     files: &'a Slots<RegisteredFile>,
@@ -2201,10 +2223,16 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
-        SyscallOp::Socket { domain, kind } => Request::Socket { domain, kind },
+        SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
         SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
             Request::Connect { target: resolve(files, target)?, address }
+        }
+        SyscallOp::Bind { target, address } => {
+            Request::Bind { target: resolve(files, target)?, address }
+        }
+        SyscallOp::Listen { target, backlog } => {
+            Request::Listen { target: resolve(files, target)?, backlog }
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
@@ -2756,6 +2784,7 @@ mod tests {
         Allocation, Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType,
         Symlinks, UnlinkKind,
     };
+    use crate::options::{ReuseMode, SocketSetup};
     use crate::path::MetadataBuf;
     use crate::state::{KernelOnly, ReadOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
@@ -6331,6 +6360,8 @@ mod tests {
                     | Done::Socket(_)
                     | Done::Accept(_)
                     | Done::Connect
+                    | Done::Bind
+                    | Done::Listen
                     | Done::Shutdown
                     | Done::OpenAt { .. }
                     | Done::Close(_)
@@ -6422,6 +6453,8 @@ mod tests {
             | Done::Send(_)
             | Done::SendZeroCopy(_)
             | Done::Connect
+            | Done::Bind
+            | Done::Listen
             | Done::Shutdown
             | Done::Close(_)
             | Done::Statx { .. }
@@ -6445,7 +6478,11 @@ mod tests {
 
     fn new_socket(engine: &mut Engine<'_, Heap>) -> OwnedFd {
         let _ticket = engine
-            .submit(SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream })
+            .submit(SyscallOp::Socket {
+                domain: SocketDomain::Ipv4,
+                kind: SocketType::Stream,
+                setup: None,
+            })
             .expect("submit");
         created(only(engine))
     }
@@ -6841,6 +6878,289 @@ mod tests {
                 .submit(SyscallOp::Accept { target: left.as_fd().into() })
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        });
+    }
+
+    fn bind(engine: &mut Engine<'_, Heap>, fd: &OwnedFd, address: &str) -> TerminalOutcome {
+        let address = address.parse().expect("address");
+        let _ticket =
+            engine.submit(SyscallOp::Bind { target: fd.as_fd().into(), address }).expect("bind");
+        let done = only(engine);
+        assert!(matches!(done.done, Done::Bind));
+        done.outcome
+    }
+
+    fn listen(engine: &mut Engine<'_, Heap>, fd: &OwnedFd) -> TerminalOutcome {
+        let _ticket = engine
+            .submit(SyscallOp::Listen { target: fd.as_fd().into(), backlog: 16 })
+            .expect("listen");
+        let done = only(engine);
+        assert!(matches!(done.done, Done::Listen));
+        done.outcome
+    }
+
+    /// `Socket`, `Bind` and `Listen` build a listener inside the engine,
+    /// which registers as one and accepts where the primary accepts.
+    #[test]
+    fn a_listener_is_built_inside_the_engine() {
+        use crate::resource::Listener;
+        each(&WITH_INLINE, |engine| {
+            let fd = new_socket(engine);
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &fd), TerminalOutcome::Completed(0));
+            let address = rustix::net::getsockname(&fd).expect("address");
+            let address = core::net::SocketAddr::try_from(address).expect("an IP address");
+            assert_ne!(address.port(), 0, "the system picked a port");
+            let accepts = engine.supports(SyscallOpKind::Accept);
+            let id = engine.register_as::<Listener>(fd).expect("a listener");
+            let client = std::net::TcpStream::connect(address).expect("connect");
+            if !accepts {
+                return;
+            }
+            let _accept = engine.submit(SyscallOp::Accept { target: id.into() }).expect("accept");
+            let server = created(only(engine));
+            let peer = rustix::net::getpeername(&server).expect("peer").expect("named");
+            let peer = core::net::SocketAddr::try_from(peer).expect("an IP address");
+            assert_eq!(peer, client.local_addr().expect("client address"));
+        });
+    }
+
+    /// An address another socket holds, or no interface has, fails the
+    /// bind and leaves the socket unbound.
+    #[test]
+    fn a_taken_or_foreign_address_fails_the_bind() {
+        each(&WITH_INLINE, |engine| {
+            let (_holder, taken) = listener();
+            let fd = new_socket(engine);
+            let outcome = bind(engine, &fd, &taken.to_string());
+            assert!(
+                matches!(
+                    outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                        if error.kind() == ErrorKind::AddressInUse
+                ),
+                "{outcome:?}"
+            );
+            // TEST-NET-1 (RFC 5737): assigned to no interface.
+            let outcome = bind(engine, &fd, "192.0.2.1:0");
+            assert!(
+                matches!(
+                    outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                        if error.kind() == ErrorKind::AddressNotAvailable
+                ),
+                "{outcome:?}"
+            );
+            // Still unbound: a bind to a free address succeeds.
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+        });
+    }
+
+    /// Only `Inline` binds and listens, and only on an IP socket:
+    /// anything else is rejected, the operation intact.
+    #[test]
+    fn bind_and_listen_have_no_other_route() {
+        each(&ALL, |engine| {
+            let fd = rustix::net::socket(
+                rustix::net::AddressFamily::INET,
+                rustix::net::SocketType::STREAM,
+                None,
+            )
+            .expect("socket");
+            let address = "127.0.0.1:0".parse().expect("address");
+            let rejected = engine
+                .submit(SyscallOp::Bind { target: fd.as_fd().into(), address })
+                .expect_err("no backend");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Bind { address: a, .. } if a == address));
+        });
+        each(&WITH_INLINE, |engine| {
+            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            let rejected = engine
+                .submit(SyscallOp::Listen { target: left.as_fd().into(), backlog: 1 })
+                .expect_err("not an IP socket");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. }));
+        });
+    }
+
+    /// A registered socket binds like a borrowed one.
+    #[test]
+    fn a_registered_socket_binds() {
+        use crate::resource::Sequential;
+        each(&WITH_INLINE, |engine| {
+            let fd = new_socket(engine);
+            let kept = fd.try_clone().expect("dup");
+            let id = engine.register_as::<Sequential>(fd).expect("register");
+            let address = "127.0.0.1:0".parse().expect("address");
+            let _ticket =
+                engine.submit(SyscallOp::Bind { target: id.into(), address }).expect("bind");
+            let done = only(engine);
+            assert!(matches!(done.done, Done::Bind));
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let bound = rustix::net::getsockname(&kept).expect("address");
+            let bound = core::net::SocketAddr::try_from(bound).expect("an IP address");
+            assert_ne!(bound.port(), 0, "bound");
+        });
+    }
+
+    /// A registered socket keeps the kind it was registered as, so it is
+    /// refused `Listen`, intact; the same socket borrowed listens.
+    #[test]
+    fn listen_refuses_a_registered_socket() {
+        use crate::resource::Sequential;
+        each(&WITH_INLINE, |engine| {
+            let fd = new_socket(engine);
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            let kept = fd.try_clone().expect("dup");
+            let id = engine.register_as::<Sequential>(fd).expect("register");
+            let rejected = engine
+                .submit(SyscallOp::Listen { target: id.into(), backlog: 7 })
+                .expect_err("registered");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 7, .. }));
+            // Control: the refusal is the registration's, not the socket's.
+            assert_eq!(listen(engine, &kept), TerminalOutcome::Completed(0));
+        });
+    }
+
+    fn set_up_socket(
+        engine: &mut Engine<'_, Heap>,
+        setup: &SocketSetup<'_>,
+    ) -> Result<OwnedFd, ErrorKind> {
+        let op = SyscallOp::Socket {
+            domain: SocketDomain::Ipv4,
+            kind: SocketType::Stream,
+            setup: Some(setup),
+        };
+        match engine.submit(op) {
+            Ok(_ticket) => Ok(created(only(engine))),
+            Err(rejected) => {
+                assert!(
+                    matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                        if core::ptr::eq(s, setup)),
+                    "handed back intact"
+                );
+                Err(rejected.error.kind())
+            }
+        }
+    }
+
+    const fn shared_port() -> SocketSetup<'static> {
+        let mut setup = SocketSetup::new();
+        setup.common.reuse = Some(ReuseMode::SharedPort);
+        setup
+    }
+
+    /// A socket with a setup comes back with its options set, and the
+    /// rest of the listener follows.
+    #[test]
+    fn a_socket_comes_set_up() {
+        each(&WITH_INLINE, |engine| {
+            let mut setup = SocketSetup::new();
+            setup.common.reuse = Some(ReuseMode::RestartSafe);
+            let fd = set_up_socket(engine, &setup).expect("set up");
+            assert!(rustix::net::sockopt::socket_reuseaddr(&fd).expect("SO_REUSEADDR"));
+            assert!(!rustix::net::sockopt::socket_reuseport(&fd).expect("SO_REUSEPORT"));
+            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &fd), TerminalOutcome::Completed(0));
+        });
+    }
+
+    /// `SharedPort` lets every shard's listener bind the same port; without
+    /// it the second bind fails.
+    #[test]
+    fn shared_port_lets_listeners_share_a_port() {
+        each(&WITH_INLINE, |engine| {
+            let setup = shared_port();
+            let first = set_up_socket(engine, &setup).expect("set up");
+            assert_eq!(bind(engine, &first, "127.0.0.1:0"), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &first), TerminalOutcome::Completed(0));
+            let address = rustix::net::getsockname(&first).expect("address");
+            let address = core::net::SocketAddr::try_from(address).expect("IP").to_string();
+
+            let second = set_up_socket(engine, &setup).expect("set up");
+            assert_eq!(bind(engine, &second, &address), TerminalOutcome::Completed(0));
+            assert_eq!(listen(engine, &second), TerminalOutcome::Completed(0));
+
+            let alone = new_socket(engine);
+            let outcome = bind(engine, &alone, &address);
+            assert!(
+                matches!(outcome, TerminalOutcome::Failed { error, .. }
+                    if error.kind() == ErrorKind::AddressInUse),
+                "{outcome:?}"
+            );
+        });
+    }
+
+    /// A setup the socket refuses rejects the operation, intact; so does
+    /// eBPF steering with maps, before any socket exists.
+    #[test]
+    fn a_failing_setup_rejects_the_socket() {
+        use crate::options::linux::{EbpfSteering, Steering};
+        each(&WITH_INLINE, |engine| {
+            // An IPv6 option on an IPv4 socket.
+            let mut setup = SocketSetup::new();
+            setup.common.ipv6_v6only = Some(true);
+            let kind = set_up_socket(engine, &setup).expect_err("refused");
+            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
+
+            let map = memfd();
+            let mut setup = SocketSetup::new();
+            setup.linux.steering = Some(Steering::Ebpf(EbpfSteering {
+                prog: map.as_fd(),
+                sockarray: Some(map.as_fd()),
+                load_map: None,
+                shard_index: 0,
+            }));
+            assert_eq!(set_up_socket(engine, &setup).expect_err("refused"), ErrorKind::Unsupported);
+        });
+    }
+
+    /// A staged socket takes a `'static` setup: applied inline at `queue`,
+    /// a refusal rejected there, intact, with nothing left to flush.
+    #[test]
+    fn a_staged_socket_is_set_up_or_rejected() {
+        const fn v6_only() -> SocketSetup<'static> {
+            let mut setup = SocketSetup::new();
+            setup.common.ipv6_v6only = Some(true);
+            setup
+        }
+        static SHARED: SocketSetup<'static> = shared_port();
+        static REFUSED: SocketSetup<'static> = v6_only();
+        fn socket<'env>(setup: &'static SocketSetup<'static>) -> SyscallOp<'env, 'static, Heap> {
+            SyscallOp::Socket {
+                domain: SocketDomain::Ipv4,
+                kind: SocketType::Stream,
+                setup: Some(setup),
+            }
+        }
+        each(&WITH_INLINE, |engine| {
+            let _ticket = engine.queue(socket(&SHARED)).expect("staged");
+            engine.flush().expect("flush");
+            let fd = created(only(engine));
+            assert!(rustix::net::sockopt::socket_reuseport(&fd).expect("SO_REUSEPORT"));
+
+            let rejected = engine.queue(socket(&REFUSED)).expect_err("refused");
+            let kind = rejected.error.kind();
+            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
+            assert!(matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                if core::ptr::eq(s, &raw const REFUSED)));
+            engine.flush().expect("nothing staged");
+            assert!(engine.reap().is_none(), "no completion for a rejection");
+        });
+    }
+
+    /// Only `Inline` sets a socket up; no other backend takes a setup.
+    #[test]
+    fn a_setup_needs_inline() {
+        each(&ALL, |engine| {
+            let setup = shared_port();
+            assert_eq!(
+                set_up_socket(engine, &setup).expect_err("no route"),
+                ErrorKind::Unsupported
+            );
+            drop(new_socket(engine));
         });
     }
 

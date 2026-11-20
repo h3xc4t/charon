@@ -726,6 +726,16 @@ pub(crate) fn perform_blocking(
             shutdown(fd, how)?;
             0
         }
+        // Run by `Inline`, on an IP socket only (`inline_socket`).
+        Request::Bind { address, .. } => {
+            rustix::net::bind(fd, &address)?;
+            0
+        }
+        Request::Listen { backlog, .. } => {
+            // The system lowers a backlog past its limit to the limit.
+            rustix::net::listen(fd, i32::try_from(backlog).unwrap_or(i32::MAX))?;
+            0
+        }
         // The pool transfers on no socket, waits for no connection, and
         // creates sockets and resolves paths without a target
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
@@ -1001,7 +1011,7 @@ pub(crate) unsafe fn adopt(raw: u32) -> Option<std::os::fd::OwnedFd> {
 
 /// Hands a created descriptor's ownership over to the engine, as a result
 /// the engine [`adopt`]s.
-fn release(fd: std::os::fd::OwnedFd) -> u32 {
+pub(crate) fn release(fd: std::os::fd::OwnedFd) -> u32 {
     use std::os::fd::IntoRawFd as _;
     // Descriptors are never negative, so this never saturates.
     u32::try_from(fd.into_raw_fd()).unwrap_or(u32::MAX)
@@ -1042,6 +1052,14 @@ pub(crate) const fn socket_parts(
 /// Creates a non-blocking, close-on-exec socket, and hands it over as a
 /// result ([`adopt`]). Never blocks.
 pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u32, Error> {
+    new_socket(domain, kind).map(release)
+}
+
+/// A socket as [`create_socket`] makes it, still owned.
+pub(crate) fn new_socket(
+    domain: SocketDomain,
+    kind: SocketType,
+) -> Result<std::os::fd::OwnedFd, Error> {
     let (family, kind) = socket_parts(domain, kind);
     #[cfg(not(target_vendor = "apple"))]
     let fd = rustix::net::socket_with(family, kind, socket_flags(), None)?;
@@ -1051,7 +1069,19 @@ pub(crate) fn create_socket(domain: SocketDomain, kind: SocketType) -> Result<u3
         set_socket_flags(&fd)?;
         fd
     };
-    Ok(release(fd))
+    Ok(fd)
+}
+
+/// Whether `fd` is an IP socket (IPv4 or IPv6), on which `bind` and
+/// `listen` never wait: they take the socket's lock, which no holder keeps
+/// across a sleep, and touch no file system (a Unix-domain path does).
+/// Anything that is not a socket, or whose address cannot be read, is not.
+pub(crate) fn ip_socket(fd: BorrowedFd<'_>) -> bool {
+    use rustix::net::AddressFamily;
+    rustix::net::getsockname(fd).is_ok_and(|address| {
+        let family = address.address_family();
+        family == AddressFamily::INET || family == AddressFamily::INET6
+    })
 }
 
 /// `shutdown(2)`. Never blocks: it queues a FIN or marks the socket, and
@@ -1642,6 +1672,8 @@ pub(crate) fn perform_ready(
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::Connect { .. }
+        | Request::Bind { .. }
+        | Request::Listen { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

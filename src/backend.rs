@@ -239,8 +239,13 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::SOLARIS_EVENT_PORTS), // PORT_SOURCE_FILE
 
         // Networking.
-        K::Socket => URING_OR_POOL,
+        // `Inline` creates the sockets that come with a setup.
+        K::Socket => URING_OR_POOL.union(B::INLINE),
         K::Accept | K::Connect => NET,
+        // `bind` and `listen` on an IP socket never wait, so `Inline` runs
+        // them; `IORING_OP_BIND` and `IORING_OP_LISTEN` (Linux 6.11) are
+        // planned, for the sockets `Inline` declines.
+        K::Bind | K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::Send | K::Recv => NET.union(B::WIN_RIO),
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
             .union(B::WIN_RIO) // RIOSend
@@ -477,14 +482,20 @@ mod tests {
             K::ALL.into_iter().filter(|&kind| select(kind, active).is_none()).collect()
         };
 
-        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL), []);
-        assert_eq!(unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL), [K::LinkTimeout]);
-        assert_eq!(unroutable(B::WIN_IOCP | B::BLOCKING_POOL), [K::LinkTimeout]);
+        // `Inline` is active unless the caller forbids it.
+        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), []);
+        assert_eq!(unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
+        assert_eq!(unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
         assert_eq!(
-            unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL),
+            unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
             [K::LinkTimeout]
         );
-        assert_eq!(unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL), [K::LinkTimeout]);
+        assert_eq!(unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
+        // Without it, nothing sets up a socket on a readiness primary.
+        assert_eq!(
+            unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
+            [K::Bind, K::Listen, K::LinkTimeout]
+        );
         // The pool alone: data transfer, metadata and DNS, but nothing that
         // needs a poller or a kernel timer.
         assert_eq!(
@@ -493,6 +504,8 @@ mod tests {
                 K::WatchVnode,
                 K::Accept,
                 K::Connect,
+                K::Bind,
+                K::Listen,
                 K::Send,
                 K::Recv,
                 K::MsgRing,
@@ -502,10 +515,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL),
+            unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL | B::INLINE),
             [K::LinkTimeout]
         );
-        // `Inline` gives the pool zero-length timeouts, nothing else new.
+        // `Inline` gives the pool zero-length timeouts and `bind` and
+        // `listen`, nothing else new.
         assert_eq!(
             unroutable(B::INLINE | B::BLOCKING_POOL),
             [

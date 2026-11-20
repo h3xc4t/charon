@@ -930,12 +930,14 @@ pub mod linux {
     pub struct EbpfSteering<'a> {
         /// Loaded `BPF_PROG_TYPE_SK_REUSEPORT` program descriptor.
         pub prog: BorrowedDescriptor<'a>,
-        /// Optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` map descriptor. When
-        /// provided, charon validates it and inserts the listening socket into
-        /// `shard_index` after `listen`.
+        /// Optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` map descriptor, into
+        /// whose `shard_index` charon is to insert the listening socket
+        /// after `listen`. Not built yet: a `Socket` setup naming it is
+        /// refused with [`ErrorKind::Unsupported`].
         pub sockarray: Option<BorrowedDescriptor<'a>>,
         /// Optional `BPF_MAP_TYPE_ARRAY` (`BPF_F_MMAPABLE`, 4-byte `u32`
         /// values) map descriptor for publishing active-connection counts.
+        /// Not built yet: refused as `sockarray` is.
         pub load_map: Option<BorrowedDescriptor<'a>>,
         /// Index in `sockarray` and `load_map` belonging to this shard.
         pub shard_index: u32,
@@ -1846,9 +1848,9 @@ fn map_last_os_error() -> Error {
 ///
 /// Not transactional (AGENTS §4 sets this aside here): options are set one
 /// at a time, so on an error the ones before it stay set on the socket.
-/// Its caller (the `Socket`/`Bind`/`Listen` path, not built yet) owns a
-/// socket it just created and must close it on an error, so no
-/// half-configured socket outlives the failure.
+/// Its caller (`Inline`, creating a `Socket` with a setup) owns the socket
+/// it just created and closes it on an error, so no half-configured socket
+/// outlives the failure.
 ///
 /// # Errors
 ///
@@ -1857,13 +1859,7 @@ fn map_last_os_error() -> Error {
 /// [`ErrorKind::InvalidInput`] for invalid option values or mismatched socket
 /// families/protocols, [`ErrorKind::PermissionDenied`] if privilege is lacking,
 /// or the underlying OS error.
-#[cfg_attr(
-    any(not(test), not(target_os = "linux"), miri),
-    expect(
-        dead_code,
-        reason = "unwired until Socket/Bind/Listen lands (decision 43; ruling 0096)"
-    )
-)]
+#[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
 pub(crate) fn apply_socket(
     fd: BorrowedDescriptor<'_>,
     setup: &SocketSetup<'_>,
@@ -1881,6 +1877,33 @@ pub(crate) fn apply_socket(
     os::apply_dragonfly_socket(fd, setup.dragonfly)?;
     #[cfg(target_vendor = "apple")]
     os::apply_apple_socket(fd, &setup.apple)?;
+    Ok(())
+}
+
+/// Refuses a setup charon cannot carry out whole yet, before any socket
+/// exists: Linux eBPF steering that names a socket array or a load map,
+/// which promise an insert after `Listen` and a count kept on every accept
+/// and close that the engine does not make yet.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for such a setup.
+#[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unnecessary_wraps,
+        unused_variables,
+        reason = "only Linux refuses a setup so far"
+    )
+)]
+pub(crate) const fn refused(setup: &SocketSetup<'_>) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    if let Some(linux::Steering::Ebpf(ebpf)) = setup.linux.steering
+        && (ebpf.sockarray.is_some() || ebpf.load_map.is_some())
+    {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     Ok(())
 }
 
