@@ -1308,7 +1308,9 @@ Each phase unlocks the next without breaking earlier invariants:
       fallback for unparallelizable work) and size-threshold routing between
       `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
-   10. *(Planning model written, unwired: `src/graph.rs`.)* Build `OpGraph`
+   10. *(Planning model written: `Shape` in `src/graph.rs`. Slice 1 of
+       step 6 under way: `OpGraph`, one `SyscallOp` per node, and the
+       proven stepper `graph/steps.rs`, both unwired.)* Build `OpGraph`
        data structures (`src < dst` topological invariant),
        atomic slot reservation, internal buffer handoff, fan-out/fan-in
        dispatch, DAG cancellation, `Inline` / `IOSQE_IO_LINK` lowering, and
@@ -1382,7 +1384,10 @@ it needs:
    until steps 6 and 7 (ruled "Single-step now", "Registered only",
    "Planned for now", journal `COMPLETION-ENGINE:0129`).
 6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
-   per descriptor as modelled.
+   per descriptor as modelled. In four slices (ruled, journal
+   `COMPLETION-ENGINE:0133`): ordered execution on every primary;
+   graph-owned buffer handoff; `plan` wired with `IOSQE_IO_LINK`
+   lowering on io_uring; multishot stages.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
@@ -1488,16 +1493,22 @@ The questions previously open here are settled by Design decisions 6,
     and `VmDecommit`/`MADV_DONTNEED` align cleanly with large-folio backing
     granules.
 21. **Graphs are built with a branded builder; shape is proven, resources are
-    checked.** `OpGraph::build(|builder| ..)` hands the closure a
-    `GraphBuilder<'g>` with an invariant brand. `add(op, after: &[NodeId<'g>])`
-    returns a `NodeId<'g>`, and a node can only name nodes added before it, so
+    checked.** `OpGraph::build(|builder| ..)` hands the closure an
+    `OpBuilder<'g, 'e, S>` with an invariant brand (`Shape::build`, the
+    planner's model without operands, a `GraphBuilder<'g>`).
+    `add(op, after: &[NodeId<'g>])` takes one `SyscallOp<'e, 'static, S>`
+    and returns a `NodeId<'g>`, or the operation back in `Rejected`; a
+    node can only name nodes added before it, so
     `src < dst` (and therefore acyclicity) holds by construction and a handle
     from another builder does not type-check (type-system rung, guide §3.4).
     `submit_graph` re-checks nothing about shape; it reserves every node's
     slot and resolves descriptors (resource rung), or returns the whole graph
-    in `Rejected`. The node list is one caller-side allocation per graph,
-    made before `submit_graph`; the engine copies it into its preallocated,
-    slot-indexed tables and allocates nothing. Multishot streams occupy one
+    in `Rejected`. The nodes live in the graph value (at most `MAX_NODES`,
+    no allocation); the engine moves them into its preallocated,
+    slot-indexed tables and allocates nothing. Which node starts and which
+    ends when one ends is a pure function over bit masks (`graph/steps.rs`),
+    proven to start each node at most once, only after its predecessors
+    succeeded, and to end every node exactly once. Multishot streams occupy one
     slot of `Config::capacity`. Their provided-buffer rings are a separate
     budget (`Config::stream_buffers`, count times size), allocated in
     `Engine::scope`. Each active stream also reserves its ring's entry count
@@ -2112,8 +2123,8 @@ The questions previously open here are settled by Design decisions 6,
     Mismatched ports do not type-check (the builder's brand already
     carries node ids). Agreed by the user.
 41. **Rewriting runs in a planning step, by proven rules (planned).**
-    `OpGraph::plan(&capabilities)` rewrites a graph once, before
-    submission; the planned graph is reusable, and `submit_graph`
+    `Shape::plan(&capabilities)` rewrites a graph's shape once, before
+    submission; a graph value is planned once (ruling 0133), and `submit_graph`
     stays bounded and allocation-free. The rules are a `const` table,
     applied in one pass in topological order, so planning terminates
     and its cost is linear in the graph. Examples: `Read` then `Send`

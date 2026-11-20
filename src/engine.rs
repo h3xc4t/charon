@@ -825,6 +825,8 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::LimitReached`] if no descriptor was left for the
     /// duplicate the backend keeps, or whatever error a
     /// [`Socket`](SyscallOp::Socket)'s setup met (the socket closed).
+    /// From [`OpBuilder::add`](crate::graph::OpBuilder::add), why the
+    /// graph has no room for it, or [`ErrorKind::InvalidInput`].
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
     pub op: SyscallOp<'e, 'fd, S>,

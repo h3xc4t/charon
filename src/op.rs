@@ -36,6 +36,7 @@ flat_enum! {
     ///
     /// This list is the routing vocabulary; [`SyscallOp`] holds the subset
     /// that can actually be submitted today.
+    #[derive(PartialOrd, Ord)]
     pub enum SyscallOpKind {
         /// Read file data.
         Read,

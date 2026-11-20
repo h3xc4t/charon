@@ -1,18 +1,20 @@
 //! Branded operation DAGs, typed ports and one-pass topological planning
-//! (decisions 21, 40 and 41 in `docs/architecture.md`).
+//! (decisions 21, 40 and 41 in `docs/architecture.md`): [`Shape`], a graph's
+//! nodes and edges, which the planner rewrites; and [`OpGraph`], a shape
+//! whose every node carries the operation the engine runs.
 //!
-//! [`OpGraph::build`] and [`OpGraph::build_with`] hand a closure a
+//! [`Shape::build`] and [`Shape::build_with`] hand a closure a
 //! [`GraphBuilder<'g>`] whose invariant lifetime `'g` brands every
 //! [`NodeId<'g, P>`]. Because a handle can only be named by operations added
 //! after it inside the same builder scope, every edge satisfies `src < dst`
 //! (acyclicity and topological ordering) by construction:
 //!
 //! ```compile_fail,E0521
-//! use charon::graph::{OpGraph, Ownership};
+//! use charon::graph::{Shape, Ownership};
 //!
-//! let _ = OpGraph::build(|b1| {
+//! let _ = Shape::build(|b1| {
 //!     let read = b1.read_seekable(Ownership::Intermediate, &[])?;
-//!     let _ = OpGraph::build(|b2| {
+//!     let _ = Shape::build(|b2| {
 //!         let _ = b2.send_sequential(read, Ownership::Intermediate, &[])?;
 //!         Ok(())
 //!     });
@@ -23,30 +25,30 @@
 //! A branded handle cannot escape its builder closure either:
 //!
 //! ```compile_fail,E0521
-//! use charon::graph::{OpGraph, Ownership};
+//! use charon::graph::{Shape, Ownership};
 //!
 //! let mut escaped = None;
-//! let _ = OpGraph::build(|b| {
+//! let _ = Shape::build(|b| {
 //!     escaped = Some(b.read_seekable(Ownership::Intermediate, &[])?);
 //!     Ok(())
 //! });
 //! ```
 //!
-//! Or be returned directly from [`OpGraph::build_with`]:
+//! Or be returned directly from [`Shape::build_with`]:
 //!
 //! ```compile_fail
-//! use charon::graph::{OpGraph, Ownership};
+//! use charon::graph::{Shape, Ownership};
 //!
-//! let _ = OpGraph::build_with(|b| b.read_seekable(Ownership::Intermediate, &[]));
+//! let _ = Shape::build_with(|b| b.read_seekable(Ownership::Intermediate, &[]));
 //! ```
 //!
 //! Edges also carry a sealed [`PortKind`] marker (`NoData`, [`BufferPort`],
 //! [`SeekablePort`], [`SequentialPort`]), so mismatched ports fail to compile:
 //!
 //! ```compile_fail,E0308
-//! use charon::graph::{OpGraph, Ownership};
+//! use charon::graph::{Shape, Ownership};
 //!
-//! let _ = OpGraph::build(|b| {
+//! let _ = Shape::build(|b| {
 //!     let buf = b.read_seekable(Ownership::Intermediate, &[])?;
 //!     let _ = b.read_from_seekable(buf, Ownership::Intermediate, &[])?;
 //!     Ok(())
@@ -54,12 +56,49 @@
 //! ```
 //!
 //! ```compile_fail,E0308
-//! use charon::graph::{OpGraph, Ownership};
+//! use charon::graph::{Shape, Ownership};
 //!
-//! let _ = OpGraph::build(|b| {
+//! let _ = Shape::build(|b| {
 //!     let file = b.seekable_source(&[])?;
 //!     let _ = b.send_sequential(file, Ownership::Intermediate, &[])?;
 //!     Ok(())
+//! });
+//! ```
+//!
+//! An [`OpGraph`] carries one [`SyscallOp`] per node and is built the same
+//! way, through [`OpGraph::build`] and an [`OpBuilder<'g, 'e, S>`]: its
+//! handles are branded alike, so one builder's node cannot order
+//! another's:
+//!
+//! ```compile_fail,E0521
+//! use core::time::Duration;
+//!
+//! use charon::{buf::Heap, engine::Rejected, graph::OpGraph, op::SyscallOp};
+//!
+//! let wait = || SyscallOp::Timeout { duration: Duration::from_millis(1) };
+//! let _ = OpGraph::<Heap>::build(|g1| {
+//!     let first = g1.add(wait(), &[])?;
+//!     let _ = OpGraph::<Heap>::build(|g2| {
+//!         g2.add(wait(), &[first])?;
+//!         Ok::<_, Rejected<'_, '_, Heap>>(())
+//!     });
+//!     Ok::<_, Rejected<'_, '_, Heap>>(())
+//! });
+//! ```
+//!
+//! A node may start long after it was added, so its target must be a
+//! `'static` borrow or a registered file; a borrowed descriptor does not
+//! compile:
+//!
+//! ```compile_fail,E0597
+//! # use std::os::fd::AsFd;
+//! use charon::{buf::{Heap, IoBuf}, engine::Rejected, graph::OpGraph, op::SyscallOp};
+//!
+//! let (reader, _writer) = std::io::pipe().unwrap();
+//! let _ = OpGraph::<Heap>::build(|g| {
+//!     let buf = IoBuf::new(Heap::new(8));
+//!     g.add(SyscallOp::Read { target: reader.as_fd().into(), buf, offset: None }, &[])?;
+//!     Ok::<_, Rejected<'_, '_, Heap>>(())
 //! });
 //! ```
 //!
@@ -77,13 +116,21 @@
 
 use core::marker::PhantomData;
 
-use crate::error::{Error, ErrorKind};
-use crate::op::{CancelEffect, FailureEffect, TerminalOutcome};
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the engine runs graphs through it from slice 1, stage (b)")
+)]
+mod steps;
 
-/// Maximum number of nodes in a single [`OpGraph`].
+use crate::buf::KernelSource;
+use crate::engine::Rejected;
+use crate::error::{Error, ErrorKind};
+use crate::op::{CancelEffect, FailureEffect, SyscallOp, SyscallOpKind, TerminalOutcome};
+
+/// Maximum number of nodes in a single [`Shape`] or [`OpGraph`].
 pub const MAX_NODES: usize = 64;
 
-/// Maximum number of edges in a single [`OpGraph`].
+/// Maximum number of edges in a single [`Shape`].
 pub const MAX_EDGES: usize = 256;
 
 const _: () = assert!(MAX_NODES <= 65_535, "node indices must fit in u16");
@@ -252,6 +299,8 @@ flat_enum! {
         FusedCpuTransform,
         /// Pure ordering barrier.
         Barrier,
+        /// An operation the engine submits as it is ([`OpGraph`]).
+        Syscall,
     }
 }
 
@@ -319,6 +368,9 @@ pub enum NodeOp {
     },
     /// Execution-order barrier ([`Port::NoData`]).
     Barrier,
+    /// An operation of an [`OpGraph`], submitted as it is: opaque to the
+    /// planner, which neither fuses nor removes it ([`Port::NoData`]).
+    Syscall(SyscallOpKind),
 }
 
 impl NodeOp {
@@ -339,6 +391,7 @@ impl NodeOp {
             Self::CopyFileRange => NodeOpKind::CopyFileRange,
             Self::FusedCpuTransform { .. } => NodeOpKind::FusedCpuTransform,
             Self::Barrier => NodeOpKind::Barrier,
+            Self::Syscall(_) => NodeOpKind::Syscall,
         }
     }
 
@@ -358,7 +411,8 @@ impl NodeOp {
             | Self::SendSequential { .. }
             | Self::Splice
             | Self::CopyFileRange
-            | Self::Barrier => Port::NoData,
+            | Self::Barrier
+            | Self::Syscall(_) => Port::NoData,
         }
     }
 
@@ -378,12 +432,13 @@ impl NodeOp {
             | Self::SequentialSource { .. }
             | Self::Splice
             | Self::CopyFileRange
-            | Self::Barrier => false,
+            | Self::Barrier
+            | Self::Syscall(_) => false,
         }
     }
 }
 
-/// An invariant-branded node identifier inside an [`OpGraph::build`] scope.
+/// An invariant-branded node identifier inside a [`Shape::build`] scope.
 ///
 /// The lifetime `'g` is invariant (`PhantomData<fn(&'g ()) -> &'g ()>`), so
 /// a `NodeId` created by one [`GraphBuilder`] cannot be passed to another or
@@ -433,7 +488,7 @@ pub enum EdgeKind {
     DescriptorHandoff,
 }
 
-/// A node inside an unrewritten [`OpGraph`].
+/// A node inside an unrewritten [`Shape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphNode {
     /// Operation performed by this node.
@@ -442,7 +497,7 @@ pub struct GraphNode {
     pub output_port: Port,
 }
 
-/// A directed edge inside an [`OpGraph`] or [`PlannedGraph`], always satisfying
+/// A directed edge inside a [`Shape`] or [`PlannedGraph`], always satisfying
 /// `src < dst`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphEdge {
@@ -456,8 +511,8 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
 }
 
-/// Branded builder passed to the closure of [`OpGraph::build`] and
-/// [`OpGraph::build_with`].
+/// Branded builder passed to the closure of [`Shape::build`] and
+/// [`Shape::build_with`].
 #[derive(Debug)]
 pub struct GraphBuilder<'g> {
     nodes: heapless::Vec<GraphNode, MAX_NODES>,
@@ -490,6 +545,17 @@ impl<'g> GraphBuilder<'g> {
         fixed_edges: &[(u16, Port, EdgeKind)],
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, P>, Error> {
+        let dst = self.check(fixed_edges, after)?;
+        Ok(self.commit(dst, op, P::PORT, fixed_edges, after))
+    }
+
+    /// The index the next node would get, if it and its incoming edges fit;
+    /// changes nothing.
+    fn check(
+        &self,
+        fixed_edges: &[(u16, Port, EdgeKind)],
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<u16, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         if self.nodes.len() >= MAX_NODES {
             return Err(Error::new(ErrorKind::Busy));
@@ -510,9 +576,20 @@ impl<'g> GraphBuilder<'g> {
                 return Err(invalid());
             }
         }
+        Ok(dst)
+    }
 
-        // Validation succeeded; commit without failing.
-        self.nodes.push(GraphNode { op, output_port: P::PORT }).ok();
+    /// Adds the node [`check`](Self::check) admitted as `dst`; cannot fail.
+    fn commit<P: PortKind>(
+        &mut self,
+        dst: u16,
+        op: NodeOp,
+        output_port: Port,
+        fixed_edges: &[(u16, Port, EdgeKind)],
+        after: &[NodeId<'g, NoData>],
+    ) -> NodeId<'g, P> {
+        // `check` saw room for the node and every edge.
+        self.nodes.push(GraphNode { op, output_port }).ok();
         for &(src, port, kind) in fixed_edges {
             self.edges.push(GraphEdge { src, dst, port, kind }).ok();
         }
@@ -526,7 +603,7 @@ impl<'g> GraphBuilder<'g> {
                 })
                 .ok();
         }
-        Ok(NodeId { index: dst, brand: PhantomData, port: PhantomData })
+        NodeId { index: dst, brand: PhantomData, port: PhantomData }
     }
 
     /// Adds a seekable descriptor source node (`SeekablePort`).
@@ -903,18 +980,20 @@ impl<'g> GraphBuilder<'g> {
     }
 }
 
-/// Topologically ordered DAG of I/O and compute operations.
+/// The shape of an operation graph: its nodes' kinds and its edges,
+/// topologically ordered, without operands.
 ///
-/// Built via [`OpGraph::build`] or [`OpGraph::build_with`], then lowered once
-/// before submission via [`OpGraph::plan`].
+/// What the planner rewrites ([`Shape::plan`]). Built directly via
+/// [`Shape::build`] or [`Shape::build_with`] as a model, or carried by an
+/// [`OpGraph`], whose nodes are all [`NodeOp::Syscall`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpGraph {
+pub struct Shape {
     nodes: heapless::Vec<GraphNode, MAX_NODES>,
     edges: heapless::Vec<GraphEdge, MAX_EDGES>,
 }
 
-impl OpGraph {
-    /// Builds an [`OpGraph`] inside an invariant-branded scope.
+impl Shape {
+    /// Builds a [`Shape`] inside an invariant-branded scope.
     ///
     /// Every [`NodeId`] created inside `f` is tied to the scope's invariant
     /// lifetime, proving `src < dst` and acyclicity at compile time.
@@ -931,7 +1010,7 @@ impl OpGraph {
         Ok(graph)
     }
 
-    /// Builds an [`OpGraph`] and returns a user-supplied non-branded summary
+    /// Builds a [`Shape`] and returns a user-supplied non-branded summary
     /// value `R` (such as raw node indices from [`NodeId::index`]).
     ///
     /// # Errors
@@ -974,9 +1053,9 @@ impl OpGraph {
     /// `const` rewrite rule table (decision 41).
     ///
     /// ```
-    /// use charon::graph::{NodeOp, OpGraph, Ownership, PlanCaps};
+    /// use charon::graph::{NodeOp, Shape, Ownership, PlanCaps};
     ///
-    /// let graph = OpGraph::build(|b| {
+    /// let graph = Shape::build(|b| {
     ///     let r = b.read_seekable(Ownership::Intermediate, &[])?;
     ///     let _ = b.send_sequential(r, Ownership::Intermediate, &[])?;
     ///     Ok(())
@@ -997,6 +1076,156 @@ impl OpGraph {
         let mut outcome_map = heapless::Vec::new();
         outcome_map.extend_from_slice(planned.outcome_map.as_slice()).ok();
         PlannedGraph { nodes, edges, outcome_map }
+    }
+}
+
+/// An operation graph the engine runs: up to [`MAX_NODES`] operations,
+/// each started once every operation it was added after has completed
+/// (decision 40).
+///
+/// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
+/// [`OpBuilder::add`] takes one [`SyscallOp`] per node. The operations
+/// stay the caller's until the graph is submitted: dropping an
+/// unsubmitted graph drops them, buffers included, as dropping an
+/// unsubmitted operation does.
+///
+/// ```
+/// use core::time::Duration;
+///
+/// use charon::buf::Heap;
+/// use charon::graph::OpGraph;
+/// use charon::op::SyscallOp;
+///
+/// let wait = |ms| SyscallOp::Timeout { duration: Duration::from_millis(ms) };
+/// // a and b run together; c starts once both have completed.
+/// let graph = OpGraph::<Heap>::build(|g| {
+///     let a = g.add(wait(1), &[])?;
+///     let b = g.add(wait(2), &[])?;
+///     g.add(wait(3), &[a, b])?;
+///     Ok::<_, charon::engine::Rejected<'_, '_, Heap>>(())
+/// })
+/// .expect("three nodes fit");
+/// assert_eq!(graph.len(), 3);
+/// assert_eq!(graph.shape().edges().len(), 2);
+/// ```
+#[derive(Debug)]
+pub struct OpGraph<'e, S: KernelSource> {
+    shape: Shape,
+    /// One per node of `shape`, in the same order.
+    ops: heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES>,
+}
+
+/// Branded builder passed to the closure of [`OpGraph::build`] and
+/// [`OpGraph::build_with`].
+#[derive(Debug)]
+pub struct OpBuilder<'g, 'e, S: KernelSource> {
+    shape: GraphBuilder<'g>,
+    ops: heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES>,
+}
+
+impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
+    /// Number of nodes added so far.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Whether no node has been added yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Adds `op` as a node that starts once every node in `after` has
+    /// completed. Its target is a `'static` borrow or a registered file:
+    /// the operation may start long after this call, once its
+    /// predecessors are done.
+    ///
+    /// # Errors
+    ///
+    /// Hands `op` back, and changes nothing, with [`ErrorKind::Busy`] if
+    /// the graph already holds [`MAX_NODES`] nodes or the edges would
+    /// exceed [`MAX_EDGES`], and with [`ErrorKind::InvalidInput`] for a
+    /// [`LinkTimeout`](SyscallOp::LinkTimeout), which bounds the one
+    /// operation before it in a chain and has none in a graph.
+    pub fn add(
+        &mut self,
+        op: SyscallOp<'e, 'static, S>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Rejected<'e, 'static, S>> {
+        let kind = op.kind();
+        if kind == SyscallOpKind::LinkTimeout {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
+        }
+        let dst = match self.shape.check(&[], after) {
+            Ok(dst) => dst,
+            Err(error) => return Err(Rejected { error, op }),
+        };
+        // The shape had room for one more node, and `ops` holds one per
+        // node, so this push cannot fail; were it to, nothing has changed.
+        if let Err(op) = self.ops.push(op) {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
+        Ok(self.shape.commit(dst, NodeOp::Syscall(kind), Port::NoData, &[], after))
+    }
+}
+
+impl<'e, S: KernelSource> OpGraph<'e, S> {
+    /// Builds an [`OpGraph`] inside an invariant-branded scope, as
+    /// [`Shape::build`] does.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error `f` returns; the operations it had added are
+    /// dropped. A [`Rejected`] from [`OpBuilder::add`] carries the
+    /// operation it refused.
+    pub fn build<E, F>(f: F) -> Result<Self, E>
+    where
+        F: for<'g> FnOnce(&mut OpBuilder<'g, 'e, S>) -> Result<(), E>,
+    {
+        let (graph, ()) = Self::build_with(f)?;
+        Ok(graph)
+    }
+
+    /// Builds an [`OpGraph`] and returns a value `R` computed inside the
+    /// scope, which cannot be a branded [`NodeId`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`build`](Self::build).
+    pub fn build_with<R, E, F>(f: F) -> Result<(Self, R), E>
+    where
+        F: for<'g> FnOnce(&mut OpBuilder<'g, 'e, S>) -> Result<R, E>,
+    {
+        let mut builder = OpBuilder { shape: GraphBuilder::new(), ops: heapless::Vec::new() };
+        let value = f(&mut builder)?;
+        let OpBuilder { shape, ops } = builder;
+        debug_assert_eq!(shape.nodes.len(), ops.len(), "one operation per node");
+        Ok((Self { shape: Shape { nodes: shape.nodes, edges: shape.edges }, ops }, value))
+    }
+
+    /// The graph's nodes and edges, every node a [`NodeOp::Syscall`].
+    #[must_use]
+    pub const fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// The operations, in node order.
+    #[must_use]
+    pub fn ops(&self) -> &[SyscallOp<'e, 'static, S>] {
+        self.ops.as_slice()
+    }
+
+    /// Number of nodes in the graph.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Whether the graph has no node.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
     }
 }
 
@@ -1156,7 +1385,7 @@ fn try_defer_forward<const N: usize>(
     Some((consumer_u16, fused_op))
 }
 
-/// Capabilities inspected during [`OpGraph::plan`].
+/// Capabilities inspected during [`Shape::plan`].
 ///
 /// Kernel TLS is not here: it belongs to each descriptor
 /// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
@@ -1317,7 +1546,8 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
             | NodeOp::Splice
             | NodeOp::CopyFileRange
             | NodeOp::FusedCpuTransform { .. }
-            | NodeOp::Barrier => None,
+            | NodeOp::Barrier
+            | NodeOp::Syscall(_) => None,
         },
         FusedOpKind::FusedCpuTransform => match (producer, consumer) {
             (
@@ -1337,7 +1567,8 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
                 | NodeOp::Splice
                 | NodeOp::CopyFileRange
                 | NodeOp::FusedCpuTransform { .. }
-                | NodeOp::Barrier,
+                | NodeOp::Barrier
+                | NodeOp::Syscall(_),
                 _,
             ) => None,
         },
@@ -1515,7 +1746,7 @@ pub enum FusedRole {
     Consumer,
 }
 
-/// Maps one original [`OpGraph`] node back to its [`PlannedGraph`] completion.
+/// Maps one original [`Shape`] node back to its [`PlannedGraph`] completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutcomeTarget {
     /// Original node mapped directly without fusion to `planned_node`.
@@ -1551,7 +1782,7 @@ pub struct PlannedNode {
     pub output_port: Port,
 }
 
-/// Result of [`OpGraph::plan`]: topologically ordered lowered nodes, remapped
+/// Result of [`Shape::plan`]: topologically ordered lowered nodes, remapped
 /// edges, and a 1-to-1 outcome map back to every original node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedGraph {
@@ -1591,7 +1822,7 @@ impl PlannedGraph {
         self.nodes.is_empty()
     }
 
-    /// Number of nodes in the original [`OpGraph`] before planning.
+    /// Number of nodes in the original [`Shape`] before planning.
     #[must_use]
     pub fn original_len(&self) -> usize {
         self.outcome_map.len()
@@ -1720,7 +1951,7 @@ mod tests {
 
     #[test]
     fn empty_graph_plans_to_empty() {
-        let graph = OpGraph::build(|_| Ok(())).expect("empty build");
+        let graph = Shape::build(|_| Ok(())).expect("empty build");
         assert!(graph.is_empty());
         assert_eq!(graph.len(), 0);
         let planned =
@@ -1732,7 +1963,7 @@ mod tests {
 
     #[test]
     fn fuse_read_send_into_splice_with_descriptors_and_stream_order() {
-        let (graph, (r1_idx, s1_idx, r2_idx, s2_idx)) = OpGraph::build_with(|b| {
+        let (graph, (r1_idx, s1_idx, r2_idx, s2_idx)) = Shape::build_with(|b| {
             let file = b.seekable_source(&[])?;
             let sock = b.sequential_source(KernelTls::Off, &[])?;
             let r1 = b.read_from_seekable(file, Ownership::Intermediate, &[])?;
@@ -1799,7 +2030,7 @@ mod tests {
 
     #[test]
     fn all_four_rewrite_rules_and_disabled_controls() {
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             // Rule 1: ReadSeekable -> SendSequential
             let r1 = b.read_seekable(Ownership::Intermediate, &[])?;
             let _ = b.send_sequential(r1, Ownership::Intermediate, &[])?;
@@ -1854,7 +2085,7 @@ mod tests {
     /// node, keep it.
     #[test]
     fn ktls_rewrite_follows_each_descriptor() {
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             let data = b.buffer_source(Ownership::Observed, &[])?;
             let tls = b.sequential_source(KernelTls::Tx, &[])?;
             let plain = b.sequential_source(KernelTls::Off, &[])?;
@@ -1921,7 +2152,7 @@ mod tests {
 
     #[test]
     fn observed_and_fanout_buffers_are_never_elided() {
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             // Observed producer cannot fuse.
             let r_obs = b.read_seekable(Ownership::Observed, &[])?;
             let _ = b.send_sequential(r_obs, Ownership::Intermediate, &[])?;
@@ -1945,7 +2176,7 @@ mod tests {
     fn dependency_sandwich_blocks_unsafe_deferral_and_keeps_topological_order() {
         // Node 0 -> Node 1 (Dependency), Node 0 -> Node 2 (Buffer).
         // Deferring 0 to 2 would violate 0 -> 1, so planner must decline fusion.
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             let r = b.read_seekable(Ownership::Intermediate, &[])?;
             let _mid = b.barrier(&[r.as_dep()])?;
             let _send = b.send_sequential(r, Ownership::Intermediate, &[])?;
@@ -1960,7 +2191,7 @@ mod tests {
 
     #[test]
     fn capacity_limits_reject_transactionally() {
-        let err = OpGraph::build(|b| {
+        let err = Shape::build(|b| {
             for _ in 0..=MAX_NODES {
                 b.barrier(&[])?;
             }
@@ -1970,7 +2201,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Busy);
 
         // Edge limit check leaves builder state intact on failure.
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             let root = b.barrier(&[])?;
             let deps = [root; 16];
             while b.barrier(&deps).is_ok() {}
@@ -1986,7 +2217,7 @@ mod tests {
 
     #[test]
     fn resolve_outcomes_rejects_mismatched_lengths() {
-        let graph = OpGraph::build(|b| {
+        let graph = Shape::build(|b| {
             let r = b.read_seekable(Ownership::Intermediate, &[])?;
             let _ = b.send_sequential(r, Ownership::Intermediate, &[])?;
             Ok(())
@@ -2089,6 +2320,10 @@ mod proofs {
             8 => NodeOp::CpuTransform { kind: any_transform(), ownership },
             9 => NodeOp::Splice,
             10 => NodeOp::CopyFileRange,
+            11 => {
+                let index: usize = kani::any_where(|&i| i < SyscallOpKind::COUNT);
+                NodeOp::Syscall(SyscallOpKind::ALL[index])
+            }
             _ => NodeOp::Barrier,
         }
     }

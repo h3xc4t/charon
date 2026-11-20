@@ -97,9 +97,11 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 32 harnesses, about 100 seconds on the
-development machine (x86-64 Linux), most of it the four `slots.rs`
-operation proofs at 15–25 seconds each.
+Run with `cargo kani --lib`: 40 harnesses on the development machine
+(x86-64 Linux). The 32 outside `graph.rs` take about 100 seconds, most of
+it the four `slots.rs` operation proofs at 15–25 seconds each; the four
+`graph.rs` rewriter proofs take 20–33 seconds each (1.3 GB at most), the
+four `graph/steps.rs` proofs about 18 seconds together.
 
 | Module | Harness | Property |
 |---|---|---|
@@ -131,6 +133,14 @@ operation proofs at 15–25 seconds each.
 | | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts; only a map or unmap that ended unknown poisons, and a file's mapping comes only from a map (or an unmap undone) |
 | | `granules_are_backed_only_as_their_access_allows` | For every access rule (`Backs`), caller's word (`Assurance`), starting granule, change and ending: a change `admits`, starting where `refusal` lets it, leaves a granule backed only as the rule allows, so anonymous memory never lies in a sealed file's reservation, and a file comes to lie in an anonymous one only by a map on the caller's word (`vm::Vouch`, T2) or an unmap that left a file already there; by induction, every file in an anonymous reservation was mapped on a word. Negative control: `admits` ignoring the word |
 | | `releases_exactly_the_unpoisoned_runs` | For every table of up to four granules: a dropped reservation releases nothing while one is changing or taken, and otherwise releases ordered, disjoint, maximal runs that cover exactly the granules that are not poisoned |
+| `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it |
+| | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
+| | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
+| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
+| `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |
+| | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after all its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
+| | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing |
+| | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`) |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index
