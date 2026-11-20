@@ -8,9 +8,15 @@ the library is still imported as `charon`.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | push to `main`, pull requests, by hand, called by `release.yml` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles, docs, nightly doctests, Miri, Kani, loom; plus the MSRV, `cargo deny` and a publish dry run |
+| `ci.yml` | push to `main`, pull requests, by hand, called by `release.yml` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles (one test skipped, see below), docs, nightly doctests, Miri, loom; plus the MSRV, `cargo deny` and a publish dry run |
 | `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; runs CI; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
 | `publish.yml` | by hand, with a tag | Checks that the GitHub Release exists, dry-runs, then uploads to crates.io through trusted publishing |
+
+Two checks stay off hosted runners and run on development machines
+instead: `cargo kani --lib` (the proofs need more memory than a runner
+has; each commit names the proofs it ran) and
+`engine::tests::teardown_waits_for_zero_copy_release_by_default`, which
+never returns on a runner. Run both before tagging a release.
 
 A tag never uploads to crates.io by itself: a published version cannot be
 deleted, only yanked.
@@ -24,7 +30,7 @@ None of this is in the repository; set it in the web interfaces.
    (`v*`). `publish.yml` runs in it.
 2. **Branch protection** for `main`: require pull requests and the CI
    checks (`fmt`, `clippy`, `check-targets`, `test (dev)`,
-   `test (release)`, `doc`, `doctest-nightly`, `miri`, `kani`, `loom`,
+   `test (release)`, `doc`, `doctest-nightly`, `miri`, `loom`,
    `msrv`, `deny`, `package`).
 3. **Tag protection** (Settings → Rules → Rulesets): only maintainers may
    create `v*` tags.

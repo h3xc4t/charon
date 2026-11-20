@@ -38,7 +38,7 @@ Missing backends are skipped without an error.
 | Platform | Primary | Also |
 |---|---|---|
 | Linux | io_uring, or epoll when io_uring is refused | Blocking pool, `Inline` for proven never-blocking devices |
-| macOS, FreeBSD, DragonFly | kqueue | Blocking pool |
+| macOS, FreeBSD (DragonFly builds the same driver, unchecked) | kqueue | Blocking pool |
 | Windows | I/O completion port | Blocking pool |
 
 The test suite runs only on Linux, once on each primary (io_uring, epoll,
@@ -116,6 +116,7 @@ release builds:
 - [Kani](https://github.com/model-checking/kani) proves the bookkeeping
   (cookies, slot tables, slab offsets, the operation-graph rewriter) for
   every input within stated bounds ([`docs/verification.md`](docs/verification.md)).
+  The proofs run on development machines, not in CI.
 - [loom](https://github.com/tokio-rs/loom) model-checks the lock-free
   console signal state.
 

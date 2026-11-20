@@ -16,8 +16,8 @@ pushed (docs/releasing.md).
 - The engine: a completion-based syscall router with typestated buffers,
   one completion per accepted operation, cancellation, staged and linked
   submission, registered descriptors, and a `Future` layer.
-- Drivers: io_uring and epoll on Linux, kqueue on macOS, FreeBSD and
-  DragonFly, I/O completion ports on Windows, a blocking pool of scoped
+- Drivers: io_uring and epoll on Linux, kqueue on macOS and FreeBSD
+  (DragonFly compiles it but is not checked), I/O completion ports on Windows, a blocking pool of scoped
   threads, and `Inline` for proven never-blocking devices. Only the Linux
   drivers are tested; kqueue and IOCP are type-checked.
 - Operations for files, sockets, memory (slabs, reservations, mappings),
