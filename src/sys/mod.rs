@@ -595,10 +595,8 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "only Linux backends run it")
         )]
         to_offset: Option<u64>,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
+        /// Read by every engine: a graph node that moved less ends its
+        /// dependents (ruling 0142).
         len: u32,
     },
     Tee {
@@ -608,10 +606,7 @@ pub(crate) enum Request<'a> {
         )]
         from: Target<'a>,
         to: Target<'a>,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
+        /// Read by every engine, as `Splice`'s.
         len: u32,
     },
     CopyFileRange {

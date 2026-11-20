@@ -39,14 +39,14 @@ completions, with buffer ownership tracked in the type system.
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); `SocketSetup` applied by `Inline` to a `Socket` that carries one (`apply_socket`, `refused`); `AcceptSetup`, `ConnectSetup` and the eBPF map insert unwired |
-| `src/graph.rs` | Branded operation DAGs (decisions 21, 40, 41): `Shape` (nodes and edges without operands, built by `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and the proven one-pass topological rewriter (`plan`), kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; `OpGraph<'e, S>`, a `Shape` with one `SyscallOp` per node (`OpBuilder::add`, `NodeOp::Syscall`); unwired until step 6, slice 1 lands |
-| `src/graph/steps.rs` | Which nodes start and end when one ends (`Progress`: `begin`, `finish`, `cancel`) over bit masks of predecessors; proven: each node starts at most once and only after its predecessors succeeded, ends exactly once, and descendants of a failed or cancelled node end (ruling 0133) |
+| `src/graph.rs` | Branded operation DAGs (decisions 21, 40, 41): `Shape` (nodes and edges without operands, built by `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and the proven one-pass topological rewriter (`plan`), kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; `OpGraph<'e, S>`, a `Shape` with one `SyscallOp` per node (`OpBuilder::add`, `NodeOp::Syscall`), run by `Engine::submit_graph` |
+| `src/graph/steps.rs` | Which nodes start and end when one ends (`Progress`: `begin`, `finish`, `cancel`) over bit masks of predecessors; proven: each node starts at most once and only after its predecessors succeeded, ends exactly once, and descendants of a failed or cancelled node end (ruling 0133); the engine's graph records step through it |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId<'e>`, `VmRange<'e>` (branded with the engine; decision 46): what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
-| `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
+| `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `submit_graph` (graph nodes wait in their slots as `FlightPhase::Pending`; `GraphRecord`; when a node's completion lets its successors start, ruling 0142); `Remote`, `Wakeup`, `wait_or_wake` |
 | `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier`; `RegisteredFile` and its `ModeChange` (the blocking mode set at registration, undone at `unregister`) |
 | `src/sys/uring.rs` | Linux io_uring driver |
 | `src/sys/epoll.rs` | Linux epoll driver (fallback) |

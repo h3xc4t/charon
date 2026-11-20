@@ -23,6 +23,11 @@ pushed (docs/releasing.md).
 - Operations for files, sockets, memory (slabs, reservations, mappings),
   signals, timers, name lookups and `Transfer` between endpoints; the
   per-backend coverage is in docs/coverage.md.
+- Operation graphs: `OpGraph` holds up to 64 operations with
+  dependencies, and `Engine::submit_graph` runs them on every primary.
+  Each operation starts once its predecessors succeeded. A failed,
+  cancelled, short or timed-out operation cancels the operations that
+  wait on it, which then complete without effect.
 - Typed setup for sockets charon creates (decision 43), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
 - Kani proofs of the bookkeeping, Miri for code without system calls, and

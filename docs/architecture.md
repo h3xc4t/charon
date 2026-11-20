@@ -690,7 +690,9 @@ the drivers' per-slot state (`BySlot`), the ready queue, the pool's job and
 result channels and its per-slot state array, and on Windows the `OVERLAPPED`
 array and the name lookups' records (about 650 bytes per slot, most of it
 the UTF-16 host), the reservation table (`Config::registered_reservations`
-entries of one pointer each), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
+entries of one pointer each), the graph table (`Config::graphs` records
+of about 1.6 KiB each: a node's predecessor mask, cookie and expected
+byte count per node, and the stepper's state), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
 notifier descriptor and a one-slot channel). Per operation, the remaining costs are an `Arc` clone for registered
 targets, a descriptor duplicate (a syscall) for readiness and pool
 transfers, and, under epoll and IOCP, a timer-heap entry whose space is
@@ -1309,8 +1311,9 @@ Each phase unlocks the next without breaking earlier invariants:
       `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
    10. *(Planning model written: `Shape` in `src/graph.rs`. Slice 1 of
-       step 6 under way: `OpGraph`, one `SyscallOp` per node, and the
-       proven stepper `graph/steps.rs`, both unwired.)* Build `OpGraph`
+       step 6 done: `OpGraph`, one `SyscallOp` per node, run by
+       `Engine::submit_graph` on every primary through the proven
+       stepper `graph/steps.rs`; decision 21.)* Build `OpGraph`
        data structures (`src < dst` topological invariant),
        atomic slot reservation, internal buffer handoff, fan-out/fan-in
        dispatch, DAG cancellation, `Inline` / `IOSQE_IO_LINK` lowering, and
@@ -1501,14 +1504,32 @@ The questions previously open here are settled by Design decisions 6,
     node can only name nodes added before it, so
     `src < dst` (and therefore acyclicity) holds by construction and a handle
     from another builder does not type-check (type-system rung, guide §3.4).
-    `submit_graph` re-checks nothing about shape; it reserves every node's
-    slot and resolves descriptors (resource rung), or returns the whole graph
-    in `Rejected`. The nodes live in the graph value (at most `MAX_NODES`,
-    no allocation); the engine moves them into its preallocated,
-    slot-indexed tables and allocates nothing. Which node starts and which
-    ends when one ends is a pure function over bit masks (`graph/steps.rs`),
-    proven to start each node at most once, only after its predecessors
-    succeeded, and to end every node exactly once. Multishot streams occupy one
+    `submit_graph` re-checks nothing about shape; it checks that a backend
+    runs every node and that what each names is registered, describes the
+    nodes without predecessors as `submit` does, counts the free slots and
+    a free graph record (`Config::graphs`), or returns the whole graph in
+    `RejectedGraph` (resource rung). A change of granules with a
+    predecessor is checked when it starts, since its predecessors set the
+    state it meets. The nodes live in the graph value (at most `MAX_NODES`,
+    no allocation); the engine moves each into its own slot as
+    `FlightPhase::Pending`, offered to no backend, and allocates nothing.
+    A node that waits holds the registered files it names, so
+    `unregister` reports `Busy` until it starts. Which node starts and
+    which ends when one ends is a pure function over bit masks
+    (`graph/steps.rs`), proven to start each node at most once, only after
+    its predecessors succeeded, and to end every node exactly once. The
+    engine starts a node when the last predecessor's completion is
+    reaped, on any backend that takes it, so graphs run on every primary,
+    not only where the kernel links. A node that fails, is cancelled,
+    falls short (a read, write, splice or tee that moved less than asked;
+    a short receive or send does not), or is a timeout that expired ends
+    its pending descendants, each reported `Canceled(NoEffect)` with its
+    operation handed back unchanged (rulings 0133, 0142). A node whose
+    start is refused (a granule check, a backend's `Rejected`) fails with
+    `NoEffect` and ends its descendants the same way (ruling 0142).
+    Cancelling a waiting node's ticket ends it and its descendants at
+    once; cancelling a running one ends its descendants at once and
+    itself when its backend reports. Teardown cancels both. Multishot streams occupy one
     slot of `Config::capacity`. Their provided-buffer rings are a separate
     budget (`Config::stream_buffers`, count times size), allocated in
     `Engine::scope`. Each active stream also reserves its ring's entry count

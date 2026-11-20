@@ -1056,6 +1056,22 @@ impl<S: KernelSource> IoBuf<S, Unsubmitted> {
     }
 }
 
+/// Handing back, for buffers no backend was offered.
+impl<S: OpaqueSource> IoBuf<S, Unsubmitted> {
+    /// Hands back a buffer whose operation never started, as it was
+    /// given. Safe: nothing but this value ever pointed into it.
+    pub(crate) fn unsent(self) -> IoBuf<S, Completed> {
+        self.retag()
+    }
+
+    /// Hands back a receiving buffer whose operation never started, with
+    /// nothing received (`len` 0), as a failed read leaves one.
+    pub(crate) fn unread(mut self) -> IoBuf<S, Completed> {
+        self.len = 0;
+        self.retag()
+    }
+}
+
 /// Filling, for memory the CPU may store to.
 impl<S: CpuWritable> IoBuf<S, Unsubmitted> {
     /// The whole backing memory, regardless of `len`.

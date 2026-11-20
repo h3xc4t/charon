@@ -49,6 +49,8 @@ use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::buf::{IoBuf, KernelSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::graph::steps::{self, Ending, Progress, Step};
+use crate::graph::{MAX_NODES, OpGraph};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
@@ -103,6 +105,10 @@ pub struct Config {
     /// Most reservations registered at once
     /// ([`Engine::register_reservation`]).
     pub registered_reservations: u32,
+    /// Most operation graphs in flight at once
+    /// ([`Engine::submit_graph`]). Each takes about 1.6 KiB, allocated
+    /// up front.
+    pub graphs: u32,
     /// How the engine handles operating-system quirks; empty takes every
     /// default. See [`Quirks`] and `docs/quirks.md`.
     pub quirks: Quirks,
@@ -121,6 +127,7 @@ impl Default for Config {
             registered_files: 1024,
             registered_buffers: 16,
             registered_reservations: 16,
+            graphs: 16,
             quirks: Quirks::empty(),
             release_grace: Duration::from_secs(5),
         }
@@ -174,6 +181,13 @@ impl Config {
     #[must_use]
     pub const fn with_registered_reservations(mut self, reservations: u32) -> Self {
         self.registered_reservations = reservations;
+        self
+    }
+
+    /// Sets [`graphs`](Self::graphs).
+    #[must_use]
+    pub const fn with_graphs(mut self, graphs: u32) -> Self {
+        self.graphs = graphs;
         self
     }
 
@@ -713,21 +727,110 @@ const fn outcome(
     TerminalOutcome::Failed { error, effect }
 }
 
-/// A slot's content: which backend runs it, and whether it is running or in
-/// limbo after a cancellation request.
+/// A slot's content: which backend runs it, and whether it waits on a
+/// graph's predecessors, runs, or is in limbo after a cancellation request.
 #[derive(Debug)]
-struct Flight<S: KernelSource> {
-    backend: Backend,
-    phase: FlightPhase<S>,
-    /// The registered descriptor a linked operation acts on, held until its
-    /// completion so `unregister` reports `Busy` meanwhile: the kernel may
-    /// look a link's file up only when the link starts (assumed, not
-    /// pinned; holding is safe either way).
-    hold: Option<Arc<OwnedDescriptor>>,
+struct Flight<'env, S: KernelSource> {
+    /// `None` while the operation waits to start (`FlightPhase::Pending`).
+    backend: Option<Backend>,
+    phase: FlightPhase<'env, S>,
+    /// The registered descriptors a linked operation acts on, held until
+    /// its completion so `unregister` reports `Busy` meanwhile: the kernel
+    /// may look a link's file up only when the link starts (assumed, not
+    /// pinned; holding is safe either way). A waiting graph node holds
+    /// every one it names until it starts.
+    #[expect(dead_code, reason = "held for its strong count, which `unregister` reads")]
+    hold: [Option<Arc<OwnedDescriptor>>; 2],
     /// The registrations it names, each counted in its `flights` until
     /// the completion (decision 46). Unbranded: a slot outlives no
     /// engine, and the generation keeps a reused registration apart.
     on: [Option<ResourceId<'static>>; 2],
+    /// The graph node it is, if it came from
+    /// [`submit_graph`](Engine::submit_graph).
+    graph: Option<Member>,
+}
+
+/// A graph node's place: its graph's key in `Engine::graphs` and its
+/// index in the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Member {
+    graph: (u32, u16),
+    node: usize,
+}
+
+/// A graph with a node not yet ended: its edges, its nodes' cookies, and
+/// where each node stands (`graph::steps`).
+#[derive(Debug)]
+struct GraphRecord {
+    /// `preds[j]`: the nodes node `j` waits on, one bit each.
+    preds: heapless::Vec<u64, MAX_NODES>,
+    /// The cookie of each node's slot.
+    cookies: heapless::Vec<CompletionCookie, MAX_NODES>,
+    /// How many bytes each started node must move to let its successors
+    /// start, read off its request when it starts.
+    expected: [Expect; MAX_NODES],
+    progress: Progress,
+}
+
+/// What a graph node's completion must report to let its successors
+/// start (ruling 0142).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Expect {
+    /// Any success.
+    Success,
+    /// A success moving every one of this many bytes: a short read,
+    /// write, splice or tee ends its dependents, as `IOSQE_IO_LINK` does.
+    Bytes(u32),
+    /// Nothing: an expiring timeout ends its dependents, as the kernel's
+    /// `-ETIME` breaks a link.
+    Never,
+}
+
+impl Expect {
+    /// What `request`, a node that just started, must report.
+    const fn of(request: &Request<'_>) -> Self {
+        match *request {
+            Request::Read { buf, .. } | Request::Write { buf, .. } => Self::Bytes(buf.len),
+            Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
+            Request::Timeout { .. } => Self::Never,
+            Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
+            | Request::Socket { .. }
+            | Request::Accept { .. }
+            | Request::Connect { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
+            | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
+            | Request::Statx { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. }
+            | Request::FsSync { .. }
+            | Request::Fallocate { .. }
+            | Request::CopyFileRange { .. }
+            | Request::MemAdvise { .. }
+            | Request::Vm { .. }
+            | Request::MemMap { .. }
+            | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
+            | Request::ResolveDns { .. } => Self::Success,
+        }
+    }
+
+    /// How a started node that reported `outcome` ended.
+    const fn ending(self, outcome: TerminalOutcome) -> Ending {
+        let TerminalOutcome::Completed(moved) = outcome else {
+            return Ending::Failed;
+        };
+        match self {
+            Self::Success => Ending::Succeeded,
+            Self::Bytes(wanted) if moved >= wanted => Ending::Succeeded,
+            Self::Bytes(_) | Self::Never => Ending::Failed,
+        }
+    }
 }
 
 /// Whether a [`SyscallOp::LinkTimeout`] bounds an operation.
@@ -738,14 +841,18 @@ enum Deadline {
 }
 
 #[derive(Debug)]
-enum FlightPhase<S: KernelSource> {
+enum FlightPhase<'env, S: KernelSource> {
+    /// A graph node waiting on its predecessors; no backend has seen it.
+    Pending(SyscallOp<'env, 'static, S>),
     Running(Held<S, Running>),
     Canceling(Held<S, Canceling>),
 }
 
-impl<S: KernelSource> FlightPhase<S> {
+impl<S: KernelSource> FlightPhase<'_, S> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            // Refused when it was to start.
+            Self::Pending(_) => FailureEffect::NoEffect,
             Self::Running(held) => held.quiet_failure(),
             Self::Canceling(held) => held.quiet_failure(),
         }
@@ -753,6 +860,7 @@ impl<S: KernelSource> FlightPhase<S> {
 
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
+            Self::Pending(_) => CancelEffect::NoEffect,
             Self::Running(held) => held.quiet_cancel(),
             Self::Canceling(held) => held.quiet_cancel(),
         }
@@ -761,6 +869,7 @@ impl<S: KernelSource> FlightPhase<S> {
     #[cfg(target_os = "linux")]
     fn dont_need_range(&self) -> Option<(usize, usize)> {
         match self {
+            Self::Pending(_) => None,
             Self::Running(held) => held.dont_need_range(),
             Self::Canceling(held) => held.dont_need_range(),
         }
@@ -768,6 +877,7 @@ impl<S: KernelSource> FlightPhase<S> {
 
     const fn creates_descriptor(&self) -> bool {
         match self {
+            Self::Pending(_) => false,
             Self::Running(held) => held.creates_descriptor(),
             Self::Canceling(held) => held.creates_descriptor(),
         }
@@ -787,8 +897,17 @@ impl<S: KernelSource> FlightPhase<S> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match self {
+            Self::Pending(_) => None,
             Self::Running(held) => held.change(),
             Self::Canceling(held) => held.change(),
+        }
+    }
+
+    const fn kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Pending(op) => op.kind(),
+            Self::Running(held) => held.kind(),
+            Self::Canceling(held) => held.kind(),
         }
     }
 
@@ -797,12 +916,104 @@ impl<S: KernelSource> FlightPhase<S> {
     /// As for [`Held::complete`].
     unsafe fn complete(self, outcome: TerminalOutcome, created: Option<u32>) -> Done<S> {
         match self {
+            Self::Pending(op) => unstarted(op),
             // SAFETY: forwarded from the caller.
             Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
         }
     }
+}
+
+/// How a graph node that never started ended: cancelled, or refused when
+/// it was to start; either way without effect (ruling 0142).
+const fn unstarted_outcome(event: Event) -> TerminalOutcome {
+    match event.result {
+        Err(error) if !matches!(error.kind(), ErrorKind::Canceled) => {
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+        }
+        // Only cancellations and refusals end a node that never started.
+        Ok(_) | Err(_) => TerminalOutcome::Canceled(CancelEffect::NoEffect),
+    }
+}
+
+/// What a graph node that never started hands back: everything it was
+/// given, a receiving buffer with nothing received, a descriptor to
+/// close still open, and nothing created or decoded.
+fn unstarted<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
+    match op {
+        SyscallOp::Read { buf, .. } => Done::Read(buf.unread()),
+        SyscallOp::Recv { buf, .. } => Done::Recv(buf.unread()),
+        SyscallOp::Write { buf, .. } => Done::Write(buf.unsent()),
+        SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
+        SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
+        SyscallOp::Socket { .. } => Done::Socket(None),
+        SyscallOp::Accept { .. } => Done::Accept(None),
+        SyscallOp::Connect { .. } => Done::Connect,
+        SyscallOp::Bind { .. } => Done::Bind,
+        SyscallOp::Listen { .. } => Done::Listen,
+        SyscallOp::Shutdown { .. } => Done::Shutdown,
+        SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
+        SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
+        SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
+        SyscallOp::MkdirAt { path, .. } => Done::MkdirAt(path),
+        SyscallOp::UnlinkAt { path, .. } => Done::UnlinkAt(path),
+        SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
+        SyscallOp::FsSync { .. } => Done::FsSync,
+        SyscallOp::Fallocate { .. } => Done::Fallocate,
+        SyscallOp::Splice { .. } => Done::Splice,
+        SyscallOp::Tee { .. } => Done::Tee,
+        SyscallOp::CopyFileRange { .. } => Done::CopyFileRange,
+        SyscallOp::Transfer { from, to, .. } => Done::Transfer(match (from, to) {
+            (_, Endpoint::Buffer(buf)) => Some(buf.unread()),
+            (Endpoint::Buffer(buf), _) => Some(buf.unsent()),
+            (Endpoint::Seekable { .. } | Endpoint::Sequential(_), _) => None,
+        }),
+        SyscallOp::MemAdvise { buf, .. } => Done::MemAdvise(buf.unsent()),
+        SyscallOp::VmCommit { .. } => Done::VmCommit,
+        SyscallOp::VmDecommit { .. } => Done::VmDecommit,
+        SyscallOp::MemMap { .. } => Done::MemMap,
+        SyscallOp::MemUnmap { .. } => Done::MemUnmap,
+        SyscallOp::Timeout { .. } => Done::Timeout,
+        SyscallOp::LinkTimeout { .. } => Done::LinkTimeout,
+        SyscallOp::SignalWait { buf } => Done::SignalWait { info: None, buf },
+        SyscallOp::ResolveDns { host, mut buf, .. } => {
+            buf.clear();
+            Done::ResolveDns { host, buf }
+        }
+    }
+}
+
+/// The range a change of granules names, and for a map its file looked
+/// up; `None` for every other operation.
+///
+/// # Errors
+///
+/// As [`resolve`], for a map's file.
+fn granule_change<S: KernelSource>(
+    op: &SyscallOp<'_, '_, S>,
+    files: &Slots<RegisteredFile>,
+) -> Result<Option<HeldRange>, Error> {
+    if let SyscallOp::MemMap { target, range, .. } = *op {
+        resolve(files, target)?;
+        return Ok(Some(range.unbranded()));
+    }
+    let (SyscallOp::VmCommit { range }
+    | SyscallOp::VmDecommit { range }
+    | SyscallOp::MemUnmap { range }) = *op
+    else {
+        return Ok(None);
+    };
+    Ok(Some(range.unbranded()))
+}
+
+/// `submit_graph` counted the free slots before taking them, and
+/// `Engine::scope` caps the table at what a cookie's slot field holds; a
+/// slot missing is a broken invariant of this crate.
+#[expect(clippy::panic, reason = "broken internal invariant: free slots were counted first")]
+#[cold]
+fn slot_vanished() -> ! {
+    panic!("a graph node found no free slot")
 }
 
 /// An operation parcel names nothing of any engine, since `detach_op`
@@ -843,6 +1054,20 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
     pub ops: [SyscallOp<'e, 'static, S>; N],
 }
 
+/// An operation graph the engine did not accept, handed back intact.
+#[derive(Debug)]
+pub struct RejectedGraph<'e, S: KernelSource> {
+    /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
+    /// backend takes one of its operations, [`ErrorKind::BadDescriptor`]
+    /// if one names a stale registration, [`ErrorKind::Busy`] if fewer
+    /// slots are free than it has nodes or [`Config::graphs`] graphs run
+    /// already, or why an operation without a predecessor could not be
+    /// described to a backend.
+    pub error: Error,
+    /// The graph, operations and buffers included, exactly as submitted.
+    pub graph: OpGraph<'e, S>,
+}
+
 /// A completion engine: one primary backend (io_uring or epoll on Linux,
 /// kqueue on macOS and FreeBSD, an I/O completion port on Windows) plus
 /// the blocking pool.
@@ -850,10 +1075,13 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
 /// Not `Send` or `Sync`: one engine belongs to one thread.
 #[derive(Debug)]
 pub struct Engine<'env, S: KernelSource> {
-    slots: Slots<Flight<S>>,
+    slots: Slots<Flight<'env, S>>,
     files: Slots<RegisteredFile>,
     /// Reservations registered for the engine's life; never removed.
     reservations: Slots<Registration>,
+    /// Operation graphs with a node not yet ended
+    /// ([`submit_graph`](Self::submit_graph)).
+    graphs: Slots<GraphRecord>,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
@@ -971,6 +1199,7 @@ impl<S: KernelSource> Engine<'_, S> {
             inline: allowed.contains(BackendMask::INLINE),
             files: config.registered_files,
             reservations: config.registered_reservations,
+            graphs: config.graphs,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             quirks: config.quirks,
             release_grace: config.release_grace,
@@ -991,6 +1220,7 @@ struct Parts<'env> {
     inline: bool,
     files: u32,
     reservations: u32,
+    graphs: u32,
     workers: usize,
     quirks: Quirks,
     release_grace: Duration,
@@ -1028,6 +1258,7 @@ impl<'env> Parts<'env> {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
+            graphs: Slots::new(self.graphs),
             active,
             inline,
             primary,
@@ -1498,7 +1729,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
-    /// Operation graphs will link on every backend.
+    /// [`submit_graph`](Self::submit_graph) orders operations on every
+    /// backend.
     ///
     /// The kernel may look a linked operation's target up only when the
     /// operation starts, after its predecessor finished, so targets must be
@@ -1562,7 +1794,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             Start::Rejected(error) => return Err(RejectedChain { error, ops }),
         }
-        let holds = requests.each_ref().map(registration);
+        let holds = requests.each_ref().map(|request| [registration(request), None]);
         for ((op, cookie), hold) in ops.into_iter().zip(cookies).zip(holds) {
             let on = count_flights(&mut self.files, &op);
             let phase = FlightPhase::Running(Held::submit(op));
@@ -1574,9 +1806,130 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
-            vacant.insert(Flight { backend, phase, hold, on });
+            vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
         }
         Ok(cookies.map(Ticket::new))
+    }
+
+    /// Runs `graph`: each operation starts once every operation it was
+    /// added after has completed in full, on whichever backend takes it,
+    /// with any primary. Operations without a predecessor start now.
+    ///
+    /// An operation that fails, is cancelled, or falls short ends every
+    /// operation that waits on it, directly or through others: each
+    /// completes with [`TerminalOutcome::Canceled`] without effect,
+    /// having never started (ruling 0133). Short means a read, write,
+    /// splice or tee, or a [`Transfer`](SyscallOp::Transfer) lowered to
+    /// one, that moved fewer bytes than asked; a short
+    /// [`Recv`](SyscallOp::Recv) or [`Send`](SyscallOp::Send) is a
+    /// success. A [`Timeout`](SyscallOp::Timeout) that expires reports
+    /// [`TerminalOutcome::Completed`] but ends the operations after it,
+    /// as in [`submit_chain`](Self::submit_chain). An operation that
+    /// cannot start when its turn comes (a change of granules that the
+    /// state its predecessors left refuses, a backend that refuses it)
+    /// completes with [`TerminalOutcome::Failed`] without effect, and
+    /// ends the operations after it (ruling 0142).
+    ///
+    /// Every operation holds a slot from now until its completion, so
+    /// [`in_flight`](Self::in_flight) counts the ones still waiting, and a
+    /// registered file one of them names cannot be unregistered until it
+    /// starts. The tickets come in node order; cancelling one that waits
+    /// ends it at once with the operations after it, and cancelling one
+    /// that runs ends those at once, and itself when its backend reports.
+    ///
+    /// An empty graph is accepted and yields no ticket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the graph back, untouched, if no active backend takes one
+    /// of its operations ([`ErrorKind::Unsupported`]), one names a stale
+    /// registration ([`ErrorKind::BadDescriptor`]), fewer slots are free
+    /// than it has operations or [`Config::graphs`] graphs run already
+    /// ([`ErrorKind::Busy`]), or an operation without a predecessor is
+    /// refused before any backend sees it, for the reasons
+    /// [`submit`](Self::submit) gives (a change of granules the
+    /// reservation's state refuses, a buffer too large). A change of
+    /// granules with a predecessor is checked when it starts, and a
+    /// backend's refusal at start is the operation's failure, as above.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the graph comes back whole, as a rejected operation does, without allocating"
+    )]
+    pub fn submit_graph(
+        &mut self,
+        graph: OpGraph<'env, S>,
+    ) -> Result<heapless::Vec<Ticket<'env, Running>, MAX_NODES>, RejectedGraph<'env, S>> {
+        if graph.is_empty() {
+            return Ok(heapless::Vec::new());
+        }
+        let preds = graph.preds();
+        if let Err(error) = self.check_graph(&graph, &preds) {
+            return Err(RejectedGraph { error, graph });
+        }
+        let free = self.slots.capacity().saturating_sub(self.slots.len());
+        let Some(record) = self.graphs.vacant().filter(|_| free >= graph.len()) else {
+            return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
+        };
+        let key = record.key();
+        let mut cookies = heapless::Vec::new();
+        for (node, op) in graph.into_ops().into_iter().enumerate() {
+            // Counted free above, and the scope caps the table at what
+            // a cookie's slot field holds.
+            let Some(vacant) = self.slots.vacant() else {
+                slot_vanished();
+            };
+            let (index, generation) = vacant.key();
+            let Ok(slot) = u24::try_new(index) else {
+                slot_vanished();
+            };
+            let cookie = CompletionCookie::for_slot(op.kind(), slot, generation);
+            let on = count_flights(&mut self.files, &op);
+            let hold = on.map(|id| {
+                let registered = self.files.get(id?.index, id?.generation)?;
+                Some(Arc::clone(&registered.descriptor))
+            });
+            let member = Member { graph: key, node };
+            let phase = FlightPhase::Pending(op);
+            vacant.insert(Flight { backend: None, phase, hold, on, graph: Some(member) });
+            // As many cookies as operations, at most `MAX_NODES`.
+            cookies.push(cookie).ok();
+        }
+        let (progress, step) = Progress::begin(&preds);
+        let tickets = cookies.iter().copied().map(Ticket::new).collect();
+        record.insert(GraphRecord {
+            preds,
+            cookies,
+            expected: [Expect::Success; MAX_NODES],
+            progress,
+        });
+        self.advance(key, step);
+        Ok(tickets)
+    }
+
+    /// Whether every operation of `graph` could be accepted: a backend
+    /// runs its kind, and what it names is registered. Nodes without a
+    /// predecessor are checked as [`submit`](Self::submit) checks; a
+    /// change of granules with one meets the state its predecessors leave,
+    /// so only its reservation (and a map's file) is looked up now.
+    fn check_graph(&self, graph: &OpGraph<'env, S>, preds: &[u64]) -> Result<(), Error> {
+        for (op, &pred) in graph.ops().iter().zip(preds) {
+            if candidates(op.kind(), self.active).next().is_none() {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let region = if pred == 0 { None } else { granule_change(op, &self.files)? };
+            match region {
+                Some(range) => {
+                    let (index, generation) = (range.index, range.generation);
+                    self.reservations
+                        .get(index, generation)
+                        .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+                }
+                None => {
+                    describe(op, &self.files, &self.reservations, &self.primary, self.pcb)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn admit<'fd>(
@@ -1624,7 +1977,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     // Backends that act after `submit` returns hold their own
                     // reference (the kernel's, or `Target::persist`), and
                     // `unregister` hands staged entries over first.
-                    vacant.insert(Flight { backend, phase, hold: None, on });
+                    vacant.insert(Flight {
+                        backend: Some(backend),
+                        phase,
+                        hold: [None, None],
+                        on,
+                        graph: None,
+                    });
                     return Ok(Ticket::new(cookie));
                 }
                 Start::Declined => {}
@@ -1651,14 +2010,22 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn request_cancel(&mut self, cookie: CompletionCookie) {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
-        // Only a running operation gets a cancel request; this keeps
-        // io_uring's completion-queue budget of two entries per operation.
-        let Some(Flight { backend, phase: FlightPhase::Running(_), .. }) =
-            self.slots.get(index, generation)
-        else {
+        let Some(flight) = self.slots.get(index, generation) else {
             return;
         };
-        match Lane::of(*backend) {
+        let member = flight.graph;
+        // Only a running operation gets a cancel request; this keeps
+        // io_uring's completion-queue budget of two entries per operation.
+        // A graph node that has not started ends with its descendants.
+        let backend = match (&flight.phase, flight.backend) {
+            (FlightPhase::Running(_), Some(backend)) => backend,
+            (FlightPhase::Pending(_), _) => {
+                self.cancel_node(member);
+                return;
+            }
+            (FlightPhase::Running(_) | FlightPhase::Canceling(_), _) => return,
+        };
+        match Lane::of(backend) {
             // An inline operation has finished already.
             Lane::Inline => {}
             Lane::Primary => self.primary.cancel(cookie),
@@ -1669,14 +2036,158 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         }
         self.slots.update(index, generation, |flight| Flight {
-            backend: flight.backend,
             phase: match flight.phase {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
-                limbo @ FlightPhase::Canceling(_) => limbo,
+                other @ (FlightPhase::Pending(_) | FlightPhase::Canceling(_)) => other,
             },
-            hold: flight.hold,
-            on: flight.on,
+            ..flight
         });
+        // Its pending descendants end now; it ends with its own event.
+        self.cancel_node(member);
+    }
+
+    /// Cancels graph node `member` in its graph's progress
+    /// (`Progress::cancel`). A graph already forgotten has ended every
+    /// node: a pending one's event is queued, waiting to be reaped.
+    fn cancel_node(&mut self, member: Option<Member>) {
+        let Some(member) = member else {
+            return;
+        };
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else {
+            return;
+        };
+        let step = record.progress.cancel(&record.preds, member.node);
+        self.advance(member.graph, step);
+    }
+
+    /// Carries out what a graph's progress asked for, and what starting
+    /// nodes leads to, until nothing is left to do: ended nodes are
+    /// queued as cancelled without effect, started ones offered to their
+    /// backends, and a node no backend takes fails without effect, ending
+    /// its pending descendants (ruling 0142). Forgets the graph once all
+    /// its nodes ended.
+    fn advance(&mut self, key: (u32, u16), first: Step) {
+        let mut step = first;
+        while step != Step::default() {
+            for node in steps::nodes(step.end) {
+                self.end_unstarted(key, node);
+            }
+            let mut next = Step::default();
+            for node in steps::nodes(step.start) {
+                let failed = self.start_member(key, node);
+                next.start |= failed.start;
+                next.end |= failed.end;
+            }
+            step = next;
+        }
+        let done = self
+            .graphs
+            .get(key.0, key.1)
+            .is_some_and(|record| record.progress.is_done(record.preds.len()));
+        if done {
+            self.graphs.remove(key.0, key.1);
+        }
+    }
+
+    /// Queues node `node` of graph `key`, which never started, as
+    /// cancelled.
+    fn end_unstarted(&mut self, key: (u32, u16), node: usize) {
+        if let Some(cookie) = self.node_cookie(key, node) {
+            self.ready.push_back(Event::canceled(cookie));
+        }
+    }
+
+    /// Starts node `node` of graph `key`; if it cannot start, queues its
+    /// failure and returns what that asks of the graph.
+    fn start_member(&mut self, key: (u32, u16), node: usize) -> Step {
+        let Some(cookie) = self.node_cookie(key, node) else {
+            return Step::default();
+        };
+        let started = self.start_node(cookie);
+        let Some(record) = self.graphs.get_mut(key.0, key.1) else {
+            return Step::default();
+        };
+        match started {
+            Ok(expect) => {
+                if let Some(slot) = record.expected.get_mut(node) {
+                    *slot = expect;
+                }
+                Step::default()
+            }
+            Err(error) => {
+                self.ready.push_back(Event::new(cookie, Err(error)));
+                record.progress.finish(&record.preds, node, Ending::Failed)
+            }
+        }
+    }
+
+    /// The cookie of node `node` of graph `key`.
+    fn node_cookie(&self, key: (u32, u16), node: usize) -> Option<CompletionCookie> {
+        self.graphs.get(key.0, key.1)?.cookies.get(node).copied()
+    }
+
+    /// Offers the pending graph node behind `cookie` to its backends, as
+    /// [`submit`](Self::submit) offers an operation, and returns what its
+    /// completion must report to let its successors start.
+    ///
+    /// # Errors
+    ///
+    /// As for [`submit`](Self::submit), checked now: a change of
+    /// granules meets the state its predecessors left. The node stays
+    /// pending, for its failure to complete it.
+    fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let Some(Flight { phase: FlightPhase::Pending(op), .. }) =
+            self.slots.get(index, generation)
+        else {
+            // `Progress` starts each node once, and only a pending one.
+            debug_assert!(false, "started a graph node that is not pending: {cookie:?}");
+            return Ok(Expect::Success);
+        };
+        let request = describe(op, &self.files, &self.reservations, &self.primary, self.pcb)?;
+        let expect = Expect::of(&request);
+        let mut taken = None;
+        // A `Transfer` is routed as the operation it lowered to.
+        for backend in candidates(request.kind(), self.active) {
+            let lanes = Lanes {
+                inline: self.inline.as_mut(),
+                primary: &mut self.primary,
+                pool: self.pool.as_mut(),
+            };
+            match lanes.offer(backend, cookie, &request, Entry::Now) {
+                Start::Accepted => {
+                    taken = Some(backend);
+                    break;
+                }
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        let backend = taken.ok_or(Error::new(ErrorKind::Unsupported))?;
+        begin_change(&self.reservations, op);
+        // Backends that act after `submit` returns hold their own
+        // reference, as for `submit`.
+        self.slots.update(index, generation, |flight| Flight {
+            backend: Some(backend),
+            hold: [None, None],
+            phase: match flight.phase {
+                FlightPhase::Pending(op) => FlightPhase::Running(Held::submit(op)),
+                other @ (FlightPhase::Running(_) | FlightPhase::Canceling(_)) => other,
+            },
+            ..flight
+        });
+        Ok(expect)
+    }
+
+    /// Records how the started graph node `member` ended, and starts or
+    /// ends the nodes that waited on it.
+    fn node_ended(&mut self, member: Member, outcome: TerminalOutcome) {
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else {
+            return;
+        };
+        let ending = record.expected.get(member.node).map_or(Ending::Failed, |e| e.ending(outcome));
+        let step = record.progress.finish(&record.preds, member.node, ending);
+        self.advance(member.graph, step);
     }
 
     /// Takes one finished operation, without blocking.
@@ -1774,6 +2285,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return None;
         };
         uncount_flights(&mut self.files, flight.on);
+        let member = flight.graph;
+        let started = !matches!(flight.phase, FlightPhase::Pending(_));
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -1788,7 +2301,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // effect (`cancelled_splice_moves_nothing`). Only where a failure
         // means no effect; otherwise the interruption stays an uncertain
         // failure.
-        if flight.backend == Backend::LinuxIoUring
+        if flight.backend == Some(Backend::LinuxIoUring)
             && matches!(flight.phase, FlightPhase::Canceling(_))
             && matches!(flight.phase.quiet_failure(), FailureEffect::NoEffect)
             && let Err(error) = event.result
@@ -1806,7 +2319,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
         }
-        let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
+        let outcome = if started {
+            outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel())
+        } else {
+            unstarted_outcome(event)
+        };
         let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
@@ -1814,6 +2331,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // for this operation alone (the driver contract), adopted only here.
         let done = unsafe { flight.phase.complete(outcome, created) };
         self.end_change(change, outcome);
+        if started && let Some(member) = member {
+            self.node_ended(member, outcome);
+        }
         Some(Completion { cookie, outcome, done })
     }
 
@@ -1831,12 +2351,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .slots
             .iter()
             .filter_map(|(index, generation, flight)| {
-                let FlightPhase::Running(held) = &flight.phase else {
+                // A pending graph node ends with its descendants.
+                if matches!(flight.phase, FlightPhase::Canceling(_)) {
                     return None;
-                };
+                }
                 // Drivers key operations by the full cookie, kind included.
                 let slot = u24::try_new(index).ok()?;
-                Some(CompletionCookie::for_slot(held.kind(), slot, generation))
+                Some(CompletionCookie::for_slot(flight.phase.kind(), slot, generation))
             })
             .collect();
         for cookie in running {
@@ -2739,7 +3260,7 @@ const fn advised<S: KernelSource>(
 impl<'env, S: KernelSource> Engine<'env, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
-        self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
+        self.slots.get(cookie.slot().value(), cookie.generation()).and_then(|flight| flight.backend)
     }
 
     /// Fixed reads and writes io_uring has issued, if it is the primary.
@@ -2934,6 +3455,62 @@ mod outcome_tests {
         use crate::buf::Heap;
         assert_eq!(Held::<Heap, Running>::FsSync.quiet_failure(), FailureEffect::Uncertain);
         assert_eq!(Held::<Heap, Running>::Timeout.quiet_failure(), FailureEffect::NoEffect);
+    }
+
+    #[test]
+    fn graph_nodes_end_as_ruling_0142_says() {
+        let done = TerminalOutcome::Completed;
+        let canceled = TerminalOutcome::Canceled(CancelEffect::NoEffect);
+        let failed = TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::NoEffect };
+        assert_eq!(Expect::Success.ending(done(0)), Ending::Succeeded);
+        assert_eq!(Expect::Bytes(4).ending(done(4)), Ending::Succeeded);
+        assert_eq!(Expect::Bytes(4).ending(done(5)), Ending::Succeeded);
+        // Short.
+        assert_eq!(Expect::Bytes(4).ending(done(3)), Ending::Failed);
+        // An expiring timeout.
+        assert_eq!(Expect::Never.ending(done(0)), Ending::Failed);
+        for expect in [Expect::Success, Expect::Bytes(0), Expect::Never] {
+            assert_eq!(expect.ending(canceled), Ending::Failed);
+            assert_eq!(expect.ending(failed), Ending::Failed);
+        }
+    }
+
+    #[test]
+    fn unstarted_nodes_have_no_effect() {
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Write, u24::new(1), 0);
+        assert_eq!(
+            unstarted_outcome(Event::canceled(cookie)),
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+        );
+        // Refused when it was to start, even by an error that otherwise
+        // leaves the effect uncertain.
+        let fault = Error::new(ErrorKind::BadAddress);
+        assert_eq!(
+            unstarted_outcome(Event::new(cookie, Err(fault))),
+            TerminalOutcome::Failed { error: fault, effect: FailureEffect::NoEffect }
+        );
+        let mut buf = IoBuf::new(crate::buf::Heap::new(4));
+        buf.fill_from(b"styx");
+        let read = SyscallOp::Read {
+            target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
+            buf,
+            offset: None,
+        };
+        let Done::Read(buf) = unstarted(read) else {
+            panic!("a read");
+        };
+        assert!(buf.as_slice().is_empty(), "nothing read");
+        let mut buf = IoBuf::new(crate::buf::Heap::new(4));
+        buf.fill_from(b"obol");
+        let write = SyscallOp::Write {
+            target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
+            buf,
+            offset: None,
+        };
+        let Done::Write(buf) = unstarted(write) else {
+            panic!("a write");
+        };
+        assert_eq!(buf.as_slice(), b"obol", "handed back as given");
     }
 }
 
@@ -8931,6 +9508,565 @@ mod tests {
                 while engine.wait().expect("wait").is_some() {}
                 testing::take_realtime();
             });
+        }
+    }
+
+    /// Waits for every completion and returns them in ticket order.
+    fn graph_done<'e, S: KernelSource>(
+        engine: &mut Engine<'e, S>,
+        tickets: &[Ticket<'e, Running>],
+    ) -> Vec<Completion<S>> {
+        let mut done: Vec<Option<Completion<S>>> = tickets.iter().map(|_| None).collect();
+        while let Some(completion) = engine.wait().expect("wait") {
+            let at = tickets
+                .iter()
+                .position(|ticket| ticket.cookie() == completion.cookie)
+                .and_then(|at| done.get_mut(at))
+                .expect("a ticket of the graph");
+            assert!(at.is_none(), "one completion per node");
+            *at = Some(completion);
+        }
+        done.into_iter().map(|completion| completion.expect("every node completes")).collect()
+    }
+
+    fn outcomes_of<S: KernelSource>(done: &[Completion<S>]) -> Vec<TerminalOutcome> {
+        done.iter().map(|completion| completion.outcome).collect()
+    }
+
+    const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
+
+    /// `file`, opened again read-only: writes to it fail.
+    fn reopened_read_only(file: &OwnedFd) -> OwnedFd {
+        use std::os::fd::AsRawFd as _;
+        File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).expect("reopen").into()
+    }
+
+    #[test]
+    fn graphs_run_in_order() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let write = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(0),
+                    },
+                    &[write],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            assert_eq!(engine.in_flight(), 2, "the read waits in its slot");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(4); 2]);
+            let Done::Read(buf) = &done[1].done else { panic!("a read") };
+            // Started before the write completed, the read would see nothing.
+            assert_eq!(buf.as_slice(), b"styx");
+            assert!(engine.graphs.is_empty(), "the graph is forgotten");
+        });
+    }
+
+    #[test]
+    fn a_join_waits_for_every_predecessor() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let first = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                let second = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"lete"), offset: Some(4) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: Some(0),
+                    },
+                    &[first, second],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            let Done::Read(buf) = &done[2].done else { panic!("a read") };
+            assert_eq!(buf.as_slice(), b"styxlete");
+        });
+    }
+
+    #[test]
+    fn a_failure_cancels_every_descendant() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let sealed = engine.register(reopened_read_only(&file)).expect("register");
+            let graph = OpGraph::build(|g| {
+                let fails = g.add(
+                    SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                let child = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[fails],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[child],
+                )?;
+                // Waits on nothing that failed.
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"c"), offset: Some(2) },
+                    &[],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            let outcomes = outcomes_of(&done);
+            assert!(matches!(outcomes[0], TerminalOutcome::Failed { .. }), "{outcomes:?}");
+            assert_eq!(outcomes[1..], [SKIPPED, SKIPPED, TerminalOutcome::Completed(1)]);
+            // A skipped write hands its buffer back as it was.
+            let Done::Write(buf) = &done[1].done else { panic!("a write") };
+            assert_eq!(buf.as_slice(), b"a");
+            assert_eq!(file_contents(&file, 4), b"\0\0c", "only the independent write ran");
+        });
+    }
+
+    #[test]
+    fn a_short_read_ends_its_dependents() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            rustix::io::pwrite(&file, b"ab", 0).expect("pwrite");
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let read = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(0),
+                    },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[read],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(2), SKIPPED]);
+            assert_eq!(file_contents(&file, 4), b"ab");
+        });
+    }
+
+    #[test]
+    fn an_expired_timeout_ends_its_dependents() {
+        each(&POLLERS, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let descriptor: OwnedFd = memfd();
+            let graph = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_millis(1) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
+                    &[wait],
+                )?;
+                g.add(SyscallOp::Close { descriptor }, &[wait])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let mut done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(0), SKIPPED, SKIPPED]);
+            assert!(file_contents(&file, 4).is_empty(), "the write never ran");
+            // A close that never ran hands its descriptor back, open.
+            let Done::Close(Some(back)) = done.remove(2).done else { panic!("not closed") };
+            rustix::fs::fstat(&back).expect("still open");
+        });
+    }
+
+    #[test]
+    fn cancelling_a_waiting_node_ends_it_and_its_descendants() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let write = |byte: &[u8], at| SyscallOp::Write {
+                target: id.into(),
+                buf: filled(byte),
+                offset: Some(at),
+            };
+            let graph = OpGraph::build(|g| {
+                let root = g.add(write(b"a", 0), &[])?;
+                let middle = g.add(write(b"b", 1), &[root])?;
+                g.add(write(b"c", 2), &[middle])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            // Nothing reaped yet, so the middle node still waits.
+            let middle = tickets.remove(1);
+            let middle = engine.cancel(middle).cookie();
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push((done.cookie, done.outcome));
+            }
+            assert_eq!(outcomes.len(), 3);
+            for (cookie, outcome) in outcomes {
+                let expected = if cookie == tickets[0].cookie() {
+                    TerminalOutcome::Completed(1)
+                } else {
+                    assert!(cookie == middle || cookie == tickets[1].cookie());
+                    SKIPPED
+                };
+                assert_eq!(outcome, expected);
+            }
+            assert_eq!(file_contents(&file, 4), b"a");
+        });
+    }
+
+    #[test]
+    fn cancelling_a_running_node_ends_its_descendants() {
+        each(&POLLERS, |engine| {
+            let graph = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[wait])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            let started = Instant::now();
+            let _canceling = engine.cancel(tickets.remove(0));
+            let first = only(engine);
+            // The dependent ends at once, before the backend reports.
+            assert_eq!((first.cookie, first.outcome), (tickets[0].cookie(), SKIPPED));
+            let root = only(engine);
+            assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(engine.wait().expect("wait").is_none());
+        });
+    }
+
+    #[test]
+    fn changes_of_granules_meet_the_state_their_predecessors_left() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let commit = g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[])?;
+                    // Checked now, before the commit, it would be refused.
+                    g.add(SyscallOp::VmDecommit { range: granules(id, 0, 1) }, &[commit])?;
+                    Ok::<_, Rejected<'_, '_, VmSlice<'_>>>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("graph");
+                let done = graph_done(engine, &tickets);
+                assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(0); 2], "{backends:?}");
+                assert!(!reservation.is_committed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_change_refused_at_start_ends_its_dependents() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let commit = g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[])?;
+                    // Refused when it starts: the granule is committed.
+                    let again =
+                        g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[commit])?;
+                    g.add(SyscallOp::VmDecommit { range: granules(id, 0, 1) }, &[again])?;
+                    Ok::<_, Rejected<'_, '_, VmSlice<'_>>>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("graph");
+                let done = graph_done(engine, &tickets);
+                let outcomes = outcomes_of(&done);
+                assert_eq!(outcomes[0], TerminalOutcome::Completed(0), "{backends:?}");
+                let TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect } =
+                    outcomes[1]
+                else {
+                    panic!("refused without effect: {outcomes:?}")
+                };
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(outcomes[2], SKIPPED);
+                assert!(reservation.is_committed(0), "the decommit never ran");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_graph_no_backend_runs_comes_back_intact() {
+        Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let write = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                // The pool has no timers.
+                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[write])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let refused = engine.submit_graph(graph).expect_err("no timers");
+            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+            let [SyscallOp::Write { buf, .. }, SyscallOp::Timeout { .. }] = refused.graph.ops()
+            else {
+                panic!("the graph as built")
+            };
+            assert_eq!(buf.as_slice(), b"x");
+            assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
+            assert!(file_contents(&file, 1).is_empty(), "nothing ran");
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn cancelling_a_running_write_ends_its_dependent() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let root = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[root],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            let root = engine.cancel(tickets.remove(0)).cookie();
+            let mut root_outcome = None;
+            let mut dependent = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                let at = if done.cookie == root { &mut root_outcome } else { &mut dependent };
+                assert!(at.replace(done.outcome).is_none(), "one completion per node");
+            }
+            let root_outcome = root_outcome.expect("root");
+            assert!(
+                matches!(
+                    root_outcome,
+                    TerminalOutcome::Completed(1) | TerminalOutcome::Canceled(_)
+                ),
+                "{root_outcome:?}"
+            );
+            assert_eq!(dependent, Some(SKIPPED));
+            assert_eq!(file_contents(&file, 4).get(1), None, "the dependent never ran");
+            assert!(engine.graphs.is_empty());
+        });
+    }
+
+    /// Fails node A, whose dependent B the engine ends at once, and reaps
+    /// only A: the graph is forgotten while B's completion waits.
+    fn reap_only_the_failure<'e>(
+        engine: &mut Engine<'e, Heap>,
+        file: &OwnedFd,
+    ) -> Ticket<'e, Running> {
+        let id = engine.register(file.try_clone().expect("dup")).expect("register");
+        let sealed = engine.register(reopened_read_only(file)).expect("register");
+        let graph = OpGraph::build(|g| {
+            let fails = g.add(
+                SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                &[],
+            )?;
+            g.add(
+                SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                &[fails],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("graph");
+        let mut tickets = engine.submit_graph(graph).expect("graph").into_iter();
+        let failing = tickets.next().expect("the failing node");
+        let dependent = tickets.next().expect("its dependent");
+        let first = only(engine);
+        assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
+        assert!(matches!(first.outcome, TerminalOutcome::Failed { .. }), "{:?}", first.outcome);
+        assert!(engine.graphs.is_empty(), "every node ended");
+        dependent
+    }
+
+    #[test]
+    fn a_dependent_ended_but_not_reaped_completes_once() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let dependent = reap_only_the_failure(engine, &file);
+            let cookie = engine.cancel(dependent).cookie();
+            let done = only(engine);
+            assert_eq!((done.cookie, done.outcome), (cookie, SKIPPED));
+            assert!(engine.wait().expect("wait").is_none(), "exactly one completion");
+        });
+        for backends in ALL {
+            let file = memfd();
+            // Leaving the scope ends the dependent once.
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                drop(reap_only_the_failure(engine, &file));
+            })
+            .expect("engine");
+            assert!(file_contents(&file, 1).is_empty(), "{backends:?}");
+        }
+    }
+
+    #[test]
+    fn rejected_graphs_come_back_intact() {
+        let sizes = [9, 1];
+        for backends in ALL {
+            let config = config(backends).with_graphs(1);
+            Engine::<Heap>::scope(&PCB, &config, |engine| {
+                let file = memfd();
+                let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                let writes = |n| {
+                    OpGraph::build(|g| {
+                        for at in 0..n {
+                            let op = SyscallOp::Write {
+                                target: id.into(),
+                                buf: filled(b"x"),
+                                offset: Some(at),
+                            };
+                            g.add(op, &[])?;
+                        }
+                        Ok::<_, Rejected<'_, '_, Heap>>(())
+                    })
+                    .expect("graph")
+                };
+                // Nine nodes, eight slots.
+                let refused = engine.submit_graph(writes(sizes[0])).expect_err("too many");
+                assert_eq!(refused.error.kind(), ErrorKind::Busy);
+                assert_eq!(refused.graph.len(), 9);
+                assert_eq!(engine.in_flight(), 0);
+                // One graph at a time.
+                let tickets = engine.submit_graph(writes(sizes[1])).expect("room");
+                let refused = engine.submit_graph(writes(sizes[1])).expect_err("one graph");
+                assert_eq!(refused.error.kind(), ErrorKind::Busy);
+                assert_eq!(engine.in_flight(), 1);
+                drop(graph_done(engine, &tickets));
+                // A stale registration.
+                let stale = engine.register(memfd()).expect("register");
+                drop(engine.unregister(stale).expect("unregister"));
+                let graph = OpGraph::build(|g| {
+                    let op = SyscallOp::Write {
+                        target: stale.into(),
+                        buf: filled(b"x"),
+                        offset: Some(0),
+                    };
+                    g.add(op, &[])?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("graph");
+                let refused = engine.submit_graph(graph).expect_err("stale");
+                assert_eq!(refused.error.kind(), ErrorKind::BadDescriptor);
+                let [SyscallOp::Write { buf, .. }] = refused.graph.ops() else {
+                    panic!("one write")
+                };
+                assert_eq!(buf.as_slice(), b"x");
+                assert!(
+                    engine
+                        .submit_graph(OpGraph::build(|_| Ok::<_, ()>(())).expect("empty"))
+                        .expect("empty")
+                        .is_empty()
+                );
+                assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_waiting_node_keeps_its_registration() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let other = engine.register(memfd()).expect("register");
+            let graph = OpGraph::build(|g| {
+                let root = g.add(
+                    SyscallOp::Write { target: other.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                    &[root],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            assert_eq!(engine.unregister(id).expect_err("waited on").kind(), ErrorKind::Busy);
+            drop(graph_done(engine, &tickets));
+            drop(engine.unregister(id).expect("let go"));
+        });
+    }
+
+    #[test]
+    fn teardown_ends_waiting_nodes() {
+        for backends in ALL {
+            let file = memfd();
+            let started = Instant::now();
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let mut last = g.add(
+                        SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                        &[],
+                    )?;
+                    for at in 1..4 {
+                        let op = SyscallOp::Write {
+                            target: id.into(),
+                            buf: filled(b"b"),
+                            offset: Some(at),
+                        };
+                        last = g.add(op, &[last])?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("graph");
+                let _tickets = engine.submit_graph(graph).expect("graph");
+            })
+            .expect("engine");
+            assert!(started.elapsed() < Duration::from_secs(10), "{backends:?}");
+            let outcome = std::panic::catch_unwind(|| {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                    let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                    let write = |at| SyscallOp::Write {
+                        target: id.into(),
+                        buf: filled(b"c"),
+                        offset: Some(at),
+                    };
+                    let graph = OpGraph::build(|g| {
+                        let first = g.add(write(0), &[])?;
+                        g.add(write(1), &[first])?;
+                        Ok::<_, Rejected<'_, '_, Heap>>(())
+                    })
+                    .expect("graph");
+                    let _tickets = engine.submit_graph(graph).ok();
+                    panic!("inside the scope");
+                })
+            });
+            assert!(outcome.is_err(), "{backends:?}");
         }
     }
 }

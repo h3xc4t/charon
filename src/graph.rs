@@ -116,11 +116,7 @@
 
 use core::marker::PhantomData;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine runs graphs through it from slice 1, stage (b)")
-)]
-mod steps;
+pub(crate) mod steps;
 
 use crate::buf::KernelSource;
 use crate::engine::Rejected;
@@ -1079,9 +1075,9 @@ impl Shape {
     }
 }
 
-/// An operation graph the engine runs: up to [`MAX_NODES`] operations,
-/// each started once every operation it was added after has completed
-/// (decision 40).
+/// An operation graph the engine runs ([`Engine::submit_graph`](crate::engine::Engine::submit_graph)): up to
+/// [`MAX_NODES`] operations, each started once every operation it was
+/// added after has succeeded (decision 40).
 ///
 /// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
 /// [`OpBuilder::add`] takes one [`SyscallOp`] per node. The operations
@@ -1094,14 +1090,19 @@ impl Shape {
 ///
 /// use charon::buf::Heap;
 /// use charon::graph::OpGraph;
-/// use charon::op::SyscallOp;
+/// use charon::op::{SocketDomain, SocketType, SyscallOp};
 ///
-/// let wait = |ms| SyscallOp::Timeout { duration: Duration::from_millis(ms) };
-/// // a and b run together; c starts once both have completed.
+/// let socket = || SyscallOp::Socket {
+///     domain: SocketDomain::Ipv4,
+///     kind: SocketType::Stream,
+///     setup: None,
+/// };
+/// // a and b run together; c starts once both have succeeded. A timeout
+/// // goes last: one that expires ends the operations after it.
 /// let graph = OpGraph::<Heap>::build(|g| {
-///     let a = g.add(wait(1), &[])?;
-///     let b = g.add(wait(2), &[])?;
-///     g.add(wait(3), &[a, b])?;
+///     let a = g.add(socket(), &[])?;
+///     let b = g.add(socket(), &[])?;
+///     g.add(SyscallOp::Timeout { duration: Duration::from_millis(3) }, &[a, b])?;
 ///     Ok::<_, charon::engine::Rejected<'_, '_, Heap>>(())
 /// })
 /// .expect("three nodes fit");
@@ -1226,6 +1227,25 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// For each node, the nodes it waits on, one bit each
+    /// ([`steps::bit`]).
+    pub(crate) fn preds(&self) -> heapless::Vec<u64, MAX_NODES> {
+        let mut preds = heapless::Vec::new();
+        // One mask per operation; `ops` holds at most `MAX_NODES`.
+        preds.resize(self.ops.len(), 0).ok();
+        for edge in &self.shape.edges {
+            if let Some(pred) = preds.get_mut(usize::from(edge.dst)) {
+                *pred |= steps::bit(usize::from(edge.src));
+            }
+        }
+        preds
+    }
+
+    /// The operations, in node order, the graph taken apart.
+    pub(crate) fn into_ops(self) -> heapless::Vec<SyscallOp<'e, 'static, S>, MAX_NODES> {
+        self.ops
     }
 }
 
