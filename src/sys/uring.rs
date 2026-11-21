@@ -617,6 +617,9 @@ pub(crate) struct Driver<'env> {
     /// Signal waits submitted again after `EAGAIN`.
     #[cfg(test)]
     pub(crate) retried: u32,
+    /// Multi-entry `IOSQE_IO_LINK` chains accepted by `start_chain`.
+    #[cfg(test)]
+    pub(crate) linked_chains: u64,
 }
 
 impl<'env> Driver<'env> {
@@ -658,6 +661,8 @@ impl<'env> Driver<'env> {
             declined: None,
             #[cfg(test)]
             retried: 0,
+            #[cfg(test)]
+            linked_chains: 0,
         };
         if !driver.opcode_supported(IoringOp::PollAdd)
             || !driver.opcode_supported(IoringOp::AsyncCancel)
@@ -684,6 +689,11 @@ impl<'env> Driver<'env> {
     /// Operations that may be in flight at once (see [`capacity_for`]).
     pub(crate) const fn capacity(&self) -> u32 {
         capacity_for(self.ring.cq_entries)
+    }
+
+    /// Maximum entries a single linked chain may submit at once (`sq_entries`).
+    pub(crate) const fn max_chain_len(&self) -> usize {
+        usize_from(self.ring.sq_entries)
     }
 
     fn arm_wake(&mut self) {
@@ -1092,6 +1102,10 @@ impl<'env> Driver<'env> {
         if !self.ring.consumed(start, count) {
             self.withdraw(start, chain);
             return Start::Rejected(entered.err().unwrap_or(Errno::AGAIN).into());
+        }
+        #[cfg(test)]
+        if count >= 2 {
+            self.linked_chains = self.linked_chains.saturating_add(1);
         }
         Start::Accepted
     }

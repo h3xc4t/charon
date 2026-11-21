@@ -103,9 +103,9 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 54 harnesses on the development machine
-(x86-64 Linux): two in `bounce.rs`, four in `graph.rs` (20–33 seconds
-each, 1.3 GB at most), five in `graph/steps.rs`, and 43 across the
+Run with `cargo kani --lib`: 56 harnesses on the development machine
+(x86-64 Linux): two in `bounce.rs`, five in `graph.rs` (`#[kani::unwind(8)]`
+covering the six rewrite rules), six in `graph/steps.rs`, and 43 across the
 remaining modules (`cookie`, `num`, `slots`, `path`, `caps`, `options`,
 `slab`, `vm`, `sys::console`, `sys::fcntl`, `sys::maps`, `sys::modes`,
 `sys::signal`, `sys::uring`).
@@ -144,9 +144,11 @@ remaining modules (`cookie`, `num`, `slots`, `path`, `caps`, `options`,
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
 | | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
 | | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
+| | `splice_fusion_requires_eligible_endpoints` | Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least one pipe endpoint (`pipe_nodes`), and splice-eligible peers on both endpoints (`splice_peers`). Negative control: dropping the `pipe_nodes` check in `SpliceMask::allows` |
 | `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
 | | `seekable_source_never_reports_loss` | For a `Seekable` source, neither `step` nor `write_refused` emits `PartialLoss`, Step 2 finishes in one attempt, and reported transferred bytes never exceed `read`. Negative control: returning `PartialLoss` in `write_refused` for `Seekable` |
 | `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |
+| | `link_chain_keeps_every_rule` | Accepting a kernel-linked linear chain keeps `valid()`, checks a running head, unique single-predecessor pending tail edges in order, and never modifies `ended` or `succeeded` (leaving state unchanged on rejection). Negative control: omitting `pred != bit(cursor)` in `Progress::link_chain` |
 | | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
 | | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing. In both, the nodes ended are exactly the pending descendants: none is left pending, and none is ended that does not descend |
 | | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`), a running node's cancellation ending nothing (fails `cancel`), ending every pending node (fails `finish` and `cancel`) |

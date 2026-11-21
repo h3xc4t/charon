@@ -32,7 +32,12 @@ pushed (docs/releasing.md).
   `recv_sequential`, `recv_sequential_after_stream`, `write_seekable`,
   `send_sequential`, `send_sequential_after_stream`) backed by
   preallocated `Config::handoff_buffers` (`Done::Handoff`), released when
-  the producer and all downstream consumers end.
+  the producer and all downstream consumers end. `Engine::submit_graph`
+  now runs `Shape::plan` (`Engine::plan_caps()`) to fuse eligible
+  seekable handoffs into zero-buffer `CopyFileRange` and pipe-involving
+  handoffs into zero-buffer `Splice`, and automatically lowers eligible
+  linear chains to `io_uring` `IOSQE_IO_LINK` chains (`Inline` priority
+  preserved).
 - Two-step `Transfer` bounce copies for descriptor-to-descriptor pairs
   without a direct kernel route (`Config::handoff_buffers` ×
   `Config::handoff_buffer_size`), tracking sequential-source losses in

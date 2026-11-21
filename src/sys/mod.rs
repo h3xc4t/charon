@@ -1186,6 +1186,15 @@ impl<'env> Primary<'env> {
         }
     }
 
+    /// Largest linked sequence this primary accepts at once (`0` if unlinked).
+    pub(crate) const fn max_chain_len(&self) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.max_chain_len(),
+            _ => 0,
+        }
+    }
+
     /// Whether a link timeout right after `request` can end it at the
     /// deadline. Only io_uring links operations.
     #[cfg_attr(

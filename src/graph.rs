@@ -1138,7 +1138,21 @@ impl Shape {
     /// ```
     #[must_use]
     pub fn plan(&self, caps: &PlanCaps) -> PlannedGraph {
-        let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(&self.nodes, &self.edges, *caps);
+        self.plan_for_engine(*caps, u64::MAX, u64::MAX)
+    }
+
+    /// Rewrites this graph for an engine submission whose active backends
+    /// match `caps` and whose pipe / splice-capable endpoints are given by
+    /// `pipe_nodes` and `splice_peers` bit masks.
+    #[must_use]
+    pub(crate) fn plan_for_engine(
+        &self,
+        caps: PlanCaps,
+        pipe_nodes: u64,
+        splice_peers: u64,
+    ) -> PlannedGraph {
+        let mask = SpliceMask { pipes: pipe_nodes, peers: splice_peers };
+        let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(&self.nodes, &self.edges, caps, mask);
         let mut nodes = heapless::Vec::new();
         nodes.extend_from_slice(planned.nodes.as_slice()).ok();
         let mut edges = heapless::Vec::new();
@@ -1530,22 +1544,9 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
         self.ops.is_empty()
     }
 
-    /// For each node, the nodes it waits on, one bit each
-    /// ([`steps::bit`]).
-    pub(crate) fn preds(&self) -> heapless::Vec<u64, MAX_NODES> {
-        let mut preds = heapless::Vec::new();
-        // One mask per operation; `ops` holds at most `MAX_NODES`.
-        preds.resize(self.ops.len(), 0).ok();
-        for edge in &self.shape.edges {
-            if let Some(pred) = preds.get_mut(usize::from(edge.dst)) {
-                *pred |= steps::bit(usize::from(edge.src));
-            }
-        }
-        preds
-    }
-
     /// For each node, the mask of nodes that hold its leased intermediate
     /// buffer: the producer itself plus every downstream consumer referencing it.
+    #[cfg(test)]
     pub(crate) fn buffer_holders(&self) -> [u64; MAX_NODES] {
         let mut holders = [0_u64; MAX_NODES];
         for (node, op) in self.ops.iter().enumerate() {
@@ -1617,10 +1618,25 @@ struct BoundedPlan<const N: usize, const E: usize> {
     outcome_map: FixedList<OutcomeTarget, N>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpliceMask {
+    pipes: u64,
+    peers: u64,
+}
+
+impl SpliceMask {
+    fn allows(self, producer: usize, consumer: usize) -> bool {
+        let p = steps::bit(producer);
+        let c = steps::bit(consumer);
+        (self.pipes & (p | c)) != 0 && (self.peers & p) != 0 && (self.peers & c) != 0
+    }
+}
+
 fn plan_bounded<const N: usize, const E: usize>(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
     caps: PlanCaps,
+    mask: SpliceMask,
 ) -> BoundedPlan<N, E> {
     if nodes.is_empty() {
         return BoundedPlan {
@@ -1631,7 +1647,7 @@ fn plan_bounded<const N: usize, const E: usize>(
     }
 
     let stats = EdgeStats::<N>::collect::<E>(nodes, edges);
-    let plan_state = lower_nodes::<N>(nodes, &stats, caps);
+    let plan_state = lower_nodes::<N>(nodes, &stats, caps, mask);
     let planned_edges = remap_edges::<N, E>(edges, &plan_state.orig_to_planned);
 
     BoundedPlan {
@@ -1646,6 +1662,7 @@ fn lower_nodes<const N: usize>(
     nodes: &[GraphNode],
     stats: &EdgeStats<N>,
     caps: PlanCaps,
+    mask: SpliceMask,
 ) -> PlanPassState<N> {
     let mut defer_from: [Option<(u16, NodeOp)>; N] = [None; N];
     let mut orig_to_planned: [u16; N] = [0; N];
@@ -1671,7 +1688,7 @@ fn lower_nodes<const N: usize>(
             continue;
         }
         if let Some((consumer_u16, fused_op)) =
-            try_defer_forward(nodes, i, node.op, stats, &defer_from, caps)
+            try_defer_forward(nodes, i, node.op, stats, &defer_from, caps, mask)
             && let Some(slot) = defer_from.get_mut(usize::from(consumer_u16))
         {
             *slot = Some((i_u16, fused_op));
@@ -1702,6 +1719,7 @@ fn try_defer_forward<const N: usize>(
     stats: &EdgeStats<N>,
     defer_from: &[Option<(u16, NodeOp)>],
     caps: PlanCaps,
+    mask: SpliceMask,
 ) -> Option<(u16, NodeOp)> {
     if stats.defer_blocked.get(i).copied().unwrap_or(true) {
         return None;
@@ -1722,7 +1740,8 @@ fn try_defer_forward<const N: usize>(
     }
     let consumer_op = nodes.get(consumer)?.op;
     let sink = stats.seq_in_tls.get(consumer).copied().unwrap_or(KernelTls::Off);
-    let fused_op = match_rewrite(op_i, consumer_op, caps, sink)?;
+    let splice_ok = mask.allows(i, consumer);
+    let fused_op = match_rewrite(op_i, consumer_op, caps, sink, splice_ok)?;
     Some((consumer_u16, fused_op))
 }
 
@@ -1752,9 +1771,9 @@ enum RequiredCap {
 impl RequiredCap {
     /// `sink` is the kernel TLS state of the consumer's descriptor node
     /// ([`EdgeStats::seq_in_tls`]).
-    const fn is_available(self, caps: PlanCaps, sink: KernelTls) -> bool {
+    const fn is_available(self, caps: PlanCaps, sink: KernelTls, splice_ok: bool) -> bool {
         match self {
-            Self::Splice => caps.has_splice,
+            Self::Splice => caps.has_splice && splice_ok,
             Self::CopyFileRange => caps.has_copy_file_range,
             Self::KtlsTxSink => matches!(sink, KernelTls::Tx),
             Self::CpuBound => caps.cpu_bound,
@@ -1789,9 +1808,23 @@ struct RewriteRule {
 }
 
 /// `const` rewrite rule table applied in one topological pass (`0..nodes.len()`).
-const REWRITE_RULES: [RewriteRule; 4] = [
+const REWRITE_RULES: [RewriteRule; 6] = [
     RewriteRule {
         producer: NodeOpKind::ReadSeekable,
+        consumer: NodeOpKind::SendSequential,
+        cap: RequiredCap::Splice,
+        allow_observed_consumer: false,
+        fused: FusedOpKind::Splice,
+    },
+    RewriteRule {
+        producer: NodeOpKind::RecvSequential,
+        consumer: NodeOpKind::WriteSeekable,
+        cap: RequiredCap::Splice,
+        allow_observed_consumer: false,
+        fused: FusedOpKind::Splice,
+    },
+    RewriteRule {
+        producer: NodeOpKind::RecvSequential,
         consumer: NodeOpKind::SendSequential,
         cap: RequiredCap::Splice,
         allow_observed_consumer: false,
@@ -1850,6 +1883,7 @@ const fn match_rewrite(
     consumer: NodeOp,
     caps: PlanCaps,
     sink: KernelTls,
+    splice_ok: bool,
 ) -> Option<NodeOp> {
     if producer.is_observed() {
         return None;
@@ -1861,7 +1895,7 @@ const fn match_rewrite(
         if rule.producer.discriminant() == prod_kind
             && rule.consumer.discriminant() == cons_kind
             && (rule.allow_observed_consumer || !consumer.is_observed())
-            && rule.cap.is_available(caps, sink)
+            && rule.cap.is_available(caps, sink, splice_ok)
         {
             return build_fused_op(rule.fused, producer, consumer);
         }
@@ -2175,6 +2209,19 @@ impl PlannedGraph {
         self.outcome_map.get(orig_node).copied()
     }
 
+    /// For each planned node, the planned nodes it waits on, one bit each
+    /// ([`steps::bit`]).
+    pub(crate) fn preds(&self) -> heapless::Vec<u64, MAX_NODES> {
+        let mut preds = heapless::Vec::new();
+        preds.resize(self.nodes.len(), 0).ok();
+        for edge in &self.edges {
+            if let Some(pred) = preds.get_mut(usize::from(edge.dst)) {
+                *pred |= steps::bit(usize::from(edge.src));
+            }
+        }
+        preds
+    }
+
     /// Resolves the [`NodeOutcome`] for a single original node `orig_node` from
     /// `planned_outcomes`.
     #[must_use]
@@ -2264,7 +2311,7 @@ fn resolve_target(target: OutcomeTarget, planned_outcomes: &[NodeOutcome]) -> Op
 /// nothing moved (`NoEffect`) or an unknown amount (`Uncertain`,
 /// `Committed`), the producer reports the same as the fused operation:
 /// a fused operation cannot say which half stopped.
-const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> NodeOutcome {
+pub(crate) const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> NodeOutcome {
     match role {
         FusedRole::Consumer => outcome,
         FusedRole::Producer => match outcome {
@@ -2735,6 +2782,61 @@ mod tests {
         assert_eq!(graph.buffer_holders()[..3], [0b111, 0, 0]);
         assert_eq!(graph.ops().len(), 3);
     }
+
+    #[test]
+    fn splice_rules_fuse_all_sequential_variants_only_with_eligible_pipe_mask() {
+        let caps = PlanCaps { has_splice: true, ..PlanCaps::default() };
+
+        // RecvSequential -> WriteSeekable and RecvSequential -> SendSequential fuse when eligible.
+        let recv_to_file = Shape::build(|b| {
+            let r = b.recv_sequential(Ownership::Intermediate, &[])?;
+            let _ = b.write_seekable(r, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("shape");
+        let fused_to_file = recv_to_file.plan_for_engine(caps, 0b01, 0b11);
+        assert_eq!(fused_to_file.len(), 1);
+        assert_eq!(fused_to_file.nodes()[0].op, NodeOp::Splice);
+
+        let recv_to_send = Shape::build(|b| {
+            let r = b.recv_sequential(Ownership::Intermediate, &[])?;
+            let _ = b.send_sequential(r, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("shape");
+        let fused_to_stream = recv_to_send.plan_for_engine(caps, 0b10, 0b11);
+        assert_eq!(fused_to_stream.len(), 1);
+        assert_eq!(fused_to_stream.nodes()[0].op, NodeOp::Splice);
+
+        // Mixed graph:
+        // - nodes 0->1: file -> socket (peers=0b11, pipes=0 -> no pipe, stays 2 nodes)
+        // - nodes 2->3: file -> pipe (peers=0b1100, pipes=0b1000 -> fuses into Splice)
+        // - nodes 4->5: pipe -> device (pipes=0b10000, node 5 missing from peers -> stays 2 nodes)
+        let mixed = Shape::build(|b| {
+            let r0 = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _s1 = b.send_sequential(r0, Ownership::Intermediate, &[])?;
+            let r2 = b.read_seekable(Ownership::Intermediate, &[])?;
+            let _s3 = b.send_sequential(r2, Ownership::Intermediate, &[])?;
+            let r4 = b.recv_sequential(Ownership::Intermediate, &[])?;
+            let _s5 = b.send_sequential(r4, Ownership::Intermediate, &[])?;
+            Ok(())
+        })
+        .expect("mixed");
+        let pipe_nodes = 0b01_1000;
+        let splice_peers = 0b01_1111;
+        let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers);
+        assert_eq!(planned.len(), 5);
+        assert!(matches!(
+            planned.nodes().iter().map(|n| n.op).collect::<Vec<_>>().as_slice(),
+            [
+                NodeOp::ReadSeekable { .. },
+                NodeOp::SendSequential { .. },
+                NodeOp::Splice,
+                NodeOp::RecvSequential { .. },
+                NodeOp::SendSequential { .. },
+            ]
+        ));
+    }
 }
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
@@ -2774,6 +2876,10 @@ mod proofs {
             has_copy_file_range: kani::any(),
             cpu_bound: kani::any(),
         }
+    }
+
+    fn any_splice_mask() -> SpliceMask {
+        SpliceMask { pipes: u64::from(kani::any::<u8>()), peers: u64::from(kani::any::<u8>()) }
     }
 
     fn any_error() -> Error {
@@ -2887,13 +2993,14 @@ mod proofs {
     /// Any original node marked `Observed` (caller gets its buffer back) is
     /// never elided into a fused node that drops its output.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(8)]
     fn rewrite_preserves_caller_observed_outputs() {
         let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
         let nodes = &node_buf[..len];
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+        let mask = any_splice_mask();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
 
         for orig_idx in 0..KANI_MAX_NODES {
             let Some(&orig_node) = nodes.get(orig_idx) else {
@@ -2927,13 +3034,14 @@ mod proofs {
     /// `< planned.nodes.len()`, every planned node comes from 1 or 2 original
     /// nodes, and outcome resolution maps planned completions back 1-to-1.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(8)]
     fn fused_outcomes_map_one_to_one() {
         let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
         let nodes = &node_buf[..len];
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+        let mask = any_splice_mask();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
 
         let orig_len = nodes.len();
         let plan_len = planned.nodes.len();
@@ -3028,13 +3136,14 @@ mod proofs {
     /// Every edge in `planned` satisfies `src < dst`, and stream-order
     /// dependencies are never reversed or dropped.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(8)]
     fn plan_preserves_topological_order() {
         let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
         let nodes = &node_buf[..len];
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+        let mask = any_splice_mask();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
 
         for i in 0..KANI_MAX_EDGES {
             let Some(&edge) = planned.edges.get(i) else {
@@ -3085,13 +3194,14 @@ mod proofs {
     /// into a send only if every `Sequential` input of that send comes
     /// from a `SequentialSource` with `KernelTls::Tx`, and it has one.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(8)]
     fn encryption_is_dropped_only_on_a_ktls_descriptor() {
         let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
         let nodes = &node_buf[..len];
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps);
+        let mask = any_splice_mask();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
 
         for producer in 0..KANI_MAX_NODES {
             let Some(&node) = nodes.get(producer) else {
@@ -3132,6 +3242,54 @@ mod proofs {
                 }
             }
             assert!(tx_inputs > 0 && plain_inputs == 0);
+        }
+    }
+
+    /// Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least
+    /// one pipe endpoint, and splice eligibility on both endpoints.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn splice_fusion_requires_eligible_endpoints() {
+        let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+        let nodes = &node_buf[..len];
+        let edges = &edge_buf[..edge_count];
+        let caps = any_caps();
+        let mask = any_splice_mask();
+        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+
+        for producer in 0..KANI_MAX_NODES {
+            if producer >= len {
+                break;
+            }
+            let OutcomeTarget::FromFused { planned_node, role: FusedRole::Producer } =
+                planned.outcome_map.get(producer).copied().expect("target")
+            else {
+                continue;
+            };
+            let p_node = planned.nodes.get(usize::from(planned_node)).copied().expect("p_node");
+            if p_node.op != NodeOp::Splice {
+                continue;
+            }
+            let mut found_consumer = None;
+            for c in 0..KANI_MAX_NODES {
+                if c < len
+                    && c != producer
+                    && planned.outcome_map.get(c).copied()
+                        == Some(OutcomeTarget::FromFused {
+                            planned_node,
+                            role: FusedRole::Consumer,
+                        })
+                {
+                    found_consumer = Some(c);
+                }
+            }
+            let consumer = found_consumer.expect("fused consumer");
+            assert!(caps.has_splice);
+            let p_bit = steps::bit(producer);
+            let c_bit = steps::bit(consumer);
+            assert_ne!(mask.pipes & (p_bit | c_bit), 0);
+            assert_ne!(mask.peers & p_bit, 0);
+            assert_ne!(mask.peers & c_bit, 0);
         }
     }
 }

@@ -82,6 +82,8 @@ pub(crate) struct Step {
     pub(crate) start: u64,
     /// Nodes that end now without having started.
     pub(crate) end: u64,
+    /// Running kernel-linked descendants to cancel with the backend.
+    pub(crate) cancel_linked: u64,
 }
 
 /// Where a graph's nodes stand.
@@ -90,6 +92,7 @@ pub(crate) struct Progress {
     started: u64,
     ended: u64,
     succeeded: u64,
+    linked: u64,
 }
 
 impl Progress {
@@ -101,7 +104,10 @@ impl Progress {
                 roots |= bit(node);
             }
         }
-        (Self { started: roots, ended: 0, succeeded: 0 }, Step { start: roots, end: 0 })
+        (
+            Self { started: roots, ended: 0, succeeded: 0, linked: 0 },
+            Step { start: roots, end: 0, cancel_linked: 0 },
+        )
     }
 
     /// Whether every node of a graph of `len` nodes has ended.
@@ -114,26 +120,71 @@ impl Progress {
         self.ended
     }
 
+    /// Mask of running nodes submitted as successors in a kernel link.
+    #[cfg(any(test, kani))]
+    pub(crate) const fn linked(self) -> u64 {
+        self.linked
+    }
+
     const fn running(self) -> u64 {
         self.started & !self.ended
     }
 
-    const fn is_pending(self, node: u64) -> bool {
+    pub(crate) const fn is_pending(self, node: u64) -> bool {
         (self.started | self.ended) & node == 0
     }
 
-    /// The pending nodes with a predecessor in `seed`, or in another node
-    /// found so: one ascending pass closes the set, as every edge points
-    /// upwards.
-    fn descendants(self, preds: &[u64], seed: u64) -> u64 {
+    /// Marks `chain[1..]` as running kernel-linked successors after `chain[0]`,
+    /// which must already be running. Changes nothing and returns `false` if
+    /// any node or predecessor fails validation.
+    pub(crate) fn link_chain(&mut self, preds: &[u64], chain: &[usize]) -> bool {
+        let Some((&first, tail)) = chain.split_first() else {
+            return false;
+        };
+        if tail.is_empty() || first >= preds.len() || self.running() & bit(first) == 0 {
+            return false;
+        }
+        let mut cursor = first;
+        let mut tail_mask = 0_u64;
+        for &node in tail {
+            let Some(&pred) = preds.get(node) else {
+                return false;
+            };
+            let me = bit(node);
+            if me == 0 || tail_mask & me != 0 || !self.is_pending(me) || pred != bit(cursor) {
+                return false;
+            }
+            tail_mask |= me;
+            cursor = node;
+        }
+        self.started |= tail_mask;
+        self.linked |= tail_mask;
+        true
+    }
+
+    /// Pending nodes reachable from `seed` along unstarted or kernel-linked
+    /// edges (`pending_descendants`), stopping before already-ended nodes.
+    fn pending_descendants(self, preds: &[u64], seed: u64) -> u64 {
         let mut reached = seed;
         for (node, &pred) in preds.iter().enumerate() {
             let me = bit(node);
-            if pred & reached != 0 && self.is_pending(me) {
+            if pred & reached != 0 && (self.is_pending(me) || self.linked & me != 0) {
                 reached |= me;
             }
         }
-        reached & !seed
+        reached & !(self.started | self.ended)
+    }
+
+    /// Running kernel-linked nodes reachable from `seed`.
+    fn linked_descendants(self, preds: &[u64], seed: u64) -> u64 {
+        let mut reached = seed;
+        for (node, &pred) in preds.iter().enumerate() {
+            let me = bit(node);
+            if pred & reached != 0 && self.linked & me != 0 {
+                reached |= me;
+            }
+        }
+        reached & !seed & self.linked
     }
 
     /// The pending nodes whose predecessors all succeeded.
@@ -156,53 +207,58 @@ impl Progress {
             return Step::default();
         }
         self.ended |= me;
+        self.linked &= !me;
         match ending {
             Ending::Succeeded => {
                 self.succeeded |= me;
                 let start = self.ready(preds);
                 self.started |= start;
-                Step { start, end: 0 }
+                Step { start, end: 0, cancel_linked: 0 }
             }
             Ending::Failed => {
-                let end = self.descendants(preds, me);
+                let end = self.pending_descendants(preds, me);
                 self.ended |= end;
-                Step { start: 0, end }
+                Step { start: 0, end, cancel_linked: 0 }
             }
         }
     }
 
     /// Cancels `node`: a pending node ends now with its pending
-    /// descendants; a running one ends its pending descendants now and
-    /// itself when its own event arrives ([`finish`](Self::finish)). A node
-    /// that has ended changes nothing.
+    /// descendants; a running one ends its pending descendants now, reports
+    /// its running kernel-linked descendants for backend cancellation, and
+    /// ends itself when its own event arrives ([`finish`](Self::finish)). A
+    /// node that has ended changes nothing.
     pub(crate) fn cancel(&mut self, preds: &[u64], node: usize) -> Step {
         let me = bit(node);
         if node >= preds.len() {
             return Step::default();
         }
-        let end = if self.is_pending(me) {
-            me | self.descendants(preds, me)
+        let (end, cancel_linked) = if self.is_pending(me) {
+            (me | self.pending_descendants(preds, me), 0)
         } else if self.running() & me != 0 {
-            self.descendants(preds, me)
+            (self.pending_descendants(preds, me), self.linked_descendants(preds, me))
         } else {
             return Step::default();
         };
         self.ended |= end;
-        Step { start: 0, end }
+        Step { start: 0, end, cancel_linked }
     }
 
     /// The invariant every transition keeps, for the graph `preds`:
     ///
     /// - edges point upwards, and the masks name only the graph's nodes;
-    /// - a node succeeded only if it started and ended;
-    /// - a running node's predecessors all succeeded;
+    /// - a node succeeded only if it started and ended, and only a running
+    ///   node is `linked`;
+    /// - an unlinked running node's predecessors all succeeded;
+    /// - a `linked` node has a single started predecessor;
     /// - a pending node waits on a predecessor that has not succeeded,
     ///   and none of its predecessors failed or was skipped.
     #[cfg(any(test, kani))]
     pub(crate) fn valid(self, preds: &[u64]) -> bool {
         let all = below(preds.len());
-        if (self.started | self.ended | self.succeeded) & !all != 0
+        if (self.started | self.ended | self.succeeded | self.linked) & !all != 0
             || self.succeeded & !(self.started & self.ended) != 0
+            || self.linked & !self.running() != 0
         {
             return false;
         }
@@ -210,8 +266,13 @@ impl Progress {
         preds.iter().enumerate().all(|(node, &pred)| {
             let me = bit(node);
             let waiting = pred & !self.succeeded != 0;
+            let running_ok = if self.linked & me != 0 {
+                pred.is_power_of_two() && pred & !self.started == 0
+            } else {
+                self.running() & me == 0 || !waiting
+            };
             pred & !below(node) == 0
-                && (self.running() & me == 0 || !waiting)
+                && running_ok
                 && (!self.is_pending(me) || (waiting && pred & failed == 0))
         })
     }
@@ -230,7 +291,7 @@ mod tests {
     fn a_chain_runs_in_order() {
         let preds = [0, set(&[0]), set(&[1])];
         let (mut progress, step) = Progress::begin(&preds);
-        assert_eq!(step, Step { start: set(&[0]), end: 0 });
+        assert_eq!(step, Step { start: set(&[0]), end: 0, cancel_linked: 0 });
         assert_eq!(progress.finish(&preds, 0, Ending::Succeeded).start, set(&[1]));
         assert_eq!(progress.finish(&preds, 1, Ending::Succeeded).start, set(&[2]));
         assert!(!progress.is_done(3));
@@ -256,7 +317,7 @@ mod tests {
         let (mut progress, _) = Progress::begin(&preds);
         assert_eq!(
             progress.finish(&preds, 0, Ending::Failed),
-            Step { start: 0, end: set(&[1, 2]) }
+            Step { start: 0, end: set(&[1, 2]), cancel_linked: 0 }
         );
         assert!(!progress.is_done(4));
         progress.finish(&preds, 3, Ending::Succeeded);
@@ -268,7 +329,10 @@ mod tests {
     fn cancelling_a_pending_node_ends_it_and_its_descendants() {
         let preds = [0, set(&[0]), set(&[1]), set(&[0])];
         let (mut progress, _) = Progress::begin(&preds);
-        assert_eq!(progress.cancel(&preds, 1), Step { start: 0, end: set(&[1, 2]) });
+        assert_eq!(
+            progress.cancel(&preds, 1),
+            Step { start: 0, end: set(&[1, 2]), cancel_linked: 0 }
+        );
         // Its sibling still starts.
         assert_eq!(progress.finish(&preds, 0, Ending::Succeeded).start, set(&[3]));
         assert!(progress.valid(&preds));
@@ -279,7 +343,7 @@ mod tests {
         // A diamond's two sides, 0 and 1; 2 joins them.
         let preds = [0, 0, set(&[0, 1])];
         let (mut progress, _) = Progress::begin(&preds);
-        assert_eq!(progress.cancel(&preds, 0), Step { start: 0, end: set(&[2]) });
+        assert_eq!(progress.cancel(&preds, 0), Step { start: 0, end: set(&[2]), cancel_linked: 0 });
         assert!(progress.valid(&preds));
         // The cancellation lost the race.
         assert_eq!(progress.finish(&preds, 0, Ending::Succeeded), Step::default());
@@ -323,6 +387,39 @@ mod tests {
         assert!(nodes(set(&[0, 5, 63])).eq([0, 5, 63]));
         assert_eq!(bit(64), 0);
     }
+
+    #[test]
+    fn linked_chains_advance_cancel_and_keep_buffers() {
+        // 0 -> 1 -> 2, plus sibling fan-out 3 waiting on 1, and trailing 4 after 2.
+        let preds = [0, set(&[0]), set(&[1]), set(&[1]), set(&[2])];
+        let (mut progress, _) = Progress::begin(&preds);
+        assert!(!progress.link_chain(&preds, &[0]), "single node rejected");
+        assert!(!progress.link_chain(&preds, &[1, 2]), "unstarted head rejected");
+        assert!(progress.link_chain(&preds, &[0, 1, 2]));
+        assert!(progress.valid(&preds));
+        assert_eq!(progress.linked(), set(&[1, 2]));
+
+        // Ending 0 starts nothing for already-linked 1.
+        assert_eq!(progress.finish(&preds, 0, Ending::Succeeded), Step::default());
+        // Ending 1 starts fan-out 3, while already-linked 2 waits for its own completion.
+        assert_eq!(progress.finish(&preds, 1, Ending::Succeeded).start, set(&[3]));
+        assert_eq!(progress.linked(), set(&[2]));
+        assert!(!progress.is_done(5));
+        assert_eq!(progress.finish(&preds, 2, Ending::Succeeded).start, set(&[4]));
+        assert_eq!(progress.finish(&preds, 3, Ending::Succeeded), Step::default());
+        assert_eq!(progress.finish(&preds, 4, Ending::Succeeded), Step::default());
+        assert!(progress.is_done(5));
+
+        // Cancelling linked head ends trailing pending nodes and returns linked descendants.
+        let (mut p2, _) = Progress::begin(&preds);
+        assert!(p2.link_chain(&preds, &[0, 1, 2]));
+        let c = p2.cancel(&preds, 0);
+        assert_eq!(c, Step { start: 0, end: set(&[3, 4]), cancel_linked: set(&[1, 2]) });
+        for n in [0, 1, 2] {
+            assert_eq!(p2.finish(&preds, n, Ending::Failed), Step::default());
+        }
+        assert!(p2.is_done(5));
+    }
 }
 
 #[cfg(kani)]
@@ -346,8 +443,12 @@ mod proofs {
     }
 
     fn any_valid(preds: &[u64]) -> Progress {
-        let progress =
-            Progress { started: kani::any(), ended: kani::any(), succeeded: kani::any() };
+        let progress = Progress {
+            started: kani::any(),
+            ended: kani::any(),
+            succeeded: kani::any(),
+            linked: kani::any(),
+        };
         kani::assume(progress.valid(preds));
         progress
     }
@@ -384,6 +485,8 @@ mod proofs {
         assert_eq!(after.started, before.started | step.start);
         assert_eq!(after.ended, before.ended | step.end | finished);
         assert_eq!(after.succeeded & before.succeeded, before.succeeded);
+        assert_eq!(after.linked, before.linked & !finished);
+        assert_eq!(step.cancel_linked & !after.linked, 0, "only linked running nodes cancel");
         for (node, &pred) in preds.iter().enumerate() {
             if step.start & bit(node) != 0 {
                 assert_eq!(pred & !after.succeeded, 0, "started before its predecessors");
@@ -392,14 +495,19 @@ mod proofs {
     }
 
     /// `step.end` is exactly the pending descendants of `node` (and
-    /// `node` itself, if it was pending): none is left behind, and each
-    /// ended node descends from `node` through ended nodes.
+    /// `node` itself, if it was pending), including pending nodes behind any
+    /// linked descendants of `node`.
     fn ends_exactly_the_descendants(after: Progress, step: Step, preds: &[u64], node: usize) {
-        let seed = step.end | bit(node);
+        let linked_desc = after.linked_descendants(preds, bit(node));
+        let seed = step.end | linked_desc | bit(node);
         for (next, &pred) in preds.iter().enumerate() {
             let me = bit(next);
             if after.is_pending(me) {
-                assert_eq!(pred & bit(node), 0, "a descendant left pending");
+                assert_eq!(
+                    pred & (bit(node) | linked_desc | step.end),
+                    0,
+                    "a descendant left pending"
+                );
             }
             if step.end & me != 0 && next != node {
                 assert_ne!(pred & seed, 0, "ended a node that does not descend");
@@ -414,7 +522,7 @@ mod proofs {
         let preds = &preds[..len];
         let (progress, step) = Progress::begin(preds);
         assert!(progress.valid(preds));
-        assert_eq!(step, Step { start: progress.started, end: 0 });
+        assert_eq!(step, Step { start: progress.started, end: 0, cancel_linked: 0 });
     }
 
     #[kani::proof]
@@ -431,9 +539,13 @@ mod proofs {
         if node < len && before.running() & bit(node) != 0 {
             keeps_every_rule(before, after, step, preds, bit(node));
             match ending {
-                Ending::Succeeded => assert_eq!(step.end, 0),
+                Ending::Succeeded => {
+                    assert_eq!(step.end, 0);
+                    assert_eq!(step.cancel_linked, 0);
+                }
                 Ending::Failed => {
                     assert_eq!(step.start, 0);
+                    assert_eq!(step.cancel_linked, 0);
                     ends_exactly_the_descendants(after, step, preds, node);
                 }
             }
@@ -454,6 +566,7 @@ mod proofs {
         keeps_every_rule(before, after, step, preds, 0);
         assert_eq!(step.start, 0);
         if node < len && before.ended & bit(node) == 0 {
+            assert_eq!(step.cancel_linked, after.linked_descendants(preds, bit(node)));
             ends_exactly_the_descendants(after, step, preds, node);
         }
         if node < len && pending(before, len) & bit(node) != 0 {
@@ -512,6 +625,41 @@ mod proofs {
         }
         if progress.is_done(len) {
             assert_eq!(holders & !progress.ended(), 0, "done implies released");
+        }
+    }
+
+    /// Linking an arbitrary chain preserves `Progress::valid`, starts only
+    /// pending nodes with unique predecessors along the chain, marks them
+    /// `linked`, and changes nothing when rejected.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn link_chain_keeps_every_rule() {
+        let (preds, len) = any_preds();
+        let preds = &preds[..len];
+        let before = any_valid(preds);
+        let chain_len: usize = kani::any_where(|&k| k <= N);
+        let raw: [usize; N] = core::array::from_fn(|_| kani::any_where(|&n| n <= N));
+        let chain = raw.get(..chain_len).unwrap_or(&[]);
+        let mut after = before;
+        let ok = after.link_chain(preds, chain);
+        assert!(after.valid(preds));
+        if !ok {
+            assert_eq!(after, before);
+            return;
+        }
+        let Some((&first, tail)) = chain.split_first() else {
+            panic!("accepted chain must have head");
+        };
+        assert!(!tail.is_empty());
+        assert_ne!(before.running() & bit(first), 0);
+        assert_eq!(after.ended, before.ended);
+        assert_eq!(after.succeeded, before.succeeded);
+        let mut prev = first;
+        for &node in tail {
+            assert_ne!(pending(before, len) & bit(node), 0);
+            assert_ne!(after.linked & after.running() & bit(node), 0);
+            assert_eq!(preds.get(node).copied(), Some(bit(prev)));
+            prev = node;
         }
     }
 }

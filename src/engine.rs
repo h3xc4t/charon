@@ -52,7 +52,10 @@ use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::graph::steps::{self, Ending, Progress, Step};
-use crate::graph::{GraphOp, MAX_NODES, OpGraph};
+use crate::graph::{
+    FusedRole, GraphOp, MAX_NODES, NodeOp, OpGraph, OutcomeTarget, PlanCaps, PlannedGraph,
+    map_fused_outcome,
+};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
@@ -65,7 +68,7 @@ use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
-use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind};
+use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind, Seekable};
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
@@ -324,6 +327,14 @@ enum Held<S: KernelSource, P: Phase> {
     HandoffWrite,
     /// A graph handoff send/write from an intermediate buffer to a stream.
     HandoffSend,
+    /// A fused `ReadSeekable -> WriteSeekable` lowered to `CopyFileRange`.
+    FusedCopyFileRange {
+        partner: CompletionCookie,
+    },
+    /// A fused pipe-involving handoff lowered to `Splice`.
+    FusedSplice {
+        partner: CompletionCookie,
+    },
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
@@ -427,6 +438,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::HandoffRecv => Held::HandoffRecv,
             Self::HandoffWrite => Held::HandoffWrite,
             Self::HandoffSend => Held::HandoffSend,
+            Self::FusedCopyFileRange { partner } => Held::FusedCopyFileRange { partner },
+            Self::FusedSplice { partner } => Held::FusedSplice { partner },
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
@@ -479,6 +492,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffRecv
             | Self::HandoffWrite
             | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -508,9 +523,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::Fallocate => SyscallOpKind::Fallocate,
-            Self::Splice => SyscallOpKind::Splice,
+            Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
-            Self::CopyFileRange => SyscallOpKind::CopyFileRange,
+            Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::Transfer(_)
@@ -559,6 +574,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffRecv
             | Self::HandoffWrite
             | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
@@ -588,6 +605,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffRecv
             | Self::HandoffWrite
             | Self::HandoffSend
+            | Self::FusedSplice { .. }
             | Self::Read(_)
             | Self::Write(_)
             | Self::Recv(_)
@@ -629,6 +647,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FsSync
             | Self::Fallocate
             | Self::CopyFileRange
+            | Self::FusedCopyFileRange { .. }
             | Self::Connect
             | Self::OpenAt { .. }
             | Self::Close(_) => FailureEffect::Uncertain,
@@ -682,6 +701,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffRecv
             | Self::HandoffWrite
             | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -773,9 +794,12 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 drop(unsafe { bounce.buf.complete() });
                 Done::Transfer(None)
             }
-            Self::HandoffRead | Self::HandoffRecv | Self::HandoffWrite | Self::HandoffSend => {
-                Done::Handoff
-            }
+            Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. } => Done::Handoff,
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(_) => Done::VmCommit,
@@ -795,6 +819,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Done::ResolveDns { host, buf }
             }
         }
+    }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        let (Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner }) = *self else {
+            return None;
+        };
+        Some(partner)
     }
 }
 
@@ -1010,18 +1041,76 @@ enum Deadline {
 }
 
 #[derive(Debug)]
+enum PlannedOp<'env, S: KernelSource> {
+    Direct(GraphOp<'env, S>),
+    FusedCopyFileRange {
+        from: Registered<'env, Seekable>,
+        from_offset: u64,
+        to: Registered<'env, Seekable>,
+        to_offset: u64,
+        len: u32,
+        partner: CompletionCookie,
+    },
+    FusedSplice {
+        from: ResourceId<'env>,
+        from_offset: Option<u64>,
+        to: ResourceId<'env>,
+        to_offset: Option<u64>,
+        len: u32,
+        partner: CompletionCookie,
+    },
+}
+
+impl<'env, S: KernelSource> PlannedOp<'env, S> {
+    const fn cookie_kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Direct(op) => op.cookie_kind(),
+            Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::FusedSplice { .. } => SyscallOpKind::Splice,
+        }
+    }
+
+    const fn registrations(&self) -> [Option<ResourceId<'env>>; 2] {
+        match self {
+            Self::Direct(op) => op.registrations(),
+            Self::FusedCopyFileRange { from, to, .. } => [Some(from.id()), Some(to.id())],
+            Self::FusedSplice { from, to, .. } => [Some(*from), Some(*to)],
+        }
+    }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        match *self {
+            Self::Direct(_) => None,
+            Self::FusedCopyFileRange { partner, .. } | Self::FusedSplice { partner, .. } => {
+                Some(partner)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 enum FlightPhase<'env, S: KernelSource> {
     /// A graph node waiting on its predecessors; no backend has seen it.
-    Pending(GraphOp<'env, S>),
+    Pending(PlannedOp<'env, S>),
     Running(Held<S, Running>),
     Canceling(Held<S, Canceling>),
+    /// Producer slot of a fused pair (`CopyFileRange` or `Splice`): delegates
+    /// execution to `carrier`, which wakes this slot as
+    /// [`Resolved`](Self::Resolved) on completion.
+    FusedPartner {
+        carrier: CompletionCookie,
+    },
+    /// Partner slot whose fused carrier completed and queued its event.
+    Resolved(TerminalOutcome),
 }
 
 impl<S: KernelSource> FlightPhase<'_, S> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             // Refused when it was to start.
-            Self::Pending(_) => FailureEffect::NoEffect,
+            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => {
+                FailureEffect::NoEffect
+            }
             Self::Running(held) => held.quiet_failure(),
             Self::Canceling(held) => held.quiet_failure(),
         }
@@ -1029,7 +1118,9 @@ impl<S: KernelSource> FlightPhase<'_, S> {
 
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
-            Self::Pending(_) => CancelEffect::NoEffect,
+            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => {
+                CancelEffect::NoEffect
+            }
             Self::Running(held) => held.quiet_cancel(),
             Self::Canceling(held) => held.quiet_cancel(),
         }
@@ -1038,7 +1129,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     #[cfg(target_os = "linux")]
     fn dont_need_range(&self) -> Option<(usize, usize)> {
         match self {
-            Self::Pending(_) => None,
+            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => None,
             Self::Running(held) => held.dont_need_range(),
             Self::Canceling(held) => held.dont_need_range(),
         }
@@ -1046,7 +1137,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
 
     const fn creates_descriptor(&self) -> bool {
         match self {
-            Self::Pending(_) => false,
+            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => false,
             Self::Running(held) => held.creates_descriptor(),
             Self::Canceling(held) => held.creates_descriptor(),
         }
@@ -1066,7 +1157,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match self {
-            Self::Pending(_) => None,
+            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => None,
             Self::Running(held) => held.change(),
             Self::Canceling(held) => held.change(),
         }
@@ -1077,6 +1168,16 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.cookie_kind(),
             Self::Running(held) => held.kind(),
             Self::Canceling(held) => held.kind(),
+            Self::FusedPartner { .. } | Self::Resolved(_) => SyscallOpKind::Splice,
+        }
+    }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        match self {
+            Self::Pending(op) => op.fused_partner(),
+            Self::Running(held) => held.fused_partner(),
+            Self::Canceling(held) => held.fused_partner(),
+            Self::FusedPartner { .. } | Self::Resolved(_) => None,
         }
     }
 
@@ -1090,6 +1191,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
+            Self::FusedPartner { .. } | Self::Resolved(_) => Done::Handoff,
         }
     }
 }
@@ -1108,13 +1210,17 @@ const fn unstarted_outcome(event: Event) -> TerminalOutcome {
 
 /// What a graph node that never started hands back: caller ops keep their
 /// operands intact, and buffer-handoff nodes return [`Done::Handoff`].
-fn unstarted<S: KernelSource>(op: GraphOp<'_, S>) -> Done<S> {
+fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
     match op {
-        GraphOp::Syscall(op) => unstarted_syscall(op),
-        GraphOp::ReadSeekable { .. }
-        | GraphOp::RecvSequential { .. }
-        | GraphOp::WriteSeekable { .. }
-        | GraphOp::SendSequential { .. } => Done::Handoff,
+        PlannedOp::Direct(GraphOp::Syscall(op)) => unstarted_syscall(op),
+        PlannedOp::Direct(
+            GraphOp::ReadSeekable { .. }
+            | GraphOp::RecvSequential { .. }
+            | GraphOp::WriteSeekable { .. }
+            | GraphOp::SendSequential { .. },
+        )
+        | PlannedOp::FusedCopyFileRange { .. }
+        | PlannedOp::FusedSplice { .. } => Done::Handoff,
     }
 }
 
@@ -1522,6 +1628,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Primary => self.primary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
         })
+    }
+
+    /// Graph planner capabilities derived from the active backends on this
+    /// engine (and passed to [`Shape::plan`](crate::graph::Shape::plan)
+    /// during [`submit_graph`](Self::submit_graph)).
+    #[must_use]
+    pub fn plan_caps(&self) -> PlanCaps {
+        PlanCaps {
+            has_splice: self.supports(SyscallOpKind::Splice),
+            has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
+            cpu_bound: false,
+        }
     }
 
     /// Hands `descriptor` to the engine, which owns it from now on, and
@@ -2063,67 +2181,43 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if graph.is_empty() {
             return Ok(heapless::Vec::new());
         }
-        let preds = graph.preds();
-        let buffers_needed = match self.check_graph(&graph, &preds) {
+        let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
+        let planned = graph.shape().plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers);
+        let preds = planned.preds();
+        let sources = planned_sources(&planned);
+        let buffers_needed = match self.check_planned_graph(&graph, &planned, &preds, &sources) {
             Ok(needed) => needed,
             Err(error) => return Err(RejectedGraph { error, graph }),
         };
         let free = self.slots.capacity().saturating_sub(self.slots.len());
-        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
-        let has_splice = self.supports(SyscallOpKind::Splice);
         if free < graph.len() || self.handoff_pool.available() < buffers_needed {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
         let Some(record) = self.graphs.vacant() else {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         };
         let key = record.key();
-        let holders_table = graph.buffer_holders();
-        let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
-        for (node, op) in graph.ops().iter().enumerate() {
-            let holders = match op {
-                GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => {
-                    holders_table.get(node).copied().unwrap_or_else(|| steps::bit(node))
-                }
-                GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
-                    match transfer_route(&self.files, from, to, *len, has_copy, has_splice) {
-                        Ok(TransferRoute::Bounce(_)) => steps::bit(node),
-                        Ok(TransferRoute::Direct(_)) | Err(_) => continue,
-                    }
-                }
-                GraphOp::Syscall(_)
-                | GraphOp::WriteSeekable { .. }
-                | GraphOp::SendSequential { .. } => continue,
-            };
-            if let (Some(slot), Some(memory)) = (buffers.get_mut(node), self.handoff_pool.take()) {
-                *slot = Some(GraphBuf { memory, len: 0, holders });
-            }
-        }
-        let mut cookies = heapless::Vec::new();
-        for (node, op) in graph.into_ops().into_iter().enumerate() {
-            // Counted free above, and the scope caps the table at what
-            // a cookie's slot field holds.
-            let Some(vacant) = self.slots.vacant() else {
-                slot_vanished();
-            };
-            let (index, generation) = vacant.key();
-            let Ok(slot) = u24::try_new(index) else {
-                slot_vanished();
-            };
-            let cookie = CompletionCookie::for_slot(op.cookie_kind(), slot, generation);
-            let on = count_flights_for_regs(&mut self.files, op.registrations());
-            let hold = on.map(|id| {
-                let registered = self.files.get(id?.index, id?.generation)?;
-                Some(Arc::clone(&registered.descriptor))
-            });
-            let member = Member { graph: key, node };
-            let phase = FlightPhase::Pending(op);
-            vacant.insert(Flight { backend: None, phase, hold, on, graph: Some(member) });
-            // As many cookies as operations, at most `MAX_NODES`.
-            cookies.push(cookie).ok();
-        }
+        let planned_len = planned.len();
+        let (mut planned_ops, orig_kinds) = build_planned_ops(graph, &planned, &sources);
+        let buffers = lease_graph_buffers(
+            &self.files,
+            &mut self.handoff_pool,
+            &planned_ops,
+            planned_len,
+            has_copy,
+            has_splice,
+        );
+        let (tickets, cookies) = insert_graph_slots(
+            &mut self.slots,
+            &mut self.files,
+            key,
+            &planned,
+            &orig_kinds,
+            &mut planned_ops,
+        );
         let (progress, step) = Progress::begin(&preds);
-        let tickets = cookies.iter().copied().map(Ticket::new).collect();
         record.insert(GraphRecord {
             preds,
             cookies,
@@ -2135,36 +2229,130 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Ok(tickets)
     }
 
-    /// Whether every operation of `graph` could be accepted: a backend runs
-    /// its kind, what it names is registered, and any handoff buffer length
-    /// fits [`Config::handoff_buffer_size`]. Returns how many preallocated
-    /// handoff/bounce buffers the graph needs.
-    fn check_graph(&self, graph: &OpGraph<'env, S>, preds: &[u64]) -> Result<usize, Error> {
+    fn graph_splice_masks(&self, graph: &OpGraph<'env, S>) -> (u64, u64) {
+        let mut pipes = 0_u64;
+        let mut peers = 0_u64;
+        for (node, op) in graph.ops().iter().enumerate() {
+            let bit = steps::bit(node);
+            let (is_pipe, is_peer) = node_splice_flags(&self.files, op);
+            if is_pipe {
+                pipes |= bit;
+            }
+            if is_peer {
+                peers |= bit;
+            }
+        }
+        (pipes, peers)
+    }
+
+    /// Whether every operation of `planned` could be accepted: a backend runs
+    /// its kind, what it names is registered, and any unfused handoff buffer
+    /// length fits [`Config::handoff_buffer_size`]. Returns how many
+    /// preallocated handoff/bounce buffers the planned graph needs.
+    fn check_planned_graph(
+        &self,
+        graph: &OpGraph<'env, S>,
+        planned: &PlannedGraph,
+        preds: &[u64],
+        sources: &PlanSources,
+    ) -> Result<usize, Error> {
         let mut buffers_needed = 0_usize;
-        for (op, &pred) in graph.ops().iter().zip(preds) {
-            match op {
-                GraphOp::Syscall(sys_op) => {
-                    self.check_syscall_node(sys_op, pred, &mut buffers_needed)?;
+        for ((p_node, &pred), &(first, second)) in
+            planned.nodes().iter().zip(preds).zip(sources.iter().take(planned.len()))
+        {
+            match (first, second) {
+                (Some(orig), None) => {
+                    let op = graph
+                        .ops()
+                        .get(usize::from(orig))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    self.check_unfused_node(graph, op, pred, &mut buffers_needed)?;
                 }
-                GraphOp::ReadSeekable { file, offset, len } => {
-                    self.check_handoff_read(file.id(), *offset, *len, true)?;
-                    buffers_needed = buffers_needed.saturating_add(1);
+                (Some(prod), Some(cons)) => {
+                    let prod_op = graph
+                        .ops()
+                        .get(usize::from(prod))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    let cons_op = graph
+                        .ops()
+                        .get(usize::from(cons))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    self.check_fused_node(p_node.op, prod_op, cons_op)?;
                 }
-                GraphOp::RecvSequential { stream, len } => {
-                    self.check_handoff_read(stream.id(), 0, *len, false)?;
-                    buffers_needed = buffers_needed.saturating_add(1);
-                }
-                GraphOp::WriteSeekable { file, offset, source } => {
-                    let len = handoff_producer_len(graph, *source);
-                    self.check_handoff_write(file.id(), Some(*offset), true, len)?;
-                }
-                GraphOp::SendSequential { stream, source } => {
-                    let len = handoff_producer_len(graph, *source);
-                    self.check_handoff_write(stream.id(), None, false, len)?;
-                }
+                (None, _) => return Err(Error::new(ErrorKind::InvalidInput)),
             }
         }
         Ok(buffers_needed)
+    }
+
+    fn check_unfused_node(
+        &self,
+        graph: &OpGraph<'env, S>,
+        op: &GraphOp<'env, S>,
+        pred: u64,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        match op {
+            GraphOp::Syscall(sys_op) => {
+                self.check_syscall_node(sys_op, pred, buffers_needed)?;
+            }
+            GraphOp::ReadSeekable { file, offset, len } => {
+                self.check_handoff_read(file.id(), *offset, *len, true)?;
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            GraphOp::RecvSequential { stream, len } => {
+                self.check_handoff_read(stream.id(), 0, *len, false)?;
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            GraphOp::WriteSeekable { file, offset, source } => {
+                let len = handoff_producer_len(graph, *source);
+                self.check_handoff_write(file.id(), Some(*offset), true, len)?;
+            }
+            GraphOp::SendSequential { stream, source } => {
+                let len = handoff_producer_len(graph, *source);
+                self.check_handoff_write(stream.id(), None, false, len)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fused_node(
+        &self,
+        planned_op: NodeOp,
+        prod: &GraphOp<'env, S>,
+        cons: &GraphOp<'env, S>,
+    ) -> Result<(), Error> {
+        if planned_op == NodeOp::CopyFileRange {
+            let (
+                GraphOp::ReadSeekable { file: from, offset: from_off, .. },
+                GraphOp::WriteSeekable { file: to, offset: to_off, .. },
+            ) = (prod, cons)
+            else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            self.ensure_routable(SyscallOpKind::CopyFileRange)?;
+            file_offset(*from_off)?;
+            file_offset(*to_off)?;
+            resolve(&self.files, (*from).into())?;
+            resolve(&self.files, (*to).into())?;
+            return Ok(());
+        }
+        if planned_op == NodeOp::Splice {
+            self.ensure_routable(SyscallOpKind::Splice)?;
+            let (from, from_off, _) =
+                handoff_in_end(prod).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let (to, to_off) = handoff_out_end(cons).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            if let Some(off) = from_off {
+                file_offset(off)?;
+            }
+            if let Some(off) = to_off {
+                file_offset(off)?;
+            }
+            resolve(&self.files, from.into())?;
+            resolve(&self.files, to.into())?;
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::InvalidInput))
     }
 
     fn check_syscall_node(
@@ -2455,13 +2643,22 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // Only a running operation gets a cancel request; this keeps
         // io_uring's completion-queue budget of two entries per operation.
         // A graph node that has not started ends with its descendants.
+        // A fused partner slot forwards to its carrier; an already-resolved
+        // partner is waiting in `ready`.
         let backend = match (&flight.phase, flight.backend) {
+            (FlightPhase::FusedPartner { carrier }, _) => {
+                let carrier = *carrier;
+                self.request_cancel(carrier);
+                return;
+            }
             (FlightPhase::Running(_), Some(backend)) => backend,
             (FlightPhase::Pending(_), _) => {
                 self.cancel_node(member);
                 return;
             }
-            (FlightPhase::Running(_) | FlightPhase::Canceling(_), _) => return,
+            (FlightPhase::Resolved(_) | FlightPhase::Running(_) | FlightPhase::Canceling(_), _) => {
+                return;
+            }
         };
         match Lane::of(backend) {
             // An inline operation has finished already.
@@ -2476,11 +2673,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.slots.update(index, generation, |flight| Flight {
             phase: match flight.phase {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
-                other @ (FlightPhase::Pending(_) | FlightPhase::Canceling(_)) => other,
+                other @ (FlightPhase::Pending(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::Resolved(_)) => other,
             },
             ..flight
         });
-        // Its pending descendants end now; it ends with its own event.
+        // Its pending descendants end now; linked descendants get a backend
+        // cancel request; it ends with its own event.
         self.cancel_node(member);
     }
 
@@ -2500,22 +2701,27 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Carries out what a graph's progress asked for, and what starting
     /// nodes leads to, until nothing is left to do: ended nodes are
-    /// queued as cancelled without effect, started ones offered to their
-    /// backends, and a node no backend takes fails without effect, ending
-    /// its pending descendants (ruling 0142). Releases any handoff buffers
-    /// whose holders have all ended and forgets the graph once all nodes
-    /// ended.
+    /// queued as cancelled without effect, linked descendants receive a
+    /// backend cancel request, started ones offered to their backends
+    /// (linking linear chains onto `io_uring` `IOSQE_IO_LINK` where safe),
+    /// and a node no backend takes fails without effect, ending its
+    /// pending descendants (ruling 0142). Releases any handoff buffers whose
+    /// holders have all ended and forgets the graph once all nodes ended.
     fn advance(&mut self, key: (u32, u16), first: Step) {
         let mut step = first;
         while step != Step::default() {
             for node in steps::nodes(step.end) {
                 self.end_unstarted(key, node);
             }
+            for node in steps::nodes(step.cancel_linked) {
+                self.cancel_linked_member(key, node);
+            }
             let mut next = Step::default();
             for node in steps::nodes(step.start) {
-                let failed = self.start_member(key, node);
+                let failed = self.start_from(key, node);
                 next.start |= failed.start;
                 next.end |= failed.end;
+                next.cancel_linked |= failed.cancel_linked;
             }
             step = next;
         }
@@ -2527,6 +2733,118 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if done && let Some(record) = self.graphs.remove(key.0, key.1) {
             debug_assert!(record.buffers.iter().all(Option::is_none));
         }
+    }
+
+    fn cancel_linked_member(&mut self, key: (u32, u16), node: usize) {
+        let Some(cookie) = self.node_cookie(key, node) else {
+            return;
+        };
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let Some(Flight {
+            phase: FlightPhase::Running(_),
+            backend: Some(Backend::LinuxIoUring),
+            ..
+        }) = self.slots.get(index, generation)
+        else {
+            return;
+        };
+        self.primary.cancel(cookie);
+        self.slots.update(index, generation, |flight| Flight {
+            phase: match flight.phase {
+                FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
+                other @ (FlightPhase::Pending(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::Resolved(_)) => other,
+            },
+            ..flight
+        });
+    }
+
+    fn start_from(&mut self, key: (u32, u16), head: usize) -> Step {
+        if !self.primary.links() || self.primary.max_chain_len() < 2 {
+            return self.start_member(key, head);
+        }
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_inline = self.inline.is_some();
+        let limit = self.primary.max_chain_len().min(MAX_NODES);
+        let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
+        let mut chain_items: heapless::Vec<(CompletionCookie, Request<'_>, Expect), MAX_NODES> =
+            heapless::Vec::new();
+        let mut pending_reads = [None::<u32>; MAX_NODES];
+        let mut cur = Some(head);
+        while let Some(node) = cur {
+            if chain_nodes.len() >= limit {
+                break;
+            }
+            let Some(candidate) = chain_candidate(
+                &self.files,
+                &self.reservations,
+                &self.graphs,
+                &self.primary,
+                self.pcb,
+                &self.slots,
+                has_inline,
+                has_copy,
+                has_splice,
+                key,
+                node,
+                &pending_reads,
+            ) else {
+                break;
+            };
+            chain_nodes.push(node).ok();
+            chain_items.push((candidate.cookie, candidate.request, candidate.expect)).ok();
+            if let Some((buf_node, len)) = candidate.produced_read
+                && let Some(slot) = pending_reads.get_mut(buf_node)
+            {
+                *slot = Some(len);
+            }
+            cur = candidate.can_precede.then(|| self.pending_linear_successor(key, node)).flatten();
+        }
+        if chain_nodes.len() < 2 {
+            drop(chain_items);
+            return self.start_member(key, head);
+        }
+        let start = self
+            .primary
+            .start_chain(chain_items.iter().map(|(cookie, request, _)| (*cookie, request)));
+        if !matches!(start, Start::Accepted) {
+            drop(chain_items);
+            return self.start_member(key, head);
+        }
+        let accepted: heapless::Vec<(usize, CompletionCookie, Expect), MAX_NODES> = chain_nodes
+            .iter()
+            .zip(chain_items.iter())
+            .map(|(&node, (cookie, _, expect))| (node, *cookie, *expect))
+            .collect();
+        drop(chain_items);
+        if let Some(record) = self.graphs.get_mut(key.0, key.1) {
+            record_linked_chain(record, &chain_nodes, &accepted);
+        }
+        for (_, cookie, _) in accepted {
+            let (index, generation) = (cookie.slot().value(), cookie.generation());
+            self.slots.update(index, generation, |flight| Flight {
+                backend: Some(Backend::LinuxIoUring),
+                phase: match flight.phase {
+                    FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
+                    other @ (FlightPhase::Running(_)
+                    | FlightPhase::Canceling(_)
+                    | FlightPhase::FusedPartner { .. }
+                    | FlightPhase::Resolved(_)) => other,
+                },
+                // Keep `hold` until completion so the kernel can resolve linked
+                // descriptors when queued SQEs start.
+                ..flight
+            });
+        }
+        Step::default()
+    }
+
+    fn pending_linear_successor(&self, key: (u32, u16), cur: usize) -> Option<usize> {
+        let record = self.graphs.get(key.0, key.1)?;
+        sole_linear_successor(&record.preds, record.progress, cur)
     }
 
     fn release_graph_buffers(&mut self, key: (u32, u16)) {
@@ -2600,7 +2918,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 debug_assert!(false, "started a graph node that is not pending: {cookie:?}");
                 return Ok(Expect::Success);
             };
-            let bounce = bounce_plan_for(&self.files, op, has_copy, has_splice)?;
+            let bounce = planned_bounce_plan(&self.files, op, has_copy, has_splice)?;
             (*graph, bounce)
         };
         if let Some(plan) = maybe_bounce {
@@ -2621,6 +2939,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             has_splice,
             op,
             member,
+            None,
         )?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
@@ -2628,8 +2947,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
-        if let Some(Flight { phase: FlightPhase::Pending(GraphOp::Syscall(sys_op)), .. }) =
-            self.slots.get(index, generation)
+        if let Some(Flight {
+            phase: FlightPhase::Pending(PlannedOp::Direct(GraphOp::Syscall(sys_op))),
+            ..
+        }) = self.slots.get(index, generation)
         {
             begin_change(&self.reservations, sys_op);
         }
@@ -2637,8 +2958,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             backend: Some(backend),
             hold: [None, None],
             phase: match flight.phase {
-                FlightPhase::Pending(op) => FlightPhase::Running(held_for_graph_op(op)),
-                other @ (FlightPhase::Running(_) | FlightPhase::Canceling(_)) => other,
+                FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
+                other @ (FlightPhase::Running(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::Resolved(_)) => other,
             },
             ..flight
         });
@@ -2801,26 +3125,45 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn finish(&mut self, event: Event) -> Option<Completion<S>> {
+        enum FinishMode {
+            Normal,
+            Bounce,
+            Resolved,
+        }
         let cookie = event.cookie;
         let (index, generation) = (cookie.slot().value(), cookie.generation());
-        let is_bounce = {
+        let mode = {
             let Some(flight) = self.slots.get(index, generation) else {
                 debug_assert!(false, "completion for an unknown operation: {cookie:?}");
                 return None;
             };
-            matches!(
-                flight.phase,
+            match &flight.phase {
                 FlightPhase::Running(Held::TransferBounce(_))
-                    | FlightPhase::Canceling(Held::TransferBounce(_))
-            )
+                | FlightPhase::Canceling(Held::TransferBounce(_)) => FinishMode::Bounce,
+                FlightPhase::Resolved(_) => FinishMode::Resolved,
+                FlightPhase::Pending(_)
+                | FlightPhase::Running(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. } => FinishMode::Normal,
+            }
         };
-        if is_bounce {
-            return self.finish_bounce(event);
+        match mode {
+            FinishMode::Bounce => return self.finish_bounce(event),
+            FinishMode::Resolved => {
+                let flight = self.slots.remove(index, generation)?;
+                uncount_flights(&mut self.files, flight.on);
+                let FlightPhase::Resolved(outcome) = flight.phase else {
+                    return None;
+                };
+                return Some(Completion { cookie, outcome, done: Done::Handoff });
+            }
+            FinishMode::Normal => {}
         }
         let flight = self.slots.remove(index, generation)?;
         uncount_flights(&mut self.files, flight.on);
         let member = flight.graph;
-        let started = !matches!(flight.phase, FlightPhase::Pending(_));
+        let started = matches!(flight.phase, FlightPhase::Running(_) | FlightPhase::Canceling(_));
+        let fused_partner = flight.phase.fused_partner();
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -2856,7 +3199,22 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if started && let Some(member) = member {
             self.node_ended(member, outcome);
         }
-        Some(Completion { cookie, outcome, done })
+        let reported_outcome = if let Some(partner) = fused_partner {
+            self.resolve_fused_partner(partner, outcome);
+            map_fused_outcome(outcome, FusedRole::Consumer)
+        } else {
+            outcome
+        };
+        Some(Completion { cookie, outcome: reported_outcome, done })
+    }
+
+    fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
+        let producer_outcome = map_fused_outcome(outcome, FusedRole::Producer);
+        self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
+            phase: FlightPhase::Resolved(producer_outcome),
+            ..flight
+        });
+        self.ready.push_back(Event::new(partner, Ok(0)));
     }
 
     fn finish_bounce(&mut self, mut event: Event) -> Option<Completion<S>> {
@@ -2934,8 +3292,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .slots
             .iter()
             .filter_map(|(index, generation, flight)| {
-                // A pending graph node ends with its descendants.
-                if matches!(flight.phase, FlightPhase::Canceling(_)) {
+                // A pending graph node ends with its descendants; fused partners
+                // wait on their carrier, and resolved slots wait in `ready`.
+                if matches!(
+                    flight.phase,
+                    FlightPhase::Canceling(_)
+                        | FlightPhase::FusedPartner { .. }
+                        | FlightPhase::Resolved(_)
+                ) {
                     return None;
                 }
                 // Drivers key operations by the full cookie, kind included.
@@ -3007,6 +3371,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) const fn handoff_buffers_total(&self) -> usize {
         self.handoff_pool.total()
+    }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
+    pub(crate) fn linked_chains(&self) -> Option<u64> {
+        if let Primary::Uring(driver) = &self.primary { Some(driver.linked_chains) } else { None }
     }
 }
 
@@ -3732,13 +4102,469 @@ const fn end_op_kind(medium: Medium, seekable: bool, flow: Flow) -> SyscallOpKin
     end_op(medium, seekable, flow).as_kind()
 }
 
-fn bounce_plan_for<S: KernelSource>(
+type PlanSources = [(Option<u16>, Option<u16>); MAX_NODES];
+
+fn node_splice_flags<S: KernelSource>(
     files: &Slots<RegisteredFile>,
     op: &GraphOp<'_, S>,
+) -> (bool, bool) {
+    match op {
+        GraphOp::ReadSeekable { .. } | GraphOp::WriteSeekable { .. } => (false, true),
+        GraphOp::RecvSequential { stream, .. } | GraphOp::SendSequential { stream, .. } => {
+            let Ok(target) = resolve(files, stream.id().into()) else {
+                return (false, false);
+            };
+            match medium(target) {
+                Medium::Pipe => (true, true),
+                Medium::Socket => (false, true),
+                Medium::Other => (false, false),
+            }
+        }
+        GraphOp::Syscall(_) => (false, false),
+    }
+}
+
+fn planned_sources(planned: &PlannedGraph) -> PlanSources {
+    let mut sources: PlanSources = [(None, None); MAX_NODES];
+    for (orig, target) in planned.outcome_map().iter().enumerate() {
+        let Ok(orig_u16) = u16::try_from(orig) else {
+            continue;
+        };
+        match *target {
+            OutcomeTarget::Direct(p)
+            | OutcomeTarget::FromFused { planned_node: p, role: FusedRole::Producer } => {
+                if let Some(slot) = sources.get_mut(usize::from(p)) {
+                    slot.0 = Some(orig_u16);
+                }
+            }
+            OutcomeTarget::FromFused { planned_node: p, role: FusedRole::Consumer } => {
+                if let Some(slot) = sources.get_mut(usize::from(p)) {
+                    slot.1 = Some(orig_u16);
+                }
+            }
+        }
+    }
+    sources
+}
+
+fn lease_graph_buffers<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    handoff_pool: &mut HandoffPool,
+    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_len: usize,
+    has_copy: bool,
+    has_splice: bool,
+) -> [Option<GraphBuf>; MAX_NODES] {
+    let mut holders = [0_u64; MAX_NODES];
+    let mut needs_buf = [false; MAX_NODES];
+    for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
+        let Some(PlannedOp::Direct(op)) = slot else {
+            continue;
+        };
+        record_buffer_holder(files, op, node, has_copy, has_splice, &mut holders, &mut needs_buf);
+    }
+    let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
+    for (node, (&need, &mask)) in needs_buf.iter().zip(holders.iter()).enumerate().take(planned_len)
+    {
+        if need && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take()) {
+            *slot = Some(GraphBuf { memory, len: 0, holders: mask });
+        }
+    }
+    buffers
+}
+
+fn record_buffer_holder<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    op: &GraphOp<'_, S>,
+    node: usize,
+    has_copy: bool,
+    has_splice: bool,
+    holders: &mut [u64; MAX_NODES],
+    needs_buf: &mut [bool; MAX_NODES],
+) {
+    match op {
+        GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => {
+            set_mask_and_need(holders, needs_buf, node);
+        }
+        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
+            if let Some(mask) = holders.get_mut(usize::from(*source)) {
+                *mask |= steps::bit(node);
+            }
+        }
+        GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
+            if matches!(
+                transfer_route(files, from, to, *len, has_copy, has_splice),
+                Ok(TransferRoute::Bounce(_))
+            ) {
+                set_mask_and_need(holders, needs_buf, node);
+            }
+        }
+        GraphOp::Syscall(_) => {}
+    }
+}
+
+fn set_mask_and_need(
+    holders: &mut [u64; MAX_NODES],
+    needs_buf: &mut [bool; MAX_NODES],
+    node: usize,
+) {
+    if let Some(mask) = holders.get_mut(node) {
+        *mask |= steps::bit(node);
+    }
+    if let Some(flag) = needs_buf.get_mut(node) {
+        *flag = true;
+    }
+}
+
+fn insert_graph_slots<'env, S: KernelSource>(
+    slots: &mut Slots<Flight<'env, S>>,
+    files: &mut Slots<RegisteredFile>,
+    key: (u32, u16),
+    planned: &PlannedGraph,
+    orig_kinds: &[SyscallOpKind; MAX_NODES],
+    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+) -> (heapless::Vec<Ticket<'env, Running>, MAX_NODES>, heapless::Vec<CompletionCookie, MAX_NODES>) {
+    let mut partner_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
+    let mut planned_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
+    let mut tickets = heapless::Vec::new();
+    for (orig, &target) in planned.outcome_map().iter().enumerate() {
+        let cookie = match target {
+            OutcomeTarget::FromFused { planned_node, role: FusedRole::Producer } => {
+                let kind = orig_kinds.get(orig).copied().unwrap_or(SyscallOpKind::Read);
+                let c = insert_fused_partner_slot(slots, kind);
+                store_cookie(&mut partner_cookies, usize::from(planned_node), c);
+                c
+            }
+            OutcomeTarget::FromFused { planned_node, role: FusedRole::Consumer } => {
+                let p = usize::from(planned_node);
+                let partner = partner_cookies.get(p).copied().flatten();
+                let c = insert_planned_slot(slots, files, key, p, planned_ops, partner);
+                store_cookie(&mut planned_cookies, p, c);
+                c
+            }
+            OutcomeTarget::Direct(planned_node) => {
+                let p = usize::from(planned_node);
+                let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                store_cookie(&mut planned_cookies, p, c);
+                c
+            }
+        };
+        tickets.push(Ticket::new(cookie)).ok();
+    }
+    let cookies = planned_cookies.into_iter().take(planned.len()).flatten().collect();
+    (tickets, cookies)
+}
+
+fn store_cookie(
+    table: &mut [Option<CompletionCookie>; MAX_NODES],
+    idx: usize,
+    cookie: CompletionCookie,
+) {
+    if let Some(slot) = table.get_mut(idx) {
+        *slot = Some(cookie);
+    }
+}
+
+fn insert_fused_partner_slot<S: KernelSource>(
+    slots: &mut Slots<Flight<'_, S>>,
+    kind: SyscallOpKind,
+) -> CompletionCookie {
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(kind, slot, generation);
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::FusedPartner { carrier: cookie },
+        hold: [None, None],
+        on: [None, None],
+        graph: None,
+    });
+    cookie
+}
+
+fn insert_planned_slot<'env, S: KernelSource>(
+    slots: &mut Slots<Flight<'env, S>>,
+    files: &mut Slots<RegisteredFile>,
+    key: (u32, u16),
+    planned_node: usize,
+    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+    partner: Option<CompletionCookie>,
+) -> CompletionCookie {
+    let Some(mut op) = planned_ops.get_mut(planned_node).and_then(Option::take) else {
+        slot_vanished();
+    };
+    if let Some(partner_cookie) = partner {
+        set_fused_partner(&mut op, partner_cookie);
+    }
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(op.cookie_kind(), slot, generation);
+    let on = count_flights_for_regs(files, op.registrations());
+    let hold = on.map(|id| {
+        let registered = files.get(id?.index, id?.generation)?;
+        Some(Arc::clone(&registered.descriptor))
+    });
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::Pending(op),
+        hold,
+        on,
+        graph: Some(Member { graph: key, node: planned_node }),
+    });
+    if let Some(partner_cookie) = partner {
+        slots.update(partner_cookie.slot().value(), partner_cookie.generation(), |flight| Flight {
+            phase: FlightPhase::FusedPartner { carrier: cookie },
+            ..flight
+        });
+    }
+    cookie
+}
+
+fn record_linked_chain(
+    record: &mut GraphRecord,
+    chain_nodes: &[usize],
+    accepted: &[(usize, CompletionCookie, Expect)],
+) {
+    let linked = record.progress.link_chain(&record.preds, chain_nodes);
+    debug_assert!(linked, "validated linear chain must link on graph progress");
+    for &(node, _, expect) in accepted {
+        if let Some(slot) = record.expected.get_mut(node) {
+            *slot = expect;
+        }
+    }
+}
+
+const fn handoff_in_end<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<(ResourceId<'e>, Option<u64>, u32)> {
+    match *op {
+        GraphOp::ReadSeekable { file, offset, len } => Some((file.id(), Some(offset), len)),
+        GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
+        GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } => {
+            None
+        }
+    }
+}
+
+const fn handoff_out_end<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<(ResourceId<'e>, Option<u64>)> {
+    match *op {
+        GraphOp::WriteSeekable { file, offset, .. } => Some((file.id(), Some(offset))),
+        GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
+        GraphOp::Syscall(_) | GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => None,
+    }
+}
+
+fn build_planned_ops<'env, S: KernelSource>(
+    graph: OpGraph<'env, S>,
+    planned: &PlannedGraph,
+    sources: &PlanSources,
+) -> ([Option<PlannedOp<'env, S>>; MAX_NODES], [SyscallOpKind; MAX_NODES]) {
+    let planned_nodes = planned.nodes();
+    let mut orig_slots: [Option<GraphOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
+    let mut orig_kinds = [SyscallOpKind::Timeout; MAX_NODES];
+    for (orig, op) in graph.into_ops().into_iter().enumerate() {
+        if let Some(kind_slot) = orig_kinds.get_mut(orig) {
+            *kind_slot = op.cookie_kind();
+        }
+        if let Some(slot) = orig_slots.get_mut(orig) {
+            *slot = Some(op);
+        }
+    }
+    let placeholder = CompletionCookie::for_slot(SyscallOpKind::Splice, u24::new(0), 0);
+    let mut planned_ops: [Option<PlannedOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
+    for (p, (p_node, &(first, second))) in planned_nodes.iter().zip(sources.iter()).enumerate() {
+        let built = match (first, second) {
+            (Some(orig), None) => {
+                orig_slots.get_mut(usize::from(orig)).and_then(Option::take).map(|mut op| {
+                    remap_handoff_source(planned, &mut op);
+                    PlannedOp::Direct(op)
+                })
+            }
+            (Some(prod), Some(cons)) => {
+                let prod_op = orig_slots.get_mut(usize::from(prod)).and_then(Option::take);
+                let cons_op = orig_slots.get_mut(usize::from(cons)).and_then(Option::take);
+                build_fused_op(p_node.op, prod_op.as_ref(), cons_op.as_ref(), placeholder)
+            }
+            (None, _) => None,
+        };
+        if let Some(slot) = planned_ops.get_mut(p) {
+            *slot = built;
+        }
+    }
+    (planned_ops, orig_kinds)
+}
+
+fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphOp<'_, S>) {
+    let (GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }) = op
+    else {
+        return;
+    };
+    if let Some(OutcomeTarget::Direct(prod_p)) = planned.outcome_target(usize::from(*source)) {
+        *source = prod_p;
+    }
+}
+
+const fn build_fused_op<'env, S: KernelSource>(
+    node_op: NodeOp,
+    prod_op: Option<&GraphOp<'env, S>>,
+    cons_op: Option<&GraphOp<'env, S>>,
+    partner: CompletionCookie,
+) -> Option<PlannedOp<'env, S>> {
+    let (Some(prod), Some(cons)) = (prod_op, cons_op) else {
+        return None;
+    };
+    if matches!(node_op, NodeOp::CopyFileRange)
+        && let (
+            GraphOp::ReadSeekable { file: from, offset: from_offset, len },
+            GraphOp::WriteSeekable { file: to, offset: to_offset, .. },
+        ) = (prod, cons)
+    {
+        return Some(PlannedOp::FusedCopyFileRange {
+            from: *from,
+            from_offset: *from_offset,
+            to: *to,
+            to_offset: *to_offset,
+            len: *len,
+            partner,
+        });
+    }
+    if matches!(node_op, NodeOp::Splice)
+        && let (Some((from, from_offset, len)), Some((to, to_offset))) =
+            (handoff_in_end(prod), handoff_out_end(cons))
+    {
+        return Some(PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, partner });
+    }
+    None
+}
+
+const fn set_fused_partner<S: KernelSource>(
+    op: &mut PlannedOp<'_, S>,
+    new_partner: CompletionCookie,
+) {
+    if let PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } =
+        op
+    {
+        *partner = new_partner;
+    }
+}
+
+fn sole_linear_successor(preds: &[u64], progress: Progress, cur: usize) -> Option<usize> {
+    let cur_bit = steps::bit(cur);
+    let mut only = None;
+    for (node, &pred) in preds.iter().enumerate() {
+        if pred & cur_bit == 0 {
+            continue;
+        }
+        if only.is_some() || pred != cur_bit || !progress.is_pending(steps::bit(node)) {
+            return None;
+        }
+        only = Some(node);
+    }
+    only
+}
+
+struct ChainCandidate<'a> {
+    cookie: CompletionCookie,
+    request: Request<'a>,
+    expect: Expect,
+    can_precede: bool,
+    produced_read: Option<(usize, u32)>,
+}
+
+#[expect(clippy::too_many_arguments, reason = "disjoint engine borrows keep lanes free")]
+fn chain_candidate<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    reservations: &Slots<Registration>,
+    graphs: &Slots<GraphRecord>,
+    primary: &Primary<'_>,
+    pcb: &ProcessControlBlock,
+    slots: &Slots<Flight<'_, S>>,
+    has_inline: bool,
+    has_copy: bool,
+    has_splice: bool,
+    key: (u32, u16),
+    node: usize,
+    pending_reads: &[Option<u32>; MAX_NODES],
+) -> Option<ChainCandidate<'a>> {
+    let record = graphs.get(key.0, key.1)?;
+    let cookie = record.cookies.get(node).copied()?;
+    let Flight { phase: FlightPhase::Pending(op), graph, .. } =
+        slots.get(cookie.slot().value(), cookie.generation())?
+    else {
+        return None;
+    };
+    if matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
+        || matches!(planned_bounce_plan(files, op, has_copy, has_splice), Ok(Some(_)) | Err(_))
+    {
+        return None;
+    }
+    let override_len = match op {
+        PlannedOp::Direct(
+            GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. },
+        ) => pending_reads.get(usize::from(*source)).copied().flatten(),
+        PlannedOp::Direct(_)
+        | PlannedOp::FusedCopyFileRange { .. }
+        | PlannedOp::FusedSplice { .. } => None,
+    };
+    let (request, expect) = start_node_request(
+        files,
+        reservations,
+        graphs,
+        primary,
+        pcb,
+        has_copy,
+        has_splice,
+        op,
+        *graph,
+        override_len,
+    )
+    .ok()?;
+    let inline_takes = has_inline && Inline::handles(&request);
+    if !primary.supports(request.kind())
+        || inline_takes
+        || matches!(request.kind(), SyscallOpKind::SignalWait | SyscallOpKind::LinkTimeout)
+    {
+        return None;
+    }
+    let can_precede = !matches!(op, PlannedOp::Direct(GraphOp::RecvSequential { .. }))
+        && !matches!(request, Request::Send { .. } | Request::SendZeroCopy { .. });
+    let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
+        Some((node, len))
+    } else {
+        None
+    };
+    Some(ChainCandidate { cookie, request, expect, can_precede, produced_read })
+}
+
+fn planned_granule_change<S: KernelSource>(
+    op: &PlannedOp<'_, S>,
+    files: &Slots<RegisteredFile>,
+) -> Result<Option<HeldRange>, Error> {
+    let PlannedOp::Direct(GraphOp::Syscall(sys_op)) = op else {
+        return Ok(None);
+    };
+    granule_change(sys_op, files)
+}
+
+fn planned_bounce_plan<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    op: &PlannedOp<'_, S>,
     has_copy: bool,
     has_splice: bool,
 ) -> Result<Option<BouncePlan>, Error> {
-    let GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) = op else {
+    let PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) = op else {
         return Ok(None);
     };
     match transfer_route(files, from, to, *len, has_copy, has_splice)? {
@@ -3756,11 +4582,12 @@ fn start_node_request<'a, S: KernelSource>(
     pcb: &ProcessControlBlock,
     has_copy: bool,
     has_splice: bool,
-    op: &GraphOp<'_, S>,
+    op: &PlannedOp<'_, S>,
     member: Option<Member>,
+    override_len: Option<u32>,
 ) -> Result<(Request<'a>, Expect), Error> {
     match op {
-        GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
+        PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) => {
             let TransferRoute::Direct(request) =
                 transfer_route(files, from, to, *len, has_copy, has_splice)?
             else {
@@ -3769,22 +4596,22 @@ fn start_node_request<'a, S: KernelSource>(
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
-        GraphOp::Syscall(other) => {
+        PlannedOp::Direct(GraphOp::Syscall(other)) => {
             let request = describe(other, files, reservations, primary, pcb)?;
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
-        GraphOp::ReadSeekable { file, offset, len } => {
+        PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
             let request =
                 graph_read_request(files, graphs, member, file.id(), Some(*offset), true, *len)?;
             Ok((request, Expect::Bytes(*len)))
         }
-        GraphOp::RecvSequential { stream, len } => {
+        PlannedOp::Direct(GraphOp::RecvSequential { stream, len }) => {
             let request =
                 graph_read_request(files, graphs, member, stream.id(), None, false, *len)?;
             Ok((request, Expect::Success))
         }
-        GraphOp::WriteSeekable { file, offset, source } => {
+        PlannedOp::Direct(GraphOp::WriteSeekable { file, offset, source }) => {
             let request = graph_write_request(
                 files,
                 graphs,
@@ -3793,13 +4620,46 @@ fn start_node_request<'a, S: KernelSource>(
                 Some(*offset),
                 true,
                 *source,
+                override_len,
             )?;
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
-        GraphOp::SendSequential { stream, source } => {
-            let request =
-                graph_write_request(files, graphs, member, stream.id(), None, false, *source)?;
+        PlannedOp::Direct(GraphOp::SendSequential { stream, source }) => {
+            let request = graph_write_request(
+                files,
+                graphs,
+                member,
+                stream.id(),
+                None,
+                false,
+                *source,
+                override_len,
+            )?;
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::FusedCopyFileRange { from, from_offset, to, to_offset, len, .. } => {
+            let request = Request::CopyFileRange {
+                from: resolve(files, (*from).into())?,
+                from_offset: Some(file_offset(*from_offset)?),
+                to: resolve(files, (*to).into())?,
+                to_offset: Some(file_offset(*to_offset)?),
+                len: *len,
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, .. } => {
+            let from_offset = from_offset.map(file_offset).transpose()?;
+            let to_offset = to_offset.map(file_offset).transpose()?;
+            let request = Request::Splice {
+                from: resolve(files, (*from).into())?,
+                from_offset,
+                to: resolve(files, (*to).into())?,
+                to_offset,
+                len: *len,
+            };
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
@@ -3829,6 +4689,7 @@ fn graph_read_request<'a>(
     end_request(files, id, offset, seekable, raw, Flow::In)
 }
 
+#[expect(clippy::too_many_arguments, reason = "explicit graph handoff endpoint arguments")]
 fn graph_write_request<'a>(
     files: &'a Slots<RegisteredFile>,
     graphs: &Slots<GraphRecord>,
@@ -3837,6 +4698,7 @@ fn graph_write_request<'a>(
     offset: Option<u64>,
     seekable: bool,
     source: u16,
+    override_len: Option<u32>,
 ) -> Result<Request<'a>, Error> {
     let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
     let buf = graphs
@@ -3844,7 +4706,12 @@ fn graph_write_request<'a>(
         .and_then(|record| record.buffers.get(usize::from(source)))
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(buf.len));
+    let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+    let len = override_len.unwrap_or(buf.len);
+    if len > cap {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::Out)
 }
 
@@ -3904,13 +4771,15 @@ fn count_flights_for_regs(
     })
 }
 
-fn held_for_graph_op<S: KernelSource>(op: GraphOp<'_, S>) -> Held<S, Running> {
+fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running> {
     match op {
-        GraphOp::Syscall(sys_op) => Held::submit(sys_op),
-        GraphOp::ReadSeekable { .. } => Held::HandoffRead,
-        GraphOp::RecvSequential { .. } => Held::HandoffRecv,
-        GraphOp::WriteSeekable { .. } => Held::HandoffWrite,
-        GraphOp::SendSequential { .. } => Held::HandoffSend,
+        PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
+        PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
+        PlannedOp::Direct(GraphOp::RecvSequential { .. }) => Held::HandoffRecv,
+        PlannedOp::Direct(GraphOp::WriteSeekable { .. }) => Held::HandoffWrite,
+        PlannedOp::Direct(GraphOp::SendSequential { .. }) => Held::HandoffSend,
+        PlannedOp::FusedCopyFileRange { partner, .. } => Held::FusedCopyFileRange { partner },
+        PlannedOp::FusedSplice { partner, .. } => Held::FusedSplice { partner },
     }
 }
 
@@ -3957,7 +4826,11 @@ fn bounce_of<S: KernelSource>(
             let cap = u32::try_from(cap).unwrap_or(u32::MAX);
             Some((bounce.source, bounce.dest, bounce.stage, ptr, cap, true))
         }
-        FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Canceling(_) => None,
+        FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::Resolved(_) => None,
     }
 }
 
@@ -3972,9 +4845,11 @@ fn update_bounce_stage<S: KernelSource>(
         FlightPhase::Canceling(Held::TransferBounce(bounce)) => {
             FlightPhase::Canceling(Held::TransferBounce(BounceTransfer { stage, ..bounce }))
         }
-        other @ (FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Canceling(_)) => {
-            other
-        }
+        other @ (FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::Resolved(_)) => other,
     }
 }
 
@@ -3989,7 +4864,11 @@ fn take_bounce_heap<S: KernelSource>(phase: FlightPhase<'_, S>) -> Option<Heap> 
             // SAFETY: as above.
             Some(unsafe { bounce.buf.complete() }.into_source())
         }
-        FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Canceling(_) => None,
+        FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::Resolved(_) => None,
     }
 }
 
@@ -4490,7 +5369,7 @@ mod outcome_tests {
             buf,
             offset: None,
         };
-        let Done::Read(buf) = unstarted(GraphOp::Syscall(read)) else {
+        let Done::Read(buf) = unstarted(PlannedOp::Direct(GraphOp::Syscall(read))) else {
             panic!("a read");
         };
         assert!(buf.as_slice().is_empty(), "nothing read");
@@ -4501,16 +5380,34 @@ mod outcome_tests {
             buf,
             offset: None,
         };
-        let Done::Write(buf) = unstarted(GraphOp::Syscall(write)) else {
+        let Done::Write(buf) = unstarted(PlannedOp::Direct(GraphOp::Syscall(write))) else {
             panic!("a write");
         };
         assert_eq!(buf.as_slice(), b"obol", "handed back as given");
-        let handoff = GraphOp::<Heap>::ReadSeekable {
+        let handoff = PlannedOp::Direct(GraphOp::<Heap>::ReadSeekable {
             file: Registered::new(ResourceId::new(0, 0)),
             offset: 0,
             len: 4,
-        };
+        });
         assert!(matches!(unstarted(handoff), Done::Handoff));
+        let fused_cfr = PlannedOp::<Heap>::FusedCopyFileRange {
+            from: Registered::new(ResourceId::new(0, 0)),
+            from_offset: 0,
+            to: Registered::new(ResourceId::new(1, 0)),
+            to_offset: 0,
+            len: 4,
+            partner: cookie,
+        };
+        assert!(matches!(unstarted(fused_cfr), Done::Handoff));
+        let fused_splice = PlannedOp::<Heap>::FusedSplice {
+            from: ResourceId::new(0, 0),
+            from_offset: None,
+            to: ResourceId::new(1, 0),
+            to_offset: Some(0),
+            len: 4,
+            partner: cookie,
+        };
+        assert!(matches!(unstarted(fused_splice), Done::Handoff));
     }
 }
 
@@ -10729,31 +11626,32 @@ mod tests {
                 offset: Some(at),
             };
             let graph = OpGraph::build(|g| {
-                let root = g.add(write(b"a", 0), &[])?;
-                let middle = g.add(write(b"b", 1), &[root])?;
+                let root_a = g.add(write(b"a", 0), &[])?;
+                let root_b = g.add(write(b"d", 3), &[])?;
+                let middle = g.add(write(b"b", 1), &[root_a, root_b])?;
                 g.add(write(b"c", 2), &[middle])?;
                 Ok::<_, Rejected<'_, '_, Heap>>(())
             })
             .expect("graph");
             let mut tickets = engine.submit_graph(graph).expect("graph");
-            // Nothing reaped yet, so the middle node still waits.
-            let middle = tickets.remove(1);
+            // `middle` waits on a join, so it stays pending before any reap.
+            let middle = tickets.remove(2);
             let middle = engine.cancel(middle).cookie();
             let mut outcomes = Vec::new();
             while let Some(done) = engine.wait().expect("wait") {
                 outcomes.push((done.cookie, done.outcome));
             }
-            assert_eq!(outcomes.len(), 3);
+            assert_eq!(outcomes.len(), 4);
             for (cookie, outcome) in outcomes {
-                let expected = if cookie == tickets[0].cookie() {
+                let expected = if cookie == tickets[0].cookie() || cookie == tickets[1].cookie() {
                     TerminalOutcome::Completed(1)
                 } else {
-                    assert!(cookie == middle || cookie == tickets[1].cookie());
+                    assert!(cookie == middle || cookie == tickets[2].cookie());
                     SKIPPED
                 };
                 assert_eq!(outcome, expected);
             }
-            assert_eq!(file_contents(&file, 4), b"a");
+            assert_eq!(file_contents(&file, 4), b"a\0\0d");
         });
     }
 
@@ -10767,13 +11665,26 @@ mod tests {
             })
             .expect("graph");
             let mut tickets = engine.submit_graph(graph).expect("graph");
+            let root_cookie = tickets[0].cookie();
+            let dep_cookie = tickets[1].cookie();
             let started = Instant::now();
             let _canceling = engine.cancel(tickets.remove(0));
-            let first = only(engine);
-            // The dependent ends at once, before the backend reports.
-            assert_eq!((first.cookie, first.outcome), (tickets[0].cookie(), SKIPPED));
-            let root = only(engine);
-            assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            if engine.linked_chains().is_none() {
+                let first = only(engine);
+                // The dependent ends at once, before the backend reports.
+                assert_eq!((first.cookie, first.outcome), (dep_cookie, SKIPPED));
+                let root = only(engine);
+                assert_eq!(root.cookie, root_cookie);
+                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            } else {
+                let first = only(engine);
+                let second = only(engine);
+                let (root, dep) =
+                    if first.cookie == root_cookie { (first, second) } else { (second, first) };
+                assert_eq!((root.cookie, dep.cookie), (root_cookie, dep_cookie));
+                assert_eq!(dep.outcome, SKIPPED);
+                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            }
             assert!(started.elapsed() < Duration::from_secs(30));
             assert!(engine.wait().expect("wait").is_none());
         });
@@ -10897,14 +11808,29 @@ mod tests {
                 ),
                 "{root_outcome:?}"
             );
-            assert_eq!(dependent, Some(SKIPPED));
-            assert_eq!(file_contents(&file, 4).get(1), None, "the dependent never ran");
+            let contents = file_contents(&file, 4);
+            if engine.linked_chains().is_some()
+                && matches!(root_outcome, TerminalOutcome::Completed(1))
+            {
+                assert!(
+                    matches!(dependent, Some(SKIPPED | TerminalOutcome::Completed(1))),
+                    "{dependent:?}"
+                );
+                if dependent == Some(SKIPPED) {
+                    assert_eq!(contents.get(1), None, "cancelled dependent wrote nothing");
+                } else {
+                    assert_eq!(contents.get(1).copied(), Some(b'b'));
+                }
+            } else {
+                assert_eq!(dependent, Some(SKIPPED));
+                assert_eq!(contents.get(1), None, "the dependent never ran");
+            }
             assert!(engine.graphs.is_empty());
         });
     }
 
-    /// Fails node A, whose dependent B the engine ends at once, and reaps
-    /// only A: the graph is forgotten while B's completion waits.
+    /// Fails node A, whose dependent B the engine ends at once (unless linked
+    /// on io_uring, where B ends with its own CQE), and reaps only A.
     fn reap_only_the_failure<'e>(
         engine: &mut Engine<'e, Heap>,
         file: &OwnedFd,
@@ -10929,7 +11855,9 @@ mod tests {
         let first = only(engine);
         assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
         assert!(matches!(first.outcome, TerminalOutcome::Failed { .. }), "{:?}", first.outcome);
-        assert!(engine.graphs.is_empty(), "every node ended");
+        if engine.linked_chains().is_none() {
+            assert!(engine.graphs.is_empty(), "every node ended");
+        }
         dependent
     }
 
@@ -10942,6 +11870,7 @@ mod tests {
             let done = only(engine);
             assert_eq!((done.cookie, done.outcome), (cookie, SKIPPED));
             assert!(engine.wait().expect("wait").is_none(), "exactly one completion");
+            assert!(engine.graphs.is_empty(), "every node ended");
         });
         for backends in ALL {
             let file = memfd();
@@ -11614,23 +12543,29 @@ mod tests {
         each(&ALL, |engine| {
             let src = memfd();
             put(&src, b"abc");
-            let dst = memfd();
-            let dst_kept = dst.try_clone().expect("dup");
+            let dst1 = memfd();
+            let dst1_kept = dst1.try_clone().expect("dup");
+            let dst2 = memfd();
+            let dst2_kept = dst2.try_clone().expect("dup");
             let src = engine.register_as::<Seekable>(src).expect("src");
-            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let dst1 = engine.register_as::<Seekable>(dst1).expect("dst1");
+            let dst2 = engine.register_as::<Seekable>(dst2).expect("dst2");
             let total = engine.handoff_buffers_total();
 
+            // Two consumers keep `read_seekable` unfused so short-read cancellation runs.
             let graph = OpGraph::build(|g| {
                 let buf = g.read_seekable(src, 0, 8, &[])?;
-                g.write_seekable(dst, 0, buf, &[])?;
+                g.write_seekable(dst1, 0, buf, &[])?;
+                g.write_seekable(dst2, 0, buf, &[])?;
                 Ok::<_, Error>(())
             })
             .expect("graph");
             let tickets = engine.submit_graph(graph).expect("submit");
             let done = graph_done(engine, &tickets);
-            assert_eq!(outcomes_of(&done), vec![TerminalOutcome::Completed(3), SKIPPED]);
+            assert_eq!(outcomes_of(&done), vec![TerminalOutcome::Completed(3), SKIPPED, SKIPPED]);
             assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
-            assert_eq!(file_contents(&dst_kept, 8), b"");
+            assert_eq!(file_contents(&dst1_kept, 8), b"");
+            assert_eq!(file_contents(&dst2_kept, 8), b"");
             assert_eq!(engine.handoff_buffers_available(), total);
         });
     }
@@ -11775,10 +12710,11 @@ mod tests {
         use std::os::unix::net::UnixStream;
         Engine::<Heap>::scope(&PCB, &config(EPOLL).with_handoff_buffers(0), |engine| {
             let src = engine.register_as::<Seekable>(memfd()).expect("src");
-            let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
             let graph = OpGraph::build(|g| {
                 let r = g.read_seekable(src, 0, 4, &[])?;
-                g.write_seekable(dst, 0, r, &[])?;
+                g.send_sequential(sock, r, &[])?;
                 Ok::<_, Error>(())
             })
             .expect("graph");
@@ -11786,7 +12722,7 @@ mod tests {
             assert_eq!(refused.error.kind(), ErrorKind::Busy);
             assert!(matches!(
                 refused.graph.into_ops().as_slice(),
-                [GraphOp::ReadSeekable { len: 4, .. }, GraphOp::WriteSeekable { source: 0, .. }]
+                [GraphOp::ReadSeekable { len: 4, .. }, GraphOp::SendSequential { source: 0, .. }]
             ));
         })
         .expect("engine");
@@ -11813,10 +12749,11 @@ mod tests {
         let cfg = config(EPOLL).with_handoff_buffers(1).with_handoff_buffer_size(8);
         Engine::<Heap>::scope(&PCB, &cfg, |engine| {
             let src = engine.register_as::<Seekable>(memfd()).expect("src");
-            let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
             let too_big = OpGraph::build(|g| {
                 let r = g.read_seekable(src, 0, 9, &[])?;
-                g.write_seekable(dst, 0, r, &[])?;
+                g.send_sequential(sock, r, &[])?;
                 Ok::<_, Error>(())
             })
             .expect("too_big");
@@ -11826,9 +12763,9 @@ mod tests {
 
             let two_buffers = OpGraph::build(|g| {
                 let r1 = g.read_seekable(src, 0, 4, &[])?;
-                let r2 = g.read_seekable(src, 4, 4, &[])?;
-                g.write_seekable(dst, 0, r1, &[])?;
-                g.write_seekable(dst, 4, r2, &[])?;
+                let r2 = g.read_seekable(src, 4, 4, &[r1.as_dep()])?;
+                g.send_sequential(sock, r1, &[])?;
+                g.send_sequential(sock, r2, &[])?;
                 Ok::<_, Error>(())
             })
             .expect("two_buffers");
@@ -11949,5 +12886,576 @@ mod tests {
             });
             assert!(unwound.is_err(), "{backends:?}");
         }
+    }
+
+    #[test]
+    fn graph_fuses_file_to_file_into_copy_file_range_without_handoff_buffers() {
+        use crate::resource::Seekable;
+        for &backends in &ALL {
+            let cfg = config(backends).with_handoff_buffers(0).with_handoff_buffer_size(4);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                assert!(engine.plan_caps().has_copy_file_range);
+                assert!(!engine.plan_caps().cpu_bound);
+                let src = memfd();
+                put(&src, b"xxsixteen-byte-msg");
+                let dst = memfd();
+                let dst_kept = dst.try_clone().expect("dup");
+                let src = engine.register_as::<Seekable>(src).expect("src");
+                let dst = engine.register_as::<Seekable>(dst).expect("dst");
+
+                // Length 16 exceeds `handoff_buffer_size(4)` and uses 0 buffers via fusion.
+                let graph = OpGraph::build(|g| {
+                    let buf = g.read_seekable(src, 2, 16, &[])?;
+                    g.write_seekable(dst, 3, buf, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("submit fused copy_file_range");
+                let done = graph_done(engine, &tickets);
+                assert_eq!(
+                    outcomes_of(&done),
+                    vec![TerminalOutcome::Completed(16), TerminalOutcome::Completed(16)]
+                );
+                assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
+                assert_eq!(file_contents(&dst_kept, 20), b"\0\0\0sixteen-byte-msg");
+                assert!(engine.graphs.is_empty());
+
+                // Short EOF reports actual copied bytes for both partner and carrier.
+                let short_src = memfd();
+                put(&short_src, b"abc");
+                let short_dst = memfd();
+                let short_dst_kept = short_dst.try_clone().expect("dup");
+                let short_src = engine.register_as::<Seekable>(short_src).expect("short_src");
+                let short_dst = engine.register_as::<Seekable>(short_dst).expect("short_dst");
+                let short_graph = OpGraph::build(|g| {
+                    let buf = g.read_seekable(short_src, 0, 8, &[])?;
+                    g.write_seekable(short_dst, 0, buf, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("short");
+                let short_tickets = engine.submit_graph(short_graph).expect("submit short");
+                let short_done = graph_done(engine, &short_tickets);
+                assert_eq!(
+                    outcomes_of(&short_done),
+                    vec![TerminalOutcome::Completed(3), TerminalOutcome::Completed(3)]
+                );
+                assert_eq!(file_contents(&short_dst_kept, 8), b"abc");
+
+                if backends != POOL {
+                    // Cancelling the fused producer ticket forwards to the waiting carrier.
+                    let cancel_graph = OpGraph::build(|g| {
+                        let gate = g
+                            .add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])
+                            .map_err(|r| r.error)?;
+                        let r = g.read_seekable(src, 0, 4, &[gate])?;
+                        g.write_seekable(short_dst, 4, r, &[])?;
+                        Ok::<_, Error>(())
+                    })
+                    .expect("cancel_graph");
+                    let mut t = engine.submit_graph(cancel_graph).expect("submit").into_iter();
+                    let gate = t.next().expect("gate");
+                    let producer = t.next().expect("producer");
+                    let consumer = t.next().expect("consumer");
+                    let p_c = engine.cancel(producer).cookie();
+                    let c_done = engine.wait().expect("w1").expect("c1");
+                    let p_done = engine.wait().expect("w2").expect("c2");
+                    let pair = [(c_done.cookie, c_done.outcome), (p_done.cookie, p_done.outcome)];
+                    assert!(pair.contains(&(consumer.cookie(), SKIPPED)));
+                    assert!(pair.contains(&(p_c, SKIPPED)));
+                    let _cg = engine.cancel(gate);
+                    let g_done = only(engine);
+                    assert!(matches!(g_done.outcome, TerminalOutcome::Canceled(_)));
+                    assert!(engine.graphs.is_empty());
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    fn assert_fused_pipe_pair(backends: BackendMask) {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+            let (in_read, mut in_write) = std::io::pipe().expect("pipe3a");
+            let (mut out_read, out_write) = std::io::pipe().expect("pipe3b");
+            in_write.write_all(b"pipes").expect("write pipe3a");
+            let in_read =
+                engine.register_as::<Sequential>(OwnedFd::from(in_read)).expect("in_read");
+            let out_write =
+                engine.register_as::<Sequential>(OwnedFd::from(out_write)).expect("out_write");
+            let g3 = OpGraph::build(|g| {
+                let r = g.recv_sequential(in_read, 5, &[])?;
+                g.send_sequential(out_write, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g3");
+            let t3 = engine.submit_graph(g3).expect("submit g3");
+            let done3 = graph_done(engine, &t3);
+            assert_eq!(
+                outcomes_of(&done3),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            let mut got3 = [0_u8; 5];
+            out_read.read_exact(&mut got3).expect("read pipe3b");
+            assert_eq!(&got3, b"pipes");
+
+            let (read4, mut write4) = std::io::pipe().expect("pipe4");
+            write4.write_all(b"sockp").expect("write pipe4");
+            let read4 = engine.register_as::<Sequential>(OwnedFd::from(read4)).expect("read4");
+            let (sock, mut peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let g4 = OpGraph::build(|g| {
+                let r = g.recv_sequential(read4, 5, &[])?;
+                g.send_sequential(sock, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g4");
+            let t4 = engine.submit_graph(g4).expect("submit g4");
+            let done4 = graph_done(engine, &t4);
+            assert_eq!(
+                outcomes_of(&done4),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            let mut got4 = [0_u8; 5];
+            peer.read_exact(&mut got4).expect("read peer");
+            assert_eq!(&got4, b"sockp");
+            assert!(engine.graphs.is_empty());
+
+            // Pipe -> Seekable.
+            let (read2, mut write2) = std::io::pipe().expect("pipe2");
+            write2.write_all(b"world").expect("write2");
+            let read2 = engine.register_as::<Sequential>(OwnedFd::from(read2)).expect("read2");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let g2 = OpGraph::build(|g| {
+                let r = g.recv_sequential(read2, 5, &[])?;
+                g.write_seekable(dst, 0, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g2");
+            let t2 = engine.submit_graph(g2).expect("submit g2");
+            let done2 = graph_done(engine, &t2);
+            assert_eq!(
+                outcomes_of(&done2),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            assert_eq!(file_contents(&dst_kept, 8), b"world");
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn graph_fuses_pipe_transfers_into_splice_without_handoff_buffers() {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::Read as _;
+        Engine::<Heap>::scope(&PCB, &config(URING).with_handoff_buffers(0), |engine| {
+            assert!(engine.plan_caps().has_splice);
+            let initial_links = engine.linked_chains().unwrap_or(0);
+
+            // Seekable -> pipe -> FsSync.
+            let src = memfd();
+            put(&src, b"hello");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let (mut read1, write1) = std::io::pipe().expect("pipe1");
+            let write1 = engine.register_as::<Sequential>(OwnedFd::from(write1)).expect("write1");
+            let g1 = OpGraph::build(|g| {
+                let r = g.read_seekable(src, 0, 5, &[])?;
+                let s = g.send_sequential(write1, r, &[])?;
+                g.add(SyscallOp::FsSync { target: src.into(), data_only: false }, &[s])
+                    .map_err(|rej| rej.error)?;
+                Ok::<_, Error>(())
+            })
+            .expect("g1");
+            let t1 = engine.submit_graph(g1).expect("submit g1");
+            let done1 = graph_done(engine, &t1);
+            assert_eq!(
+                outcomes_of(&done1),
+                vec![
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(0),
+                ]
+            );
+            let mut got1 = [0_u8; 5];
+            read1.read_exact(&mut got1).expect("read1");
+            assert_eq!(&got1, b"hello");
+            assert_eq!(engine.linked_chains(), Some(initial_links.saturating_add(1)));
+        })
+        .expect("uring splice");
+        assert_fused_pipe_pair(URING);
+
+        for backends in [EPOLL, POOL] {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+                assert!(!engine.plan_caps().has_splice);
+                let src = engine.register_as::<Seekable>(memfd()).expect("src");
+                let (_r, write) = std::io::pipe().expect("pipe");
+                let write = engine.register_as::<Sequential>(OwnedFd::from(write)).expect("write");
+                let fallback = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.send_sequential(write, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("fallback");
+                let expected_err =
+                    if backends == EPOLL { ErrorKind::Busy } else { ErrorKind::Unsupported };
+                assert_eq!(
+                    engine.submit_graph(fallback).expect_err("unfused fallback").error.kind(),
+                    expected_err
+                );
+            })
+            .expect("fallback caps");
+        }
+    }
+
+    #[test]
+    fn graph_does_not_fuse_non_pipe_sequential_or_fanout() {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        for &backends in &POLLERS {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+                let src = engine.register_as::<Seekable>(memfd()).expect("src");
+                let dst1 = engine.register_as::<Seekable>(memfd()).expect("dst1");
+                let dst2 = engine.register_as::<Seekable>(memfd()).expect("dst2");
+                let (sock_a, _peer_a) = UnixStream::pair().expect("pair_a");
+                let sock_a =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_a)).expect("sock_a");
+                let (sock_b, _peer_b) = UnixStream::pair().expect("pair_b");
+                let sock_b =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_b)).expect("sock_b");
+
+                let file_to_sock = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.send_sequential(sock_a, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("file_to_sock");
+                assert_eq!(
+                    engine.submit_graph(file_to_sock).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let sock_to_file = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.write_seekable(dst1, 0, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_file");
+                assert_eq!(
+                    engine.submit_graph(sock_to_file).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let sock_to_sock = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.send_sequential(sock_b, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_sock");
+                assert_eq!(
+                    engine.submit_graph(sock_to_sock).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let fanout = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.write_seekable(dst1, 0, r, &[])?;
+                    g.write_seekable(dst2, 0, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("fanout");
+                assert_eq!(
+                    engine.submit_graph(fanout).expect_err("fanout does not fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+            })
+            .expect("engine 0 bufs");
+
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(2), |engine| {
+                let total = engine.handoff_buffers_total();
+                let (sock_a, mut peer_a) = UnixStream::pair().expect("pair_a");
+                let sock_a =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_a)).expect("sock_a");
+                let (sock_b, mut peer_b) = UnixStream::pair().expect("pair_b");
+                let sock_b =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_b)).expect("sock_b");
+                peer_a.write_all(b"ping").expect("write peer_a");
+                let sock_to_sock = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.send_sequential(sock_b, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_sock");
+                let t = engine.submit_graph(sock_to_sock).expect("submit");
+                let done = graph_done(engine, &t);
+                assert_eq!(
+                    outcomes_of(&done),
+                    vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+                );
+                let mut got = [0_u8; 4];
+                peer_b.read_exact(&mut got).expect("read peer_b");
+                assert_eq!(&got, b"ping");
+                assert_eq!(engine.handoff_buffers_available(), total);
+            })
+            .expect("engine with bufs");
+        }
+    }
+
+    fn assert_linked_handoffs(engine: &mut Engine<'_, Heap>, baseline_links: u64) {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{ErrorKind as IoErrorKind, Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        let full_src = memfd();
+        put(&full_src, b"link");
+        let full_src = engine.register_as::<Seekable>(full_src).expect("full_src");
+        let (sock, mut peer) = UnixStream::pair().expect("pair");
+        peer.set_nonblocking(true).expect("nonblock");
+        let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+        let g_full = OpGraph::build(|g| {
+            let r = g.read_seekable(full_src, 0, 4, &[])?;
+            g.send_sequential(sock, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_full");
+        let t_full = engine.submit_graph(g_full).expect("submit g_full");
+        assert_eq!(engine.linked_chains(), Some(baseline_links.saturating_add(1)));
+        let done_full = graph_done(engine, &t_full);
+        assert_eq!(
+            outcomes_of(&done_full),
+            vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+        );
+        let mut got = [0_u8; 4];
+        peer.read_exact(&mut got).expect("read peer");
+        assert_eq!(&got, b"link");
+
+        // Short file ReadSeekable -> SendSequential(socket): kernel breaks link and cancels send.
+        let short_src = memfd();
+        put(&short_src, b"abc");
+        let short_src = engine.register_as::<Seekable>(short_src).expect("short_src");
+        let g_short = OpGraph::build(|g| {
+            let r = g.read_seekable(short_src, 0, 8, &[])?;
+            g.send_sequential(sock, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_short");
+        let t_short = engine.submit_graph(g_short).expect("submit g_short");
+        assert_eq!(engine.linked_chains(), Some(baseline_links.saturating_add(2)));
+        let done_short = graph_done(engine, &t_short);
+        assert_eq!(outcomes_of(&done_short), vec![TerminalOutcome::Completed(3), SKIPPED]);
+        let mut probe = [0_u8; 1];
+        assert_eq!(peer.read(&mut probe).expect_err("empty").kind(), IoErrorKind::WouldBlock);
+        assert_eq!(engine.handoff_buffers_available(), engine.handoff_buffers_total());
+
+        // RecvSequential(socket) never links forward.
+        peer.write_all(b"hi").expect("write hi");
+        let dst = memfd();
+        let dst_kept = dst.try_clone().expect("dup");
+        let dst = engine.register_as::<Seekable>(dst).expect("dst");
+        let g_recv = OpGraph::build(|g| {
+            let r = g.recv_sequential(sock, 2, &[])?;
+            g.write_seekable(dst, 0, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_recv");
+        let t_recv = engine.submit_graph(g_recv).expect("submit g_recv");
+        assert_eq!(
+            engine.linked_chains(),
+            Some(baseline_links.saturating_add(2)),
+            "recv never starts a link"
+        );
+        let done_recv = graph_done(engine, &t_recv);
+        assert_eq!(
+            outcomes_of(&done_recv),
+            vec![TerminalOutcome::Completed(2), TerminalOutcome::Completed(2)]
+        );
+        assert_eq!(file_contents(&dst_kept, 4), b"hi");
+    }
+
+    #[test]
+    fn graph_lowers_linear_chains_to_io_uring_links() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let g1 = OpGraph::build(|g| {
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                let w2 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[w1],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(2)),
+                        offset: Some(0),
+                    },
+                    &[w2],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g1");
+            let t1 = engine.submit_graph(g1).expect("submit g1");
+            assert_eq!(engine.linked_chains(), Some(1));
+            let mut done1 = graph_done(engine, &t1);
+            assert_eq!(
+                outcomes_of(&done1),
+                vec![
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(2),
+                ]
+            );
+            let Done::Read(rbuf) = done1.remove(2).done else { panic!("read") };
+            assert_eq!(rbuf.as_slice(), b"ab");
+
+            assert_linked_handoffs(engine, 1);
+
+            // Blocking linked chain cancel.
+            let g_block = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"Z"), offset: Some(3) },
+                    &[wait],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g_block");
+            let mut t_block = engine.submit_graph(g_block).expect("submit g_block").into_iter();
+            assert_eq!(engine.linked_chains(), Some(4));
+            let w_ticket = t_block.next().expect("wait");
+            let _c_ticket = engine.cancel(w_ticket);
+            let b0 = only(engine);
+            let b1 = only(engine);
+            assert!([b0.outcome, b1.outcome].contains(&SKIPPED));
+            assert!(
+                [b0.outcome, b1.outcome].iter().any(|o| matches!(o, TerminalOutcome::Canceled(_)))
+            );
+            assert_eq!(file_contents(&file, 4).get(3), None);
+            assert!(engine.graphs.is_empty());
+        });
+    }
+
+    #[test]
+    fn graph_links_chunk_and_keep_inline_and_teardown() {
+        // Long linear chain exceeding `sq_entries` (8) chunks across 2 links (`[0..8]`, `[8..10]`).
+        let small_sq =
+            Config::default().with_capacity(16).with_ring_entries(8).with_backends(URING);
+        Engine::<Heap>::scope(&PCB, &small_sq, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let long = OpGraph::build(|g| {
+                let mut prev = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"0"), offset: Some(0) },
+                    &[],
+                )?;
+                for i in 1_u8..=9 {
+                    let ch = [b'0'.saturating_add(i)];
+                    prev = g.add(
+                        SyscallOp::Write {
+                            target: id.into(),
+                            buf: filled(&ch),
+                            offset: Some(u64::from(i)),
+                        },
+                        &[prev],
+                    )?;
+                }
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("long");
+            let tickets = engine.submit_graph(long).expect("submit long");
+            let done = graph_done(engine, &tickets);
+            assert!(done.iter().all(|c| c.outcome == TerminalOutcome::Completed(1)));
+            assert_eq!(engine.linked_chains(), Some(2), "chains chunk at sq_entries");
+            assert_eq!(file_contents(&file, 12), b"0123456789");
+        })
+        .expect("small_sq");
+
+        // `WITH_INLINE` preserves `Inline` priority instead of merging inline ops into links.
+        let with_inline = config(URING.union(BackendMask::INLINE));
+        Engine::<Heap>::scope(&PCB, &with_inline, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let dev_null = registered_device(engine, "/dev/null").id();
+            let g_inline = OpGraph::build(|g| {
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                let inline_op = g.add(
+                    SyscallOp::Write { target: dev_null.into(), buf: filled(b"i"), offset: None },
+                    &[w1],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[inline_op],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g_inline");
+            let tickets = engine.submit_graph(g_inline).expect("submit g_inline");
+            assert_eq!(
+                engine.linked_chains(),
+                Some(0),
+                "inline device write must not be pulled into a link"
+            );
+            let done = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                ]
+            );
+            assert_eq!(file_contents(&file, 4), b"ab");
+        })
+        .expect("with_inline");
+    }
+
+    #[test]
+    fn graph_linked_chain_teardown_drains_and_writes_nothing() {
+        let clean_file = memfd();
+        Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+            let id = engine.register(clean_file.try_clone().expect("dup")).expect("register");
+            let g = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[wait],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("clean");
+            let _t = engine.submit_graph(g).expect("submit");
+        })
+        .expect("clean scope");
+        assert_eq!(file_contents(&clean_file, 1), b"");
+
+        let panic_file = memfd();
+        let panic_file_kept = panic_file.try_clone().expect("dup");
+        let unwound = std::panic::catch_unwind(|| {
+            Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+                let id = engine.register(panic_file).expect("register");
+                let g = OpGraph::build(|g| {
+                    let wait =
+                        g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                    g.add(
+                        SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                        &[wait],
+                    )?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("panic");
+                let _t = engine.submit_graph(g).ok();
+                panic!("unwind with linked chain");
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(file_contents(&panic_file_kept, 1), b"");
     }
 }

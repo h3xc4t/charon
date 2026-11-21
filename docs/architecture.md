@@ -1359,17 +1359,19 @@ Each phase unlocks the next without breaking earlier invariants:
       fallback for unparallelizable work) and size-threshold routing between
       `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
-   10. *(Planning model written: `Shape` in `src/graph.rs`. Slices 1 and 2
-       of step 6 done: `OpGraph` / `OpBuilder` support standalone
-       `SyscallOp`s and typed graph-owned intermediate buffer handoff
-       (`read_seekable`, `recv_sequential`, `write_seekable`,
-       `send_sequential`, `GraphOp`, `Done::Handoff`), plus two-step
-       `Transfer` bounce lowering via `Config::handoff_buffers` and
-       `src/bounce.rs`, executed on every primary through the proven
-       stepper `graph/steps.rs`; decisions 21, 39, 40.)* Wire
-       `Shape::plan` at graph submission, `Inline` / `IOSQE_IO_LINK`
-       lowering, and device-memory / sparse-binding sequences
-       (`VmBindSparse`, `MemFlush`, `MemInvalidate`).
+   10. *(Slices 1–3 of step 6 done: `OpGraph` / `OpBuilder` support
+       standalone `SyscallOp`s and typed graph-owned intermediate buffer
+       handoff (`read_seekable`, `recv_sequential`,
+       `recv_sequential_after_stream`, `write_seekable`, `send_sequential`,
+       `send_sequential_after_stream`, `GraphOp`, `Done::Handoff`), two-step
+       `Transfer` bounce lowering (`Config::handoff_buffers`, `src/bounce.rs`),
+       `Shape::plan_for_engine` wired at `Engine::submit_graph` with
+       `Engine::plan_caps()` (zero-buffer `CopyFileRange` and pipe-eligible
+       `Splice` fusion across 6 `REWRITE_RULES` mapped back 1-to-1 via
+       `map_fused_outcome`), and automatic `IOSQE_IO_LINK` lowering for
+       eligible linear chains on `io_uring` (`Progress::link_chain`);
+       decisions 21, 39, 40, 41.)* Wire device-memory / sparse-binding
+       sequences (`VmBindSparse`, `MemFlush`, `MemInvalidate`).
    11. Add bounded long-running / multishot stages (`StreamTicket`,
        `Bind` and `Listen` operations, `ListenerSetup` (`ReuseMode`,
        `Steering`; decision 42) as the first fields of `SocketSetup`
@@ -1448,7 +1450,7 @@ it needs:
    `COMPLETION-ENGINE:0133`): ordered execution on every primary
    *(done)*; graph-owned buffer handoff and two-step `Transfer` bounce
    cells *(done)*; `Shape::plan` wired with `IOSQE_IO_LINK` lowering on
-   io_uring *(next)*; multishot stages.
+   io_uring *(done)*; multishot stages *(next)*.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
@@ -1594,35 +1596,44 @@ The questions previously open here are settled by Design decisions 6,
     node can only name nodes added before it, so
     `src < dst` (and therefore acyclicity) holds by construction and a handle
     from another builder does not type-check (type-system rung, guide §3.4).
-    `submit_graph` re-checks nothing about shape; it checks that a backend
-    runs every node and that what each names is registered, describes the
-    nodes without predecessors as `submit` does, counts the free slots and
-    a free graph record (`Config::graphs`), or returns the whole graph in
-    `RejectedGraph` (resource rung). A change of granules with a
-    predecessor is checked when it starts, since its predecessors set the
-    state it meets. The nodes live in the graph value (at most `MAX_NODES`,
-    no allocation); the engine moves each into its own slot as
-    `FlightPhase::Pending`, offered to no backend, and allocates nothing.
-    A node that waits holds the registered files it names, so
-    `unregister` reports `Busy` until it starts. Which node starts and
-    which ends when one ends is a pure function over bit masks
+    `submit_graph` re-checks nothing about shape; it calls
+    `Shape::plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers)` to
+    fuse zero-buffer `CopyFileRange` and pipe-eligible `Splice` handoffs,
+    checks that a backend runs every planned node and that what each names
+    is registered, describes the nodes without predecessors as `submit` does,
+    counts the free slots (keeping `FusedPartner` + carrier slots 1-to-1
+    with original tickets) and a free graph record (`Config::graphs`), or
+    returns the whole graph intact in `RejectedGraph` (resource rung). A
+    change of granules with a predecessor is checked when it starts, since
+    its predecessors set the state it meets. The planned nodes live in
+    the graph's slots as `FlightPhase::Pending`, offered to no backend, and
+    allocate nothing. A node that waits holds the registered files it names,
+    so `unregister` reports `Busy` until it starts. Which node starts, links,
+    and ends when one ends is a pure function over bit masks
     (`graph/steps.rs`), proven to start each node at most once, only after
-    its predecessors succeeded, and to end every node exactly once. The
-    engine starts a node when the last predecessor's completion is
-    reaped, on any backend that takes it, so graphs run on every primary,
-    not only where the kernel links. A node that fails, is cancelled,
-    falls short (a read, write, splice or tee that moved less than asked;
-    a short receive or send does not), or is a timeout that expired ends
-    its pending descendants, each reported `Canceled(NoEffect)` with its
-    operation handed back unchanged (rulings 0133, 0142). A node whose
-    start is refused (a granule check, a backend's `Rejected`) fails with
-    `NoEffect` and ends its descendants the same way (ruling 0142).
-    Cancelling a waiting node's ticket ends it and its descendants at
-    once; cancelling a running one ends its descendants at once and
-    itself when its backend reports. Teardown cancels both. Multishot streams occupy one
-    slot of `Config::capacity`. Their provided-buffer rings are a separate
-    budget (`Config::stream_buffers`, count times size), allocated in
-    `Engine::scope`. Each active stream also reserves its ring's entry count
+    its predecessors succeeded (or linked via `Progress::link_chain`), and to
+    end every node exactly once. When `io_uring` links are supported,
+    eligible linear chains (`IOSQE_IO_LINK`, chunked to `sq_entries`,
+    preserving `Inline` priority and excluding `RecvSequential`, `Send`,
+    `SendZeroCopy`, `SignalWait`, `LinkTimeout`, bounce transfers, and
+    granule changes) submit together; otherwise, and on every other primary,
+    the engine starts a node when the last predecessor's completion is reaped.
+    A node that fails, is cancelled, falls short (a read, write, splice or
+    tee that moved less than asked; a short receive or send does not), or is
+    a timeout that expired ends its pending descendants, each reported
+    `Canceled(NoEffect)` with its operation handed back unchanged (rulings
+    0133, 0142), and cancels any running linked descendants in the backend
+    on explicit user cancellation. A node whose start is refused (a granule
+    check, a backend's `Rejected`) fails with `NoEffect` and ends its
+    descendants the same way (ruling 0142). Cancelling a waiting node's
+    ticket (or a `FusedPartner` ticket, which forwards to its carrier) ends
+    it and its descendants at once; cancelling a running one ends its
+    pending descendants at once, cancels linked descendants on io_uring, and
+    ends itself when its backend reports. Teardown cancels all active
+    nodes. Multishot streams occupy one slot of `Config::capacity`. Their
+    provided-buffer rings are a separate budget (`Config::stream_buffers`,
+    count times size), allocated in `Engine::scope`. Each active stream also
+    reserves its ring's entry count
     as completion-queue headroom, taken from the in-flight cap. A completion
     queue that still overflows ends the stream with a terminal completion,
     and the caller re-arms.
@@ -2238,18 +2249,20 @@ The questions previously open here are settled by Design decisions 6,
     `Hash`, compression) are buffer-to-buffer nodes whose input port
     needs `CpuAccessible` and whose output port needs `CpuWritable`
     (item 9). Agreed by the user.
-41. **Rewriting runs in a planning step, by proven rules (planned).**
-    `Shape::plan(&capabilities)` rewrites a graph's shape once, before
-    submission; a graph value is planned once (ruling 0133), and `submit_graph`
-    stays bounded and allocation-free. The rules are a `const` table,
-    applied in one pass in topological order, so planning terminates
-    and its cost is linear in the graph. Examples: `Read` then `Send`
-    over a graph-owned buffer becomes one `Splice`; `Read` then
-    `Write` between `Seekable`s becomes `CopyFileRange`; `AeadEncrypt`
-    then `Send` on a kTLS socket becomes a plain `Send`; adjacent
-    `CpuBound` transforms fuse into one task; kernel chains become
-    `IOSQE_IO_LINK` links; independent UDP sends become one GSO
-    `sendmsg`. A rule applies only if it (1) removes only graph-owned
+41. **Rewriting runs in a planning step, by proven rules (copy/splice fusion
+    and io_uring `IOSQE_IO_LINK` lowering built; `CpuBound`/kTLS/GSO
+    planned).** `Shape::plan(&capabilities)` (and engine-internal
+    `Shape::plan_for_engine(caps, pipe_nodes, splice_peers)` wired at
+    `Engine::submit_graph` using `Engine::plan_caps()`) rewrites a graph's
+    shape once, before submission; a graph value is planned once (ruling
+    0133), and `submit_graph` stays bounded and allocation-free. The rules
+    are a `const` table (`REWRITE_RULES`, 6 rules), applied in one pass in
+    topological order, so planning terminates and its cost is linear in the
+    graph. `Read` then `Send`/`Write` (with at least one pipe endpoint and
+    no `Medium::Other`) fuses into `Splice`; `ReadSeekable` then
+    `WriteSeekable` fuses into `CopyFileRange`; `IOSQE_IO_LINK` lowers
+    eligible linear chains on `io_uring`; planned `AeadEncrypt` + kTLS
+    `Send`, adjacent `CpuBound` fusion, and UDP GSO remain for items 7/9. A rule applies only if it (1) removes only graph-owned
     intermediates (a buffer the caller gets back in `Done` keeps its
     bytes), (2) maps the fused result back to one `TerminalOutcome`
     per original node, so completions and cancelling look the same,
