@@ -256,6 +256,9 @@ pub(crate) struct RegisteredFile {
     /// What carries its bytes, found at registration: what a
     /// [`Transfer`](crate::op::SyscallOp::Transfer) lowers to.
     pub(crate) medium: Medium,
+    /// Direct I/O alignment constraints if the descriptor is in direct mode,
+    /// probed at registration.
+    pub(crate) direct: Option<crate::direct::DirectAlign>,
     /// How many operations in flight name it, counted once per operand:
     /// `Engine::detach` refuses while any does, on every primary
     /// (decision 46). Bounded by the slot table, two per slot.
@@ -433,6 +436,16 @@ pub(crate) enum Request<'a> {
         buf: RawBuf,
         offset: Option<u64>,
     },
+    ReadDirect {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: u64,
+    },
+    WriteDirect {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: u64,
+    },
     Recv {
         target: Target<'a>,
         buf: RawBuf,
@@ -502,6 +515,11 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "no Windows backend runs path operations yet")
         )]
         disposition: Disposition,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        setup: crate::options::OpenSetup,
     },
     /// The descriptor's number: the engine owns the descriptor until the
     /// operation's terminal event.
@@ -750,6 +768,8 @@ impl<'a> Request<'a> {
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
+            | Self::ReadDirect { .. }
+            | Self::WriteDirect { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
@@ -781,6 +801,8 @@ impl<'a> Request<'a> {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
+            Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,

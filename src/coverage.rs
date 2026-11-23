@@ -200,6 +200,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,
             K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
             K::FsSync,
             K::Recv,
             K::Send,
@@ -233,6 +235,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
             K::Read,
             K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
             K::Recv,
             K::Send,
             K::Timeout,
@@ -241,7 +245,14 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
         ]),
         (Backend::BlockingPool, _) => {
-            let mut set = KindSet::of(&[K::Read, K::Write, K::FsSync, K::AsyncCancel]);
+            let mut set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::ReadDirect,
+                K::WriteDirect,
+                K::FsSync,
+                K::AsyncCancel,
+            ]);
             // Commits that fail up front: populated on Linux, charged on
             // Windows. Decommits that free the pages.
             if matches!(os, Os::Linux | Os::Windows) {

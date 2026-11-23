@@ -751,6 +751,16 @@ impl<'env> Driver<'env> {
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
             }
+            Request::ReadDirect { target, buf, offset } => {
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Read, IoringOp::ReadFixed);
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(offset));
+            }
+            Request::WriteDirect { target, buf, offset } => {
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Write, IoringOp::WriteFixed);
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(offset));
+            }
             Request::Recv { target, buf } => {
                 sqe.opcode = IoringOp::Recv;
                 set_target(&mut sqe, target);
@@ -1356,6 +1366,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // Polled or retried from a worker after `EAGAIN`: armed at once.
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -1395,8 +1407,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
     use SyscallOpKind as K;
     match kind {
         // A signal wait reads its signalfd.
-        K::Read | K::SignalWait => Some(IoringOp::Read),
-        K::Write => Some(IoringOp::Write),
+        K::Read | K::ReadDirect | K::SignalWait => Some(IoringOp::Read),
+        K::Write | K::WriteDirect => Some(IoringOp::Write),
         K::FsSync => Some(IoringOp::Fsync),
         K::Recv => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
@@ -1420,8 +1432,6 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
         | K::WriteFixed
-        | K::ReadDirect
-        | K::WriteDirect
         | K::WatchVnode
         | K::RecvZeroCopy
         | K::MsgRing
@@ -1464,12 +1474,12 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
     let mut dirs: Dirs = [None, None];
     let [first, second] = &mut dirs;
     match *request {
-        Request::OpenAt { dir, path, access, disposition } => {
+        Request::OpenAt { dir, path, access, disposition, setup } => {
             sqe.opcode = IoringOp::Openat;
             sqe.fd = dirfd(hold(first, dir)?);
             set_path(sqe, path);
             sqe.len.len = super::unix::open_mode().bits();
-            sqe.op_flags.open_flags = super::unix::open_flags(access, disposition);
+            sqe.op_flags.open_flags = super::unix::open_flags(access, disposition, setup);
         }
         Request::Statx { dir, path, symlinks, out } => {
             sqe.opcode = IoringOp::Statx;
@@ -1507,6 +1517,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         }
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -1571,6 +1583,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         }
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }

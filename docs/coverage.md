@@ -47,8 +47,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Write` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
 | `ReadFixed` | – | – | P | – | P | – | – | P | – | P |
 | `WriteFixed` | – | – | P | – | P | – | – | P | – | P |
-| `ReadDirect` | – | – | P | – | P | – | – | P | P | P |
-| `WriteDirect` | – | – | P | – | P | – | – | P | P | P |
+| `ReadDirect` | – | – | N | – | N | – | – | N | N | N |
+| `WriteDirect` | – | – | N | – | N | – | – | N | N | N |
 | `FsSync` | – | – | N | – | N | – | – | N | P | N |
 | `Fallocate` | – | – | N | – | N | – | – | P | – | P |
 | `OpenAt` | – | – | N | – | N | – | – | N | – | P |
@@ -233,8 +233,8 @@ not operations.
 
 | Call | Kind |
 |---|---|
-| `ReadFile` | `Read` |
-| `WriteFile` | `Write` |
+| `ReadFile` | `Read`, `ReadDirect` |
+| `WriteFile` | `Write`, `WriteDirect` |
 | `WSARecv` | `Recv` |
 | `WSASend` | `Send` |
 | `AcceptEx` (`LPFN_ACCEPTEX`) | `Accept` |

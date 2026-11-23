@@ -554,6 +554,116 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(matches!(file_type, FileType::RegularFile | FileType::BlockDevice))
 }
 
+fn valid_block_size(candidate: u64) -> Option<usize> {
+    let size = usize::try_from(candidate).ok()?;
+    (size >= 512 && size.is_power_of_two()).then_some(size)
+}
+
+fn fallback_direct_align(
+    fd: BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+) -> Result<crate::direct::DirectAlign, Error> {
+    let from_vfs = rustix::fs::fstatvfs(fd)
+        .ok()
+        .and_then(|vfs| valid_block_size(vfs.f_frsize).or_else(|| valid_block_size(vfs.f_bsize)));
+    let from_stat = u64::try_from(stat.st_blksize).ok().and_then(valid_block_size);
+    let block = from_vfs.or(from_stat).unwrap_or_else(|| page_size().max(512));
+    crate::direct::DirectAlign::from_usize(block, block, block).map_err(Error::new)
+}
+
+/// Probes whether `fd` is in direct I/O mode and returns its alignment rules.
+///
+/// On Linux, checks `O_DIRECT` via `F_GETFL` on a regular file or block
+/// device (excluding Linux `O_DIRECT` packet-mode pipes) and queries
+/// `STATX_DIOALIGN`, falling back to `BLKSSZGET` or filesystem block size.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_direct(
+    fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    use rustix::fs::{AtFlags, OFlags, StatxFlags};
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    if !flags.contains(OFlags::DIRECT) {
+        return Ok(None);
+    }
+    let stat = rustix::fs::fstat(fd)?;
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if !matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+        return Ok(None);
+    }
+    if let Ok(stx) = rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN) {
+        let valid = StatxFlags::from_bits_retain(stx.stx_mask);
+        if valid.contains(StatxFlags::DIOALIGN)
+            && stx.stx_dio_mem_align != 0
+            && stx.stx_dio_offset_align != 0
+        {
+            let mem = crate::num::usize_from(stx.stx_dio_mem_align);
+            let off = crate::num::usize_from(stx.stx_dio_offset_align);
+            let align =
+                crate::direct::DirectAlign::from_usize(mem, off, off).map_err(Error::new)?;
+            return Ok(Some(align));
+        }
+    }
+    if file_type == FileType::BlockDevice
+        && let Ok(sector) = rustix::fs::ioctl_blksszget(fd)
+    {
+        let sector = crate::num::usize_from(sector);
+        if let Ok(align) = crate::direct::DirectAlign::from_usize(sector, sector, sector) {
+            return Ok(Some(align));
+        }
+    }
+    fallback_direct_align(fd, &stat).map(Some)
+}
+
+/// Probes whether `fd` is in direct I/O mode on FreeBSD or DragonFly.
+#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+pub(crate) fn probe_direct(
+    fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    if !flags.contains(direct_open_flag()) {
+        return Ok(None);
+    }
+    let stat = rustix::fs::fstat(fd)?;
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if !matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+        return Ok(None);
+    }
+    fallback_direct_align(fd, &stat).map(Some)
+}
+
+/// XNU exposes no `F_GETFL` bit or getter for `F_NOCACHE`, so probing an
+/// external descriptor cannot prove direct mode; `Engine` tracks
+/// descriptors opened via `OpenSetup::direct` separately.
+#[cfg(target_vendor = "apple")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other Unix systems'")]
+pub(crate) const fn probe_direct(
+    _fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    Ok(None)
+}
+
+/// Block alignment for an Apple descriptor opened via
+/// [`OpenSetup::direct`](crate::options::OpenSetup::direct).
+#[cfg(target_vendor = "apple")]
+pub(crate) fn probe_direct_align(
+    fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if !matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+        return Ok(None);
+    }
+    fallback_direct_align(fd, &stat).map(Some)
+}
+
+/// `(st_dev, st_ino)` identity for tracking Apple `OpenAt(Direct)` opens.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn file_identity(fd: BorrowedFd<'_>) -> Result<(u64, u64), Error> {
+    let stat = rustix::fs::fstat(fd)?;
+    let dev = u64::try_from(stat.st_dev).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    Ok((dev, stat.st_ino))
+}
+
 /// Whether `fd` is a character device whose transfers the kernel finishes
 /// at once without waiting: Linux `/dev/null` (1:3), `/dev/zero` (1:5) and
 /// `/dev/full` (1:7). Device numbers are fixed by the kernel's device list;
@@ -720,6 +830,8 @@ pub(crate) fn perform_blocking(
     let transferred = match *request {
         Request::Read { buf, offset, .. } => read(fd, buf, offset)?,
         Request::Write { buf, offset, .. } => write(fd, buf, offset)?,
+        Request::ReadDirect { buf, offset, .. } => read(fd, buf, Some(offset))?,
+        Request::WriteDirect { buf, offset, .. } => write(fd, buf, Some(offset))?,
         Request::FsSync { data_only, .. } => {
             fsync(fd, data_only)?;
             0
@@ -857,9 +969,28 @@ fn base(dir: Option<BorrowedFd<'_>>) -> BorrowedFd<'_> {
     dir.unwrap_or(rustix::fs::CWD)
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const fn direct_open_flag() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::DIRECT
+}
+
+#[cfg(target_os = "dragonfly")]
+const fn direct_open_flag() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
+}
+
+#[cfg(target_vendor = "apple")]
+const fn direct_open_flag() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::empty()
+}
+
 /// The flags every `OpenAt` opens with: close-on-exec, never a
 /// controlling terminal, and non-blocking, so opening never waits.
-pub(crate) fn open_flags(access: FileAccess, disposition: Disposition) -> rustix::fs::OFlags {
+pub(crate) fn open_flags(
+    access: FileAccess,
+    disposition: Disposition,
+    setup: crate::options::OpenSetup,
+) -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
     let access = match access {
         FileAccess::Read => OFlags::RDONLY,
@@ -873,7 +1004,11 @@ pub(crate) fn open_flags(access: FileAccess, disposition: Disposition) -> rustix
         Disposition::TruncateExisting => OFlags::TRUNC,
         Disposition::CreateOrTruncate => OFlags::CREATE | OFlags::TRUNC,
     };
-    access | disposition | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK
+    let cache = match setup.cache {
+        crate::options::CacheMode::Cached => OFlags::empty(),
+        crate::options::CacheMode::Direct => direct_open_flag(),
+    };
+    access | disposition | cache | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK
 }
 
 /// The mode a created file gets, before the umask.
@@ -893,8 +1028,16 @@ pub(crate) fn open_at(
     path: &CStr,
     access: FileAccess,
     disposition: Disposition,
+    setup: crate::options::OpenSetup,
 ) -> Result<u32, Error> {
-    let fd = rustix::fs::openat(base(dir), path, open_flags(access, disposition), open_mode())?;
+    let fd =
+        rustix::fs::openat(base(dir), path, open_flags(access, disposition, setup), open_mode())?;
+    #[cfg(target_vendor = "apple")]
+    if matches!(setup.cache, crate::options::CacheMode::Direct) {
+        use std::os::fd::AsFd as _;
+        // Dropping `fd` on error closes it so no leaked descriptor escapes.
+        rustix::fs::fcntl_nocache(fd.as_fd(), true)?;
+    }
     Ok(release(fd))
 }
 
@@ -1675,6 +1818,8 @@ pub(crate) fn perform_ready(
         Request::Recv { buf, .. } => recv_nowait(fd, buf.prefix(limit))?,
         Request::Send { buf, .. } => send_nowait(fd, buf.prefix(limit))?,
         Request::FsSync { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
         | Request::SendZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }

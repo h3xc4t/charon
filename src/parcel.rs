@@ -124,6 +124,9 @@ pub(crate) struct Contents {
     pub(crate) inline: bool,
     /// What carries its bytes, as found at registration.
     pub(crate) medium: crate::sys::Medium,
+    /// Direct I/O alignment constraints if the descriptor was opened in
+    /// direct mode, preserved across `detach`/`adopt`.
+    pub(crate) direct: Option<crate::direct::DirectAlign>,
 }
 
 /// A registered descriptor of kind `K`, detached from its engine by

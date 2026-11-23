@@ -279,6 +279,8 @@ impl BounceDest {
 enum Held<S: KernelSource, P: Phase> {
     Read(IoBuf<S, InFlight<P>>),
     Write(IoBuf<S, InFlight<P>>),
+    ReadDirect(IoBuf<S, InFlight<P>>),
+    WriteDirect(IoBuf<S, InFlight<P>>),
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
@@ -291,6 +293,8 @@ enum Held<S: KernelSource, P: Phase> {
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
+        #[cfg(target_vendor = "apple")]
+        cache: crate::options::CacheMode,
     },
     /// Not dropped with the operation: once the backend may have closed
     /// it, the number can name another file. `complete` hands it back only
@@ -358,6 +362,8 @@ impl<S: KernelSource> Held<S, Running> {
         match op {
             SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
+            SyscallOp::ReadDirect { buf, .. } => Self::ReadDirect(buf.submit()),
+            SyscallOp::WriteDirect { buf, .. } => Self::WriteDirect(buf.submit()),
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
@@ -367,7 +373,16 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
-            SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
+            SyscallOp::OpenAt { path, disposition, setup, .. } => {
+                #[cfg(not(target_vendor = "apple"))]
+                let _ = setup;
+                Self::OpenAt {
+                    path,
+                    disposition,
+                    #[cfg(target_vendor = "apple")]
+                    cache: setup.cache,
+                }
+            }
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
             SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
@@ -410,6 +425,8 @@ impl<S: KernelSource> Held<S, Running> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
             Self::Write(buf) => Held::Write(buf.cancel()),
+            Self::ReadDirect(buf) => Held::ReadDirect(buf.cancel()),
+            Self::WriteDirect(buf) => Held::WriteDirect(buf.cancel()),
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
@@ -419,7 +436,17 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
             Self::Shutdown => Held::Shutdown,
-            Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
+            Self::OpenAt {
+                path,
+                disposition,
+                #[cfg(target_vendor = "apple")]
+                cache,
+            } => Held::OpenAt {
+                path,
+                disposition,
+                #[cfg(target_vendor = "apple")]
+                cache,
+            },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
             Self::MkdirAt(path) => Held::MkdirAt(path),
@@ -464,6 +491,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MemUnmap(range) => Some((range, Change::Unmap)),
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -506,6 +535,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
         match self {
             Self::Read(_) | Self::HandoffRead => SyscallOpKind::Read,
             Self::Write(_) | Self::HandoffWrite => SyscallOpKind::Write,
+            Self::ReadDirect(_) => SyscallOpKind::ReadDirect,
+            Self::WriteDirect(_) => SyscallOpKind::WriteDirect,
             Self::Recv(_) | Self::HandoffRecv => SyscallOpKind::Recv,
             Self::Send(_) | Self::HandoffSend => SyscallOpKind::Send,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
@@ -549,6 +580,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Socket | Self::Accept | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -608,6 +641,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FusedSplice { .. }
             | Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -674,6 +709,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect => CancelEffect::Uncertain,
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -738,6 +775,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 // SAFETY: forwarded from the caller.
                 Done::Read(unsafe { buf.complete_with_len(len) })
             }
+            Self::ReadDirect(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller.
+                Done::ReadDirect(unsafe { buf.complete_with_len(len) })
+            }
             Self::Recv(buf) => {
                 let len = usize_from(transferred);
                 // SAFETY: forwarded from the caller.
@@ -745,6 +787,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
+            // SAFETY: forwarded from the caller.
+            Self::WriteDirect(buf) => Done::WriteDirect(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller; the driver reports a
@@ -826,6 +870,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             return None;
         };
         Some(partner)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    const fn direct_open(&self) -> bool {
+        matches!(self, Self::OpenAt { cache: crate::options::CacheMode::Direct, .. })
     }
 }
 
@@ -990,7 +1039,10 @@ impl Expect {
     /// What `request`, a node that just started, must report.
     const fn of(request: &Request<'_>) -> Self {
         match *request {
-            Request::Read { buf, .. } | Request::Write { buf, .. } => Self::Bytes(buf.len),
+            Request::Read { buf, .. }
+            | Request::Write { buf, .. }
+            | Request::ReadDirect { buf, .. }
+            | Request::WriteDirect { buf, .. } => Self::Bytes(buf.len),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
             Request::Timeout { .. } => Self::Never,
             Request::Recv { .. }
@@ -1181,6 +1233,22 @@ impl<S: KernelSource> FlightPhase<'_, S> {
         }
     }
 
+    #[cfg(target_vendor = "apple")]
+    const fn direct_open(&self) -> bool {
+        match self {
+            Self::Pending(op) => matches!(
+                op,
+                PlannedOp::Direct(GraphOp::Syscall(SyscallOp::OpenAt {
+                    setup: crate::options::OpenSetup { cache: crate::options::CacheMode::Direct },
+                    ..
+                }))
+            ),
+            Self::Running(held) => held.direct_open(),
+            Self::Canceling(held) => held.direct_open(),
+            Self::FusedPartner { .. } | Self::Resolved(_) => false,
+        }
+    }
+
     /// # Safety
     ///
     /// As for [`Held::complete`].
@@ -1230,8 +1298,10 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
 fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
     match op {
         SyscallOp::Read { buf, .. } => Done::Read(buf.unread()),
+        SyscallOp::ReadDirect { buf, .. } => Done::ReadDirect(buf.unread()),
         SyscallOp::Recv { buf, .. } => Done::Recv(buf.unread()),
         SyscallOp::Write { buf, .. } => Done::Write(buf.unsent()),
+        SyscallOp::WriteDirect { buf, .. } => Done::WriteDirect(buf.unsent()),
         SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
         SyscallOp::Socket { .. } => Done::Socket(None),
@@ -1389,6 +1459,10 @@ pub struct Engine<'env, S: KernelSource> {
     release_grace: Duration,
     /// The process's state, shared with every other engine.
     pcb: &'env ProcessControlBlock,
+    /// Apple `F_NOCACHE` opens recorded at `OpenAt` completion until `register`
+    /// consumes them (XNU `F_GETFL` cannot report `F_NOCACHE`).
+    #[cfg(target_vendor = "apple")]
+    opened_direct: Vec<AppleDirectKey>,
     _thread: PhantomData<*const ()>,
     /// Makes `'env` invariant: it brands the engine's ids
     /// ([`ResourceId`]), so no other engine's lifetime may stand in for it.
@@ -1569,6 +1643,8 @@ impl<'env> Parts<'env> {
             quirks: self.quirks,
             release_grace: self.release_grace,
             pcb: self.pcb,
+            #[cfg(target_vendor = "apple")]
+            opened_direct: Vec::new(),
             _thread: PhantomData,
             _brand: PhantomData,
         };
@@ -1727,6 +1803,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(medium) => medium,
             Err(error) => return Err((error, descriptor)),
         };
+        #[cfg(not(target_vendor = "apple"))]
+        let direct = match crate::sys::os::probe_direct(borrowed) {
+            Ok(direct) => direct,
+            Err(error) => return Err((error, descriptor)),
+        };
+        #[cfg(target_vendor = "apple")]
+        let (apple_key, direct) = match self.apple_direct_for(borrowed) {
+            Ok(Some((key, align))) => (Some(key), Some(align)),
+            Ok(None) => (None, None),
+            Err(error) => return Err((error, descriptor)),
+        };
         let kind = match expected {
             None => found,
             Some(wanted) => match crate::sys::os::accepts(borrowed, found, wanted) {
@@ -1751,17 +1838,79 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return Err((error, descriptor));
             }
         };
+        let inline = RegisteredFile::classify(&descriptor);
         let (index, generation) = vacant.insert(RegisteredFile {
-            inline: RegisteredFile::classify(&descriptor),
+            inline,
             medium,
+            direct,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
             flights: 0,
         });
+        #[cfg(target_vendor = "apple")]
+        if let Some(key) = apple_key {
+            self.opened_direct.retain(|entry| *entry != key);
+        }
         Ok((ResourceId::new(index, generation), kind))
     }
 
+    /// Direct I/O alignment requirements of a registered descriptor, or
+    /// `None` if it was not opened in direct mode.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more).
+    pub fn direct_align(
+        &self,
+        id: impl Into<ResourceId<'env>>,
+    ) -> Result<Option<crate::direct::DirectAlign>, Error> {
+        let id = id.into();
+        let registered =
+            self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        Ok(registered.direct)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleDirectKey {
+    raw: crate::sys::RawDescriptor,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(target_vendor = "apple")]
+impl<S: KernelSource> Engine<'_, S> {
+    fn record_apple_direct(&mut self, fd: &OwnedDescriptor) {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let raw = fd.as_raw_fd();
+        self.opened_direct.retain(|entry| entry.raw != raw);
+        if let Ok((dev, ino)) = crate::sys::os::file_identity(fd.as_fd()) {
+            self.opened_direct.push(AppleDirectKey { raw, dev, ino });
+        }
+    }
+
+    fn apple_direct_for(
+        &self,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<(AppleDirectKey, crate::direct::DirectAlign)>, Error> {
+        use std::os::fd::AsRawFd as _;
+        let raw = fd.as_raw_fd();
+        let Ok((dev, ino)) = crate::sys::os::file_identity(fd) else {
+            return Ok(None);
+        };
+        let key = AppleDirectKey { raw, dev, ino };
+        if self.opened_direct.contains(&key) {
+            let align = crate::sys::os::probe_direct_align(fd)?;
+            Ok(align.map(|align| (key, align)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<'env, S: KernelSource> Engine<'env, S> {
     /// Takes a registered descriptor back.
     ///
     /// # Errors
@@ -1855,10 +2004,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.primary.unregister(registered.attachment)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
-        let (mode, inline, medium) = (registered.mode, registered.inline, registered.medium);
+        let (mode, inline, medium, direct) =
+            (registered.mode, registered.inline, registered.medium, registered.direct);
         let descriptor =
             Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
-        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline, medium }, pcb))
+        Ok(parcel::Descriptor::new(
+            parcel::Contents { descriptor, mode, inline, medium, direct },
+            pcb,
+        ))
     }
 
     /// Registers a descriptor another engine [`detach`](Self::detach)ed,
@@ -1924,6 +2077,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let (index, generation) = vacant.insert(RegisteredFile {
             inline: contents.inline,
             medium: contents.medium,
+            direct: contents.direct,
             descriptor: Arc::new(contents.descriptor),
             attachment,
             mode,
@@ -2415,6 +2569,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             file_offset(offset)?;
         }
         let target = resolve(&self.files, id.into())?;
+        if seekable {
+            reject_direct(target)?;
+        }
         if !self.can_route_end(target, seekable, Flow::In, len) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
@@ -2435,6 +2592,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             file_offset(off)?;
         }
         let target = resolve(&self.files, id.into())?;
+        if seekable {
+            reject_direct(target)?;
+        }
         if !self.can_route_end(target, seekable, Flow::Out, len) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
@@ -2455,6 +2615,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let to_target = resolve(&self.files, plan.dest.id().into())?;
         let from_seekable = matches!(plan.source, BounceSource::Seekable);
         let to_seekable = matches!(plan.dest, BounceDest::Seekable { .. });
+        if from_seekable {
+            reject_direct(from_target)?;
+        }
+        if to_seekable {
+            reject_direct(to_target)?;
+        }
         if !self.can_route_end(from_target, from_seekable, Flow::In, step_len)
             || !self.can_route_end(to_target, to_seekable, Flow::Out, step_len)
         {
@@ -3189,12 +3355,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         } else {
             unstarted_outcome(event)
         };
+        #[cfg(target_vendor = "apple")]
+        let direct_open = flight.phase.direct_open();
         let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let done = unsafe { flight.phase.complete(outcome, created) };
+        #[cfg(target_vendor = "apple")]
+        if direct_open && let Done::OpenAt { file: Some(ref fd), .. } = done {
+            self.record_apple_direct(fd);
+        }
         self.end_change(change, outcome);
         if started && let Some(member) = member {
             self.node_ended(member, outcome);
@@ -3706,6 +3878,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
         Request::Read { target, .. }
         | Request::Write { target, .. }
+        | Request::ReadDirect { target, .. }
+        | Request::WriteDirect { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
         | Request::SendZeroCopy { target, .. }
@@ -3781,10 +3955,20 @@ fn describe<'a, S: KernelSource>(
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
-            Request::Read { target: resolve(files, target)?, buf: raw(buf, Flow::In)?, offset }
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Read { target, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
-            Request::Write { target: resolve(files, target)?, buf: raw(buf, Flow::Out)?, offset }
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Write { target, buf: raw(buf, Flow::Out)?, offset }
+        }
+        SyscallOp::ReadDirect { target, ref buf, offset } => {
+            direct_request(files, target, buf, offset, Flow::In)?
+        }
+        SyscallOp::WriteDirect { target, ref buf, offset } => {
+            direct_request(files, target, buf, offset, Flow::Out)?
         }
         SyscallOp::Recv { target, ref buf } => {
             Request::Recv { target: resolve(files, target)?, buf: raw(buf, Flow::In)? }
@@ -3809,8 +3993,8 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
         }
-        SyscallOp::OpenAt { dir, ref path, access, disposition } => {
-            open_at(resolve_dir(files, dir)?, path, access, disposition)?
+        SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
+            open_at(resolve_dir(files, dir)?, path, access, disposition, setup)?
         }
         SyscallOp::Close { ref descriptor } => {
             Request::Close { descriptor: crate::sys::os::raw(descriptor) }
@@ -3935,8 +4119,10 @@ fn transfer_route<'a, S: KernelSource>(
     match (from, to) {
         (Endpoint::Buffer(_), Endpoint::Buffer(_)) => Err(Error::new(ErrorKind::Unsupported)),
         (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => {
+            let target = resolve(files, (*file).into())?;
+            reject_direct(target)?;
             Ok(TransferRoute::Direct(Request::Write {
-                target: resolve(files, (*file).into())?,
+                target,
                 buf: capped(buf, Flow::Out)?,
                 offset: Some(file_offset(*offset)?),
             }))
@@ -3947,8 +4133,10 @@ fn transfer_route<'a, S: KernelSource>(
             Ok(TransferRoute::Direct(sequential_request(target, buf, Flow::Out)))
         }
         (Endpoint::Seekable { file, offset }, Endpoint::Buffer(buf)) => {
+            let target = resolve(files, (*file).into())?;
+            reject_direct(target)?;
             Ok(TransferRoute::Direct(Request::Read {
-                target: resolve(files, (*file).into())?,
+                target,
                 buf: capped(buf, Flow::In)?,
                 offset: Some(file_offset(*offset)?),
             }))
@@ -3988,6 +4176,8 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             Endpoint::Seekable { file: to, offset: to_offset },
         ) => {
             let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
+            reject_direct(from_t)?;
+            reject_direct(to_t)?;
             let (from_off, to_off) = (file_offset(*from_offset)?, file_offset(*to_offset)?);
             if has_copy_file_range {
                 TransferRoute::Direct(Request::CopyFileRange {
@@ -4010,6 +4200,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
         (Endpoint::Seekable { file, offset }, Endpoint::Sequential(stream)) => {
             let (from_t, to_t) =
                 (resolve(files, (*file).into())?, resolve(files, (*stream).into())?);
+            reject_direct(from_t)?;
             let from_off = file_offset(*offset)?;
             if medium(to_t) == Medium::Pipe && has_splice {
                 splice(from_t, Some(from_off), to_t, None)
@@ -4026,6 +4217,7 @@ fn transfer_end_to_end<'a, S: KernelSource>(
         (Endpoint::Sequential(stream), Endpoint::Seekable { file, offset }) => {
             let (from_t, to_t) =
                 (resolve(files, (*stream).into())?, resolve(files, (*file).into())?);
+            reject_direct(to_t)?;
             let to_off = file_offset(*offset)?;
             if medium(from_t) == Medium::Pipe && has_splice {
                 splice(from_t, None, to_t, Some(to_off))
@@ -4041,6 +4233,8 @@ fn transfer_end_to_end<'a, S: KernelSource>(
         }
         (Endpoint::Sequential(from), Endpoint::Sequential(to)) => {
             let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
+            reject_direct(from_t)?;
+            reject_direct(to_t)?;
             let splice_ok = has_splice
                 && matches!(
                     (medium(from_t), medium(to_t)),
@@ -4992,6 +5186,44 @@ fn map_request<'a>(
     Ok(Request::MemMap { target, offset, range, view })
 }
 
+const fn reject_direct(target: Target<'_>) -> Result<(), Error> {
+    if let Some(registered) = target.registered
+        && registered.direct.is_some()
+    {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
+fn direct_request<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    flow: Flow,
+) -> Result<Request<'a>, Error> {
+    let target = resolve(files, target)?;
+    let offset = file_offset(offset)?;
+    let (address, capacity, len) = buf.raw_parts();
+    let requested = match (flow, buf.protection()) {
+        (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => len,
+        (Flow::In, Protection::ReadWrite) => capacity,
+        (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
+    };
+    let transfer_len = u32::try_from(requested).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let align = match target.registered {
+        Some(registered) => registered.direct,
+        None => crate::sys::os::probe_direct(target.descriptor)?,
+    }
+    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    align.check_single(address.as_ptr(), usize_from(transfer_len), offset).map_err(Error::new)?;
+    let raw = RawBuf::new(address, usize_from(transfer_len));
+    Ok(match flow {
+        Flow::In => Request::ReadDirect { target, buf: raw, offset },
+        Flow::Out => Request::WriteDirect { target, buf: raw, offset },
+    })
+}
+
 /// An open's request. `O_TRUNC` without write access is unspecified
 /// (POSIX), so it is rejected.
 const fn open_at<'a>(
@@ -4999,11 +5231,12 @@ const fn open_at<'a>(
     path: &KernelPath,
     access: FileAccess,
     disposition: Disposition,
+    setup: crate::options::OpenSetup,
 ) -> Result<Request<'a>, Error> {
     if disposition.truncates() && matches!(access, FileAccess::Read) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
-    Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition })
+    Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition, setup })
 }
 
 /// A signal wait's request. Its signals must be blocked on this thread, or
@@ -5693,6 +5926,8 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::ReadDirect,
+                    K::WriteDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -5731,6 +5966,8 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::ReadDirect,
+                    K::WriteDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -5762,6 +5999,8 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::ReadDirect,
+                    K::WriteDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -9443,6 +9682,8 @@ mod tests {
                     Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                     Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
                     other @ (Done::Read(_)
+                    | Done::ReadDirect(_)
+                    | Done::WriteDirect(_)
                     | Done::Transfer(_)
                     | Done::Handoff
                     | Done::Write(_)
@@ -9538,6 +9779,8 @@ mod tests {
         let fd = match completion.done {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
+            | Done::ReadDirect(_)
+            | Done::WriteDirect(_)
             | Done::Transfer(_)
             | Done::Handoff
             | Done::MemAdvise(_)
@@ -10902,7 +11145,13 @@ mod tests {
         access: FileAccess,
         disposition: Disposition,
     ) -> SyscallOp<'e, 'static, Heap> {
-        SyscallOp::OpenAt { dir: None, path: path(name), access, disposition }
+        SyscallOp::OpenAt {
+            dir: None,
+            path: path(name),
+            access,
+            disposition,
+            setup: crate::options::OpenSetup::cached(),
+        }
     }
 
     #[test]
@@ -10915,6 +11164,7 @@ mod tests {
                 path: path("obol"),
                 access,
                 disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::cached(),
             };
             let _ticket = engine.submit(create(FileAccess::ReadWrite)).expect("submit");
             let file = created(only(engine));
@@ -13457,5 +13707,423 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert_eq!(file_contents(&panic_file_kept, 1), b"");
+    }
+
+    struct DirectScratch {
+        path: std::path::PathBuf,
+        dir: OwnedFd,
+    }
+
+    impl DirectScratch {
+        fn new(name: &str) -> Self {
+            static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::path::PathBuf::from("/var/tmp")
+                .join(format!("charon-direct-{name}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create /var/tmp direct scratch dir");
+            let dir = File::open(&path).expect("open /var/tmp direct scratch dir").into();
+            Self { path, dir }
+        }
+    }
+
+    impl Drop for DirectScratch {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
+        let mask = align.saturating_sub(1);
+        for extra in 0..16_usize {
+            let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
+            if (candidate.raw_parts().0.addr().get() & mask) != 0 {
+                return candidate;
+            }
+        }
+        // Fallback guaranteed unaligned against any >= 2 alignment via tiny heap.
+        IoBuf::new(Heap::new(0))
+    }
+
+    #[test]
+    fn direct_io_open_write_read_on_all_primaries() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("rw");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("obol-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit OpenAt(Direct)");
+            let fd = created(only(engine));
+
+            let file_id = engine.register_as::<Seekable>(fd).expect("register Seekable").id();
+            let align = engine
+                .direct_align(file_id)
+                .expect("direct_align lookup")
+                .expect("descriptor opened with OpenSetup::direct must report DirectAlign");
+            assert!(align.mem_align().is_power_of_two());
+            assert!(align.offset_align().is_power_of_two());
+            assert!(align.len_align().is_power_of_two());
+
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let offset = u64::try_from(align.offset_align().get()).expect("usize fits u64");
+
+            let mut wbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let pattern: Vec<u8> =
+                (0..chunk).map(|i| u8::try_from(i % 251).expect("mod fits u8")).collect();
+            wbuf.fill_from(&pattern);
+
+            let _wt = engine
+                .submit(SyscallOp::WriteDirect { target: file_id.into(), buf: wbuf, offset })
+                .expect("submit WriteDirect");
+            let wdone = only(engine);
+            let expected_u32 = u32::try_from(chunk).expect("chunk fits u32");
+            assert_eq!(wdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::WriteDirect(wbuf) = wdone.done else { panic!("expected Done::WriteDirect") };
+            assert_eq!(wbuf.as_slice(), pattern);
+
+            let rbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let _rt = engine
+                .submit(SyscallOp::ReadDirect { target: file_id.into(), buf: rbuf, offset })
+                .expect("submit ReadDirect");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::ReadDirect(rbuf) = rdone.done else { panic!("expected Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), pattern);
+
+            // Aligned zero-length ReadDirect and WriteDirect succeed cleanly as 0 bytes.
+            let empty_aligned =
+                IoBuf::new(Heap::aligned(0, align.mem_align().get()).expect("empty aligned heap"));
+            let _et = engine
+                .submit(SyscallOp::WriteDirect {
+                    target: file_id.into(),
+                    buf: empty_aligned,
+                    offset: 0,
+                })
+                .expect("submit empty aligned WriteDirect");
+            let zero_write = only(engine);
+            assert_eq!(zero_write.outcome, TerminalOutcome::Completed(0));
+            let Done::WriteDirect(empty_aligned) = zero_write.done else {
+                panic!("Done::WriteDirect")
+            };
+
+            let _ert = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: file_id.into(),
+                    buf: empty_aligned.reset(),
+                    offset: 0,
+                })
+                .expect("submit empty aligned ReadDirect");
+            let zero_read = only(engine);
+            assert_eq!(zero_read.outcome, TerminalOutcome::Completed(0));
+            let Done::ReadDirect(empty_aligned) = zero_read.done else {
+                panic!("Done::ReadDirect")
+            };
+            assert_eq!(empty_aligned.as_slice(), []);
+
+            // Borrowed direct descriptor also works when probed at submit time.
+            let owned = engine.unregister(file_id).expect("unregister");
+            assert_eq!(
+                engine.direct_align(file_id).expect_err("stale id"),
+                Error::new(ErrorKind::BadDescriptor)
+            );
+            let rbuf2 =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let _bt = engine
+                .submit(SyscallOp::ReadDirect { target: owned.as_fd().into(), buf: rbuf2, offset })
+                .expect("submit ReadDirect on borrowed O_DIRECT fd");
+            let bdone = only(engine);
+            assert_eq!(bdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::ReadDirect(rbuf2) = bdone.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf2.as_slice(), pattern);
+        });
+    }
+
+    #[test]
+    fn direct_io_open_handles_fs_support_and_failures_cleanly() {
+        each(&ALL, |engine| {
+            // 1. `/tmp` (tmpfs): older Linux returns EINVAL (`InvalidInput`) for
+            // `O_DIRECT`; newer Linux supports `O_DIRECT` on tmpfs. Either way
+            // the engine returns the path intact and enforces the mode.
+            let tmp = Scratch::new("tmpfs-direct");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(tmp.dir.as_fd().into()),
+                    path: path("tmpfs-nope"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let done = only(engine);
+            match (done.outcome, done.done) {
+                (
+                    TerminalOutcome::Failed { error, .. },
+                    Done::OpenAt { file: None, path: back },
+                ) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                    assert_eq!(back.as_c_str(), c"tmpfs-nope");
+                }
+                (TerminalOutcome::Completed(0), Done::OpenAt { file: Some(fd), path: back }) => {
+                    assert_eq!(back.as_c_str(), c"tmpfs-nope");
+                    let reg = engine.register_as::<Seekable>(fd).expect("register");
+                    assert!(engine.direct_align(reg).expect("direct_align").is_some());
+                }
+                (outcome, other) => panic!("unexpected tmpfs direct result: {outcome:?} {other:?}"),
+            }
+
+            // 2. Missing path with `OpenSetup::direct()` returns `NotFound`
+            // and hands `path` back intact.
+            let direct_dir = DirectScratch::new("missing");
+            let _missing = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(direct_dir.dir.as_fd().into()),
+                    path: path("does-not-exist"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::OpenExisting,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit missing");
+            let done = only(engine);
+            assert_failed(done.outcome, ErrorKind::NotFound);
+            let Done::OpenAt { file: None, path: back } = done.done else {
+                panic!("expected Done::OpenAt {{ file: None, .. }}");
+            };
+            assert_eq!(back.as_c_str(), c"does-not-exist");
+        });
+    }
+
+    #[test]
+    fn direct_io_slab_fixed_buffers_on_io_uring() {
+        let slab = slab();
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+            assert_eq!(engine.register_slab(&slab).expect("register_slab"), Pinning::Pinned);
+            let scratch = DirectScratch::new("slab");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("slab-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit OpenAt(Direct)");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else {
+                panic!("expected opened fd");
+            };
+            let id = engine.register_as::<Seekable>(fd).expect("register Seekable").id();
+            let align = engine.direct_align(id).expect("direct_align").expect("direct mode");
+
+            let mut wbuf = IoBuf::new(slab.take().expect("granule"));
+            assert!(wbuf.capacity() >= align.len_align().get());
+            let fill = vec![0xa5_u8; wbuf.capacity()];
+            wbuf.fill_from(&fill);
+
+            let expected_len = u32::try_from(fill.len()).expect("granule fits u32");
+            let _wt = engine
+                .submit(SyscallOp::WriteDirect { target: id.into(), buf: wbuf, offset: 0 })
+                .expect("submit fixed WriteDirect");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(expected_len));
+
+            let rbuf = IoBuf::new(slab.take().expect("second granule"));
+            let _rt = engine
+                .submit(SyscallOp::ReadDirect { target: id.into(), buf: rbuf, offset: 0 })
+                .expect("submit fixed ReadDirect");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_len));
+            assert_eq!(
+                engine.fixed_transfers(),
+                Some(2),
+                "both direct transfers used fixed buffers"
+            );
+            let Done::ReadDirect(rbuf) = rdone.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), fill);
+        })
+        .expect("engine");
+    }
+
+    #[expect(clippy::panic, reason = "test helper fails if rejected operation variant changes")]
+    fn assert_direct_invalid_ops<'e>(
+        engine: &mut Engine<'e, Heap>,
+        direct_id: Registered<'e, Seekable>,
+        cached_id: Registered<'e, Seekable>,
+        align: crate::direct::DirectAlign,
+    ) {
+        let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+        let aligned_heap = Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap");
+
+        // 1. ReadDirect on a cached descriptor is rejected.
+        let rej = engine
+            .submit(SyscallOp::ReadDirect {
+                target: cached_id.into(),
+                buf: IoBuf::new(aligned_heap),
+                offset: 0,
+            })
+            .expect_err("ReadDirect on cached fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::ReadDirect { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        // 2. Cached Read / Write on a direct descriptor are rejected.
+        let rej = engine
+            .submit(SyscallOp::Read {
+                target: direct_id.into(),
+                buf: returned_buf,
+                offset: Some(0),
+            })
+            .expect_err("cached Read on direct fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Read { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        let mut wbuf = returned_buf;
+        wbuf.fill_from(&vec![0x11_u8; chunk]);
+        let rej = engine
+            .submit(SyscallOp::Write { target: direct_id.into(), buf: wbuf, offset: Some(0) })
+            .expect_err("cached Write on direct fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Write { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        // 3. Unaligned file offset is rejected without starting I/O.
+        let rej = engine
+            .submit(SyscallOp::WriteDirect {
+                target: direct_id.into(),
+                buf: returned_buf,
+                offset: 1,
+            })
+            .expect_err("unaligned offset must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+
+        // 4. Unaligned length and unaligned buffer pointer are rejected.
+        if align.len_align().get() > 1 {
+            let bad_len_buf = IoBuf::new(
+                Heap::aligned(chunk.saturating_sub(1), align.mem_align().get())
+                    .expect("aligned heap"),
+            );
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: direct_id.into(),
+                    buf: bad_len_buf,
+                    offset: 0,
+                })
+                .expect_err("unaligned capacity must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        }
+        if align.mem_align().get() > 1 {
+            let unaligned = alloc_unaligned_heap(chunk, align.mem_align().get());
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: direct_id.into(),
+                    buf: unaligned,
+                    offset: 0,
+                })
+                .expect_err("unaligned pointer must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(engine.in_flight(), 0);
+    }
+
+    #[test]
+    fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("reject");
+            let _t1 = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let direct_file = created(only(engine));
+            let direct_id = engine.register_as::<Seekable>(direct_file).expect("register direct");
+
+            let _t2 = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("cached"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::cached(),
+                })
+                .expect("submit");
+            let cached_file = created(only(engine));
+            let cached_id = engine.register_as::<Seekable>(cached_file).expect("register cached");
+
+            let align = engine.direct_align(direct_id).expect("ok").expect("direct");
+            assert_eq!(engine.direct_align(cached_id).expect("ok"), None);
+            assert_direct_invalid_ops(engine, direct_id, cached_id, align);
+
+            // Borrowed cached fd is also rejected on ReadDirect.
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let cached_owned = engine.unregister(cached_id).expect("unregister");
+            let aligned_buf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: cached_owned.as_fd().into(),
+                    buf: aligned_buf,
+                    offset: 0,
+                })
+                .expect_err("ReadDirect on borrowed cached fd must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn direct_io_detach_and_adopt_preserves_direct_align() {
+        let scratch = DirectScratch::new("parcel");
+        let (parcel, expected_align, chunk) = Engine::<Heap>::scope(&PCB, &config(URING), |e1| {
+            let _t = e1
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("parcel-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let fd = created(only(e1));
+            let reg = e1.register_as::<Seekable>(fd).expect("register");
+            let align = e1.direct_align(reg).expect("ok").expect("direct");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mut wbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned"));
+            let payload = vec![0x3c_u8; chunk];
+            wbuf.fill_from(&payload);
+            let _w = e1
+                .submit(SyscallOp::WriteDirect { target: reg.into(), buf: wbuf, offset: 0 })
+                .expect("write");
+            assert_eq!(
+                only(e1).outcome,
+                TerminalOutcome::Completed(u32::try_from(chunk).expect("u32"))
+            );
+            let parcel = e1.detach(&PCB, reg).expect("detach");
+            (parcel, align, chunk)
+        })
+        .expect("e1");
+
+        Engine::<Heap>::scope(&PCB, &config(POOL), |e2| {
+            let reg2 = e2.adopt(parcel).expect("adopt");
+            assert_eq!(e2.direct_align(reg2), Ok(Some(expected_align)));
+            let rbuf = IoBuf::new(
+                Heap::aligned(chunk, expected_align.mem_align().get()).expect("aligned"),
+            );
+            let _r = e2
+                .submit(SyscallOp::ReadDirect { target: reg2.into(), buf: rbuf, offset: 0 })
+                .expect("read");
+            let done = only(e2);
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(u32::try_from(chunk).expect("u32"))
+            );
+            let Done::ReadDirect(rbuf) = done.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), vec![0x3c_u8; chunk]);
+        })
+        .expect("e2");
     }
 }

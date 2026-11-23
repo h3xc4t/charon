@@ -283,6 +283,88 @@ pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
 }
 
+/// Win32 `CreateFileW` flags and attributes corresponding to [`OpenSetup`].
+#[expect(dead_code, reason = "Windows OpenAt is planned; encodes FILE_FLAG_NO_BUFFERING")]
+pub(crate) const fn open_flags(setup: crate::options::OpenSetup) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+    match setup.cache {
+        crate::options::CacheMode::Cached => FILE_FLAG_OVERLAPPED,
+        crate::options::CacheMode::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+    }
+}
+
+/// Probes whether `handle` was opened with `FILE_FLAG_NO_BUFFERING`
+/// (`FILE_NO_INTERMEDIATE_BUFFERING`) and returns sector/device alignment
+/// from `FileStorageInfo` and `FileAlignmentInformation`.
+pub(crate) fn probe_direct(
+    handle: BorrowedHandle<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_ALIGNMENT_INFORMATION, FILE_MODE_INFORMATION, FILE_NO_INTERMEDIATE_BUFFERING,
+        FileAlignmentInformation, FileModeInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    if !is_disk(handle)? {
+        return Ok(None);
+    }
+    let raw = handle.as_raw_handle();
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut mode = FILE_MODE_INFORMATION::default();
+    // SAFETY: `status` and `mode` are writable for `NtQueryInformationFile`.
+    let nt = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut mode).cast(),
+            u32::try_from(size_of::<FILE_MODE_INFORMATION>()).unwrap_or(u32::MAX),
+            FileModeInformation,
+        )
+    };
+    if nt < 0 || (mode.Mode & FILE_NO_INTERMEDIATE_BUFFERING) == 0 {
+        return Ok(None);
+    }
+
+    let mut storage = FILE_STORAGE_INFO::default();
+    // SAFETY: `storage` is writable for `GetFileInformationByHandleEx`.
+    let has_storage = unsafe {
+        GetFileInformationByHandleEx(
+            raw,
+            FileStorageInfo,
+            (&raw mut storage).cast(),
+            u32::try_from(size_of::<FILE_STORAGE_INFO>()).unwrap_or(u32::MAX),
+        )
+    } != 0;
+    let sector = if has_storage && storage.LogicalBytesPerSector != 0 {
+        crate::num::usize_from(storage.LogicalBytesPerSector)
+    } else {
+        page_size().max(512)
+    };
+
+    let mut align_status = IO_STATUS_BLOCK::default();
+    let mut align_info = FILE_ALIGNMENT_INFORMATION::default();
+    // SAFETY: `align_status` and `align_info` are writable for `NtQueryInformationFile`.
+    let align_nt = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut align_status,
+            (&raw mut align_info).cast(),
+            u32::try_from(size_of::<FILE_ALIGNMENT_INFORMATION>()).unwrap_or(u32::MAX),
+            FileAlignmentInformation,
+        )
+    };
+    let req_mem = if align_nt >= 0 {
+        crate::num::usize_from(align_info.AlignmentRequirement).saturating_add(1)
+    } else {
+        sector
+    };
+    let mem_align = req_mem.max(sector);
+    crate::direct::DirectAlign::from_usize(mem_align, sector, sector).map(Some).map_err(Error::new)
+}
+
 /// Whether a handle was opened for synchronous I/O, or `None` if its mode
 /// cannot be read.
 pub(crate) fn is_synchronous(handle: HANDLE) -> Option<bool> {
@@ -388,6 +470,12 @@ pub(crate) fn perform_blocking(
     match *request {
         Request::Read { buf, offset, .. } => transfer(raw, buf, offset, Direction::Read, local),
         Request::Write { buf, offset, .. } => transfer(raw, buf, offset, Direction::Write, local),
+        Request::ReadDirect { buf, offset, .. } => {
+            transfer(raw, buf, Some(offset), Direction::Read, local)
+        }
+        Request::WriteDirect { buf, offset, .. } => {
+            transfer(raw, buf, Some(offset), Direction::Write, local)
+        }
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;

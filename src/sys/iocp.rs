@@ -683,6 +683,8 @@ impl DriverTrait for Driver<'_> {
         let (target, buf, offset, read) = match *request {
             Request::Read { target, buf, offset } => (target, buf, offset, true),
             Request::Write { target, buf, offset } => (target, buf, offset, false),
+            Request::ReadDirect { target, buf, offset } => (target, buf, Some(offset), true),
+            Request::WriteDirect { target, buf, offset } => (target, buf, Some(offset), false),
             // A registered socket handle reads and writes like a pipe, and
             // Windows raises no signal for a vanished peer.
             Request::Recv { target, buf } => (target, buf, None, true),

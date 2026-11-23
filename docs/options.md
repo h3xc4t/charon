@@ -263,9 +263,22 @@ operation it belongs to is built.
 | Unnamed temporary file | `O_TMPFILE` | — | — | — | 3 | libc |
 | Open by descriptor alone | — | `O_EMPTY_PATH` | — | — | 3 | libc |
 
-Bypassing the cache has alignment rules that differ per system and file
-system (Linux reports them through `statx` `STATX_DIOALIGN`); the field
-names the result, and the alignment becomes a typed check at submit.
+Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
+implemented across `src/options.md`/options & `src/direct.rs`) uses
+`O_DIRECT` on Linux, FreeBSD, and DragonFly, `fcntl(F_NOCACHE, 1)` immediately
+after opening on Apple (closing the new descriptor cleanly on error), and
+`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` flags (`sys::windows::open_flags`)
+for Windows handles. At registration, `Engine` probes alignment requirements
+(`STATX_DIOALIGN` falling back to `BLKSSZGET` or `fstatvfs`/page size on Linux;
+`fstatvfs` on BSD/Apple; `FileModeInformation` `FILE_NO_INTERMEDIATE_BUFFERING`
++ `FileStorageInfo` + `FileAlignmentInformation` on Windows), preserves
+`Option<DirectAlign>` across `Engine::detach` / `adopt` via `parcel::Descriptor`,
+exposes it through `Engine::direct_align`, and enforces strict-provenance pointer,
+offset, length, and `max_io_bytes` checks in `ReadDirect` / `WriteDirect` before
+any driver sees the operation. Descriptors opened in direct mode reject cached
+`Read`, `Write`, `Transfer`, and cached seekable graph transfers with
+`ErrorKind::InvalidInput`, and cached descriptors likewise reject `ReadDirect`
+and `WriteDirect`.
 
 ### Durability (`Sync`)
 

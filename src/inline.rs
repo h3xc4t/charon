@@ -59,6 +59,8 @@ impl Inline {
                 cfg!(unix)
             }
             Request::LinkTimeout { .. }
+            | Request::ReadDirect { .. }
+            | Request::WriteDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
             | Request::FsSync { .. }
@@ -183,6 +185,8 @@ impl Driver for Inline {
             Request::Socket { setup: Some(_), .. } => return Start::Declined,
             // Sockets can always block.
             Request::Timeout { .. }
+            | Request::ReadDirect { .. }
+            | Request::WriteDirect { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }

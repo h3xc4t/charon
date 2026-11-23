@@ -2668,3 +2668,24 @@ The questions previously open here are settled by Design decisions 6,
       per message; `SOCK_STREAM` requiring ≥1 payload byte; Linux
       `io_uring` fd/GC restrictions and `IORING_OP_SENDMSG_ZC` excluding
       `SCM_RIGHTS`; receiver `EMFILE`/`ENFILE` (`LimitReached`).
+49. **Direct I/O: `OpenSetup`, `DirectAlign`, and `ReadDirect` / `WriteDirect`
+    (Track 4a).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
+    (`CacheMode::{Cached, Direct}`), applying `O_DIRECT` on Linux, FreeBSD,
+    and DragonFly, `fcntl(F_NOCACHE, true)` on Apple (closing on failure),
+    and `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` helper flags on
+    Windows. At registration, `Engine` probes non-zero power-of-two
+    `DirectAlign` (`STATX_DIOALIGN` / `BLKSSZGET` / `fstatvfs` on Linux;
+    `fstatvfs` on BSD/Apple; `FileModeInformation` + `FileStorageInfo` +
+    `FileAlignmentInformation` on Windows; Apple `OpenAt(Direct)` tracked
+    by `(fd, st_dev, st_ino)`), preserves `Option<DirectAlign>` across
+    `detach` / `adopt` via `parcel::Contents`, and exposes
+    `Engine::direct_align`. `ReadDirect` and `WriteDirect` validate direct
+    mode, writable buffer protection, `offset <= i64::MAX`, `len <= u32::MAX`,
+    and `DirectAlign::check_single` eagerly before driver submit (returning
+    `Rejected` intact on violation; empty `len == 0` satisfies `len_align`
+    while still enforcing pointer and offset alignment), lowering on
+    `io_uring` to `ReadFixed`/`WriteFixed` for pinned `Slab` buffers or
+    `Read`/`Write` otherwise, and running through `WinIocp` or
+    `BlockingPool` (`Inline` and readiness pollers decline). Registered direct
+    descriptors reject cached `Read`, `Write`, `Transfer`, and cached seekable
+    graph ops with `InvalidInput`, keeping direct and cached paths disjoint.

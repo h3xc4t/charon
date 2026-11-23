@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::options::SocketSetup;
+use crate::options::{OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -724,8 +724,9 @@ impl<'e, S: KernelSource> Endpoint<'e, S> {
 #[derive(Debug)]
 pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Read up to `buf.capacity()` bytes. A buffer mapped read-only
-    /// ([`KernelSource::protection`]) is rejected at submit with
-    /// [`ErrorKind::InvalidInput`].
+    /// ([`KernelSource::protection`]) or a registered descriptor opened in
+    /// direct mode ([`CacheMode::Direct`](crate::options::CacheMode::Direct))
+    /// is rejected at submit with [`ErrorKind::InvalidInput`].
     Read {
         /// Where to read from.
         target: TargetDescriptor<'e, 'fd>,
@@ -743,7 +744,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless
     /// [`ProcessControlBlock::ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
-    /// was called.
+    /// was called. A registered descriptor opened in direct mode
+    /// ([`CacheMode::Direct`](crate::options::CacheMode::Direct)) is rejected
+    /// at submit with [`ErrorKind::InvalidInput`].
     Write {
         /// Where to write to.
         target: TargetDescriptor<'e, 'fd>,
@@ -751,6 +754,45 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
         /// File offset, or `None` for the current position.
         offset: Option<u64>,
+    },
+    /// Direct (unbuffered) read of up to `buf.capacity()` bytes from a
+    /// descriptor opened in direct mode ([`OpenSetup::direct`]), bypassing
+    /// the kernel page cache.
+    ///
+    /// Submitted only after validating at submit time that `target` is in
+    /// direct mode, `buf` is writable, and `(buf.as_ptr(), buf.capacity(),
+    /// offset)` satisfies the target's
+    /// [`DirectAlign`](crate::direct::DirectAlign). Fails validation before
+    /// submission with [`ErrorKind::InvalidInput`] and returns the operation
+    /// intact in [`Rejected`](crate::engine::Rejected).
+    ReadDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffer whose address and capacity must satisfy
+        /// `DirectAlign::mem_align`, `DirectAlign::len_align`, and optional
+        /// `DirectAlign::max_io_bytes`.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
+    /// Direct (unbuffered) write of the first `buf.len()` bytes to a
+    /// descriptor opened in direct mode ([`OpenSetup::direct`]), bypassing
+    /// the kernel page cache.
+    ///
+    /// Submitted only after validating at submit time that `target` is in
+    /// direct mode and `(buf.as_ptr(), buf.len(), offset)` satisfies the
+    /// target's [`DirectAlign`](crate::direct::DirectAlign). Fails validation
+    /// before submission with [`ErrorKind::InvalidInput`] and returns the
+    /// operation intact in [`Rejected`](crate::engine::Rejected).
+    WriteDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Source buffer whose address and `len()` must satisfy
+        /// `DirectAlign::mem_align`, `DirectAlign::len_align`, and optional
+        /// `DirectAlign::max_io_bytes`.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
     },
     /// Receive up to `buf.capacity()` bytes from a socket. A stream whose
     /// peer has shut down completes with zero bytes. A read-only buffer is
@@ -895,6 +937,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         access: FileAccess,
         /// What to do if the file exists, or does not.
         disposition: Disposition,
+        /// Typed open options such as [`OpenSetup::direct`].
+        setup: OpenSetup,
     },
     /// Close `descriptor`. The engine owns it from submission: a
     /// cancellation that stopped the close first hands it back in
@@ -1416,6 +1460,18 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::Write { target: t, buf, offset }
             }
+            Self::ReadDirect { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::ReadDirect { target, buf, offset });
+                };
+                SyscallOp::ReadDirect { target: t, buf, offset }
+            }
+            Self::WriteDirect { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::WriteDirect { target, buf, offset });
+                };
+                SyscallOp::WriteDirect { target: t, buf, offset }
+            }
             Self::Recv { target, buf } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
                 SyscallOp::Recv { target: t, buf }
@@ -1455,11 +1511,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
                 SyscallOp::Shutdown { target: t, how }
             }
-            Self::OpenAt { dir, path, access, disposition } => {
+            Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = unbranded_dir(dir) else {
-                    return Err(Self::OpenAt { dir, path, access, disposition });
+                    return Err(Self::OpenAt { dir, path, access, disposition, setup });
                 };
-                SyscallOp::OpenAt { dir: d, path, access, disposition }
+                SyscallOp::OpenAt { dir: d, path, access, disposition, setup }
             }
             Self::Close { descriptor } => SyscallOp::Close { descriptor },
             Self::Statx { dir, path, symlinks, buf } => {
@@ -1551,6 +1607,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RenameAt { to_dir: None, .. }
             | Self::Read { .. }
             | Self::Write { .. }
+            | Self::ReadDirect { .. }
+            | Self::WriteDirect { .. }
             | Self::Recv { .. }
             | Self::Send { .. }
             | Self::SendZeroCopy { .. }
@@ -1587,6 +1645,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             Self::Read { target, .. }
             | Self::Write { target, .. }
+            | Self::ReadDirect { target, .. }
+            | Self::WriteDirect { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
             | Self::SendZeroCopy { target, .. }
@@ -1641,6 +1701,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
+            Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1683,6 +1745,11 @@ pub enum Done<S: KernelSource> {
     Read(IoBuf<S, Completed>),
     /// The write buffer, unchanged.
     Write(IoBuf<S, Completed>),
+    /// The direct read buffer; its `len` is the number of bytes received
+    /// (zero on failure).
+    ReadDirect(IoBuf<S, Completed>),
+    /// The direct write buffer, unchanged.
+    WriteDirect(IoBuf<S, Completed>),
     /// The receive buffer; its `len` is the number of bytes received.
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.

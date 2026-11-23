@@ -915,3 +915,35 @@ FreeBSD's `F_KINFO` key and macOS's `proc_pidfdinfo` key
 `socket_fdinfo` mirror's size and offset only against XNU's header as
 read, with `vinfo_stat` from `libc`; Apple's other systems are not
 type-checked).
+
+### Direct I/O: Apple `F_NOCACHE`, mode probing, and filesystem support
+
+XNU exposes neither an `O_DIRECT` open flag nor an `F_GETFL` bit (or
+`fcntl` getter) to query whether `F_NOCACHE` was previously enabled on an
+arbitrary descriptor, and its VFS layer still accepts unaligned byte
+ranges via sub-block read-modify-write. Because charon promises P10 ("an
+operation does what it names, or is refused") without guessing descriptor
+history or degrading `ReadDirect` / `WriteDirect` into unaligned buffered
+emulation:
+
+- `Engine` records `(raw_fd, st_dev, st_ino)` for descriptors opened on
+  Apple with `OpenSetup::direct()` (`CacheMode::Direct`) at `OpenAt`
+  completion until `register` / `register_as` consumes the identity and
+  probes block alignment via `fstatvfs` / `st_blksize` / `page_size()`,
+  preserving `DirectAlign` across `detach` / `adopt` via `parcel::Descriptor`.
+  External Apple descriptors passed to `Engine::register` or borrowed
+  directly cannot be proven `F_NOCACHE`, so they report `direct_align == None`
+  and refuse `ReadDirect` / `WriteDirect` with `InvalidInput`. Type-checked
+  for `aarch64-apple-darwin`; not executed here.
+- On Linux, packet-mode pipes created with `pipe2(O_DIRECT)` also carry
+  `OFlags::DIRECT` in `F_GETFL`; `probe_direct` checks `fstat` for
+  `RegularFile | BlockDevice` so pipes never masquerade as direct storage.
+  Older Linux `tmpfs` instances reject `O_DIRECT` at `openat` with `EINVAL`
+  (`ErrorKind::InvalidInput`, returning `KernelPath` intact), while newer
+  kernels (observed on Linux 7.3) permit `O_DIRECT` on `tmpfs` and populate
+  `STATX_DIOALIGN`.
+- Mode exclusivity (P10): `ReadDirect` / `WriteDirect` reject non-direct
+  descriptors with `InvalidInput` (never silently falling back to
+  `RWF_DONTCACHE` or cached I/O), and registered direct descriptors reject
+  cached `Read`, `Write`, `Transfer`, and cached seekable graph transfers
+  with `InvalidInput` so callers cannot bypass `DirectAlign` validation.

@@ -499,11 +499,20 @@ pub unsafe trait HandleSource: OpaqueSource {
     fn offset(&self) -> u64;
 }
 
+/// How a [`Heap`] buffer was allocated so `Drop` frees it the same way.
+#[derive(Clone, Copy)]
+enum Backing {
+    Boxed,
+    Aligned(core::alloc::Layout),
+    Empty,
+}
+
 /// Zero-initialised heap memory.
 pub struct Heap {
     // A raw pointer rather than a `Box`, because moving a `Box` invalidates
     // pointers derived from it and the kernel holds exactly such a pointer.
     memory: NonNull<[u8]>,
+    backing: Backing,
 }
 
 impl Heap {
@@ -513,20 +522,110 @@ impl Heap {
         let memory = Box::into_raw(vec![0_u8; capacity].into_boxed_slice());
         // SAFETY: `Box::into_raw` never returns null.
         let memory = unsafe { NonNull::new_unchecked(memory) };
-        Self { memory }
+        Self { memory, backing: Backing::Boxed }
+    }
+
+    /// Allocates `capacity` zeroed bytes aligned to at least `align` bytes.
+    ///
+    /// Intended for direct I/O buffers whose starting address must match a
+    /// [`DirectAlign::mem_align`](crate::direct::DirectAlign::mem_align)
+    /// power-of-two boundary. When `capacity == 0`, no allocation is made and
+    /// the pointer carries the requested power-of-two alignment with no
+    /// provenance (`ptr.addr() == align`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// if `align` is zero, not a power of two, or `capacity` rounded up to
+    /// `align` overflows `isize::MAX`; returns
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
+    /// the allocator returns null.
+    pub fn aligned(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
+        let Some(align_nz) = core::num::NonZeroUsize::new(align) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+        };
+        let Ok(layout) = core::alloc::Layout::from_size_align(capacity, align) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+        };
+        if capacity == 0 {
+            let ptr = NonNull::without_provenance(align_nz);
+            return Ok(Self {
+                memory: NonNull::slice_from_raw_parts(ptr, 0),
+                backing: Backing::Empty,
+            });
+        }
+        // SAFETY: `layout.size() == capacity > 0` and `layout.align()` is a
+        // validated power of two.
+        let Some(raw) = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::OutOfMemory));
+        };
+        Ok(Self {
+            memory: NonNull::slice_from_raw_parts(raw, capacity),
+            backing: Backing::Aligned(layout),
+        })
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        // SAFETY: `memory` came from `Box::into_raw` and is freed only here.
-        drop(unsafe { Box::from_raw(self.memory.as_ptr()) });
+        match self.backing {
+            Backing::Boxed => {
+                // SAFETY: `memory` came from `Box::into_raw` and is freed only here.
+                drop(unsafe { Box::from_raw(self.memory.as_ptr()) });
+            }
+            Backing::Aligned(layout) => {
+                // SAFETY: `memory` came from `alloc_zeroed(layout)` with
+                // `layout.size() > 0` and is freed only here.
+                unsafe { alloc::alloc::dealloc(self.memory.as_ptr().cast(), layout) };
+            }
+            Backing::Empty => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_aligned_tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn aligned_zeroes_memory_and_aligns_pointer() {
+        let heap = Heap::aligned(4096, 4096).expect("valid aligned heap");
+        let mut buf = IoBuf::new(heap);
+        assert_eq!(buf.capacity(), 4096);
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.source.as_ptr().addr().get() & 4095, 0);
+        // Zero-initialized memory is readable once filled or sliced.
+        assert_eq!(buf.as_mut_slice(), &[]);
+        buf.fill_from(&vec![0x5a_u8; 4096]);
+        assert_eq!(buf.len(), 4096);
+        assert_eq!(buf.as_slice().as_ptr().addr() & 4095, 0);
+        assert!(buf.as_slice().iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn aligned_zero_capacity_retains_alignment_without_allocating() {
+        let mut buf = IoBuf::new(Heap::aligned(0, 4096).expect("empty aligned heap"));
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.as_slice().as_ptr().addr() & 4095, 0);
+        assert_eq!(buf.as_slice(), []);
+        assert_eq!(buf.as_mut_slice(), []);
+    }
+
+    #[test]
+    fn aligned_rejects_invalid_align_or_overflow() {
+        assert_eq!(Heap::aligned(4096, 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert_eq!(Heap::aligned(4096, 3).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+        assert_eq!(
+            Heap::aligned(usize::MAX, 4096).err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
     }
 }
 
 impl fmt::Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Heap").field("capacity", &self.memory.len()).finish()
+        f.debug_struct("Heap").field("capacity", &self.memory.len()).finish_non_exhaustive()
     }
 }
 
