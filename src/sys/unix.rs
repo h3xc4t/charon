@@ -12,7 +12,7 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{Attempt, Direction, Moved, RawBuf, RawRange, Request, Target};
+use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(target_os = "linux")]
 use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
@@ -832,6 +832,10 @@ pub(crate) fn perform_blocking(
         Request::Write { buf, offset, .. } => write(fd, buf, offset)?,
         Request::ReadDirect { buf, offset, .. } => read(fd, buf, Some(offset))?,
         Request::WriteDirect { buf, offset, .. } => write(fd, buf, Some(offset))?,
+        Request::Readv { ref bufs, offset, .. } => readv(fd, bufs, offset)?,
+        Request::Writev { ref bufs, offset, .. } => writev(fd, bufs, offset)?,
+        Request::ReadvDirect { ref bufs, offset, .. } => readv(fd, bufs, Some(offset))?,
+        Request::WritevDirect { ref bufs, offset, .. } => writev(fd, bufs, Some(offset))?,
         Request::FsSync { data_only, .. } => {
             fsync(fd, data_only)?;
             0
@@ -1284,15 +1288,18 @@ pub(crate) enum Readiness<'m> {
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn ready_check<'m>(
     fd: BorrowedFd<'_>,
-    attempt: Attempt,
+    attempt: &Attempt,
     modes: &'m super::modes::Lock,
 ) -> Result<Readiness<'m>, Error> {
-    match attempt {
+    match *attempt {
         Attempt::Transfer(transfer, _) => Ok(if allows(fd, transfer.direction())? {
             Readiness::Ready(None)
         } else {
             Readiness::Forbidden
         }),
+        Attempt::Vectored { direction, .. } => {
+            Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
+        }
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -1671,14 +1678,17 @@ pub(crate) fn start_connect(
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 pub(crate) fn attempt_ready(
-    attempt: Attempt,
+    attempt: &Attempt,
     fd: BorrowedFd<'_>,
     limit: Option<usize>,
 ) -> Result<u32, Errno> {
-    match attempt {
+    match *attempt {
         Attempt::Transfer(transfer, buf) => {
             let target = Target { descriptor: fd, registered: None };
             perform_ready(&transfer.request(target, buf), fd, limit)
+        }
+        Attempt::Vectored { direction, ref bufs, offset } => {
+            perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
@@ -1727,6 +1737,86 @@ fn read(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, E
 
 fn write(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     retry(|| write_once(fd, buf, offset))
+}
+
+fn readv(fd: BorrowedFd<'_>, bufs: &RawBufs, offset: Option<u64>) -> Result<usize, Errno> {
+    retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Read, None))
+}
+
+fn writev(fd: BorrowedFd<'_>, bufs: &RawBufs, offset: Option<u64>) -> Result<usize, Errno> {
+    retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, None))
+}
+
+fn iov_limit() -> usize {
+    #[cfg(kqueue)]
+    let compiled = usize::try_from(libc::IOV_MAX).unwrap_or(crate::op::MAX_IOV);
+    #[cfg(not(kqueue))]
+    let compiled = crate::op::MAX_IOV;
+    // SAFETY: `_SC_IOV_MAX` queries a read-only POSIX runtime limit.
+    let runtime = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+    let runtime = usize::try_from(runtime).unwrap_or(compiled).max(1);
+    compiled.min(runtime).min(crate::op::MAX_IOV)
+}
+
+fn build_iovecs(
+    bufs: &RawBufs,
+    limit: Option<usize>,
+    cap_vecs: usize,
+) -> ([libc::iovec; crate::op::MAX_IOV], usize) {
+    let empty = libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 };
+    let mut vecs = [empty; crate::op::MAX_IOV];
+    let mut remaining = limit.unwrap_or(usize::MAX);
+    let mut count = 0;
+    let max_vecs = cap_vecs.min(crate::op::MAX_IOV);
+    for raw in bufs.iter() {
+        if count >= max_vecs || remaining == 0 {
+            break;
+        }
+        let take = crate::num::usize_from(raw.len).min(remaining);
+        if take == 0 {
+            continue;
+        }
+        if let Some(slot) = vecs.get_mut(count) {
+            slot.iov_base = raw.ptr.as_ptr().cast();
+            slot.iov_len = take;
+            count = count.saturating_add(1);
+            remaining = remaining.saturating_sub(take);
+        }
+    }
+    (vecs, count)
+}
+
+fn vectored_transfer_once(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let (vecs, count) = build_iovecs(bufs, limit, iov_limit());
+    if count == 0 {
+        return Ok(0);
+    }
+    let iovcnt = libc::c_int::try_from(count).map_err(|_| Errno::INVAL)?;
+    let ptr = vecs.as_ptr();
+    let result = match (direction, offset) {
+        (Direction::Read, Some(offset)) => {
+            // SAFETY: `vecs[..count]` holds non-owning pointers into the
+            // operation's in-flight buffers; only the kernel writes into them.
+            unsafe { libc::preadv(fd.as_raw_fd(), ptr, iovcnt, file_offset(offset)?) }
+        }
+        // SAFETY: as above.
+        (Direction::Read, None) => unsafe { libc::readv(fd.as_raw_fd(), ptr, iovcnt) },
+        (Direction::Write, Some(offset)) => {
+            // SAFETY: `vecs[..count]` holds non-owning pointers into the
+            // operation's in-flight buffers; only the kernel reads from them.
+            unsafe { libc::pwritev(fd.as_raw_fd(), ptr, iovcnt, file_offset(offset)?) }
+        }
+        // SAFETY: as above.
+        (Direction::Write, None) => unsafe { libc::writev(fd.as_raw_fd(), ptr, iovcnt) },
+    };
+    counted(result)
 }
 
 /// Repeats `call` while a signal interrupts it.
@@ -1815,11 +1905,15 @@ pub(crate) fn perform_ready(
     let transferred = match *request {
         Request::Read { buf, offset, .. } => read_nowait(fd, buf.prefix(limit), offset)?,
         Request::Write { buf, offset, .. } => write_nowait(fd, buf.prefix(limit), offset)?,
+        Request::Readv { ref bufs, offset, .. } => readv_nowait(fd, bufs, offset, limit)?,
+        Request::Writev { ref bufs, offset, .. } => writev_nowait(fd, bufs, offset, limit)?,
         Request::Recv { buf, .. } => recv_nowait(fd, buf.prefix(limit))?,
         Request::Send { buf, .. } => send_nowait(fd, buf.prefix(limit))?,
         Request::FsSync { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
         | Request::SendZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
@@ -1936,6 +2030,106 @@ fn read_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<u
 #[cfg(not(target_os = "linux"))]
 fn write_nowait(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     write(fd, buf, offset)
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue)),
+    expect(dead_code, reason = "no readiness driver on this target")
+)]
+fn perform_ready_vectored(
+    fd: BorrowedFd<'_>,
+    direction: Direction,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<u32, Errno> {
+    let transferred = match direction {
+        Direction::Read => readv_nowait(fd, bufs, offset, limit)?,
+        Direction::Write => writev_nowait(fd, bufs, offset, limit)?,
+    };
+    Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+#[cfg(target_os = "linux")]
+fn transferv_nowait(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    direction: Direction,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    use std::os::fd::AsRawFd;
+    let position = offset.map_or(Ok(-1), file_offset)?;
+    let (vecs, count) = build_iovecs(bufs, limit, iov_limit());
+    if count == 0 {
+        return Ok(0);
+    }
+    let iovcnt = libc::c_int::try_from(count).map_err(|_| Errno::INVAL)?;
+    let result = match direction {
+        // SAFETY: `vecs[..count]` holds non-owning pointers into the
+        // operation's in-flight buffers; only the kernel writes into them.
+        Direction::Read => unsafe {
+            libc::preadv2(fd.as_raw_fd(), vecs.as_ptr(), iovcnt, position, libc::RWF_NOWAIT)
+        },
+        // SAFETY: `vecs[..count]` holds non-owning pointers into the
+        // operation's in-flight buffers; only the kernel reads from them.
+        Direction::Write => unsafe {
+            libc::pwritev2(fd.as_raw_fd(), vecs.as_ptr(), iovcnt, position, libc::RWF_NOWAIT)
+        },
+    };
+    counted(result)
+}
+
+#[cfg(target_os = "linux")]
+fn readv_nowait(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    match retry(|| transferv_nowait(fd, bufs, offset, Direction::Read, limit)) {
+        Err(Errno::OPNOTSUPP) => {
+            retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Read, limit))
+        }
+        other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn writev_nowait(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    const PIPE_BUF: usize = 4096;
+    let capped = Some(PIPE_BUF.min(limit.unwrap_or(usize::MAX)));
+    match retry(|| transferv_nowait(fd, bufs, offset, Direction::Write, limit)) {
+        Err(Errno::OPNOTSUPP) => {
+            retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, capped))
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn readv_nowait(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Read, limit))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn writev_nowait(
+    fd: BorrowedFd<'_>,
+    bufs: &RawBufs,
+    offset: Option<u64>,
+    limit: Option<usize>,
+) -> Result<usize, Errno> {
+    retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, limit))
 }
 
 #[cfg(all(test, target_os = "linux"))]

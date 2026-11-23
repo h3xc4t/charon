@@ -61,6 +61,10 @@ impl Inline {
             Request::LinkTimeout { .. }
             | Request::ReadDirect { .. }
             | Request::WriteDirect { .. }
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
             | Request::FsSync { .. }
@@ -188,6 +192,10 @@ impl Driver for Inline {
             | Request::ReadDirect { .. }
             | Request::WriteDirect { .. }
             | Request::LinkTimeout { .. }
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
             | Request::FsSync { .. }

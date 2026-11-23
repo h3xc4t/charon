@@ -161,11 +161,47 @@ impl RawBuf {
     }
 }
 
+/// Fixed-capacity array of [`RawBuf`] segments for a vectored transfer.
+///
+/// Carried inline (`Copy`) so readiness attempts and pool jobs keep their
+/// segment descriptors without borrowing temporary slices. Reading segment
+/// metadata never constructs Rust byte slices into [`KernelSource`] memory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawBufs {
+    bufs: [RawBuf; crate::op::MAX_IOV],
+    len: u8,
+    total: u32,
+}
+
+impl RawBufs {
+    /// Builds a validated vectored buffer list. `len` must be in
+    /// `1..=MAX_IOV`, and `total` must equal the sum of the first `len`
+    /// segment lengths.
+    pub(crate) const fn new(bufs: [RawBuf; crate::op::MAX_IOV], len: u8, total: u32) -> Self {
+        Self { bufs, len, total }
+    }
+
+    /// The active segment count (`1..=MAX_IOV`).
+    pub(crate) const fn count(&self) -> usize {
+        crate::num::usize_from(crate::num::u32_from_u8(self.len))
+    }
+
+    /// Iterates over the active [`RawBuf`] segments.
+    pub(crate) fn iter(&self) -> core::iter::Take<core::slice::Iter<'_, RawBuf>> {
+        self.bufs.iter().take(self.count())
+    }
+
+    /// Total byte count across all active segments.
+    pub(crate) const fn total_bytes(&self) -> u32 {
+        self.total
+    }
+}
+
 /// Which way a transfer moves data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
-    expect(dead_code, reason = "only the readiness drivers name a direction")
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(dead_code, reason = "readiness and Win32 scatter/gather drivers name a direction")
 )]
 pub(crate) enum Direction {
     Read,
@@ -216,9 +252,15 @@ impl Transfer {
     not(any(target_os = "linux", kqueue)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
+)]
 pub(crate) enum Attempt {
     /// Move bytes.
     Transfer(Transfer, RawBuf),
+    /// Move bytes across multiple buffers (`readv`/`writev`).
+    Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -235,6 +277,7 @@ impl Attempt {
     pub(crate) const fn direction(self) -> Direction {
         match self {
             Self::Transfer(transfer, _) => transfer.direction(),
+            Self::Vectored { direction, .. } => direction,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
         }
@@ -444,6 +487,26 @@ pub(crate) enum Request<'a> {
     WriteDirect {
         target: Target<'a>,
         buf: RawBuf,
+        offset: u64,
+    },
+    Readv {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    Writev {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    ReadvDirect {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    WritevDirect {
+        target: Target<'a>,
+        bufs: RawBufs,
         offset: u64,
     },
     Recv {
@@ -755,6 +818,12 @@ impl<'a> Request<'a> {
             Self::Write { target, buf, offset } => {
                 (target, Attempt::Transfer(Transfer::Write { offset }, buf))
             }
+            Self::Readv { target, bufs, offset } => {
+                (target, Attempt::Vectored { direction: Direction::Read, bufs, offset })
+            }
+            Self::Writev { target, bufs, offset } => {
+                (target, Attempt::Vectored { direction: Direction::Write, bufs, offset })
+            }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
             Self::Accept { target } => (target, Attempt::Accept),
@@ -770,6 +839,8 @@ impl<'a> Request<'a> {
             Self::Socket { .. }
             | Self::ReadDirect { .. }
             | Self::WriteDirect { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
@@ -803,6 +874,10 @@ impl<'a> Request<'a> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
             Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -980,7 +1055,7 @@ impl Notifier {
 /// The driver that owns the engine's wait.
 #[derive(Debug)]
 #[cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", windows),
     expect(
         clippy::large_enum_variant,
         reason = "one per engine, never stored in bulk; boxing would add an indirection to every poll"

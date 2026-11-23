@@ -68,7 +68,7 @@ impl Pending<'_> {
     }
 
     fn attempt(&self) -> Result<u32, Errno> {
-        super::unix::attempt_ready(self.attempt, self.descriptor.borrow(), None)
+        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), None)
     }
 }
 
@@ -198,7 +198,7 @@ impl DriverTrait for Driver<'_> {
         };
         // On the duplicate the pending operation keeps, which its hold
         // is released through; the mode is the same open file's.
-        let hold = match super::unix::ready_check(descriptor.borrow(), attempt, self.modes) {
+        let hold = match super::unix::ready_check(descriptor.borrow(), &attempt, self.modes) {
             Ok(Readiness::Ready(hold)) => hold,
             Ok(Readiness::Forbidden) => {
                 self.ready.push_back(Event::new(cookie, Err(Errno::BADF.into())));

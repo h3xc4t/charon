@@ -194,7 +194,7 @@ pub(crate) mod steps;
 use crate::buf::KernelSource;
 use crate::engine::Rejected;
 use crate::error::{Error, ErrorKind};
-use crate::op::{CancelEffect, FailureEffect, SyscallOp, SyscallOpKind, TerminalOutcome};
+use crate::op::{CancelEffect, FailureEffect, MAX_IOV, SyscallOp, SyscallOpKind, TerminalOutcome};
 use crate::resource::{Registered, ResourceId, Seekable, Sequential};
 
 /// Maximum number of nodes in a single [`Shape`] or [`OpGraph`].
@@ -367,6 +367,14 @@ flat_enum! {
         CopyFileRange,
         /// Two adjacent CPU/SIMD buffer transforms fused into one task.
         FusedCpuTransform,
+        /// Linear chain of contiguous reads merged into one vectored read.
+        Readv,
+        /// Linear chain of contiguous writes merged into one vectored write.
+        Writev,
+        /// Linear chain of contiguous direct reads merged into one vectored direct read.
+        ReadvDirect,
+        /// Linear chain of contiguous direct writes merged into one vectored direct write.
+        WritevDirect,
         /// Pure ordering barrier.
         Barrier,
         /// An operation the engine submits as it is ([`OpGraph`]).
@@ -436,6 +444,14 @@ pub enum NodeOp {
         /// Ownership of the second stage's output buffer.
         ownership: Ownership,
     },
+    /// Contiguous linear read chain merged into one vectored read ([`Port::NoData`]).
+    Readv,
+    /// Contiguous linear write chain merged into one vectored write ([`Port::NoData`]).
+    Writev,
+    /// Contiguous linear direct read chain merged into one vectored direct read ([`Port::NoData`]).
+    ReadvDirect,
+    /// Contiguous linear direct write chain merged into one vectored direct write ([`Port::NoData`]).
+    WritevDirect,
     /// Execution-order barrier ([`Port::NoData`]).
     Barrier,
     /// An operation of an [`OpGraph`], submitted as it is: opaque to the
@@ -460,6 +476,10 @@ impl NodeOp {
             Self::Splice => NodeOpKind::Splice,
             Self::CopyFileRange => NodeOpKind::CopyFileRange,
             Self::FusedCpuTransform { .. } => NodeOpKind::FusedCpuTransform,
+            Self::Readv => NodeOpKind::Readv,
+            Self::Writev => NodeOpKind::Writev,
+            Self::ReadvDirect => NodeOpKind::ReadvDirect,
+            Self::WritevDirect => NodeOpKind::WritevDirect,
             Self::Barrier => NodeOpKind::Barrier,
             Self::Syscall(_) => NodeOpKind::Syscall,
         }
@@ -481,6 +501,10 @@ impl NodeOp {
             | Self::SendSequential { .. }
             | Self::Splice
             | Self::CopyFileRange
+            | Self::Readv
+            | Self::Writev
+            | Self::ReadvDirect
+            | Self::WritevDirect
             | Self::Barrier
             | Self::Syscall(_) => Port::NoData,
         }
@@ -502,6 +526,10 @@ impl NodeOp {
             | Self::SequentialSource { .. }
             | Self::Splice
             | Self::CopyFileRange
+            | Self::Readv
+            | Self::Writev
+            | Self::ReadvDirect
+            | Self::WritevDirect
             | Self::Barrier
             | Self::Syscall(_) => false,
         }
@@ -1048,6 +1076,31 @@ impl<'g> GraphBuilder<'g> {
             after,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn add_syscall(
+        &mut self,
+        kind: SyscallOpKind,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        self.push_node(NodeOp::Syscall(kind), &[], after)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_syscall_after(
+        &mut self,
+        kind: SyscallOpKind,
+        stream_deps: &[NodeId<'g, NoData>],
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        let mut edges: heapless::Vec<(u16, Port, EdgeKind), MAX_EDGES> = heapless::Vec::new();
+        for &dep in stream_deps {
+            edges
+                .push((dep.index, Port::NoData, EdgeKind::StreamOrder))
+                .map_err(|_| Error::new(ErrorKind::Busy))?;
+        }
+        self.push_node(NodeOp::Syscall(kind), &edges, after)
+    }
 }
 
 /// The shape of an operation graph: its nodes' kinds and its edges,
@@ -1138,21 +1191,29 @@ impl Shape {
     /// ```
     #[must_use]
     pub fn plan(&self, caps: &PlanCaps) -> PlannedGraph {
-        self.plan_for_engine(*caps, u64::MAX, u64::MAX)
+        self.plan_for_engine(*caps, u64::MAX, u64::MAX, u64::MAX)
     }
 
     /// Rewrites this graph for an engine submission whose active backends
-    /// match `caps` and whose pipe / splice-capable endpoints are given by
-    /// `pipe_nodes` and `splice_peers` bit masks.
+    /// match `caps`, whose pipe / splice-capable endpoints are given by
+    /// `pipe_nodes` and `splice_peers` bit masks, and whose contiguous same-target
+    /// read/write predecessor links are indicated by `vectored_cont`.
     #[must_use]
     pub(crate) fn plan_for_engine(
         &self,
         caps: PlanCaps,
         pipe_nodes: u64,
         splice_peers: u64,
+        vectored_cont: u64,
     ) -> PlannedGraph {
         let mask = SpliceMask { pipes: pipe_nodes, peers: splice_peers };
-        let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(&self.nodes, &self.edges, caps, mask);
+        let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(
+            &self.nodes,
+            &self.edges,
+            caps,
+            mask,
+            vectored_cont,
+        );
         let mut nodes = heapless::Vec::new();
         nodes.extend_from_slice(planned.nodes.as_slice()).ok();
         let mut edges = heapless::Vec::new();
@@ -1637,6 +1698,7 @@ fn plan_bounded<const N: usize, const E: usize>(
     edges: &[GraphEdge],
     caps: PlanCaps,
     mask: SpliceMask,
+    vectored_cont: u64,
 ) -> BoundedPlan<N, E> {
     if nodes.is_empty() {
         return BoundedPlan {
@@ -1647,7 +1709,7 @@ fn plan_bounded<const N: usize, const E: usize>(
     }
 
     let stats = EdgeStats::<N>::collect::<E>(nodes, edges);
-    let plan_state = lower_nodes::<N>(nodes, &stats, caps, mask);
+    let plan_state = lower_nodes::<N>(nodes, &stats, caps, mask, vectored_cont);
     let planned_edges = remap_edges::<N, E>(edges, &plan_state.orig_to_planned);
 
     BoundedPlan {
@@ -1657,14 +1719,17 @@ fn plan_bounded<const N: usize, const E: usize>(
     }
 }
 
-/// Single topological pass `0..nodes.len()` applying `REWRITE_RULES`.
+/// Single topological pass `0..nodes.len()` applying `REWRITE_RULES` and
+/// linear contiguous vectored read/write chain merging.
 fn lower_nodes<const N: usize>(
     nodes: &[GraphNode],
     stats: &EdgeStats<N>,
     caps: PlanCaps,
     mask: SpliceMask,
+    vectored_cont: u64,
 ) -> PlanPassState<N> {
     let mut defer_from: [Option<(u16, NodeOp)>; N] = [None; N];
+    let mut vectored_skip = [false; N];
     let mut orig_to_planned: [u16; N] = [0; N];
     let mut planned_nodes = FixedList::new(EMPTY_PLANNED_NODE);
     let mut outcome_buf: [OutcomeTarget; N] = [EMPTY_TARGET; N];
@@ -1676,6 +1741,9 @@ fn lower_nodes<const N: usize>(
         let Ok(i_u16) = u16::try_from(i) else {
             break;
         };
+        if vectored_skip.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some(Some((producer_u16, fused_op))) = defer_from.get(i).copied() {
             emit_fused(
                 producer_u16,
@@ -1685,6 +1753,20 @@ fn lower_nodes<const N: usize>(
                 &mut orig_to_planned,
                 &mut outcome_buf,
             );
+            continue;
+        }
+        if try_emit_vectored(
+            i,
+            node.op,
+            nodes,
+            stats,
+            caps,
+            vectored_cont,
+            &mut vectored_skip,
+            &mut planned_nodes,
+            &mut orig_to_planned,
+            &mut outcome_buf,
+        ) {
             continue;
         }
         if let Some((consumer_u16, fused_op)) =
@@ -1708,6 +1790,147 @@ fn lower_nodes<const N: usize>(
     }
 
     PlanPassState { planned_nodes, orig_to_planned, outcome_map }
+}
+
+const fn vectored_merged_op(op: NodeOp, caps: PlanCaps) -> Option<(SyscallOpKind, NodeOp)> {
+    match op {
+        NodeOp::Syscall(SyscallOpKind::Read) if caps.vectored_read => {
+            Some((SyscallOpKind::Read, NodeOp::Readv))
+        }
+        NodeOp::Syscall(SyscallOpKind::Write) if caps.vectored_write => {
+            Some((SyscallOpKind::Write, NodeOp::Writev))
+        }
+        NodeOp::Syscall(SyscallOpKind::ReadDirect) if caps.vectored_read_direct => {
+            Some((SyscallOpKind::ReadDirect, NodeOp::ReadvDirect))
+        }
+        NodeOp::Syscall(SyscallOpKind::WriteDirect) if caps.vectored_write_direct => {
+            Some((SyscallOpKind::WriteDirect, NodeOp::WritevDirect))
+        }
+        NodeOp::SeekableSource
+        | NodeOp::SequentialSource { .. }
+        | NodeOp::BufferSource { .. }
+        | NodeOp::ReadSeekable { .. }
+        | NodeOp::WriteSeekable { .. }
+        | NodeOp::SendSequential { .. }
+        | NodeOp::RecvSequential { .. }
+        | NodeOp::AeadEncrypt { .. }
+        | NodeOp::CpuTransform { .. }
+        | NodeOp::Splice
+        | NodeOp::CopyFileRange
+        | NodeOp::FusedCpuTransform { .. }
+        | NodeOp::Readv
+        | NodeOp::Writev
+        | NodeOp::ReadvDirect
+        | NodeOp::WritevDirect
+        | NodeOp::Barrier
+        | NodeOp::Syscall(_) => None,
+    }
+}
+
+fn vectored_next<const N: usize>(
+    cur: usize,
+    kind: SyscallOpKind,
+    nodes: &[GraphNode],
+    stats: &EdgeStats<N>,
+    vectored_cont: u64,
+) -> Option<usize> {
+    let next_u16 = stats.sole_out_dep.get(cur).copied().flatten()?;
+    let next = usize::from(next_u16);
+    if next <= cur || next >= nodes.len() {
+        return None;
+    }
+    let cur_u16 = u16::try_from(cur).ok()?;
+    if stats.sole_in_dep.get(next).copied().flatten() != Some(cur_u16) {
+        return None;
+    }
+    if (vectored_cont & steps::bit(next)) == 0 {
+        return None;
+    }
+    match nodes.get(next)?.op {
+        NodeOp::Syscall(next_kind) if next_kind == kind => Some(next),
+        NodeOp::SeekableSource
+        | NodeOp::SequentialSource { .. }
+        | NodeOp::BufferSource { .. }
+        | NodeOp::ReadSeekable { .. }
+        | NodeOp::WriteSeekable { .. }
+        | NodeOp::SendSequential { .. }
+        | NodeOp::RecvSequential { .. }
+        | NodeOp::AeadEncrypt { .. }
+        | NodeOp::CpuTransform { .. }
+        | NodeOp::Splice
+        | NodeOp::CopyFileRange
+        | NodeOp::FusedCpuTransform { .. }
+        | NodeOp::Readv
+        | NodeOp::Writev
+        | NodeOp::ReadvDirect
+        | NodeOp::WritevDirect
+        | NodeOp::Barrier
+        | NodeOp::Syscall(_) => None,
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "bounded topological lowering pass state")]
+fn try_emit_vectored<const N: usize>(
+    start: usize,
+    op: NodeOp,
+    nodes: &[GraphNode],
+    stats: &EdgeStats<N>,
+    caps: PlanCaps,
+    vectored_cont: u64,
+    vectored_skip: &mut [bool; N],
+    planned_nodes: &mut FixedList<PlannedNode, N>,
+    orig_to_planned: &mut [u16; N],
+    outcome_map: &mut [OutcomeTarget; N],
+) -> bool {
+    let Some((kind, merged_op)) = vectored_merged_op(op, caps) else {
+        return false;
+    };
+    let Some(second) = vectored_next(start, kind, nodes, stats, vectored_cont) else {
+        return false;
+    };
+    let (Ok(p_idx), Ok(first_u16), Ok(sec_u16)) =
+        (u16::try_from(planned_nodes.len()), u16::try_from(start), u16::try_from(second))
+    else {
+        return false;
+    };
+    let mut members = [0_u16; MAX_IOV];
+    if let Some(s0) = members.get_mut(0) {
+        *s0 = first_u16;
+    }
+    if let Some(s1) = members.get_mut(1) {
+        *s1 = sec_u16;
+    }
+    let mut count = 2_usize;
+    let mut cur = second;
+    while count < MAX_IOV {
+        let Some(next) = vectored_next(cur, kind, nodes, stats, vectored_cont) else {
+            break;
+        };
+        let Ok(next_u16) = u16::try_from(next) else {
+            break;
+        };
+        if let Some(slot) = members.get_mut(count) {
+            *slot = next_u16;
+        }
+        count = count.saturating_add(1);
+        cur = next;
+    }
+    planned_nodes.push(PlannedNode { op: merged_op, output_port: Port::NoData });
+    for (idx, &member) in members.iter().take(count).enumerate() {
+        let m = usize::from(member);
+        if idx > 0
+            && let Some(skip) = vectored_skip.get_mut(m)
+        {
+            *skip = true;
+        }
+        if let Some(slot) = orig_to_planned.get_mut(m) {
+            *slot = p_idx;
+        }
+        if let (Some(slot), Ok(member_index)) = (outcome_map.get_mut(m), u8::try_from(idx)) {
+            *slot = OutcomeTarget::FromVectored { planned_node: p_idx, member_index };
+        }
+    }
+    true
 }
 
 /// Checks whether node `i` can fuse into its unique buffer consumer `v`,
@@ -1750,6 +1973,10 @@ fn try_defer_forward<const N: usize>(
 /// Kernel TLS is not here: it belongs to each descriptor
 /// ([`KernelTls`] on [`NodeOp::SequentialSource`]), not to the plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent capability flags matching Engine::supports queries"
+)]
 pub struct PlanCaps {
     /// Whether in-kernel `splice(2)` is active.
     pub has_splice: bool,
@@ -1757,6 +1984,14 @@ pub struct PlanCaps {
     pub has_copy_file_range: bool,
     /// Whether `CpuBound` task fusion is enabled.
     pub cpu_bound: bool,
+    /// Whether linear contiguous reads may merge into [`NodeOp::Readv`].
+    pub vectored_read: bool,
+    /// Whether linear contiguous writes may merge into [`NodeOp::Writev`].
+    pub vectored_write: bool,
+    /// Whether linear contiguous direct reads may merge into [`NodeOp::ReadvDirect`].
+    pub vectored_read_direct: bool,
+    /// Whether linear contiguous direct writes may merge into [`NodeOp::WritevDirect`].
+    pub vectored_write_direct: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1921,6 +2156,10 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
             | NodeOp::Splice
             | NodeOp::CopyFileRange
             | NodeOp::FusedCpuTransform { .. }
+            | NodeOp::Readv
+            | NodeOp::Writev
+            | NodeOp::ReadvDirect
+            | NodeOp::WritevDirect
             | NodeOp::Barrier
             | NodeOp::Syscall(_) => None,
         },
@@ -1942,6 +2181,10 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
                 | NodeOp::Splice
                 | NodeOp::CopyFileRange
                 | NodeOp::FusedCpuTransform { .. }
+                | NodeOp::Readv
+                | NodeOp::Writev
+                | NodeOp::ReadvDirect
+                | NodeOp::WritevDirect
                 | NodeOp::Barrier
                 | NodeOp::Syscall(_),
                 _,
@@ -1960,6 +2203,25 @@ struct EdgeStats<const N: usize> {
     /// `Sequential` input comes from: `Tx` only if every such input is a
     /// [`NodeOp::SequentialSource`] with [`KernelTls::Tx`].
     seq_in_tls: [KernelTls; N],
+    /// Sole outgoing `Dependency`/`NoData` edge target when `src` has out-degree 1.
+    sole_out_dep: [Option<u16>; N],
+    /// Sole incoming `Dependency`/`NoData` edge source when `dst` has in-degree 1.
+    sole_in_dep: [Option<u16>; N],
+}
+
+const fn record_sole_edge(
+    count: Option<&mut u16>,
+    peer_slot: Option<&mut Option<u16>>,
+    peer: u16,
+    is_linear_dep: bool,
+) {
+    let Some(count) = count else {
+        return;
+    };
+    *count = count.saturating_add(1);
+    if let Some(slot) = peer_slot {
+        *slot = if *count == 1 && is_linear_dep { Some(peer) } else { None };
+    }
 }
 
 impl<const N: usize> EdgeStats<N> {
@@ -1970,11 +2232,28 @@ impl<const N: usize> EdgeStats<N> {
         let mut defer_blocked = [false; N];
         let mut seq_in_any = [false; N];
         let mut seq_in_plain = [false; N];
+        let mut total_out = [0_u16; N];
+        let mut total_in = [0_u16; N];
+        let mut sole_out_dep = [None; N];
+        let mut sole_in_dep = [None; N];
 
         for idx in 0..E {
             let Some(edge) = edges.get(idx) else {
                 break;
             };
+            let linear_dep = edge.kind == EdgeKind::Dependency && edge.port == Port::NoData;
+            record_sole_edge(
+                total_out.get_mut(usize::from(edge.src)),
+                sole_out_dep.get_mut(usize::from(edge.src)),
+                edge.dst,
+                linear_dep,
+            );
+            record_sole_edge(
+                total_in.get_mut(usize::from(edge.dst)),
+                sole_in_dep.get_mut(usize::from(edge.dst)),
+                edge.src,
+                linear_dep,
+            );
             if edge.port == Port::Sequential
                 && let (Some(any), Some(plain)) = (
                     seq_in_any.get_mut(usize::from(edge.dst)),
@@ -2024,7 +2303,15 @@ impl<const N: usize> EdgeStats<N> {
             let plain = seq_in_plain.get(i).copied().unwrap_or(true);
             if any && !plain { KernelTls::Tx } else { KernelTls::Off }
         });
-        Self { buf_out_count, buf_out_target, buf_in_count, defer_blocked, seq_in_tls }
+        Self {
+            buf_out_count,
+            buf_out_target,
+            buf_in_count,
+            defer_blocked,
+            seq_in_tls,
+            sole_out_dep,
+            sole_in_dep,
+        }
     }
 }
 
@@ -2133,6 +2420,13 @@ pub enum OutcomeTarget {
         /// Whether this original node was the producer or consumer of the pair.
         role: FusedRole,
     },
+    /// Original node merged into a vectored [`PlannedNode`] (`Readv` / `Writev`).
+    FromVectored {
+        /// Index into [`PlannedGraph::nodes`].
+        planned_node: u16,
+        /// Zero-based position inside the vectored segment array (`0..MAX_IOV`).
+        member_index: u8,
+    },
 }
 
 impl OutcomeTarget {
@@ -2140,7 +2434,161 @@ impl OutcomeTarget {
     #[must_use]
     pub const fn planned_node(self) -> u16 {
         match self {
-            Self::Direct(idx) | Self::FromFused { planned_node: idx, .. } => idx,
+            Self::Direct(idx)
+            | Self::FromFused { planned_node: idx, .. }
+            | Self::FromVectored { planned_node: idx, .. } => idx,
+        }
+    }
+}
+
+/// Requested byte lengths of the sequential segments combined into one
+/// vectored [`PlannedNode`] (`1..=MAX_IOV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VectoredLinks {
+    count: u8,
+    lengths: [u32; MAX_IOV],
+}
+
+impl VectoredLinks {
+    /// Builds segment metadata for `lengths` (`1..=MAX_IOV` non-zero lengths
+    /// whose total fits in `u32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `lengths` is empty, exceeds
+    /// [`MAX_IOV`], contains a zero length, or sums past `u32::MAX`.
+    pub fn new(lengths: &[u32]) -> Result<Self, Error> {
+        if lengths.is_empty() || lengths.len() > MAX_IOV {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let Ok(count) = u8::try_from(lengths.len()) else {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        };
+        let mut out = [0_u32; MAX_IOV];
+        let mut total = 0_u32;
+        for (dst, &len) in out.iter_mut().zip(lengths) {
+            if len == 0 {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            total = total.checked_add(len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+            *dst = len;
+        }
+        Ok(Self { count, lengths: out })
+    }
+
+    /// Number of merged segments.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        crate::num::usize_from(crate::num::u32_from_u8(self.count))
+    }
+
+    /// Whether there are zero segments (always `false`).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Requested byte length for each member segment in submission order.
+    #[must_use]
+    pub fn lengths(&self) -> &[u32] {
+        self.lengths.get(..self.len()).unwrap_or(&[])
+    }
+
+    /// Distributes `outcome` sequentially across this vectored transfer's
+    /// segments using [`split_vectored_outcome`].
+    #[must_use]
+    pub fn split_outcome(&self, outcome: TerminalOutcome) -> heapless::Vec<NodeOutcome, MAX_IOV> {
+        split_vectored_outcome(outcome, self.lengths())
+    }
+}
+
+/// Distributes a vectored transfer's [`TerminalOutcome`] sequentially across
+/// member segments whose requested byte counts are `segments`
+/// (`min(rem, seg_len)`), returning one [`NodeOutcome`] per segment.
+///
+/// Full segments transferred before a partial failure or cancellation report
+/// `Completed(seg_len)`, the interrupted segment reports `Partial`, and trailing
+/// untouched segments report `NoEffect`.
+#[must_use]
+pub fn split_vectored_outcome(
+    outcome: TerminalOutcome,
+    segments: &[u32],
+) -> heapless::Vec<NodeOutcome, MAX_IOV> {
+    let mut rem = outcome.transferred();
+    let mut out = heapless::Vec::new();
+    for (idx, &seg_len) in segments.iter().take(MAX_IOV).enumerate() {
+        let take = rem.min(seg_len);
+        rem = rem.saturating_sub(take);
+        out.push(map_vectored_segment(outcome, idx, seg_len, take)).ok();
+    }
+    out
+}
+
+const fn map_vectored_segment(
+    outcome: TerminalOutcome,
+    idx: usize,
+    seg_len: u32,
+    take: u32,
+) -> NodeOutcome {
+    match outcome {
+        TerminalOutcome::Completed(_) => TerminalOutcome::Completed(take),
+        TerminalOutcome::Canceled(CancelEffect::NoEffect) => {
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+        }
+        TerminalOutcome::Canceled(CancelEffect::Committed) => {
+            TerminalOutcome::Canceled(CancelEffect::Committed)
+        }
+        TerminalOutcome::Canceled(CancelEffect::Uncertain) => {
+            TerminalOutcome::Canceled(CancelEffect::Uncertain)
+        }
+        TerminalOutcome::Canceled(CancelEffect::Partial(_)) => {
+            if seg_len > 0 && take == seg_len {
+                TerminalOutcome::Completed(take)
+            } else if let Some(nz) = core::num::NonZeroU32::new(take) {
+                TerminalOutcome::Canceled(CancelEffect::Partial(nz))
+            } else {
+                TerminalOutcome::Canceled(CancelEffect::NoEffect)
+            }
+        }
+        TerminalOutcome::Canceled(CancelEffect::PartialLoss { lost, .. }) => {
+            if idx == 0 {
+                TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred: take, lost })
+            } else if seg_len > 0 && take == seg_len {
+                TerminalOutcome::Completed(take)
+            } else if let Some(nz) = core::num::NonZeroU32::new(take) {
+                TerminalOutcome::Canceled(CancelEffect::Partial(nz))
+            } else {
+                TerminalOutcome::Canceled(CancelEffect::NoEffect)
+            }
+        }
+        TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect } => {
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+        }
+        TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain } => {
+            TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+        }
+        TerminalOutcome::Failed { error, effect: FailureEffect::Partial(_) } => {
+            if seg_len > 0 && take == seg_len {
+                TerminalOutcome::Completed(take)
+            } else if let Some(nz) = core::num::NonZeroU32::new(take) {
+                TerminalOutcome::Failed { error, effect: FailureEffect::Partial(nz) }
+            } else {
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+            }
+        }
+        TerminalOutcome::Failed { error, effect: FailureEffect::PartialLoss { lost, .. } } => {
+            if idx == 0 {
+                TerminalOutcome::Failed {
+                    error,
+                    effect: FailureEffect::PartialLoss { transferred: take, lost },
+                }
+            } else if seg_len > 0 && take == seg_len {
+                TerminalOutcome::Completed(take)
+            } else if let Some(nz) = core::num::NonZeroU32::new(take) {
+                TerminalOutcome::Failed { error, effect: FailureEffect::Partial(nz) }
+            } else {
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+            }
         }
     }
 }
@@ -2298,6 +2746,9 @@ fn resolve_target(target: OutcomeTarget, planned_outcomes: &[NodeOutcome]) -> Op
             let outcome = planned_outcomes.get(usize::from(planned_node)).copied()?;
             Some(map_fused_outcome(outcome, role))
         }
+        OutcomeTarget::FromVectored { planned_node, .. } => {
+            planned_outcomes.get(usize::from(planned_node)).copied()
+        }
     }
 }
 
@@ -2339,6 +2790,10 @@ pub(crate) const fn map_fused_outcome(outcome: NodeOutcome, role: FusedRole) -> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::result_large_err,
+    reason = "OpGraph::build test closures propagate Rejected intact without heap allocation"
+)]
 mod tests {
     use core::num::NonZeroU32;
     use core::time::Duration;
@@ -2429,8 +2884,12 @@ mod tests {
         let graph = Shape::build(|_| Ok(())).expect("empty build");
         assert!(graph.is_empty());
         assert_eq!(graph.len(), 0);
-        let planned =
-            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        let planned = graph.plan(&PlanCaps {
+            has_splice: true,
+            has_copy_file_range: true,
+            cpu_bound: true,
+            ..PlanCaps::default()
+        });
         assert!(planned.is_empty());
         assert_eq!(planned.original_len(), 0);
         assert!(planned.resolve_outcomes(&[]).expect("empty outcomes").is_empty());
@@ -2530,8 +2989,12 @@ mod tests {
         assert_eq!(unoptimized.len(), 9);
 
         // All capabilities enabled -> 4 fusions, 10 nodes lower to 6 nodes.
-        let optimized =
-            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        let optimized = graph.plan(&PlanCaps {
+            has_splice: true,
+            has_copy_file_range: true,
+            cpu_bound: true,
+            ..PlanCaps::default()
+        });
         assert_eq!(optimized.len(), 6);
         assert_eq!(optimized.nodes()[0].op, NodeOp::Splice);
         assert_eq!(optimized.nodes()[1].op, NodeOp::CopyFileRange);
@@ -2573,7 +3036,12 @@ mod tests {
             Ok(())
         })
         .expect("graph");
-        let caps = PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true };
+        let caps = PlanCaps {
+            has_splice: true,
+            has_copy_file_range: true,
+            cpu_bound: true,
+            ..PlanCaps::default()
+        };
         let planned = graph.plan(&caps);
         assert_eq!(planned.len(), graph.len() - 1, "only the kTLS send fuses");
         let encrypts = planned
@@ -2653,8 +3121,12 @@ mod tests {
         })
         .expect("graph");
 
-        let planned =
-            graph.plan(&PlanCaps { has_splice: true, has_copy_file_range: true, cpu_bound: true });
+        let planned = graph.plan(&PlanCaps {
+            has_splice: true,
+            has_copy_file_range: true,
+            cpu_bound: true,
+            ..PlanCaps::default()
+        });
         assert_eq!(planned.len(), graph.len());
     }
 
@@ -2794,7 +3266,7 @@ mod tests {
             Ok(())
         })
         .expect("shape");
-        let fused_to_file = recv_to_file.plan_for_engine(caps, 0b01, 0b11);
+        let fused_to_file = recv_to_file.plan_for_engine(caps, 0b01, 0b11, 0);
         assert_eq!(fused_to_file.len(), 1);
         assert_eq!(fused_to_file.nodes()[0].op, NodeOp::Splice);
 
@@ -2804,7 +3276,7 @@ mod tests {
             Ok(())
         })
         .expect("shape");
-        let fused_to_stream = recv_to_send.plan_for_engine(caps, 0b10, 0b11);
+        let fused_to_stream = recv_to_send.plan_for_engine(caps, 0b10, 0b11, 0);
         assert_eq!(fused_to_stream.len(), 1);
         assert_eq!(fused_to_stream.nodes()[0].op, NodeOp::Splice);
 
@@ -2824,7 +3296,7 @@ mod tests {
         .expect("mixed");
         let pipe_nodes = 0b01_1000;
         let splice_peers = 0b01_1111;
-        let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers);
+        let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers, 0);
         assert_eq!(planned.len(), 5);
         assert!(matches!(
             planned.nodes().iter().map(|n| n.op).collect::<Vec<_>>().as_slice(),
@@ -2836,6 +3308,148 @@ mod tests {
                 NodeOp::SendSequential { .. },
             ]
         ));
+    }
+
+    #[test]
+    fn linear_read_write_chains_merge_up_to_max_iov() {
+        let linear_reads = Shape::build(|b| {
+            let r0 = b.add_syscall(SyscallOpKind::Read, &[])?;
+            let r1 = b.add_syscall(SyscallOpKind::Read, &[r0])?;
+            let _r2 = b.add_syscall(SyscallOpKind::Read, &[r1])?;
+            Ok(())
+        })
+        .expect("shape");
+
+        let unmerged = linear_reads.plan(&PlanCaps::default());
+        assert_eq!(unmerged.len(), 3);
+        assert!(matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read)));
+
+        let caps = PlanCaps { vectored_read: true, vectored_write: true, ..PlanCaps::default() };
+        let merged = linear_reads.plan(&caps);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.nodes()[0].op, NodeOp::Readv);
+        assert_eq!(
+            merged.outcome_map(),
+            &[
+                OutcomeTarget::FromVectored { planned_node: 0, member_index: 0 },
+                OutcomeTarget::FromVectored { planned_node: 0, member_index: 1 },
+                OutcomeTarget::FromVectored { planned_node: 0, member_index: 2 },
+            ]
+        );
+
+        // Non-linear fan-out and mixed ops must never merge.
+        let branching = Shape::build(|b| {
+            let w0 = b.add_syscall(SyscallOpKind::Write, &[])?;
+            let _w1 = b.add_syscall(SyscallOpKind::Write, &[w0])?;
+            let _side = b.add_syscall(SyscallOpKind::Timeout, &[w0])?;
+            Ok(())
+        })
+        .expect("branch");
+        assert_eq!(branching.plan(&caps).len(), 3);
+
+        // Stream-order dependency must never be collapsed.
+        let stream_ordered = Shape::build(|b| {
+            let r0 = b.add_syscall(SyscallOpKind::Read, &[])?;
+            let _r1 = b.add_syscall_after(SyscallOpKind::Read, &[r0], &[r0])?;
+            Ok(())
+        })
+        .expect("stream");
+        assert_eq!(stream_ordered.plan(&caps).len(), 2);
+
+        // Chains exceeding MAX_IOV chunk at MAX_IOV with edge 0 -> 1 preserved.
+        let long = Shape::build(|b| {
+            let mut prev = b.add_syscall(SyscallOpKind::Read, &[])?;
+            for _ in 1..20 {
+                prev = b.add_syscall(SyscallOpKind::Read, &[prev])?;
+            }
+            Ok(())
+        })
+        .expect("long");
+        let chunked = long.plan(&caps);
+        assert_eq!(chunked.len(), 2);
+        assert_eq!(chunked.nodes()[0].op, NodeOp::Readv);
+        assert_eq!(chunked.nodes()[1].op, NodeOp::Readv);
+        assert_eq!(chunked.edges().len(), 1);
+        assert_eq!(chunked.edges()[0].src, 0);
+        assert_eq!(chunked.edges()[0].dst, 1);
+
+        let direct_chain = Shape::build(|b| {
+            let r0 = b.add_syscall(SyscallOpKind::ReadDirect, &[])?;
+            let r1 = b.add_syscall(SyscallOpKind::ReadDirect, &[r0])?;
+            let w0 = b.add_syscall(SyscallOpKind::WriteDirect, &[r1])?;
+            let _w1 = b.add_syscall(SyscallOpKind::WriteDirect, &[w0])?;
+            Ok(())
+        })
+        .expect("direct chain");
+        let dcaps = PlanCaps {
+            vectored_read_direct: true,
+            vectored_write_direct: true,
+            ..PlanCaps::default()
+        };
+        let dmerged = direct_chain.plan_for_engine(dcaps, u64::MAX, u64::MAX, 0b1010);
+        assert_eq!(dmerged.len(), 2);
+        assert_eq!(dmerged.nodes()[0].op, NodeOp::ReadvDirect);
+        assert_eq!(dmerged.nodes()[1].op, NodeOp::WritevDirect);
+    }
+
+    #[test]
+    fn split_vectored_outcome_distributes_and_validates() {
+        assert_eq!(VectoredLinks::new(&[]).expect_err("empty").kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            VectoredLinks::new(&[1; MAX_IOV + 1]).expect_err("too long").kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            VectoredLinks::new(&[4, 0]).expect_err("zero seg").kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            VectoredLinks::new(&[u32::MAX, 1]).expect_err("sum overflow").kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let links = VectoredLinks::new(&[4, 3, 5]).expect("valid");
+        assert_eq!(
+            links.split_outcome(TerminalOutcome::Completed(12)).as_slice(),
+            &[
+                TerminalOutcome::Completed(4),
+                TerminalOutcome::Completed(3),
+                TerminalOutcome::Completed(5),
+            ]
+        );
+        // Short EOF on segment 1 zeros segment 2.
+        assert_eq!(
+            links.split_outcome(TerminalOutcome::Completed(5)).as_slice(),
+            &[
+                TerminalOutcome::Completed(4),
+                TerminalOutcome::Completed(1),
+                TerminalOutcome::Completed(0),
+            ]
+        );
+        // Partial failure finishes prefix, reports partial on middle, NoEffect on tail.
+        let partial_err = TerminalOutcome::Failed {
+            error: Error::new(ErrorKind::Other),
+            effect: FailureEffect::Partial(NonZeroU32::new(6).expect("nz")),
+        };
+        assert_eq!(
+            links.split_outcome(partial_err).as_slice(),
+            &[
+                TerminalOutcome::Completed(4),
+                TerminalOutcome::Failed {
+                    error: Error::new(ErrorKind::Other),
+                    effect: FailureEffect::Partial(NonZeroU32::new(2).expect("nz")),
+                },
+                TerminalOutcome::Failed {
+                    error: Error::new(ErrorKind::Other),
+                    effect: FailureEffect::NoEffect,
+                },
+            ]
+        );
+        // Zero-effect cancel reports NoEffect on all members.
+        assert_eq!(
+            links.split_outcome(TerminalOutcome::Canceled(CancelEffect::NoEffect)).as_slice(),
+            &[TerminalOutcome::Canceled(CancelEffect::NoEffect); 3]
+        );
     }
 }
 
@@ -2875,7 +3489,15 @@ mod proofs {
             has_splice: kani::any(),
             has_copy_file_range: kani::any(),
             cpu_bound: kani::any(),
+            vectored_read: kani::any(),
+            vectored_write: kani::any(),
+            vectored_read_direct: kani::any(),
+            vectored_write_direct: kani::any(),
         }
+    }
+
+    fn any_vectored_mask() -> u64 {
+        u64::from(kani::any::<u8>())
     }
 
     fn any_splice_mask() -> SpliceMask {
@@ -3000,7 +3622,9 @@ mod proofs {
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
         let mask = any_splice_mask();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+        let vectored = any_vectored_mask();
+        let planned =
+            plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
 
         for orig_idx in 0..KANI_MAX_NODES {
             let Some(&orig_node) = nodes.get(orig_idx) else {
@@ -3026,13 +3650,17 @@ mod proofs {
                     assert_eq!(p_node.output_port, Port::Buffer);
                     assert!(matches!(p_node.op, NodeOp::FusedCpuTransform { .. }));
                 }
+                OutcomeTarget::FromVectored { .. } => {
+                    panic!("vectored merge never consumes an observed intermediate node");
+                }
             }
         }
     }
 
     /// Every original node `0..orig_len` maps to a valid planned node index
-    /// `< planned.nodes.len()`, every planned node comes from 1 or 2 original
-    /// nodes, and outcome resolution maps planned completions back 1-to-1.
+    /// `< planned.nodes.len()`, every planned node comes from 1 direct, 2 fused,
+    /// or `2..=MAX_IOV` vectored original nodes, and outcome resolution maps
+    /// planned completions back 1-to-1.
     #[kani::proof]
     #[kani::unwind(8)]
     fn fused_outcomes_map_one_to_one() {
@@ -3041,7 +3669,9 @@ mod proofs {
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
         let mask = any_splice_mask();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+        let vectored = any_vectored_mask();
+        let planned =
+            plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
 
         let orig_len = nodes.len();
         let plan_len = planned.nodes.len();
@@ -3051,6 +3681,8 @@ mod proofs {
         let mut producer_count = [0_u8; KANI_MAX_NODES];
         let mut consumer_count = [0_u8; KANI_MAX_NODES];
         let mut direct_count = [0_u8; KANI_MAX_NODES];
+        let mut vectored_count = [0_u8; KANI_MAX_NODES];
+        let mut vectored_mask = [0_u16; KANI_MAX_NODES];
 
         for orig_idx in 0..KANI_MAX_NODES {
             if orig_idx >= orig_len {
@@ -3069,6 +3701,13 @@ mod proofs {
                 OutcomeTarget::FromFused { role: FusedRole::Consumer, .. } => {
                     consumer_count[p_idx] = consumer_count[p_idx].saturating_add(1);
                 }
+                OutcomeTarget::FromVectored { member_index, .. } => {
+                    assert!(usize::from(member_index) < KANI_MAX_NODES);
+                    let bit = 1_u16 << member_index;
+                    assert_eq!(vectored_mask[p_idx] & bit, 0);
+                    vectored_mask[p_idx] |= bit;
+                    vectored_count[p_idx] = vectored_count[p_idx].saturating_add(1);
+                }
             }
         }
 
@@ -3076,13 +3715,30 @@ mod proofs {
             if p_idx >= plan_len {
                 break;
             }
+            let vc = vectored_count[p_idx];
             let is_direct = direct_count[p_idx] == 1
                 && producer_count[p_idx] == 0
-                && consumer_count[p_idx] == 0;
+                && consumer_count[p_idx] == 0
+                && vc == 0;
             let is_fused = direct_count[p_idx] == 0
                 && producer_count[p_idx] == 1
-                && consumer_count[p_idx] == 1;
-            assert!(is_direct ^ is_fused);
+                && consumer_count[p_idx] == 1
+                && vc == 0;
+            let is_vectored = direct_count[p_idx] == 0
+                && producer_count[p_idx] == 0
+                && consumer_count[p_idx] == 0
+                && (2..=MAX_IOV).contains(&usize::from(vc))
+                && vectored_mask[p_idx] == (1_u16 << vc) - 1
+                && matches!(
+                    planned.nodes.get(p_idx).map(|node| node.op),
+                    Some(
+                        NodeOp::Readv | NodeOp::Writev | NodeOp::ReadvDirect | NodeOp::WritevDirect
+                    )
+                );
+            assert!(matches!(
+                (is_direct, is_fused, is_vectored),
+                (true, false, false) | (false, true, false) | (false, false, true)
+            ));
         }
 
         let all_outcomes: [TerminalOutcome; KANI_MAX_NODES] =
@@ -3143,7 +3799,9 @@ mod proofs {
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
         let mask = any_splice_mask();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+        let vectored = any_vectored_mask();
+        let planned =
+            plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
 
         for i in 0..KANI_MAX_EDGES {
             let Some(&edge) = planned.edges.get(i) else {
@@ -3201,7 +3859,9 @@ mod proofs {
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
         let mask = any_splice_mask();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+        let vectored = any_vectored_mask();
+        let planned =
+            plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
 
         for producer in 0..KANI_MAX_NODES {
             let Some(&node) = nodes.get(producer) else {
@@ -3255,7 +3915,9 @@ mod proofs {
         let edges = &edge_buf[..edge_count];
         let caps = any_caps();
         let mask = any_splice_mask();
-        let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask);
+        let vectored = any_vectored_mask();
+        let planned =
+            plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
 
         for producer in 0..KANI_MAX_NODES {
             if producer >= len {
@@ -3291,5 +3953,49 @@ mod proofs {
             assert_ne!(mask.peers & p_bit, 0);
             assert_ne!(mask.peers & c_bit, 0);
         }
+    }
+
+    /// Splitting a vectored outcome sequentially across segments conserves
+    /// every transferred byte (and any loss), never exceeds a segment's
+    /// requested length, and leaves trailing segments zeroed on short results.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn vectored_outcomes_conserve_bytes_and_bounds() {
+        const KANI_MAX_VEC: usize = 4;
+        let outcome = any_outcome();
+        let count: usize = kani::any_where(|&n| (1..=KANI_MAX_VEC).contains(&n));
+        let raw_lens: [u32; KANI_MAX_VEC] = core::array::from_fn(|_| kani::any());
+        let mut total_req = 0_u32;
+        for seg_len in raw_lens.iter().take(count) {
+            kani::assume(*seg_len > 0);
+            let Some(sum) = total_req.checked_add(*seg_len) else {
+                return;
+            };
+            total_req = sum;
+        }
+        let segments = &raw_lens[..count];
+        let links = VectoredLinks::new(segments).expect("valid segments");
+        let split = links.split_outcome(outcome);
+        assert_eq!(split.len(), count);
+        assert_eq!(split, split_vectored_outcome(outcome, segments));
+
+        let mut sum_transferred = 0_u32;
+        let mut sum_lost = 0_u32;
+        let mut ended_early = false;
+        for (i, &seg_len) in segments.iter().enumerate() {
+            let seg_out = split.get(i).copied().expect("segment outcome");
+            let seg_t = seg_out.transferred();
+            assert!(seg_t <= seg_len);
+            if ended_early {
+                assert_eq!(seg_t, 0);
+            }
+            if seg_t < seg_len {
+                ended_early = true;
+            }
+            sum_transferred = sum_transferred.checked_add(seg_t).expect("bounded");
+            sum_lost = sum_lost.checked_add(seg_out.lost()).expect("bounded");
+        }
+        assert_eq!(sum_transferred, outcome.transferred().min(total_req));
+        assert_eq!(sum_lost, outcome.lost());
     }
 }

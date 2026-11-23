@@ -54,13 +54,13 @@ use crate::error::{Error, ErrorKind};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
     FusedRole, GraphOp, MAX_NODES, NodeOp, OpGraph, OutcomeTarget, PlanCaps, PlannedGraph,
-    map_fused_outcome,
+    VectoredLinks, map_fused_outcome,
 };
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
     Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, Endpoint,
-    FailureEffect, FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind,
+    FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind,
     TargetDescriptor, TerminalOutcome, Ticket,
 };
 use crate::parcel;
@@ -73,7 +73,7 @@ use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
 use crate::sys::{
-    Driver as _, Event, Medium, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange,
+    Driver as _, Event, Medium, ModeChange, Moved, Notifier, Primary, RawBuf, RawBufs, RawRange,
     RegisteredFile, Request, Start, Target, Wait,
 };
 use crate::vm::{
@@ -274,6 +274,13 @@ impl BounceDest {
     }
 }
 
+/// Partner slots and segment lengths carried by a graph-merged vectored node.
+#[derive(Debug)]
+struct VectoredCarrier {
+    partners: heapless::Vec<CompletionCookie, MAX_IOV>,
+    links: VectoredLinks,
+}
+
 /// An operation parked in the slot table while a backend owns it.
 #[derive(Debug)]
 enum Held<S: KernelSource, P: Phase> {
@@ -281,6 +288,22 @@ enum Held<S: KernelSource, P: Phase> {
     Write(IoBuf<S, InFlight<P>>),
     ReadDirect(IoBuf<S, InFlight<P>>),
     WriteDirect(IoBuf<S, InFlight<P>>),
+    Readv {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    Writev {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    ReadvDirect {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    WritevDirect {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
@@ -364,6 +387,20 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
             SyscallOp::ReadDirect { buf, .. } => Self::ReadDirect(buf.submit()),
             SyscallOp::WriteDirect { buf, .. } => Self::WriteDirect(buf.submit()),
+            SyscallOp::Readv { bufs, .. } => {
+                Self::Readv { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            }
+            SyscallOp::Writev { bufs, .. } => {
+                Self::Writev { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            }
+            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: None,
+            },
+            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: None,
+            },
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
@@ -421,12 +458,79 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
+    fn submit_vectored(op: SyscallOp<'_, '_, S>, carrier: Option<VectoredCarrier>) -> Self {
+        match op {
+            SyscallOp::Readv { bufs, .. } => Self::Readv {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::Writev { bufs, .. } => Self::Writev {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            other @ (SyscallOp::Read { .. }
+            | SyscallOp::Write { .. }
+            | SyscallOp::ReadDirect { .. }
+            | SyscallOp::WriteDirect { .. }
+            | SyscallOp::Recv { .. }
+            | SyscallOp::Send { .. }
+            | SyscallOp::SendZeroCopy { .. }
+            | SyscallOp::Socket { .. }
+            | SyscallOp::Accept { .. }
+            | SyscallOp::Connect { .. }
+            | SyscallOp::Bind { .. }
+            | SyscallOp::Listen { .. }
+            | SyscallOp::Shutdown { .. }
+            | SyscallOp::OpenAt { .. }
+            | SyscallOp::Close { .. }
+            | SyscallOp::Statx { .. }
+            | SyscallOp::MkdirAt { .. }
+            | SyscallOp::UnlinkAt { .. }
+            | SyscallOp::RenameAt { .. }
+            | SyscallOp::FsSync { .. }
+            | SyscallOp::Fallocate { .. }
+            | SyscallOp::Splice { .. }
+            | SyscallOp::Tee { .. }
+            | SyscallOp::CopyFileRange { .. }
+            | SyscallOp::Transfer { .. }
+            | SyscallOp::MemAdvise { .. }
+            | SyscallOp::VmCommit { .. }
+            | SyscallOp::VmDecommit { .. }
+            | SyscallOp::MemMap { .. }
+            | SyscallOp::MemUnmap { .. }
+            | SyscallOp::Timeout { .. }
+            | SyscallOp::LinkTimeout { .. }
+            | SyscallOp::SignalWait { .. }
+            | SyscallOp::ResolveDns { .. }) => Self::submit(other),
+        }
+    }
+
     fn cancel(self) -> Held<S, Canceling> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
             Self::Write(buf) => Held::Write(buf.cancel()),
             Self::ReadDirect(buf) => Held::ReadDirect(buf.cancel()),
             Self::WriteDirect(buf) => Held::WriteDirect(buf.cancel()),
+            Self::Readv { bufs, vectored } => {
+                Held::Readv { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::Writev { bufs, vectored } => {
+                Held::Writev { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::ReadvDirect { bufs, vectored } => {
+                Held::ReadvDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::WritevDirect { bufs, vectored } => {
+                Held::WritevDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
@@ -493,6 +597,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::ReadDirect(_)
             | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -537,6 +645,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Write(_) | Self::HandoffWrite => SyscallOpKind::Write,
             Self::ReadDirect(_) => SyscallOpKind::ReadDirect,
             Self::WriteDirect(_) => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv(_) | Self::HandoffRecv => SyscallOpKind::Recv,
             Self::Send(_) | Self::HandoffSend => SyscallOpKind::Send,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
@@ -582,6 +694,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::ReadDirect(_)
             | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -643,6 +759,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::ReadDirect(_)
             | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -711,6 +831,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Write(_)
             | Self::ReadDirect(_)
             | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -787,6 +911,18 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
+            Self::Readv { bufs, .. } => Done::Readv(complete_readv_bufs(bufs, transferred)),
+            Self::Writev { bufs, .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::Writev(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+            }
+            Self::ReadvDirect { bufs, .. } => {
+                Done::ReadvDirect(complete_readv_bufs(bufs, transferred))
+            }
+            Self::WritevDirect { bufs, .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::WritevDirect(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+            }
             // SAFETY: forwarded from the caller.
             Self::WriteDirect(buf) => Done::WriteDirect(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
@@ -876,6 +1012,35 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn direct_open(&self) -> bool {
         matches!(self, Self::OpenAt { cache: crate::options::CacheMode::Direct, .. })
     }
+
+    const fn take_vectored(&mut self) -> Option<VectoredCarrier> {
+        if let Self::Readv { vectored, .. }
+        | Self::Writev { vectored, .. }
+        | Self::ReadvDirect { vectored, .. }
+        | Self::WritevDirect { vectored, .. } = self
+        {
+            vectored.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn complete_readv_bufs<S: KernelSource, P: Phase>(
+    bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+    transferred: u32,
+) -> heapless::Vec<IoBuf<S, crate::state::Completed>, MAX_IOV> {
+    let mut rem = transferred;
+    bufs.into_iter()
+        .map(|buf| {
+            let (_, cap, _) = buf.raw_parts();
+            let take = usize_from(rem).min(cap);
+            let taken = u32::try_from(take).unwrap_or(u32::MAX);
+            rem = rem.saturating_sub(taken);
+            // SAFETY: caller holds ownership of this completed slot's buffers.
+            unsafe { buf.complete_with_len(take) }
+        })
+        .collect()
 }
 
 /// Classifies a driver's terminal event. `quiet_failure` and
@@ -1043,6 +1208,10 @@ impl Expect {
             | Request::Write { buf, .. }
             | Request::ReadDirect { buf, .. }
             | Request::WriteDirect { buf, .. } => Self::Bytes(buf.len),
+            Request::Readv { bufs, .. }
+            | Request::Writev { bufs, .. }
+            | Request::ReadvDirect { bufs, .. }
+            | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
             Request::Timeout { .. } => Self::Never,
             Request::Recv { .. }
@@ -1093,8 +1262,16 @@ enum Deadline {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+)]
 enum PlannedOp<'env, S: KernelSource> {
     Direct(GraphOp<'env, S>),
+    Vectored {
+        op: SyscallOp<'env, 'static, S>,
+        carrier: Option<VectoredCarrier>,
+    },
     FusedCopyFileRange {
         from: Registered<'env, Seekable>,
         from_offset: u64,
@@ -1117,6 +1294,7 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
     const fn cookie_kind(&self) -> SyscallOpKind {
         match self {
             Self::Direct(op) => op.cookie_kind(),
+            Self::Vectored { op, .. } => op.kind(),
             Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::FusedSplice { .. } => SyscallOpKind::Splice,
         }
@@ -1125,6 +1303,7 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
     const fn registrations(&self) -> [Option<ResourceId<'env>>; 2] {
         match self {
             Self::Direct(op) => op.registrations(),
+            Self::Vectored { op, .. } => op.registrations(),
             Self::FusedCopyFileRange { from, to, .. } => [Some(from.id()), Some(to.id())],
             Self::FusedSplice { from, to, .. } => [Some(*from), Some(*to)],
         }
@@ -1132,11 +1311,15 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
 
     const fn fused_partner(&self) -> Option<CompletionCookie> {
         match *self {
-            Self::Direct(_) => None,
+            Self::Direct(_) | Self::Vectored { .. } => None,
             Self::FusedCopyFileRange { partner, .. } | Self::FusedSplice { partner, .. } => {
                 Some(partner)
             }
         }
+    }
+
+    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+        if let Self::Vectored { carrier, .. } = self { carrier.take() } else { None }
     }
 }
 
@@ -1152,17 +1335,25 @@ enum FlightPhase<'env, S: KernelSource> {
     FusedPartner {
         carrier: CompletionCookie,
     },
-    /// Partner slot whose fused carrier completed and queued its event.
-    Resolved(TerminalOutcome),
+    /// Non-tail member slot of a merged vectored transfer (`Readv`/`Writev`):
+    /// delegates execution to `carrier`, which wakes this slot as
+    /// [`Resolved`](Self::Resolved) with its split outcome and own buffer.
+    VectoredPartner {
+        carrier: CompletionCookie,
+        kind: SyscallOpKind,
+    },
+    /// Partner slot whose carrier completed and queued its event.
+    Resolved(TerminalOutcome, Done<S>),
 }
 
 impl<S: KernelSource> FlightPhase<'_, S> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
             // Refused when it was to start.
-            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => {
-                FailureEffect::NoEffect
-            }
+            Self::Pending(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => FailureEffect::NoEffect,
             Self::Running(held) => held.quiet_failure(),
             Self::Canceling(held) => held.quiet_failure(),
         }
@@ -1170,9 +1361,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
 
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
-            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => {
-                CancelEffect::NoEffect
-            }
+            Self::Pending(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => CancelEffect::NoEffect,
             Self::Running(held) => held.quiet_cancel(),
             Self::Canceling(held) => held.quiet_cancel(),
         }
@@ -1181,7 +1373,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     #[cfg(target_os = "linux")]
     fn dont_need_range(&self) -> Option<(usize, usize)> {
         match self {
-            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => None,
+            Self::Pending(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
             Self::Running(held) => held.dont_need_range(),
             Self::Canceling(held) => held.dont_need_range(),
         }
@@ -1189,7 +1384,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
 
     const fn creates_descriptor(&self) -> bool {
         match self {
-            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => false,
+            Self::Pending(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => false,
             Self::Running(held) => held.creates_descriptor(),
             Self::Canceling(held) => held.creates_descriptor(),
         }
@@ -1209,7 +1407,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match self {
-            Self::Pending(_) | Self::FusedPartner { .. } | Self::Resolved(_) => None,
+            Self::Pending(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
             Self::Running(held) => held.change(),
             Self::Canceling(held) => held.change(),
         }
@@ -1220,7 +1421,8 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.cookie_kind(),
             Self::Running(held) => held.kind(),
             Self::Canceling(held) => held.kind(),
-            Self::FusedPartner { .. } | Self::Resolved(_) => SyscallOpKind::Splice,
+            Self::VectoredPartner { kind, .. } => *kind,
+            Self::FusedPartner { .. } | Self::Resolved(..) => SyscallOpKind::Splice,
         }
     }
 
@@ -1229,7 +1431,16 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.fused_partner(),
             Self::Running(held) => held.fused_partner(),
             Self::Canceling(held) => held.fused_partner(),
-            Self::FusedPartner { .. } | Self::Resolved(_) => None,
+            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => None,
+        }
+    }
+
+    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+        match self {
+            Self::Pending(op) => op.take_vectored_carrier(),
+            Self::Running(held) => held.take_vectored(),
+            Self::Canceling(held) => held.take_vectored(),
+            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => None,
         }
     }
 
@@ -1245,7 +1456,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             ),
             Self::Running(held) => held.direct_open(),
             Self::Canceling(held) => held.direct_open(),
-            Self::FusedPartner { .. } | Self::Resolved(_) => false,
+            Self::VectoredPartner { .. } | Self::FusedPartner { .. } | Self::Resolved(..) => false,
         }
     }
 
@@ -1259,7 +1470,9 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
-            Self::FusedPartner { .. } | Self::Resolved(_) => Done::Handoff,
+            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => {
+                Done::Handoff
+            }
         }
     }
 }
@@ -1280,7 +1493,9 @@ const fn unstarted_outcome(event: Event) -> TerminalOutcome {
 /// operands intact, and buffer-handoff nodes return [`Done::Handoff`].
 fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
     match op {
-        PlannedOp::Direct(GraphOp::Syscall(op)) => unstarted_syscall(op),
+        PlannedOp::Direct(GraphOp::Syscall(op)) | PlannedOp::Vectored { op, .. } => {
+            unstarted_syscall(op)
+        }
         PlannedOp::Direct(
             GraphOp::ReadSeekable { .. }
             | GraphOp::RecvSequential { .. }
@@ -1302,6 +1517,16 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Recv { buf, .. } => Done::Recv(buf.unread()),
         SyscallOp::Write { buf, .. } => Done::Write(buf.unsent()),
         SyscallOp::WriteDirect { buf, .. } => Done::WriteDirect(buf.unsent()),
+        SyscallOp::Readv { bufs, .. } => Done::Readv(bufs.into_iter().map(IoBuf::unread).collect()),
+        SyscallOp::Writev { bufs, .. } => {
+            Done::Writev(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
+        SyscallOp::ReadvDirect { bufs, .. } => {
+            Done::ReadvDirect(bufs.into_iter().map(IoBuf::unread).collect())
+        }
+        SyscallOp::WritevDirect { bufs, .. } => {
+            Done::WritevDirect(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
         SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
         SyscallOp::Socket { .. } => Done::Socket(None),
@@ -1528,6 +1753,26 @@ const _: () = {
     assert_remote::<Remote>();
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectoredMode {
+    CachedRead,
+    CachedWrite,
+    DirectRead,
+    DirectWrite,
+}
+
+const fn vectored_member_done<S: KernelSource>(
+    mode: VectoredMode,
+    buf: IoBuf<S, crate::state::Completed>,
+) -> Done<S> {
+    match mode {
+        VectoredMode::CachedRead => Done::Read(buf),
+        VectoredMode::CachedWrite => Done::Write(buf),
+        VectoredMode::DirectRead => Done::ReadDirect(buf),
+        VectoredMode::DirectWrite => Done::WriteDirect(buf),
+    }
+}
+
 impl<S: KernelSource> Engine<'_, S> {
     /// Creates an engine, runs `f` with it, and tears it down.
     ///
@@ -1715,6 +1960,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             has_splice: self.supports(SyscallOpKind::Splice),
             has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
             cpu_bound: false,
+            vectored_read: self.supports(SyscallOpKind::Readv),
+            vectored_write: self.supports(SyscallOpKind::Writev),
+            vectored_read_direct: self.supports(SyscallOpKind::ReadvDirect),
+            vectored_write_direct: self.supports(SyscallOpKind::WritevDirect),
         }
     }
 
@@ -2336,7 +2585,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Ok(heapless::Vec::new());
         }
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
-        let planned = graph.shape().plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers);
+        let vectored_cont = graph_vectored_mask(&graph);
+        let planned = graph.shape().plan_for_engine(
+            self.plan_caps(),
+            pipe_nodes,
+            splice_peers,
+            vectored_cont,
+        );
         let preds = planned.preds();
         let sources = planned_sources(&planned);
         let buffers_needed = match self.check_planned_graph(&graph, &planned, &preds, &sources) {
@@ -2411,32 +2666,78 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         sources: &PlanSources,
     ) -> Result<usize, Error> {
         let mut buffers_needed = 0_usize;
-        for ((p_node, &pred), &(first, second)) in
+        for ((p_node, &pred), source) in
             planned.nodes().iter().zip(preds).zip(sources.iter().take(planned.len()))
         {
-            match (first, second) {
-                (Some(orig), None) => {
+            match source {
+                PlanSource::Direct(orig) => {
                     let op = graph
                         .ops()
-                        .get(usize::from(orig))
+                        .get(usize::from(*orig))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
                     self.check_unfused_node(graph, op, pred, &mut buffers_needed)?;
                 }
-                (Some(prod), Some(cons)) => {
+                PlanSource::Fused(Some(prod), Some(cons)) => {
                     let prod_op = graph
                         .ops()
-                        .get(usize::from(prod))
+                        .get(usize::from(*prod))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
                     let cons_op = graph
                         .ops()
-                        .get(usize::from(cons))
+                        .get(usize::from(*cons))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
                     self.check_fused_node(p_node.op, prod_op, cons_op)?;
                 }
-                (None, _) => return Err(Error::new(ErrorKind::InvalidInput)),
+                PlanSource::Vectored(members) => {
+                    self.check_vectored_node(graph, p_node.op, members, pred, &mut buffers_needed)?;
+                }
+                PlanSource::Unset | PlanSource::Fused(..) => {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
             }
         }
         Ok(buffers_needed)
+    }
+
+    fn check_vectored_node(
+        &self,
+        graph: &OpGraph<'env, S>,
+        planned_op: NodeOp,
+        members: &[Option<u16>],
+        pred: u64,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        let kind = match planned_op {
+            NodeOp::Readv => SyscallOpKind::Readv,
+            NodeOp::Writev => SyscallOpKind::Writev,
+            NodeOp::ReadvDirect => SyscallOpKind::ReadvDirect,
+            NodeOp::WritevDirect => SyscallOpKind::WritevDirect,
+            NodeOp::SeekableSource
+            | NodeOp::SequentialSource { .. }
+            | NodeOp::BufferSource { .. }
+            | NodeOp::ReadSeekable { .. }
+            | NodeOp::WriteSeekable { .. }
+            | NodeOp::SendSequential { .. }
+            | NodeOp::RecvSequential { .. }
+            | NodeOp::AeadEncrypt { .. }
+            | NodeOp::CpuTransform { .. }
+            | NodeOp::Splice
+            | NodeOp::CopyFileRange
+            | NodeOp::FusedCpuTransform { .. }
+            | NodeOp::Barrier
+            | NodeOp::Syscall(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        };
+        self.ensure_routable(kind)?;
+        for member in members {
+            let orig = (*member).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let GraphOp::Syscall(sys_op) =
+                graph.ops().get(usize::from(orig)).ok_or(Error::new(ErrorKind::InvalidInput))?
+            else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            self.check_syscall_node(sys_op, pred, buffers_needed)?;
+        }
+        Ok(())
     }
 
     fn check_unfused_node(
@@ -2812,7 +3113,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A fused partner slot forwards to its carrier; an already-resolved
         // partner is waiting in `ready`.
         let backend = match (&flight.phase, flight.backend) {
-            (FlightPhase::FusedPartner { carrier }, _) => {
+            (
+                FlightPhase::FusedPartner { carrier }
+                | FlightPhase::VectoredPartner { carrier, .. },
+                _,
+            ) => {
                 let carrier = *carrier;
                 self.request_cancel(carrier);
                 return;
@@ -2822,7 +3127,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.cancel_node(member);
                 return;
             }
-            (FlightPhase::Resolved(_) | FlightPhase::Running(_) | FlightPhase::Canceling(_), _) => {
+            (
+                FlightPhase::Resolved(..) | FlightPhase::Running(_) | FlightPhase::Canceling(_),
+                _,
+            ) => {
                 return;
             }
         };
@@ -2842,7 +3150,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 other @ (FlightPhase::Pending(_)
                 | FlightPhase::Canceling(_)
                 | FlightPhase::FusedPartner { .. }
-                | FlightPhase::Resolved(_)) => other,
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
             },
             ..flight
         });
@@ -2921,7 +3230,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 other @ (FlightPhase::Pending(_)
                 | FlightPhase::Canceling(_)
                 | FlightPhase::FusedPartner { .. }
-                | FlightPhase::Resolved(_)) => other,
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
             },
             ..flight
         });
@@ -2998,7 +3308,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     other @ (FlightPhase::Running(_)
                     | FlightPhase::Canceling(_)
                     | FlightPhase::FusedPartner { .. }
-                    | FlightPhase::Resolved(_)) => other,
+                    | FlightPhase::VectoredPartner { .. }
+                    | FlightPhase::Resolved(..)) => other,
                 },
                 // Keep `hold` until completion so the kernel can resolve linked
                 // descriptors when queued SQEs start.
@@ -3128,7 +3439,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 other @ (FlightPhase::Running(_)
                 | FlightPhase::Canceling(_)
                 | FlightPhase::FusedPartner { .. }
-                | FlightPhase::Resolved(_)) => other,
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
             },
             ..flight
         });
@@ -3306,11 +3618,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             match &flight.phase {
                 FlightPhase::Running(Held::TransferBounce(_))
                 | FlightPhase::Canceling(Held::TransferBounce(_)) => FinishMode::Bounce,
-                FlightPhase::Resolved(_) => FinishMode::Resolved,
+                FlightPhase::Resolved(..) => FinishMode::Resolved,
                 FlightPhase::Pending(_)
                 | FlightPhase::Running(_)
                 | FlightPhase::Canceling(_)
-                | FlightPhase::FusedPartner { .. } => FinishMode::Normal,
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. } => FinishMode::Normal,
             }
         };
         match mode {
@@ -3318,18 +3631,19 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             FinishMode::Resolved => {
                 let flight = self.slots.remove(index, generation)?;
                 uncount_flights(&mut self.files, flight.on);
-                let FlightPhase::Resolved(outcome) = flight.phase else {
+                let FlightPhase::Resolved(outcome, done) = flight.phase else {
                     return None;
                 };
-                return Some(Completion { cookie, outcome, done: Done::Handoff });
+                return Some(Completion { cookie, outcome, done });
             }
             FinishMode::Normal => {}
         }
-        let flight = self.slots.remove(index, generation)?;
+        let mut flight = self.slots.remove(index, generation)?;
         uncount_flights(&mut self.files, flight.on);
         let member = flight.graph;
         let started = matches!(flight.phase, FlightPhase::Running(_) | FlightPhase::Canceling(_));
         let fused_partner = flight.phase.fused_partner();
+        let vectored_carrier = flight.phase.take_vectored_carrier();
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -3371,6 +3685,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if started && let Some(member) = member {
             self.node_ended(member, outcome);
         }
+        if let Some(carrier) = vectored_carrier {
+            let (carrier_outcome, carrier_done) =
+                self.resolve_vectored_members(carrier, outcome, done);
+            return Some(Completion { cookie, outcome: carrier_outcome, done: carrier_done });
+        }
         let reported_outcome = if let Some(partner) = fused_partner {
             self.resolve_fused_partner(partner, outcome);
             map_fused_outcome(outcome, FusedRole::Consumer)
@@ -3383,10 +3702,75 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
         let producer_outcome = map_fused_outcome(outcome, FusedRole::Producer);
         self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
-            phase: FlightPhase::Resolved(producer_outcome),
+            phase: FlightPhase::Resolved(producer_outcome, Done::Handoff),
             ..flight
         });
         self.ready.push_back(Event::new(partner, Ok(0)));
+    }
+
+    fn resolve_vectored_members(
+        &mut self,
+        carrier: VectoredCarrier,
+        outcome: TerminalOutcome,
+        done: Done<S>,
+    ) -> (TerminalOutcome, Done<S>) {
+        let (mode, bufs) = match done {
+            Done::Readv(bufs) => (VectoredMode::CachedRead, bufs),
+            Done::Writev(bufs) => (VectoredMode::CachedWrite, bufs),
+            Done::ReadvDirect(bufs) => (VectoredMode::DirectRead, bufs),
+            Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
+            other @ (Done::Read(_)
+            | Done::Write(_)
+            | Done::ReadDirect(_)
+            | Done::WriteDirect(_)
+            | Done::Recv(_)
+            | Done::Send(_)
+            | Done::SendZeroCopy(_)
+            | Done::Socket(_)
+            | Done::Accept(_)
+            | Done::Connect
+            | Done::Bind
+            | Done::Listen
+            | Done::Shutdown
+            | Done::OpenAt { .. }
+            | Done::Close(_)
+            | Done::Statx { .. }
+            | Done::MkdirAt(_)
+            | Done::UnlinkAt(_)
+            | Done::RenameAt { .. }
+            | Done::FsSync
+            | Done::Fallocate
+            | Done::Splice
+            | Done::Tee
+            | Done::CopyFileRange
+            | Done::Transfer(_)
+            | Done::Handoff
+            | Done::MemAdvise(_)
+            | Done::VmCommit
+            | Done::VmDecommit
+            | Done::MemMap
+            | Done::MemUnmap
+            | Done::Timeout
+            | Done::LinkTimeout
+            | Done::SignalWait { .. }
+            | Done::ResolveDns { .. }) => return (outcome, other),
+        };
+        let split = carrier.links.split_outcome(outcome);
+        let mut iter = bufs.into_iter().zip(split);
+        for partner in carrier.partners {
+            if let Some((buf, member_outcome)) = iter.next() {
+                let member_done = vectored_member_done(mode, buf);
+                self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
+                    phase: FlightPhase::Resolved(member_outcome, member_done),
+                    ..flight
+                });
+                self.ready.push_back(Event::new(partner, Ok(0)));
+            }
+        }
+        match iter.next() {
+            Some((buf, member_outcome)) => (member_outcome, vectored_member_done(mode, buf)),
+            None => (outcome, Done::Handoff),
+        }
     }
 
     fn finish_bounce(&mut self, mut event: Event) -> Option<Completion<S>> {
@@ -3470,7 +3854,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     flight.phase,
                     FlightPhase::Canceling(_)
                         | FlightPhase::FusedPartner { .. }
-                        | FlightPhase::Resolved(_)
+                        | FlightPhase::VectoredPartner { .. }
+                        | FlightPhase::Resolved(..)
                 ) {
                     return None;
                 }
@@ -3552,11 +3937,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 }
 
-/// Slabs, for an engine whose buffers are slab slices.
-impl<'s> Engine<'_, SlabSlice<'s>> {
+/// Slabs, for an engine whose buffers can hold slab slices.
+impl<S: KernelSource> Engine<'_, S> {
     /// Pins `slab` in the kernel where the primary supports it (io_uring's
     /// buffer table). Reads and writes whose buffer lies in a pinned slab
-    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`).
+    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`,
+    /// `READV_FIXED`/`WRITEV_FIXED`).
     /// Unpinned, the slab still works as ordinary memory on every backend.
     ///
     /// The slab is borrowed for as long as the engine's slices are, so it
@@ -3573,7 +3959,10 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     /// may be (1 GiB), [`ErrorKind::LimitReached`] when the pinned pages
     /// would exceed the locked-memory limit (`RLIMIT_MEMLOCK`; nothing is
     /// registered), or the kernel's error.
-    pub fn register_slab(&mut self, slab: &'s Slab) -> Result<Pinning, Error> {
+    pub fn register_slab<'s, I>(&mut self, slab: &'s Slab) -> Result<Pinning, Error>
+    where
+        S: crate::buf::Includes<SlabSlice<'s>, I>,
+    {
         let (base, len) = slab.range();
         #[cfg(target_os = "linux")]
         if self.would_pin_dont_need(base, len) {
@@ -3827,6 +4216,30 @@ fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, flow: Flow) -> Result<RawBu
     })
 }
 
+fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Result<RawBufs, Error> {
+    if bufs.is_empty() || bufs.len() > MAX_IOV {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let len = u8::try_from(bufs.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut array = [RawBuf::new(NonNull::dangling(), 0); MAX_IOV];
+    let mut total = 0_u32;
+    for (dst, buf) in array.iter_mut().zip(bufs) {
+        let (address, capacity, used) = buf.raw_parts();
+        let seg_bytes = match (flow, buf.protection()) {
+            (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => used,
+            (Flow::In, Protection::ReadWrite) => capacity,
+            (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
+        };
+        if seg_bytes == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let seg_len = u32::try_from(seg_bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        total = total.checked_add(seg_len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+        *dst = RawBuf::new(address, seg_bytes);
+    }
+    Ok(RawBufs::new(array, len, total))
+}
+
 /// What the backends are told about an operation that is still
 /// unsubmitted. The buffer's address is stable across moves (the
 /// `KernelSource` contract), so it stays valid once the operation is
@@ -3880,6 +4293,10 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
         | Request::WriteDirect { target, .. }
+        | Request::Readv { target, .. }
+        | Request::Writev { target, .. }
+        | Request::ReadvDirect { target, .. }
+        | Request::WritevDirect { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
         | Request::SendZeroCopy { target, .. }
@@ -3969,6 +4386,22 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::WriteDirect { target, ref buf, offset } => {
             direct_request(files, target, buf, offset, Flow::Out)?
+        }
+        SyscallOp::Readv { target, ref bufs, offset } => {
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
+        }
+        SyscallOp::Writev { target, ref bufs, offset } => {
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
+        }
+        SyscallOp::ReadvDirect { target, ref bufs, offset } => {
+            direct_vectored_request(files, target, bufs, offset, Flow::In)?
+        }
+        SyscallOp::WritevDirect { target, ref bufs, offset } => {
+            direct_vectored_request(files, target, bufs, offset, Flow::Out)?
         }
         SyscallOp::Recv { target, ref buf } => {
             Request::Recv { target: resolve(files, target)?, buf: raw(buf, Flow::In)? }
@@ -4089,6 +4522,10 @@ struct BouncePlan {
     len: u32,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+)]
 enum TransferRoute<'a> {
     Direct(Request<'a>),
     Bounce(BouncePlan),
@@ -4296,7 +4733,147 @@ const fn end_op_kind(medium: Medium, seekable: bool, flow: Flow) -> SyscallOpKin
     end_op(medium, seekable, flow).as_kind()
 }
 
-type PlanSources = [(Option<u16>, Option<u16>); MAX_NODES];
+enum PlanSource {
+    Unset,
+    Direct(u16),
+    Fused(Option<u16>, Option<u16>),
+    Vectored(heapless::Vec<Option<u16>, MAX_IOV>),
+}
+
+type PlanSources = [PlanSource; MAX_NODES];
+
+#[derive(Clone, Copy)]
+struct VectoredMemberMeta<'e> {
+    id: ResourceId<'e>,
+    mode: VectoredMode,
+    offset: u64,
+    len: u32,
+}
+
+fn vectored_member_meta<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<VectoredMemberMeta<'e>> {
+    match op {
+        GraphOp::Syscall(SyscallOp::Read {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset: Some(offset),
+        }) => vectored_read_meta(*id, buf, *offset, VectoredMode::CachedRead),
+        GraphOp::Syscall(SyscallOp::Write {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset: Some(offset),
+        }) => vectored_write_meta(*id, buf, *offset, VectoredMode::CachedWrite),
+        GraphOp::Syscall(SyscallOp::ReadDirect {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset,
+        }) => vectored_read_meta(*id, buf, *offset, VectoredMode::DirectRead),
+        GraphOp::Syscall(SyscallOp::WriteDirect {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset,
+        }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
+        GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. }
+        | GraphOp::WriteSeekable { .. }
+        | GraphOp::SendSequential { .. }
+        | GraphOp::Syscall(_) => None,
+    }
+}
+
+fn vectored_read_meta<'e, S: KernelSource>(
+    id: ResourceId<'e>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    mode: VectoredMode,
+) -> Option<VectoredMemberMeta<'e>> {
+    if buf.protection() != Protection::ReadWrite {
+        return None;
+    }
+    let (_, cap, _) = buf.raw_parts();
+    let len = u32::try_from(cap).ok().filter(|&l| l > 0)?;
+    Some(VectoredMemberMeta { id, mode, offset, len })
+}
+
+fn vectored_write_meta<'e, S: KernelSource>(
+    id: ResourceId<'e>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    mode: VectoredMode,
+) -> Option<VectoredMemberMeta<'e>> {
+    let (_, _, used) = buf.raw_parts();
+    let len = u32::try_from(used).ok().filter(|&l| l > 0)?;
+    Some(VectoredMemberMeta { id, mode, offset, len })
+}
+
+fn record_vectored_edge(
+    out_count: &mut [u16; MAX_NODES],
+    in_count: &mut [u16; MAX_NODES],
+    sole_pred: &mut [Option<u16>; MAX_NODES],
+    edge: crate::graph::GraphEdge,
+) {
+    let linear =
+        edge.kind == crate::graph::EdgeKind::Dependency && edge.port == crate::graph::Port::NoData;
+    if let Some(slot) = out_count.get_mut(usize::from(edge.src)) {
+        *slot = slot.saturating_add(1);
+    }
+    let Some(slot) = in_count.get_mut(usize::from(edge.dst)) else {
+        return;
+    };
+    *slot = slot.saturating_add(1);
+    if let Some(pred) = sole_pred.get_mut(usize::from(edge.dst)) {
+        *pred = if *slot == 1 && linear { Some(edge.src) } else { None };
+    }
+}
+
+fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>) -> u64 {
+    let mut in_count = [0_u16; MAX_NODES];
+    let mut out_count = [0_u16; MAX_NODES];
+    let mut sole_pred = [None; MAX_NODES];
+    for &edge in graph.shape().edges() {
+        record_vectored_edge(&mut out_count, &mut in_count, &mut sole_pred, edge);
+    }
+    let mut run_len = [1_u8; MAX_NODES];
+    let mut run_bytes = [0_u32; MAX_NODES];
+    let mut mask = 0_u64;
+    let metas: heapless::Vec<_, MAX_NODES> = graph.ops().iter().map(vectored_member_meta).collect();
+    for cur in 0..graph.len() {
+        let Some(Some(cur_meta)) = metas.get(cur) else {
+            continue;
+        };
+        if let Some(slot) = run_bytes.get_mut(cur) {
+            *slot = cur_meta.len;
+        }
+        let Some(prev) = sole_pred.get(cur).copied().flatten().map(usize::from) else {
+            continue;
+        };
+        if out_count.get(prev).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(Some(prev_meta)) = metas.get(prev) else {
+            continue;
+        };
+        let prev_len = run_len.get(prev).copied().unwrap_or(1);
+        let prev_bytes = run_bytes.get(prev).copied().unwrap_or(0);
+        let contiguous = prev_meta.id == cur_meta.id
+            && prev_meta.mode == cur_meta.mode
+            && prev_meta.offset.checked_add(u64::from(prev_meta.len)) == Some(cur_meta.offset);
+        let Some(new_bytes) = prev_bytes.checked_add(cur_meta.len) else {
+            continue;
+        };
+        if contiguous && usize::from(prev_len) < MAX_IOV {
+            mask |= steps::bit(cur);
+            if let Some(slot) = run_len.get_mut(cur) {
+                *slot = prev_len.saturating_add(1);
+            }
+            if let Some(slot) = run_bytes.get_mut(cur) {
+                *slot = new_bytes;
+            }
+        }
+    }
+    mask
+}
 
 fn node_splice_flags<S: KernelSource>(
     files: &Slots<RegisteredFile>,
@@ -4319,26 +4896,69 @@ fn node_splice_flags<S: KernelSource>(
 }
 
 fn planned_sources(planned: &PlannedGraph) -> PlanSources {
-    let mut sources: PlanSources = [(None, None); MAX_NODES];
+    let mut sources: PlanSources = [const { PlanSource::Unset }; MAX_NODES];
     for (orig, target) in planned.outcome_map().iter().enumerate() {
         let Ok(orig_u16) = u16::try_from(orig) else {
             continue;
         };
         match *target {
-            OutcomeTarget::Direct(p)
-            | OutcomeTarget::FromFused { planned_node: p, role: FusedRole::Producer } => {
+            OutcomeTarget::Direct(p) => {
                 if let Some(slot) = sources.get_mut(usize::from(p)) {
-                    slot.0 = Some(orig_u16);
+                    *slot = PlanSource::Direct(orig_u16);
                 }
             }
-            OutcomeTarget::FromFused { planned_node: p, role: FusedRole::Consumer } => {
-                if let Some(slot) = sources.get_mut(usize::from(p)) {
-                    slot.1 = Some(orig_u16);
-                }
+            OutcomeTarget::FromFused { planned_node: p, role } => {
+                record_fused_source(sources.get_mut(usize::from(p)), role, orig_u16);
+            }
+            OutcomeTarget::FromVectored { planned_node: p, member_index } => {
+                record_vectored_source(sources.get_mut(usize::from(p)), member_index, orig_u16);
             }
         }
     }
     sources
+}
+
+fn record_fused_source(slot: Option<&mut PlanSource>, role: FusedRole, orig: u16) {
+    let Some(slot) = slot else {
+        return;
+    };
+    match (role, &mut *slot) {
+        (FusedRole::Producer, PlanSource::Fused(prod, _)) => *prod = Some(orig),
+        (FusedRole::Consumer, PlanSource::Fused(_, cons)) => *cons = Some(orig),
+        (
+            FusedRole::Producer,
+            PlanSource::Unset | PlanSource::Direct(_) | PlanSource::Vectored(_),
+        ) => {
+            *slot = PlanSource::Fused(Some(orig), None);
+        }
+        (
+            FusedRole::Consumer,
+            PlanSource::Unset | PlanSource::Direct(_) | PlanSource::Vectored(_),
+        ) => {
+            *slot = PlanSource::Fused(None, Some(orig));
+        }
+    }
+}
+
+fn record_vectored_source(slot: Option<&mut PlanSource>, member_index: u8, orig: u16) {
+    let Some(slot) = slot else {
+        return;
+    };
+    let idx = usize::from(member_index);
+    if idx >= MAX_IOV {
+        return;
+    }
+    if !matches!(slot, PlanSource::Vectored(_)) {
+        *slot = PlanSource::Vectored(heapless::Vec::new());
+    }
+    if let PlanSource::Vectored(vec) = slot {
+        if vec.len() <= idx {
+            vec.resize(idx + 1, None).ok();
+        }
+        if let Some(entry) = vec.get_mut(idx) {
+            *entry = Some(orig);
+        }
+    }
 }
 
 fn lease_graph_buffers<S: KernelSource>(
@@ -4410,6 +5030,16 @@ fn set_mask_and_need(
     }
 }
 
+fn push_vectored_partner(
+    partners: &mut [heapless::Vec<CompletionCookie, MAX_IOV>; MAX_NODES],
+    planned_idx: usize,
+    cookie: CompletionCookie,
+) {
+    if let Some(list) = partners.get_mut(planned_idx) {
+        list.push(cookie).ok();
+    }
+}
+
 fn insert_graph_slots<'env, S: KernelSource>(
     slots: &mut Slots<Flight<'env, S>>,
     files: &mut Slots<RegisteredFile>,
@@ -4419,6 +5049,8 @@ fn insert_graph_slots<'env, S: KernelSource>(
     planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
 ) -> (heapless::Vec<Ticket<'env, Running>, MAX_NODES>, heapless::Vec<CompletionCookie, MAX_NODES>) {
     let mut partner_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
+    let mut vectored_partners: [heapless::Vec<CompletionCookie, MAX_IOV>; MAX_NODES] =
+        [const { heapless::Vec::new() }; MAX_NODES];
     let mut planned_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
     let mut tickets = heapless::Vec::new();
     for (orig, &target) in planned.outcome_map().iter().enumerate() {
@@ -4436,6 +5068,22 @@ fn insert_graph_slots<'env, S: KernelSource>(
                 store_cookie(&mut planned_cookies, p, c);
                 c
             }
+            OutcomeTarget::FromVectored { planned_node, member_index } => {
+                let p = usize::from(planned_node);
+                let total = vectored_member_count(planned_ops, p);
+                if usize::from(member_index) + 1 < total {
+                    let kind = orig_kinds.get(orig).copied().unwrap_or(SyscallOpKind::Read);
+                    let c = insert_vectored_partner_slot(slots, kind);
+                    push_vectored_partner(&mut vectored_partners, p, c);
+                    c
+                } else {
+                    let partners = vectored_partners.get_mut(p).map(core::mem::take);
+                    attach_vectored_partners(planned_ops, p, partners);
+                    let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                    store_cookie(&mut planned_cookies, p, c);
+                    c
+                }
+            }
             OutcomeTarget::Direct(planned_node) => {
                 let p = usize::from(planned_node);
                 let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
@@ -4447,6 +5095,52 @@ fn insert_graph_slots<'env, S: KernelSource>(
     }
     let cookies = planned_cookies.into_iter().take(planned.len()).flatten().collect();
     (tickets, cookies)
+}
+
+fn vectored_member_count<S: KernelSource>(
+    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_node: usize,
+) -> usize {
+    let Some(Some(PlannedOp::Vectored { carrier: Some(carrier), .. })) =
+        planned_ops.get(planned_node)
+    else {
+        return 0;
+    };
+    carrier.links.len()
+}
+
+fn attach_vectored_partners<S: KernelSource>(
+    planned_ops: &mut [Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_node: usize,
+    partners: Option<heapless::Vec<CompletionCookie, MAX_IOV>>,
+) {
+    if let (Some(partners), Some(Some(PlannedOp::Vectored { carrier: Some(carrier), .. }))) =
+        (partners, planned_ops.get_mut(planned_node))
+    {
+        carrier.partners = partners;
+    }
+}
+
+fn insert_vectored_partner_slot<S: KernelSource>(
+    slots: &mut Slots<Flight<'_, S>>,
+    kind: SyscallOpKind,
+) -> CompletionCookie {
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(kind, slot, generation);
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::VectoredPartner { carrier: cookie, kind },
+        hold: [None, None],
+        on: [None, None],
+        graph: None,
+    });
+    cookie
 }
 
 fn store_cookie(
@@ -4503,6 +5197,11 @@ fn insert_planned_slot<'env, S: KernelSource>(
         slot_vanished();
     };
     let cookie = CompletionCookie::for_slot(op.cookie_kind(), slot, generation);
+    let vectored_partners = if let PlannedOp::Vectored { carrier: Some(carrier), .. } = &op {
+        Some((carrier.partners.clone(), op.cookie_kind()))
+    } else {
+        None
+    };
     let on = count_flights_for_regs(files, op.registrations());
     let hold = on.map(|id| {
         let registered = files.get(id?.index, id?.generation)?;
@@ -4520,6 +5219,17 @@ fn insert_planned_slot<'env, S: KernelSource>(
             phase: FlightPhase::FusedPartner { carrier: cookie },
             ..flight
         });
+    }
+    if let Some((partners, _)) = vectored_partners {
+        for p_cookie in partners {
+            slots.update(p_cookie.slot().value(), p_cookie.generation(), |flight| {
+                let member_kind = flight.phase.kind();
+                Flight {
+                    phase: FlightPhase::VectoredPartner { carrier: cookie, kind: member_kind },
+                    ..flight
+                }
+            });
+        }
     }
     cookie
 }
@@ -4578,26 +5288,168 @@ fn build_planned_ops<'env, S: KernelSource>(
     }
     let placeholder = CompletionCookie::for_slot(SyscallOpKind::Splice, u24::new(0), 0);
     let mut planned_ops: [Option<PlannedOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
-    for (p, (p_node, &(first, second))) in planned_nodes.iter().zip(sources.iter()).enumerate() {
-        let built = match (first, second) {
-            (Some(orig), None) => {
-                orig_slots.get_mut(usize::from(orig)).and_then(Option::take).map(|mut op| {
+    for (p, (p_node, source)) in planned_nodes.iter().zip(sources.iter()).enumerate() {
+        let built = match source {
+            PlanSource::Direct(orig) => {
+                orig_slots.get_mut(usize::from(*orig)).and_then(Option::take).map(|mut op| {
                     remap_handoff_source(planned, &mut op);
                     PlannedOp::Direct(op)
                 })
             }
-            (Some(prod), Some(cons)) => {
-                let prod_op = orig_slots.get_mut(usize::from(prod)).and_then(Option::take);
-                let cons_op = orig_slots.get_mut(usize::from(cons)).and_then(Option::take);
+            PlanSource::Fused(Some(prod), Some(cons)) => {
+                let prod_op = orig_slots.get_mut(usize::from(*prod)).and_then(Option::take);
+                let cons_op = orig_slots.get_mut(usize::from(*cons)).and_then(Option::take);
                 build_fused_op(p_node.op, prod_op.as_ref(), cons_op.as_ref(), placeholder)
             }
-            (None, _) => None,
+            PlanSource::Vectored(members) => build_vectored_op(p_node.op, &mut orig_slots, members),
+            PlanSource::Unset | PlanSource::Fused(..) => None,
         };
         if let Some(slot) = planned_ops.get_mut(p) {
             *slot = built;
         }
     }
     (planned_ops, orig_kinds)
+}
+
+struct VectoredMember<'e, S: KernelSource> {
+    target: TargetDescriptor<'e, 'static>,
+    buf: IoBuf<S, Unsubmitted>,
+    offset: Option<u64>,
+    len: u32,
+}
+
+fn extract_vectored_member<'e, S: KernelSource>(
+    mode: VectoredMode,
+    sys_op: SyscallOp<'e, 'static, S>,
+) -> Option<VectoredMember<'e, S>> {
+    match (mode, sys_op) {
+        (VectoredMode::CachedRead, SyscallOp::Read { target, buf, offset }) => {
+            let (_, cap, _) = buf.raw_parts();
+            Some(VectoredMember { target, buf, offset, len: u32::try_from(cap).ok()? })
+        }
+        (VectoredMode::CachedWrite, SyscallOp::Write { target, buf, offset }) => {
+            let (_, _, used) = buf.raw_parts();
+            Some(VectoredMember { target, buf, offset, len: u32::try_from(used).ok()? })
+        }
+        (VectoredMode::DirectRead, SyscallOp::ReadDirect { target, buf, offset }) => {
+            let (_, cap, _) = buf.raw_parts();
+            Some(VectoredMember {
+                target,
+                buf,
+                offset: Some(offset),
+                len: u32::try_from(cap).ok()?,
+            })
+        }
+        (VectoredMode::DirectWrite, SyscallOp::WriteDirect { target, buf, offset }) => {
+            let (_, _, used) = buf.raw_parts();
+            Some(VectoredMember {
+                target,
+                buf,
+                offset: Some(offset),
+                len: u32::try_from(used).ok()?,
+            })
+        }
+        (
+            _,
+            SyscallOp::Read { .. }
+            | SyscallOp::Write { .. }
+            | SyscallOp::ReadDirect { .. }
+            | SyscallOp::WriteDirect { .. }
+            | SyscallOp::Readv { .. }
+            | SyscallOp::Writev { .. }
+            | SyscallOp::ReadvDirect { .. }
+            | SyscallOp::WritevDirect { .. }
+            | SyscallOp::Recv { .. }
+            | SyscallOp::Send { .. }
+            | SyscallOp::SendZeroCopy { .. }
+            | SyscallOp::Socket { .. }
+            | SyscallOp::Accept { .. }
+            | SyscallOp::Connect { .. }
+            | SyscallOp::Bind { .. }
+            | SyscallOp::Listen { .. }
+            | SyscallOp::Shutdown { .. }
+            | SyscallOp::OpenAt { .. }
+            | SyscallOp::Close { .. }
+            | SyscallOp::Statx { .. }
+            | SyscallOp::MkdirAt { .. }
+            | SyscallOp::UnlinkAt { .. }
+            | SyscallOp::RenameAt { .. }
+            | SyscallOp::FsSync { .. }
+            | SyscallOp::Fallocate { .. }
+            | SyscallOp::Splice { .. }
+            | SyscallOp::Tee { .. }
+            | SyscallOp::CopyFileRange { .. }
+            | SyscallOp::Transfer { .. }
+            | SyscallOp::MemAdvise { .. }
+            | SyscallOp::VmCommit { .. }
+            | SyscallOp::VmDecommit { .. }
+            | SyscallOp::MemMap { .. }
+            | SyscallOp::MemUnmap { .. }
+            | SyscallOp::Timeout { .. }
+            | SyscallOp::LinkTimeout { .. }
+            | SyscallOp::SignalWait { .. }
+            | SyscallOp::ResolveDns { .. },
+        ) => None,
+    }
+}
+
+fn build_vectored_op<'env, S: KernelSource>(
+    node_op: NodeOp,
+    orig_slots: &mut [Option<GraphOp<'env, S>>; MAX_NODES],
+    members: &[Option<u16>],
+) -> Option<PlannedOp<'env, S>> {
+    let mode = match node_op {
+        NodeOp::Readv => VectoredMode::CachedRead,
+        NodeOp::Writev => VectoredMode::CachedWrite,
+        NodeOp::ReadvDirect => VectoredMode::DirectRead,
+        NodeOp::WritevDirect => VectoredMode::DirectWrite,
+        NodeOp::SeekableSource
+        | NodeOp::SequentialSource { .. }
+        | NodeOp::BufferSource { .. }
+        | NodeOp::ReadSeekable { .. }
+        | NodeOp::WriteSeekable { .. }
+        | NodeOp::SendSequential { .. }
+        | NodeOp::RecvSequential { .. }
+        | NodeOp::AeadEncrypt { .. }
+        | NodeOp::CpuTransform { .. }
+        | NodeOp::Splice
+        | NodeOp::CopyFileRange
+        | NodeOp::FusedCpuTransform { .. }
+        | NodeOp::Barrier
+        | NodeOp::Syscall(_) => return None,
+    };
+    let mut target = None;
+    let mut first_offset = None;
+    let mut seg_lens: heapless::Vec<u32, MAX_IOV> = heapless::Vec::new();
+    let mut bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> = heapless::Vec::new();
+    for (idx, orig_opt) in members.iter().enumerate() {
+        let orig = usize::from((*orig_opt)?);
+        let GraphOp::Syscall(sys_op) = orig_slots.get_mut(orig).and_then(Option::take)? else {
+            return None;
+        };
+        let VectoredMember { target: t, buf, offset: off, len: seg_len } =
+            extract_vectored_member(mode, sys_op)?;
+        if idx == 0 {
+            target = Some(t);
+            first_offset = off;
+        }
+        seg_lens.push(seg_len).ok()?;
+        bufs.push(buf).ok()?;
+    }
+    let links = VectoredLinks::new(&seg_lens).ok()?;
+    let target = target?;
+    let op = match mode {
+        VectoredMode::CachedRead => SyscallOp::Readv { target, bufs, offset: first_offset },
+        VectoredMode::CachedWrite => SyscallOp::Writev { target, bufs, offset: first_offset },
+        VectoredMode::DirectRead => SyscallOp::ReadvDirect { target, bufs, offset: first_offset? },
+        VectoredMode::DirectWrite => {
+            SyscallOp::WritevDirect { target, bufs, offset: first_offset? }
+        }
+    };
+    Some(PlannedOp::Vectored {
+        op,
+        carrier: Some(VectoredCarrier { partners: heapless::Vec::new(), links }),
+    })
 }
 
 fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphOp<'_, S>) {
@@ -4709,6 +5561,7 @@ fn chain_candidate<'a, S: KernelSource>(
             GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. },
         ) => pending_reads.get(usize::from(*source)).copied().flatten(),
         PlannedOp::Direct(_)
+        | PlannedOp::Vectored { .. }
         | PlannedOp::FusedCopyFileRange { .. }
         | PlannedOp::FusedSplice { .. } => None,
     };
@@ -4790,7 +5643,7 @@ fn start_node_request<'a, S: KernelSource>(
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
-        PlannedOp::Direct(GraphOp::Syscall(other)) => {
+        PlannedOp::Direct(GraphOp::Syscall(other)) | PlannedOp::Vectored { op: other, .. } => {
             let request = describe(other, files, reservations, primary, pcb)?;
             let expect = Expect::of(&request);
             Ok((request, expect))
@@ -4968,6 +5821,7 @@ fn count_flights_for_regs(
 fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running> {
     match op {
         PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
+        PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
         PlannedOp::Direct(GraphOp::RecvSequential { .. }) => Held::HandoffRecv,
         PlannedOp::Direct(GraphOp::WriteSeekable { .. }) => Held::HandoffWrite,
@@ -5024,7 +5878,8 @@ fn bounce_of<S: KernelSource>(
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
         | FlightPhase::FusedPartner { .. }
-        | FlightPhase::Resolved(_) => None,
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..) => None,
     }
 }
 
@@ -5043,7 +5898,8 @@ fn update_bounce_stage<S: KernelSource>(
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
         | FlightPhase::FusedPartner { .. }
-        | FlightPhase::Resolved(_)) => other,
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..)) => other,
     }
 }
 
@@ -5062,7 +5918,8 @@ fn take_bounce_heap<S: KernelSource>(phase: FlightPhase<'_, S>) -> Option<Heap> 
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
         | FlightPhase::FusedPartner { .. }
-        | FlightPhase::Resolved(_) => None,
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..) => None,
     }
 }
 
@@ -5195,6 +6052,19 @@ const fn reject_direct(target: Target<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+fn direct_align<'a>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+) -> Result<(Target<'a>, crate::direct::DirectAlign), Error> {
+    let target = resolve(files, target)?;
+    let align = match target.registered {
+        Some(registered) => registered.direct,
+        None => crate::sys::os::probe_direct(target.descriptor)?,
+    }
+    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    Ok((target, align))
+}
+
 fn direct_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     target: TargetDescriptor<'_, 'a>,
@@ -5202,25 +6072,48 @@ fn direct_request<'a, S: KernelSource>(
     offset: u64,
     flow: Flow,
 ) -> Result<Request<'a>, Error> {
-    let target = resolve(files, target)?;
+    let (target, align) = direct_align(files, target)?;
     let offset = file_offset(offset)?;
-    let (address, capacity, len) = buf.raw_parts();
+    let raw_buf = raw(buf, flow)?;
     let requested = match (flow, buf.protection()) {
-        (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => len,
-        (Flow::In, Protection::ReadWrite) => capacity,
+        (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => buf.raw_parts().2,
+        (Flow::In, Protection::ReadWrite) => buf.raw_parts().1,
         (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
     };
-    let transfer_len = u32::try_from(requested).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    let align = match target.registered {
-        Some(registered) => registered.direct,
-        None => crate::sys::os::probe_direct(target.descriptor)?,
+    if u32::try_from(requested).is_err() {
+        return Err(Error::new(ErrorKind::InvalidInput));
     }
-    .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    align.check_single(address.as_ptr(), usize_from(transfer_len), offset).map_err(Error::new)?;
-    let raw = RawBuf::new(address, usize_from(transfer_len));
+    align
+        .check_single(raw_buf.ptr.as_ptr(), usize_from(raw_buf.len), offset)
+        .map_err(Error::new)?;
     Ok(match flow {
-        Flow::In => Request::ReadDirect { target, buf: raw, offset },
-        Flow::Out => Request::WriteDirect { target, buf: raw, offset },
+        Flow::In => Request::ReadDirect { target, buf: raw_buf, offset },
+        Flow::Out => Request::WriteDirect { target, buf: raw_buf, offset },
+    })
+}
+
+fn direct_vectored_request<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+    bufs: &[IoBuf<S, Unsubmitted>],
+    offset: u64,
+    flow: Flow,
+) -> Result<Request<'a>, Error> {
+    let (target, align) = direct_align(files, target)?;
+    let offset = file_offset(offset)?;
+    align.check_offset(offset).map_err(Error::new)?;
+    let bufs = raw_bufs(bufs, flow)?;
+    for seg in bufs.iter() {
+        align.check_segment(seg.ptr.as_ptr(), usize_from(seg.len)).map_err(Error::new)?;
+    }
+    if let Some(max) = align.max_io_bytes()
+        && usize_from(bufs.total_bytes()) > max.get()
+    {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(match flow {
+        Flow::In => Request::ReadvDirect { target, bufs, offset },
+        Flow::Out => Request::WritevDirect { target, bufs, offset },
     })
 }
 
@@ -5373,6 +6266,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     const fn fixed_transfers(&self) -> Option<u32> {
         if let Primary::Uring(driver) = &self.primary {
             Some(driver.fixed_transfers.get())
+        } else {
+            None
+        }
+    }
+
+    /// Fixed vectored reads and writes (`READV_FIXED`/`WRITEV_FIXED`)
+    /// io_uring has issued, if it is the primary.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    const fn fixed_vectored_transfers(&self) -> Option<u32> {
+        if let Primary::Uring(driver) = &self.primary {
+            Some(driver.fixed_vectored_transfers.get())
         } else {
             None
         }
@@ -5648,7 +6552,8 @@ mod outcome_tests {
 #[expect(
     clippy::expect_used,
     clippy::excessive_nesting,
-    reason = "test helpers fail by panicking, and each test body runs inside per-backend closures"
+    clippy::result_large_err,
+    reason = "test helpers fail by panicking, test bodies run in per-backend closures, and OpGraph::build closures propagate Rejected intact without allocating"
 )]
 mod tests {
     use core::time::Duration;
@@ -5926,8 +6831,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
                     K::ReadDirect,
                     K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -5966,8 +6875,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
                     K::ReadDirect,
                     K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -5999,8 +6912,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
                     K::ReadDirect,
                     K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -9713,7 +10630,11 @@ mod tests {
                     | Done::Timeout
                     | Done::LinkTimeout
                     | Done::SignalWait { .. }
-                    | Done::ResolveDns { .. }) => panic!("unexpected {other:?}"),
+                    | Done::ResolveDns { .. }
+                    | Done::Readv(_)
+                    | Done::Writev(_)
+                    | Done::ReadvDirect(_)
+                    | Done::WritevDirect(_)) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -9809,7 +10730,11 @@ mod tests {
             | Done::Timeout
             | Done::LinkTimeout
             | Done::SignalWait { .. }
-            | Done::ResolveDns { .. } => None,
+            | Done::ResolveDns { .. }
+            | Done::Readv(_)
+            | Done::Writev(_)
+            | Done::ReadvDirect(_)
+            | Done::WritevDirect(_) => None,
         };
         let fd = fd.expect("a created descriptor");
         assert_socket_flags(&fd);
@@ -12036,7 +12961,7 @@ mod tests {
                     &[],
                 )?;
                 g.add(
-                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(2) },
                     &[root],
                 )?;
                 Ok::<_, Rejected<'_, '_, Heap>>(())
@@ -12067,13 +12992,13 @@ mod tests {
                     "{dependent:?}"
                 );
                 if dependent == Some(SKIPPED) {
-                    assert_eq!(contents.get(1), None, "cancelled dependent wrote nothing");
+                    assert_eq!(contents.get(2), None, "cancelled dependent wrote nothing");
                 } else {
-                    assert_eq!(contents.get(1).copied(), Some(b'b'));
+                    assert_eq!(contents.get(2).copied(), Some(b'b'));
                 }
             } else {
                 assert_eq!(dependent, Some(SKIPPED));
-                assert_eq!(contents.get(1), None, "the dependent never ran");
+                assert_eq!(contents.get(2), None, "the dependent never ran");
             }
             assert!(engine.graphs.is_empty());
         });
@@ -13609,7 +14534,7 @@ mod tests {
                         SyscallOp::Write {
                             target: id.into(),
                             buf: filled(&ch),
-                            offset: Some(u64::from(i)),
+                            offset: Some(u64::from(i) * 2),
                         },
                         &[prev],
                     )?;
@@ -13621,7 +14546,7 @@ mod tests {
             let done = graph_done(engine, &tickets);
             assert!(done.iter().all(|c| c.outcome == TerminalOutcome::Completed(1)));
             assert_eq!(engine.linked_chains(), Some(2), "chains chunk at sq_entries");
-            assert_eq!(file_contents(&file, 12), b"0123456789");
+            assert_eq!(file_contents(&file, 20), b"0\x001\x002\x003\x004\x005\x006\x007\x008\x009");
         })
         .expect("small_sq");
 
@@ -14125,5 +15050,596 @@ mod tests {
             assert_eq!(rbuf.as_slice(), vec![0x3c_u8; chunk]);
         })
         .expect("e2");
+    }
+
+    fn vectored_vec<S: KernelSource>(
+        items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
+    ) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
+        items.into_iter().collect()
+    }
+
+    #[test]
+    fn vectored_readv_writev_across_all_backends() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+            let wbufs = vectored_vec([filled(b"alpha-"), filled(b"beta-"), filled(b"gamma")]);
+            let ticket = engine
+                .submit(SyscallOp::Writev { target, bufs: wbufs, offset: Some(0) })
+                .expect("writev");
+            let wdone = only(engine);
+            assert_eq!(wdone.cookie, ticket.cookie());
+            assert_eq!(wdone.outcome, TerminalOutcome::Completed(16));
+            let Done::Writev(returned_w) = wdone.done else { panic!("not writev") };
+            assert_eq!(returned_w.len(), 3);
+            assert_eq!(file_contents(&file, 16), b"alpha-beta-gamma");
+
+            let rbufs = vectored_vec([
+                IoBuf::new(Heap::new(4)),
+                IoBuf::new(Heap::new(1)),
+                IoBuf::new(Heap::new(16)),
+            ]);
+            let _rticket = engine
+                .submit(SyscallOp::Readv { target, bufs: rbufs, offset: Some(6) })
+                .expect("readv");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(10));
+            let Done::Readv(returned_r) = rdone.done else { panic!("not readv") };
+            assert_eq!(returned_r[0].as_slice(), b"beta");
+            assert_eq!(returned_r[1].as_slice(), b"-");
+            assert_eq!(returned_r[2].as_slice(), b"gamma");
+        });
+
+        // Streaming pipes with offset: None and EOF zero-trailing segments.
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let wbufs = vectored_vec([filled(b"hi-"), filled(b"pipe")]);
+            let _wt = engine
+                .submit(SyscallOp::Writev {
+                    target: writer.as_fd().into(),
+                    bufs: wbufs,
+                    offset: None,
+                })
+                .expect("pipe writev");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
+            drop(writer);
+
+            let rbufs = vectored_vec([
+                IoBuf::new(Heap::new(3)),
+                IoBuf::new(Heap::new(10)),
+                IoBuf::new(Heap::new(4)),
+            ]);
+            let _rt = engine
+                .submit(SyscallOp::Readv {
+                    target: reader.as_fd().into(),
+                    bufs: rbufs,
+                    offset: None,
+                })
+                .expect("pipe readv");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(7));
+            let Done::Readv(returned) = rdone.done else { panic!("not readv") };
+            assert_eq!(returned[0].as_slice(), b"hi-");
+            assert_eq!(returned[1].as_slice(), b"pipe");
+            assert_eq!(returned[2].as_slice(), []);
+        });
+    }
+
+    #[test]
+    fn vectored_validation_rejects_and_returns_buffers() {
+        struct FakeSource {
+            cap: usize,
+            prot: Protection,
+        }
+        // SAFETY: tests use this only for validation before submission; the
+        // engine rejects it in `describe` and never sends its pointer to a driver.
+        unsafe impl KernelSource for FakeSource {
+            fn as_ptr(&self) -> NonNull<u8> {
+                NonNull::dangling()
+            }
+            fn protection(&self) -> Protection {
+                self.prot
+            }
+        }
+        // SAFETY: tests inspect capacity only.
+        unsafe impl OpaqueSource for FakeSource {
+            fn capacity(&self) -> usize {
+                self.cap
+            }
+        }
+
+        each(&[URING], |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+
+            // Empty `bufs` rejected.
+            let empty_r = engine
+                .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
+                .expect_err("empty readv");
+            assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
+            let empty_w = engine
+                .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
+                .expect_err("empty writev");
+            assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
+
+            // Zero-capacity segment in Readv rejected, both buffers returned.
+            let r_zero = vectored_vec([IoBuf::new(Heap::new(4)), IoBuf::new(Heap::new(0))]);
+            let rej_r = engine
+                .submit(SyscallOp::Readv { target, bufs: r_zero, offset: Some(0) })
+                .expect_err("zero seg readv");
+            assert_eq!(rej_r.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::Readv { bufs, .. } = rej_r.op else { panic!("readv") };
+            assert_eq!(bufs.len(), 2);
+
+            // Zero-length filled buffer in Writev rejected, both returned.
+            let w_zero = vectored_vec([filled(b"ok"), IoBuf::new(Heap::new(4))]);
+            let rej_w = engine
+                .submit(SyscallOp::Writev { target, bufs: w_zero, offset: Some(0) })
+                .expect_err("zero seg writev");
+            assert_eq!(rej_w.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::Writev { bufs, .. } = rej_w.op else { panic!("writev") };
+            assert_eq!(bufs.len(), 2);
+        });
+
+        Engine::<FakeSource>::scope(&PCB, &config(URING), |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+            // Read-only buffer in Readv rejected.
+            let ro = IoBuf::new(FakeSource { cap: 8, prot: Protection::ReadOnly });
+            let rw = IoBuf::new(FakeSource { cap: 8, prot: Protection::ReadWrite });
+            let rej_ro = engine
+                .submit(SyscallOp::Readv { target, bufs: vectored_vec([rw, ro]), offset: Some(0) })
+                .expect_err("read-only readv");
+            assert_eq!(rej_ro.error.kind(), ErrorKind::InvalidInput);
+
+            // Total byte sum exceeding `u32::MAX` rejected.
+            let big1 =
+                IoBuf::new(FakeSource { cap: usize_from(u32::MAX), prot: Protection::ReadWrite });
+            let big2 = IoBuf::new(FakeSource { cap: 1, prot: Protection::ReadWrite });
+            let rej_sum = engine
+                .submit(SyscallOp::Readv {
+                    target,
+                    bufs: vectored_vec([big1, big2]),
+                    offset: Some(0),
+                })
+                .expect_err("sum overflow");
+            assert_eq!(rej_sum.error.kind(), ErrorKind::InvalidInput);
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn vectored_multi_slab_fixed_and_fallback() {
+        use crate::slab::{GranuleOrder, PageSize};
+        type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
+
+        let order = GranuleOrder::new(3).expect("8-byte granules");
+        for &backends in &ALL {
+            let slab1 = Slab::new(order, 6, PageSize::Base).expect("slab1");
+            let slab2 = Slab::new(order, 4, PageSize::Base).expect("slab2");
+            Engine::<BufSet<'_>>::scope(&PCB, &config(backends), |engine| {
+                engine.register_slab(&slab1).expect("pin slab1");
+                engine.register_slab(&slab2).expect("pin slab2");
+                let file = memfd();
+                let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+                let uring = matches!(backends, b if b == URING);
+
+                // Single-slab segments trigger READV_FIXED / WRITEV_FIXED on io_uring.
+                let mut s1_a = IoBuf::new(slab1.take().expect("s1_a"));
+                s1_a.fill_from(b"slab1-a|");
+                let mut s1_b = IoBuf::new(slab1.take().expect("s1_b"));
+                s1_b.fill_from(b"slab1-b!");
+                let _tw = engine
+                    .submit(SyscallOp::Writev {
+                        target,
+                        bufs: vectored_vec([s1_a.widen(), s1_b.widen()]),
+                        offset: Some(0),
+                    })
+                    .expect("single-slab writev");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+                let r1_a = IoBuf::new(slab1.take().expect("r1_a")).widen::<BufSet<'_>, _>();
+                let r1_b = IoBuf::new(slab1.take().expect("r1_b")).widen::<BufSet<'_>, _>();
+                let _tr = engine
+                    .submit(SyscallOp::Readv {
+                        target,
+                        bufs: vectored_vec([r1_a, r1_b]),
+                        offset: Some(0),
+                    })
+                    .expect("single-slab readv");
+                let rdone = only(engine);
+                assert_eq!(rdone.outcome, TerminalOutcome::Completed(16));
+                let Done::Readv(ret) = rdone.done else { panic!("not readv") };
+                assert_eq!(ret[0].as_slice(), b"slab1-a|");
+                assert_eq!(ret[1].as_slice(), b"slab1-b!");
+                drop(ret);
+                if uring {
+                    assert_eq!(engine.fixed_vectored_transfers(), Some(2));
+                }
+
+                // Multi-slab (`slab1` + `slab2`) and mixed (`SlabSlice` + `Heap`) fall back to plain READV/WRITEV.
+                let mut m_a = IoBuf::new(slab1.take().expect("m_a"));
+                m_a.fill_from(b"multi-1:");
+                let mut m_b = IoBuf::new(slab2.take().expect("m_b"));
+                m_b.fill_from(b"multi-2!");
+                let _mw = engine
+                    .submit(SyscallOp::Writev {
+                        target,
+                        bufs: vectored_vec([m_a.widen(), m_b.widen()]),
+                        offset: Some(16),
+                    })
+                    .expect("multi-slab writev");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+                let mix_a = IoBuf::new(slab2.take().expect("mix_a")).widen::<BufSet<'_>, _>();
+                let mix_b = IoBuf::new(Heap::new(8)).widen::<BufSet<'_>, _>();
+                let _mr = engine
+                    .submit(SyscallOp::Readv {
+                        target,
+                        bufs: vectored_vec([mix_a, mix_b]),
+                        offset: Some(16),
+                    })
+                    .expect("mixed readv");
+                let mix_done = only(engine);
+                assert_eq!(mix_done.outcome, TerminalOutcome::Completed(16));
+                let Done::Readv(mut mret) = mix_done.done else { panic!("not readv") };
+                assert_eq!(mret.pop().expect("tail").as_slice(), b"multi-2!");
+                assert_eq!(mret.pop().expect("head").as_slice(), b"multi-1:");
+                if uring {
+                    assert_eq!(
+                        engine.fixed_vectored_transfers(),
+                        Some(2),
+                        "multi-slab and mixed must fall back to plain READV/WRITEV"
+                    );
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+
+            // 1. Contiguous Write -> Write -> Write merges and writes full data.
+            let wg = OpGraph::build(|g| {
+                let w0 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"char"), offset: Some(0) },
+                    &[],
+                )?;
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"on-"), offset: Some(4) },
+                    &[w0],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"vec"), offset: Some(7) },
+                    &[w1],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("wg");
+            let wt = engine.submit_graph(wg).expect("submit wg");
+            let wdone = graph_done(engine, &wt);
+            assert_eq!(
+                outcomes_of(&wdone),
+                vec![
+                    TerminalOutcome::Completed(4),
+                    TerminalOutcome::Completed(3),
+                    TerminalOutcome::Completed(3),
+                ]
+            );
+            assert_eq!(file_contents(&file, 10), b"charon-vec");
+
+            // 2. Contiguous Read -> Read -> Read with short EOF distributes bytes sequentially.
+            let rg = OpGraph::build(|g| {
+                let r0 = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(5)),
+                        offset: Some(0),
+                    },
+                    &[],
+                )?;
+                let r1 = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: Some(5),
+                    },
+                    &[r0],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(13),
+                    },
+                    &[r1],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("rg");
+            let rt = engine.submit_graph(rg).expect("submit rg");
+            let mut rdone = graph_done(engine, &rt);
+            assert_eq!(
+                outcomes_of(&rdone),
+                vec![
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(0),
+                ]
+            );
+            let Done::Read(b2) = rdone.remove(2).done else { panic!("r2") };
+            let Done::Read(b1) = rdone.remove(1).done else { panic!("r1") };
+            let Done::Read(b0) = rdone.remove(0).done else { panic!("r0") };
+            assert_eq!(b0.as_slice(), b"charo");
+            assert_eq!(b1.as_slice(), b"n-vec");
+            assert_eq!(b2.as_slice(), []);
+        });
+    }
+
+    #[test]
+    fn opgraph_merges_long_chains_and_cancel_returns_buffers() {
+        for &backends in &ALL {
+            let cfg = Config::default().with_capacity(32).with_backends(backends);
+            Engine::scope(&PCB, &cfg, |engine| {
+                // 3. Long contiguous chain > MAX_IOV (18 nodes) chunks cleanly (16 + 2).
+                let file2 = memfd();
+                let id2 = engine.register(file2.try_clone().expect("dup")).expect("register");
+                let long_w = OpGraph::build(|g| {
+                    let mut prev = g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"aa"),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    for idx in 1_u64..18 {
+                        let ch = [b'a'.saturating_add(u8::try_from(idx % 26).unwrap_or(0)); 2];
+                        prev = g.add(
+                            SyscallOp::Write {
+                                target: id2.into(),
+                                buf: filled(&ch),
+                                offset: Some(idx * 2),
+                            },
+                            &[prev],
+                        )?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("long_w");
+                let lwt = engine.submit_graph(long_w).expect("submit long_w");
+                let lwdone = graph_done(engine, &lwt);
+                assert!(lwdone.iter().all(|c| c.outcome == TerminalOutcome::Completed(2)));
+
+                let long_r = OpGraph::build(|g| {
+                    let mut prev = g.add(
+                        SyscallOp::Read {
+                            target: id2.into(),
+                            buf: IoBuf::new(Heap::new(2)),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    for idx in 1_u64..18 {
+                        prev = g.add(
+                            SyscallOp::Read {
+                                target: id2.into(),
+                                buf: IoBuf::new(Heap::new(2)),
+                                offset: Some(idx * 2),
+                            },
+                            &[prev],
+                        )?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("long_r");
+                let lrt = engine.submit_graph(long_r).expect("submit long_r");
+                let reads_done = graph_done(engine, &lrt);
+                assert!(reads_done.iter().all(|c| c.outcome == TerminalOutcome::Completed(2)));
+                for (idx, item) in reads_done.into_iter().enumerate() {
+                    let Done::Read(buf) = item.done else { panic!("read") };
+                    let ch = b'a'.saturating_add(u8::try_from(idx % 26).unwrap_or(0));
+                    assert_eq!(buf.as_slice(), &[ch, ch]);
+                }
+
+                // 4. Cancel on a merged vectored partner returns every buffer cleanly.
+                let cancel_g = OpGraph::build(|g| {
+                    let w0 = g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"xy"),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"zw"),
+                            offset: Some(2),
+                        },
+                        &[w0],
+                    )?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("cancel_g");
+                let mut ct = engine.submit_graph(cancel_g).expect("submit cancel_g");
+                let _c = engine.cancel(ct.remove(0));
+                let c1 = only(engine);
+                let c2 = only(engine);
+                assert!(matches!(c1.done, Done::Write(_)));
+                assert!(matches!(c2.done, Done::Write(_)));
+                assert!(engine.graphs.is_empty());
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn opgraph_non_contiguous_offsets_stay_separate() {
+        // 5. Non-contiguous offsets stay separate on io_uring (2 scalar fixed ops, 0 vectored).
+        let slab_nc = slab();
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+            engine.register_slab(&slab_nc).expect("pin");
+            let file = memfd();
+            let id = engine.register(file).expect("register");
+            let mut b0 = IoBuf::new(slab_nc.take().expect("b0"));
+            b0.fill_from(b"aa");
+            let mut b1 = IoBuf::new(slab_nc.take().expect("b1"));
+            b1.fill_from(b"bb");
+            let g = OpGraph::build(|g| {
+                let w0 =
+                    g.add(SyscallOp::Write { target: id.into(), buf: b0, offset: Some(0) }, &[])?;
+                g.add(SyscallOp::Write { target: id.into(), buf: b1, offset: Some(4) }, &[w0])?;
+                Ok::<_, Rejected<'_, '_, SlabSlice<'_>>>(())
+            })
+            .expect("non-contiguous");
+            let t = engine.submit_graph(g).expect("submit");
+            let done = graph_done(engine, &t);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(2), TerminalOutcome::Completed(2)]
+            );
+            assert_eq!(engine.fixed_transfers(), Some(2));
+            assert_eq!(engine.fixed_vectored_transfers(), Some(0));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn direct_vectored_io_on_btrfs() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("vectored-direct");
+            let _open = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("vd-heap"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("open direct");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else {
+                panic!("expected fd");
+            };
+            let id = engine.register_as::<Seekable>(fd).expect("register").id();
+            let align = engine.direct_align(id).expect("direct_align").expect("direct");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mem = align.mem_align().get();
+
+            let mut w0 = IoBuf::new(Heap::aligned(chunk, mem).expect("w0"));
+            w0.fill_from(&vec![0x41_u8; chunk]);
+            let mut w1 = IoBuf::new(Heap::aligned(chunk, mem).expect("w1"));
+            w1.fill_from(&vec![0x52_u8; chunk]);
+            let wbufs = vectored_vec([w0, w1]);
+            let _wt = engine
+                .submit(SyscallOp::WritevDirect { target: id.into(), bufs: wbufs, offset: 0 })
+                .expect("writev direct");
+            let expected_total = u32::try_from(chunk * 2).expect("total u32");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(expected_total));
+
+            let r0 = Heap::aligned(chunk, mem).expect("r0");
+            let r1 = Heap::aligned(chunk, mem).expect("r1");
+            let rbufs = vectored_vec([IoBuf::new(r0), IoBuf::new(r1)]);
+            let _rt = engine
+                .submit(SyscallOp::ReadvDirect { target: id.into(), bufs: rbufs, offset: 0 })
+                .expect("readv direct");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_total));
+            let Done::ReadvDirect(rbufs) = rdone.done else { panic!("Done::ReadvDirect") };
+            assert!(rbufs[0].as_slice().iter().all(|&b| b == 0x41));
+            assert!(rbufs[1].as_slice().iter().all(|&b| b == 0x52));
+
+            let bad = alloc_unaligned_heap(chunk, mem);
+            let ok_seg = IoBuf::new(Heap::aligned(chunk, mem).expect("ok_seg"));
+            let rej = engine
+                .submit(SyscallOp::ReadvDirect {
+                    target: id.into(),
+                    bufs: vectored_vec([ok_seg, bad]),
+                    offset: 0,
+                })
+                .expect_err("unaligned segment must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::ReadvDirect { bufs: back, .. } = rej.op else { panic!("op") };
+            assert_eq!(back.len(), 2);
+
+            let cached = memfd();
+            let cid = engine.register(cached).expect("register cached");
+            let c_rej = engine
+                .submit(SyscallOp::ReadvDirect { target: cid.into(), bufs: back, offset: 0 })
+                .expect_err("ReadvDirect on cached fd must fail");
+            assert_eq!(c_rej.error.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn direct_vectored_fixed_and_graph_merge_on_btrfs() {
+        use crate::slab::{GranuleOrder, PageSize};
+        type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
+
+        let order = GranuleOrder::new(12).expect("4 KiB granules");
+        let slab1 = Slab::new(order, 4, PageSize::Base).expect("slab1");
+        let slab2 = Slab::new(order, 2, PageSize::Base).expect("slab2");
+        Engine::<BufSet<'_>>::scope(&PCB, &config(URING), |engine| {
+            engine.register_slab(&slab1).expect("pin slab1");
+            engine.register_slab(&slab2).expect("pin slab2");
+            let scratch = DirectScratch::new("vd-slab");
+            let _open = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("vd-slab-file"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("open direct");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else { panic!("fd") };
+            let id = engine.register_as::<Seekable>(fd).expect("register").id();
+
+            let mut s0 = IoBuf::new(slab1.take().expect("s0"));
+            s0.fill_from(&vec![0x11_u8; 4096]);
+            let mut s1 = IoBuf::new(slab1.take().expect("s1"));
+            s1.fill_from(&vec![0x22_u8; 4096]);
+            let graph = OpGraph::build(|g| {
+                let w0 = g.add(
+                    SyscallOp::WriteDirect { target: id.into(), buf: s0.widen(), offset: 0 },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::WriteDirect { target: id.into(), buf: s1.widen(), offset: 4096 },
+                    &[w0],
+                )?;
+                Ok::<_, Rejected<'_, '_, BufSet<'_>>>(())
+            })
+            .expect("direct write graph");
+            let wt = engine.submit_graph(graph).expect("submit direct graph");
+            let wdone = graph_done(engine, &wt);
+            assert_eq!(
+                outcomes_of(&wdone),
+                vec![TerminalOutcome::Completed(4096), TerminalOutcome::Completed(4096)]
+            );
+            let before_mixed = engine.fixed_vectored_transfers().unwrap_or(0);
+
+            let m0 = IoBuf::new(slab1.take().expect("m0")).widen::<BufSet<'_>, _>();
+            let m1 = IoBuf::new(slab2.take().expect("m1")).widen::<BufSet<'_>, _>();
+            let _mt = engine
+                .submit(SyscallOp::ReadvDirect {
+                    target: id.into(),
+                    bufs: vectored_vec([m0, m1]),
+                    offset: 0,
+                })
+                .expect("multi-slab ReadvDirect");
+            let mdone = only(engine);
+            assert_eq!(mdone.outcome, TerminalOutcome::Completed(8192));
+            assert_eq!(engine.fixed_vectored_transfers(), Some(before_mixed));
+            let Done::ReadvDirect(mbufs) = mdone.done else { panic!("ReadvDirect") };
+            assert!(mbufs[0].as_slice().iter().all(|&b| b == 0x11));
+            assert!(mbufs[1].as_slice().iter().all(|&b| b == 0x22));
+        })
+        .expect("engine");
     }
 }

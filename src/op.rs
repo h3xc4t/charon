@@ -30,6 +30,11 @@ pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
 #[cfg(windows)]
 pub type OwnedDescriptor = std::os::windows::io::OwnedHandle;
 
+/// Maximum number of buffer segments in a single vectored transfer
+/// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
+/// a contiguous read or write chain merged by [`OpGraph`](crate::graph::OpGraph).
+pub const MAX_IOV: usize = 16;
+
 flat_enum! {
     /// Every operation the router knows about, without payload. The
     /// discriminant indexes [`OP_BACKEND_TABLE`](crate::backend::OP_BACKEND_TABLE).
@@ -48,10 +53,28 @@ flat_enum! {
         /// Write from a pinned buffer: the io_uring lowering of `Write` from
         /// a registered slab, not submitted as such.
         WriteFixed,
+        /// Vectored read into up to [`MAX_IOV`] buffers.
+        Readv,
+        /// Vectored write from up to [`MAX_IOV`] buffers.
+        Writev,
+        /// Vectored read into a pinned slab: the io_uring lowering of
+        /// [`Readv`](Self::Readv) when every buffer lies in the same pinned
+        /// slab, not submitted as such.
+        ReadvFixed,
+        /// Vectored write from a pinned slab: the io_uring lowering of
+        /// [`Writev`](Self::Writev) when every buffer lies in the same pinned
+        /// slab, not submitted as such.
+        WritevFixed,
         /// Block-aligned read bypassing the page cache.
         ReadDirect,
         /// Block-aligned write bypassing the page cache.
         WriteDirect,
+        /// Vectored block-aligned read into up to [`MAX_IOV`] buffers
+        /// bypassing the page cache.
+        ReadvDirect,
+        /// Vectored block-aligned write from up to [`MAX_IOV`] buffers
+        /// bypassing the page cache.
+        WritevDirect,
         /// Flush file data (and optionally metadata) to storage.
         FsSync,
         /// Preallocate file space.
@@ -794,6 +817,66 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// File offset in bytes matching `DirectAlign::offset_align`.
         offset: u64,
     },
+    /// Read sequentially into up to [`MAX_IOV`] buffers, filling each up to its
+    /// `capacity()` in turn.
+    ///
+    /// Empty `bufs`, any zero-capacity segment, total byte capacity past
+    /// `u32::MAX`, or any read-only buffer ([`KernelSource::protection`]) is
+    /// rejected at submit with [`ErrorKind::InvalidInput`].
+    Readv {
+        /// Where to read from.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Where the bytes go, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset, or `None` for the current position (required for
+        /// pipes and sockets).
+        offset: Option<u64>,
+    },
+    /// Write sequentially from up to [`MAX_IOV`] buffers, draining `buf.len()`
+    /// bytes from each in turn.
+    ///
+    /// Empty `bufs`, any zero-length segment, or total byte count past
+    /// `u32::MAX` is rejected at submit with [`ErrorKind::InvalidInput`].
+    Writev {
+        /// Where to write to.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The buffers to write, drained from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset, or `None` for the current position.
+        offset: Option<u64>,
+    },
+    /// Vectored direct (unbuffered) read sequentially into up to [`MAX_IOV`]
+    /// buffers, filling each up to its `capacity()` in turn.
+    ///
+    /// Every segment, total length (plus optional `max_io_bytes`), and `offset`
+    /// must satisfy the target's [`DirectAlign`](crate::direct::DirectAlign),
+    /// `bufs` must be non-empty with writable segments, and `target` must be
+    /// opened in direct mode. Validation failures reject cleanly with
+    /// [`ErrorKind::InvalidInput`] and return all buffers intact.
+    ReadvDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffers, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
+    /// Vectored direct (unbuffered) write sequentially from up to [`MAX_IOV`]
+    /// buffers, draining `buf.len()` bytes from each in turn.
+    ///
+    /// Every segment, total length (plus optional `max_io_bytes`), and `offset`
+    /// must satisfy the target's [`DirectAlign`](crate::direct::DirectAlign),
+    /// `bufs` must be non-empty, and `target` must be opened in direct mode.
+    /// Validation failures reject cleanly with [`ErrorKind::InvalidInput`] and
+    /// return all buffers intact.
+    WritevDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Source buffers, drained from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
     /// Receive up to `buf.capacity()` bytes from a socket. A stream whose
     /// peer has shut down completes with zero bytes. A read-only buffer is
     /// rejected as for [`Read`](Self::Read).
@@ -1472,6 +1555,30 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::WriteDirect { target: t, buf, offset }
             }
+            Self::Readv { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Readv { target, bufs, offset });
+                };
+                SyscallOp::Readv { target: t, bufs, offset }
+            }
+            Self::Writev { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Writev { target, bufs, offset });
+                };
+                SyscallOp::Writev { target: t, bufs, offset }
+            }
+            Self::ReadvDirect { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::ReadvDirect { target, bufs, offset });
+                };
+                SyscallOp::ReadvDirect { target: t, bufs, offset }
+            }
+            Self::WritevDirect { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::WritevDirect { target, bufs, offset });
+                };
+                SyscallOp::WritevDirect { target: t, bufs, offset }
+            }
             Self::Recv { target, buf } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
                 SyscallOp::Recv { target: t, buf }
@@ -1609,6 +1716,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Write { .. }
             | Self::ReadDirect { .. }
             | Self::WriteDirect { .. }
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv { .. }
             | Self::Send { .. }
             | Self::SendZeroCopy { .. }
@@ -1647,6 +1758,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
             | Self::WriteDirect { target, .. }
+            | Self::Readv { target, .. }
+            | Self::Writev { target, .. }
+            | Self::ReadvDirect { target, .. }
+            | Self::WritevDirect { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
             | Self::SendZeroCopy { target, .. }
@@ -1703,6 +1818,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Write { .. } => SyscallOpKind::Write,
             Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
             Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1750,6 +1869,18 @@ pub enum Done<S: KernelSource> {
     ReadDirect(IoBuf<S, Completed>),
     /// The direct write buffer, unchanged.
     WriteDirect(IoBuf<S, Completed>),
+    /// The read buffers, filled sequentially up to each segment's
+    /// `capacity()` across the bytes transferred (zero on failure or past the
+    /// transferred prefix).
+    Readv(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The write buffers, each `len` unchanged.
+    Writev(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The direct read buffers, filled sequentially up to each segment's
+    /// `capacity()` across the bytes transferred (zero on failure or past the
+    /// transferred prefix).
+    ReadvDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The direct write buffers, each `len` unchanged.
+    WritevDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
     /// The receive buffer; its `len` is the number of bytes received.
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.

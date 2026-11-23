@@ -125,7 +125,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use crate::op::BorrowedDescriptor;
-use crate::slab::PageSize;
+use crate::slab::{PageSize, SlabSlice};
 use crate::state::{
     BufState, Canceling, Completed, InFlight, Phase, Running, Unsubmitted, UserOwned,
 };
@@ -870,6 +870,62 @@ impl<H, T: Member<M, I>, M, I> Member<M, There<I>> for Cons<H, T> {
         }
     }
 }
+
+/// Index for a standalone type matching itself in [`Includes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SelfOnly {}
+
+/// Index for a member at `I` inside a [`Cons`] buffer set in [`Includes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConsIndex<I>(PhantomData<fn() -> I>);
+
+/// A buffer source `Self` that can hold values of `M`, at position `I`.
+///
+/// Used by [`Engine::register_slab`](crate::engine::Engine::register_slab) so
+/// engines over both standalone [`SlabSlice`] buffers and [`Cons`] buffer sets
+/// containing [`SlabSlice`] can pin slabs in the kernel, while rejecting
+/// incompatible buffer sources at compile time.
+///
+/// `I` is inferred as `_` when `M` appears once in `Self`. Sealed: only
+/// [`SlabSlice`] itself and [`Cons`] lists satisfying [`Member`] implement it.
+///
+/// ```compile_fail,E0277
+/// use charon::buf::{Heap, Includes};
+/// use charon::slab::SlabSlice;
+///
+/// fn requires_slab<'a, S: Includes<SlabSlice<'a>, I>, I>() {}
+/// requires_slab::<Heap, _>(); // `Heap` does not include `SlabSlice`
+/// ```
+///
+/// Custom types cannot implement `Includes` because it is sealed:
+///
+/// ```compile_fail,E0277
+/// use charon::buf::Includes;
+/// use charon::slab::SlabSlice;
+///
+/// struct Custom;
+/// impl<'a> Includes<SlabSlice<'a>, ()> for Custom {}
+/// ```
+///
+/// [`Engine::register_slab`](crate::engine::Engine::register_slab) also
+/// rejects buffer sets that do not contain [`SlabSlice`]:
+///
+/// ```compile_fail,E0277
+/// use charon::buf::Heap;
+/// use charon::engine::Engine;
+/// use charon::slab::Slab;
+///
+/// fn try_pin(engine: &mut Engine<'_, charon::buffer_set![Heap]>, slab: &Slab) {
+///     let _ = engine.register_slab(slab);
+/// }
+/// ```
+pub trait Includes<M, I>: sealed::Sealed {}
+
+impl sealed::Sealed for SlabSlice<'_> {}
+
+impl<'a> Includes<SlabSlice<'a>, SelfOnly> for SlabSlice<'a> {}
+
+impl<H, T, M, I> Includes<M, ConsIndex<I>> for Cons<H, T> where Cons<H, T>: Member<M, I> {}
 
 // SAFETY: a set holds exactly one member for its whole life, and every
 // method answers with that member's answer, so the member's contract,

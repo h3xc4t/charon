@@ -228,8 +228,12 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // `Inline` takes the proven never-blocking devices.
         K::Read | K::Write => B::FILE_DATA.union(B::ALL_READINESS).union(B::INLINE),
         K::ReadFixed | K::WriteFixed => URING_OR_POOL.union(B::WIN_IORING),
+        K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
+        K::ReadvFixed | K::WritevFixed => URING_OR_POOL,
         // libaio only works for O_DIRECT, so it appears only here.
-        K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
+        K::ReadDirect | K::WriteDirect | K::ReadvDirect | K::WritevDirect => {
+            B::FILE_DATA.union(B::LINUX_LIBAIO)
+        }
         K::FsSync => B::LINUX_IO_URING
             .union(B::WIN_IORING)
             .union(B::WIN_IOCP)

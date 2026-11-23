@@ -47,8 +47,14 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Write` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
 | `ReadFixed` | – | – | P | – | P | – | – | P | – | P |
 | `WriteFixed` | – | – | P | – | P | – | – | P | – | P |
+| `Readv` | – | – | N | N | N T1? | N | N | N T1? | – | P T1? |
+| `Writev` | – | – | N | N | N T1? | N | N | N T1? | – | P T1? |
+| `ReadvFixed` | – | – | P | – | P | – | – | P | – | P |
+| `WritevFixed` | – | – | P | – | P | – | – | P | – | P |
 | `ReadDirect` | – | – | N | – | N | – | – | N | N | N |
 | `WriteDirect` | – | – | N | – | N | – | – | N | N | N |
+| `ReadvDirect` | – | – | N | – | N | – | – | N | N | N |
+| `WritevDirect` | – | – | N | – | N | – | – | N | N | N |
 | `FsSync` | – | – | N | – | N | – | – | N | P | N |
 | `Fallocate` | – | – | N | – | N | – | – | P | – | P |
 | `OpenAt` | – | – | N | – | N | – | – | N | – | P |
@@ -88,20 +94,20 @@ allows, clamped) are in `docs/quirks.md` only.
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `AsyncCancel`
-- `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `AsyncCancel`
+- `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`
+- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`
 - `WinEventWait`: `Accept`, `Connect`, `Send`, `Recv`, `Transfer`
-- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `Transfer`
-- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `SolarisEventPorts`: `Read`, `Write`, `WatchVnode`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
-- `SolarisDevPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
-- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `PosixPoll`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
-- `PosixSelect`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
-- `PosixSigio`: `Read`, `Write`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
+- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
+- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
+- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
+- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `Connect`, `Send`, `Recv`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
 ## Inventory
@@ -130,13 +136,13 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 `mmap(2)` with `MAP_FIXED`, on Linux only so far).
 
 <!-- uring:begin -->
-31 of 63 opcodes have a kind.
+35 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
 | 0 | `IORING_OP_NOP` | no operation | no kind yet |
-| 1 | `IORING_OP_READV` | vectored read | no kind yet |
-| 2 | `IORING_OP_WRITEV` | vectored write | no kind yet |
+| 1 | `IORING_OP_READV` | vectored read | `Readv` |
+| 2 | `IORING_OP_WRITEV` | vectored write | `Writev` |
 | 3 | `IORING_OP_FSYNC` | flush a file | `FsSync` |
 | 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | `ReadFixed` |
 | 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | `WriteFixed` |
@@ -194,8 +200,8 @@ with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 | 57 | `IORING_OP_LISTEN` | listen on a socket | `Listen` |
 | 58 | `IORING_OP_RECV_ZC` | zero-copy receive | `RecvZeroCopy` |
 | 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | no kind yet |
-| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | no kind yet |
-| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | no kind yet |
+| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | `ReadvFixed` |
+| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | `WritevFixed` |
 | 62 | `IORING_OP_PIPE` | create a pipe | no kind yet |
 <!-- uring:end -->
 

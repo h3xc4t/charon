@@ -39,6 +39,7 @@ use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
+use crate::sys::RawBufs;
 #[cfg(target_os = "linux")]
 use crate::sys::RawMetadata;
 #[cfg(unix)]
@@ -98,6 +99,28 @@ enum Work {
         descriptor: HeldDescriptor,
         buf: RawBuf,
         offset: u64,
+    },
+    ReadvDirect {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    WritevDirect {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    #[cfg(unix)]
+    Readv {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    #[cfg(unix)]
+    Writev {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: Option<u64>,
     },
     FsSync {
         descriptor: HeldDescriptor,
@@ -337,11 +360,15 @@ impl Work {
             | Self::Write { .. }
             | Self::ReadDirect { .. }
             | Self::WriteDirect { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::FsSync { .. } => self.run_on_descriptor(local),
             #[cfg(target_os = "linux")]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
-            Self::Shutdown { .. } => self.run_on_descriptor(local),
+            Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
+                self.run_on_descriptor(local)
+            }
         }
     }
 
@@ -349,12 +376,18 @@ impl Work {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (descriptor, request) = match *self {
             Self::Read { ref descriptor, buf, offset } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Read { target, buf, offset })
+                (descriptor, Request::Read { target: target(descriptor), buf, offset })
             }
             Self::Write { ref descriptor, buf, offset } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Write { target, buf, offset })
+                (descriptor, Request::Write { target: target(descriptor), buf, offset })
+            }
+            #[cfg(unix)]
+            Self::Readv { ref descriptor, bufs, offset } => {
+                (descriptor, Request::Readv { target: target(descriptor), bufs, offset })
+            }
+            #[cfg(unix)]
+            Self::Writev { ref descriptor, bufs, offset } => {
+                (descriptor, Request::Writev { target: target(descriptor), bufs, offset })
             }
             Self::ReadDirect { ref descriptor, buf, offset } => {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
@@ -364,19 +397,22 @@ impl Work {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
                 (descriptor, Request::WriteDirect { target, buf, offset })
             }
+            Self::ReadvDirect { ref descriptor, bufs, offset } => {
+                (descriptor, Request::ReadvDirect { target: target(descriptor), bufs, offset })
+            }
+            Self::WritevDirect { ref descriptor, bufs, offset } => {
+                (descriptor, Request::WritevDirect { target: target(descriptor), bufs, offset })
+            }
             Self::FsSync { ref descriptor, data_only } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::FsSync { target, data_only })
+                (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
             #[cfg(target_os = "linux")]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Fallocate { target, offset, len, mode })
+                (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Shutdown { target, how })
+                (descriptor, Request::Shutdown { target: target(descriptor), how })
             }
             #[cfg(unix)]
             Self::Socket { .. }
@@ -400,6 +436,10 @@ impl Work {
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
+}
+
+fn target(descriptor: &HeldDescriptor) -> Target<'_> {
+    Target { descriptor: descriptor.borrow(), registered: None }
 }
 
 #[cfg(unix)]
@@ -516,6 +556,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Write { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -787,7 +831,15 @@ impl Driver for Pool<'_> {
                 (target, offset)
             }
             Request::ReadDirect { target, offset, .. }
-            | Request::WriteDirect { target, offset, .. } => (target, Some(offset)),
+            | Request::WriteDirect { target, offset, .. }
+            | Request::ReadvDirect { target, offset, .. }
+            | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
+            #[cfg(unix)]
+            Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
+                (target, offset)
+            }
+            #[cfg(not(unix))]
+            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
@@ -861,6 +913,18 @@ impl Driver for Pool<'_> {
             Request::WriteDirect { buf, offset, .. } => {
                 Work::WriteDirect { descriptor, buf, offset }
             }
+            Request::ReadvDirect { bufs, offset, .. } => {
+                Work::ReadvDirect { descriptor, bufs, offset }
+            }
+            Request::WritevDirect { bufs, offset, .. } => {
+                Work::WritevDirect { descriptor, bufs, offset }
+            }
+            #[cfg(unix)]
+            Request::Readv { bufs, offset, .. } => Work::Readv { descriptor, bufs, offset },
+            #[cfg(unix)]
+            Request::Writev { bufs, offset, .. } => Work::Writev { descriptor, bufs, offset },
+            #[cfg(not(unix))]
+            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             #[cfg(target_os = "linux")]
             Request::Fallocate { offset, len, mode, .. } => {
