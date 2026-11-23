@@ -138,7 +138,7 @@ pub struct Config {
     /// Number of buffers allocated for multishot receive streams (must be a
     /// power of two in `1..=32768`, or `0` to disable multishot receive
     /// streams). On Linux `io_uring`, registered as a provided buffer ring;
-    /// elsewhere, backed by an internal [`StreamBufPool`].
+    /// elsewhere, backed by an internal stream buffer pool.
     pub stream_buffers: u16,
     /// Capacity in bytes of each stream buffer when [`stream_buffers`](Self::stream_buffers)
     /// is non-zero.
@@ -3862,8 +3862,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// operations while delivering events through [`next_stream_event`](Self::next_stream_event)
     /// and [`wait_stream_event`](Self::wait_stream_event).
     ///
-    /// If `setup` is provided, [`apply_accept`](crate::options::apply_accept) is
-    /// applied to each accepted socket before delivery.
+    /// If `setup` is provided, its [`AcceptSetup`] options are applied to each
+    /// accepted socket before delivery.
     ///
     /// # Errors
     ///
@@ -3931,8 +3931,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// On Linux `io_uring` with a registered provided buffer ring, issues
     /// `IORING_OP_RECV` with `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` and
-    /// transparently falls back to single-shot `Recv` over [`StreamBufPool`] on
-    /// `EINVAL` or unsupported backends.
+    /// transparently falls back to single-shot `Recv` over an internal stream
+    /// buffer pool on `EINVAL` or unsupported backends.
     ///
     /// # Errors
     ///
@@ -4144,32 +4144,26 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
         let item = match output.item {
             PendingStreamItem::Accept(fd) => StreamItem::Accept(fd),
-            PendingStreamItem::Ended => StreamItem::Ended,
             #[cfg(target_os = "linux")]
-            PendingStreamItem::RecvRing { buf_id, len } => {
+            PendingStreamItem::RecvRing { buf_id, len }
                 if let Some(ring) = self.primary.pbuf_ring()
-                    // SAFETY: the kernel selected `buf_id` in this slot's CQE with
-                    // `len` received bytes and has not been handed ownership back yet.
-                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) }
-                {
-                    StreamItem::Recv(StreamBuf::from_leased(leased))
-                } else {
-                    StreamItem::Ended
-                }
+                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
+                    // with `len` received bytes and has not received it back.
+                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
+            {
+                StreamItem::Recv(StreamBuf::from_leased(leased))
             }
-            #[cfg(not(target_os = "linux"))]
-            PendingStreamItem::RecvRing { .. } => StreamItem::Ended,
-            PendingStreamItem::RecvPool { buf_id, len } => {
+            PendingStreamItem::RecvPool { buf_id, len }
                 if let Some(pool) = &self.stream_pool
                     // SAFETY: the fallback single-shot receive into `buf_id`
                     // completed with `len` bytes and no driver holds it anymore.
-                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) }
-                {
-                    StreamItem::Recv(StreamBuf::from_leased(leased))
-                } else {
-                    StreamItem::Ended
-                }
+                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
+            {
+                StreamItem::Recv(StreamBuf::from_leased(leased))
             }
+            PendingStreamItem::Ended
+            | PendingStreamItem::RecvRing { .. }
+            | PendingStreamItem::RecvPool { .. } => StreamItem::Ended,
         };
         match (output.more, output.terminal) {
             (true, _) => StreamEvent::next(output.id, item),
@@ -4257,14 +4251,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             self.primary.start(cookie, &Request::Recv { target, buf: raw })
         };
         match started {
-            Start::Accepted => {
+            Start::Accepted
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
-                {
-                    state.mode =
-                        StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
-                }
+                    && let FlightPhase::Stream(ref mut state) = flight.phase =>
+            {
+                state.mode =
+                    StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
             }
+            Start::Accepted => {}
             Start::Declined | Start::Rejected(_) => {
                 if let Some(pool) = self.stream_pool.as_ref() {
                     pool.abort_staged(buf_id).ok();
@@ -6090,11 +6084,10 @@ fn planned_sources(planned: &PlannedGraph) -> PlanSources {
             continue;
         };
         match *target {
-            OutcomeTarget::Direct(p) => {
-                if let Some(slot) = sources.get_mut(usize::from(p)) {
-                    *slot = PlanSource::Direct(orig_u16);
-                }
+            OutcomeTarget::Direct(p) if let Some(slot) = sources.get_mut(usize::from(p)) => {
+                *slot = PlanSource::Direct(orig_u16);
             }
+            OutcomeTarget::Direct(_) => {}
             OutcomeTarget::FromFused { planned_node: p, role } => {
                 record_fused_source(sources.get_mut(usize::from(p)), role, orig_u16);
             }
@@ -6188,10 +6181,10 @@ fn record_buffer_holder<S: KernelSource>(
         GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => {
             set_mask_and_need(holders, needs_buf, node);
         }
-        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
-            if let Some(mask) = holders.get_mut(usize::from(*source)) {
-                *mask |= steps::bit(node);
-            }
+        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
+            if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+        {
+            *mask |= steps::bit(node);
         }
         GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
             if matches!(
@@ -6201,7 +6194,7 @@ fn record_buffer_holder<S: KernelSource>(
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
-        GraphOp::Syscall(_) => {}
+        GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } | GraphOp::Syscall(_) => {}
     }
 }
 

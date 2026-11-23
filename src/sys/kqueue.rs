@@ -454,12 +454,11 @@ impl DriverTrait for Driver<'_> {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
         match self.register(filter, cookie) {
-            Ok(()) => {
-                if let Request::Connect { address, .. } = *request {
-                    self.connect(cookie, &address);
-                }
+            Ok(()) if let Request::Connect { address, .. } = *request => {
+                self.connect(cookie, &address);
                 Start::Accepted
             }
+            Ok(()) => Start::Accepted,
             Err(errno) => {
                 self.pending.remove(cookie);
                 match errno {

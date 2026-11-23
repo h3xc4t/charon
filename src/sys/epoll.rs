@@ -215,12 +215,11 @@ impl DriverTrait for Driver<'_> {
         );
         match registered {
             Ok(()) => match self.pending.insert(cookie, pending) {
-                Ok(()) => {
-                    if let Request::Connect { address, .. } = *request {
-                        self.connect(cookie, &address);
-                    }
+                Ok(()) if let Request::Connect { address, .. } = *request => {
+                    self.connect(cookie, &address);
                     Start::Accepted
                 }
+                Ok(()) => Start::Accepted,
                 Err(pending) => {
                     // The engine never reuses a live slot; undo and refuse.
                     epoll::delete(&self.epoll, pending.descriptor.borrow()).ok();

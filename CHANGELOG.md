@@ -43,7 +43,26 @@ pushed (docs/releasing.md).
   `Config::handoff_buffer_size`), tracking sequential-source losses in
   `CancelEffect::PartialLoss` and `FailureEffect::PartialLoss`
   (`TerminalOutcome::lost()`).
-- Typed setup for sockets charon creates (decision 43), and the
+- Direct I/O (`OpenSetup`, `DirectAlign`, `ReadDirect`, `WriteDirect`,
+  `ReadvDirect`, `WritevDirect`): OS direct-open flags (`O_DIRECT`,
+  `F_NOCACHE`, `FILE_FLAG_NO_BUFFERING`), registration alignment probes
+  (`Engine::direct_align`), strict cached/direct mutual exclusion, and
+  `io_uring` fixed-slab lowering.
+- Vectored I/O (`Readv`, `Writev`, `ReadvFixed`, `WritevFixed`,
+  `ReadvDirect`, `WritevDirect`), multi-slab buffer-set registration
+  (`Includes`, `Engine::register_slab` over `SlabSlice` buffer sets), and
+  automatic `OpGraph` linear chain merging for contiguous `Read`/`Write`/
+  `ReadDirect`/`WriteDirect` runs with proven byte-conserving outcome
+  splitting.
+- Multishot streams (`AcceptMultishot`, `RecvMultishot`, `StreamTicket`,
+  `StreamEvent`, `StreamBuf`, `KernelPbufRing`, `StreamBufPool`,
+  `stream_cq_headroom`), `AcceptSetup` applied to single-shot `Accept`
+  and `submit_accept_stream`, and transparent single-shot fallback
+  re-arming on readiness backends and `EINVAL`.
+- Typed setup for files and sockets charon opens, creates, or accepts
+  (`OpenSetup`, `SocketSetup`, `AcceptSetup`, decision 43), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
-- Kani proofs of the bookkeeping, Miri for code without system calls, and
-  loom models of the console signal state.
+- Kani proofs of the bookkeeping (61 harnesses), Miri for code without
+  system calls, and loom models of the console signal state.
+- Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
+  across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.

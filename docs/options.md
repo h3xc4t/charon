@@ -68,13 +68,18 @@ A socket charon created ends in `Registered<'e, ..>` (decision 38), and
 the caller no longer holds its descriptor. Ruled by the user: both
 routes, each taking the same three tiers as `SocketSetup`.
 
-- **`AcceptSetup`, `ConnectSetup`.** Carried by the `Accept` (and
-  `AcceptMultishot`) or `Connect` operation and applied to the new or
-  connected socket before its completion reports it, so no other
-  operation can see it unconfigured. A failure to apply fails the
-  operation; for an accept the accepted socket is closed, so the effect
-  is `NoEffect` on the caller's side (the peer saw a connection open and
-  close).
+- **`AcceptSetup` (built), `ConnectSetup` (planned).** `AcceptSetup` is
+  carried by `SyscallOp::Accept` (`Option<&'fd AcceptSetup>`, copied at
+  submission) and `Engine::submit_accept_stream` (`Option<AcceptSetup>`),
+  and applied to each accepted socket before its completion or stream
+  event reports it, so no other operation sees it unconfigured. On failure,
+  the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
+  side; the peer saw a connection open and close). `ConnectSetup` remains
+  planned on `Connect`.
+- **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
+  (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
+  on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
+  `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** A new `SyscallOpKind` on a registered socket or file,
   for options that change later (pacing, low-water marks, keepalive).
   As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in

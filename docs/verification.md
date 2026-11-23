@@ -103,9 +103,10 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 58 harnesses on the development machine
-(x86-64 Linux): two in `bounce.rs`, five in `graph.rs` (`#[kani::unwind(8)]`
-covering the six rewrite rules), six in `graph/steps.rs`, one in `direct.rs`,
+Run with `cargo kani --lib`: 61 harnesses on the development machine
+(x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
+covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`,
+one in `direct.rs`, two in `stream.rs`,
 and 44 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
@@ -143,9 +144,12 @@ and 44 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | | `releases_exactly_the_unpoisoned_runs` | For every table of up to four granules: a dropped reservation releases nothing while one is changing or taken, and otherwise releases ordered, disjoint, maximal runs that cover exactly the granules that are not poisoned |
 | `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it |
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
+| | `vectored_outcomes_conserve_bytes_and_bounds` | For merged vectored chains up to `MAX_IOV` segments, per-member outcomes conserve transferred bytes without overflow or negative/out-of-bounds splits |
 | | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
 | | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
 | | `splice_fusion_requires_eligible_endpoints` | Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least one pipe endpoint (`pipe_nodes`), and splice-eligible peers on both endpoints (`splice_peers`). Negative control: dropping the `pipe_nodes` check in `SpliceMask::allows` |
+| `stream.rs` | `pbuf_book_never_double_leases_or_overwrites` | For a 4-buffer `PbufBook` across any initial wrapping `u16` `ring_tail` and any sequence of `acquire`, `acquire_next`, and `release_slot` calls, buffers are never double-leased, slots never overwrite kernel-owned entries, and `ring_tail` wraps mod `u16` matching free-queue counts |
+| | `stream_cq_headroom_preserves_single_shot_budget` | For every `(single_shot, reserve, cq_entries)` triple in `u32`, `stream_cq_headroom` matches exact `u64` `single_shot * 3 + reserve + 2 <= cq_entries` without overflow and agrees with `max_single_shot_with_reserve` |
 | `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
 | | `seekable_source_never_reports_loss` | For a `Seekable` source, neither `step` nor `write_refused` emits `PartialLoss`, Step 2 finishes in one attempt, and reported transferred bytes never exceed `read`. Negative control: returning `PartialLoss` in `write_refused` for `Seekable` |
 | `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |

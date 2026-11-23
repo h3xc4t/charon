@@ -918,7 +918,7 @@ Insights from kernel TLS and NIC offloading
 
 ### Multishot ops, provided buffer rings and `SO_REUSEADDR`/`SO_REUSEPORT`
 
-- **Separating single-shot `Ticket` from streaming `StreamTicket`:** a
+- **Separating single-shot `Ticket` from streaming `StreamTicket`:** *(built for `AcceptMultishot` and `RecvMultishot`; `PollMultishot` planned.)* A
   multishot submission (`AcceptMultishot`, `RecvMultishot`, `PollMultishot`)
   produces *N* non-terminal CQEs (`IORING_CQE_F_MORE` set) followed by one
   terminal CQE (`F_MORE` cleared, e.g. `ECANCELED`, `ENOBUFS`, EOF or error).
@@ -2689,3 +2689,34 @@ The questions previously open here are settled by Design decisions 6,
     `BlockingPool` (`Inline` and readiness pollers decline). Registered direct
     descriptors reject cached `Read`, `Write`, `Transfer`, and cached seekable
     graph ops with `InvalidInput`, keeping direct and cached paths disjoint.
+50. **Vectored I/O, Multi-Slab `Includes`, and `OpGraph` Linear Merge (Track 4b).**
+    `IoBuf<S, St>` sequences up to `MAX_IOV` (16) segments run through
+    `SyscallOp::{Readv, Writev, ReadvDirect, WritevDirect}` with raw
+    `libc::{preadv, pwritev, readv, writev, preadv2, pwritev2}` /
+    `io_uring` per-slot `iovec` arrays / Windows `ReadFileScatter` and
+    `WriteFileGather` (`MAX_SCATTER_PAGES = 128`), never creating Rust slices
+    over `KernelSource`. When every segment of a cached or direct vectored I/O
+    lies inside one pinned slab, `io_uring` lowers to `READV_FIXED` /
+    `WRITEV_FIXED` (raw SQE opcode bytes `60`/`61` on Linux 6.15+).
+    `Includes<M, I>` lets `Engine::register_slab` pin arbitrary `SlabSlice<'_>`
+    buffer sets without requiring the slab type to be `S` directly.
+    `Shape::plan_for_engine` merges contiguous same-descriptor single-shot
+    `Read`/`Write`/`ReadDirect`/`WriteDirect` chains of up to `MAX_IOV` nodes
+    into `NodeOp::{Readv, Writev, ReadvDirect, WritevDirect}` and resolves
+    per-node `Done::{Read, Write, ReadDirect, WriteDirect}` outcomes and byte
+    counts back one-to-one (`vectored_outcomes_conserve_bytes_and_bounds`).
+51. **Multishot Streams, Provided Buffer Rings, and `AcceptSetup` (Track 4c).**
+    `Engine::{submit_accept_stream, submit_recv_stream, cancel_stream, next_stream_event, wait_stream_event}`
+    drive long-lived `StreamTicket<'e, P>` slots yielding lifetime-branded
+    `StreamEvent<'b, 'e>` items without disturbing single-shot `Ticket` /
+    `Completion` invariants (`wait()` returns `Idle` when only streams run, and
+    `sort_incoming` separates regular and stream CQ events). On Linux
+    `io_uring`, `AcceptMultishot` and `RecvMultishot` use native multishot SQEs
+    and a kernel `KernelPbufRing` (`IORING_REGISTER_PBUF_RING`), automatically
+    recycling `buf_id` on `StreamBuf` drop (`PbufBook`); elsewhere (`epoll`,
+    `kqueue`, `IOCP` recv) and on `-EINVAL`, the engine falls back
+    transparently to single-shot re-arming backed by `StreamBufPool`.
+    `Config::stream_cq_reserve` enforces `stream_cq_headroom` across streams
+    and single-shot operations, and `AcceptSetup` is applied to each accepted
+    socket in both single-shot `SyscallOp::Accept` and `submit_accept_stream`
+    (closing the descriptor with `NoEffect` on setup failure).
