@@ -2448,12 +2448,9 @@ impl VectoredLinks {
     /// Returns [`ErrorKind::InvalidInput`] if `lengths` is empty, exceeds
     /// [`MAX_IOV`], contains a zero length, or sums past `u32::MAX`.
     pub fn new(lengths: &[u32]) -> Result<Self, Error> {
-        if lengths.is_empty() || lengths.len() > MAX_IOV {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
-        let Ok(count) = u8::try_from(lengths.len()) else {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        };
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        (1..=MAX_IOV).contains(&lengths.len()).ok_or_else(invalid)?;
+        let count = u8::try_from(lengths.len()).map_err(|_| invalid())?;
         let mut out = [0_u32; MAX_IOV];
         let mut total = 0_u32;
         for (dst, &len) in out.iter_mut().zip(lengths) {

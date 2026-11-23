@@ -125,7 +125,7 @@ impl Winsock {
         let mut data = WSADATA::default();
         // SAFETY: `data` is writable; version 2.2.
         let code = unsafe { WSAStartup(0x0202, &raw mut data) };
-        (code == 0).ok_or(Error::from_win32(code.cast_unsigned()))?;
+        (code == 0).ok_or_else(|| Error::from_win32(code.cast_unsigned()))?;
         self.started.store(true, Ordering::Release);
         Ok(())
     }

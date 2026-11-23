@@ -522,12 +522,8 @@ impl PbufBook {
     /// * [`PbufError::AlreadyLeased`] if `buf_id` is already leased.
     pub fn acquire(&mut self, buf_id: u16) -> Result<(), PbufError> {
         let id_idx = usize::from(buf_id);
-        let Some(&already_leased) = self.leased.get(id_idx) else {
-            return Err(PbufError::OutOfRange);
-        };
-        if already_leased {
-            return Err(PbufError::AlreadyLeased);
-        }
+        let &already_leased = self.leased.get(id_idx).ok_or(PbufError::OutOfRange)?;
+        (!already_leased).ok_or(PbufError::AlreadyLeased)?;
         self.detach_free(buf_id)?;
         if let Some(slot) = self.leased.get_mut(id_idx) {
             *slot = true;

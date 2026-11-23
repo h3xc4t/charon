@@ -790,7 +790,9 @@ the caller creates it, before the scope, as a slab's free list is.
 - **Blocking pool:** `crossbeam-channel` job and result channels, workers
   spawned with `std::thread::scope` that borrow a per-slot state array and
   the notifier. `Engine::scope` runs its closure only once every spawned
-  worker is running (each reports after setting itself up), so no worker
+  worker is running. Each reports after setup over a zero-capacity channel,
+  so the readiness handshake needs no buffer sized to the requested worker
+  count. No worker
   is still starting, or allocating its stacks, once the caller holds the
   engine (`tests/limits.rs` lowers the address-space limit right then).
   Cancelling withdraws a job no worker has started; a running

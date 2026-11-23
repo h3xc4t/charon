@@ -658,7 +658,7 @@ impl<'env> Pool<'env> {
         // the thread has set itself up (its signal stack, its `Local`), so
         // without this a worker could still be starting, and allocating,
         // after `Engine::scope` hands the engine to the caller.
-        let (started, running) = crossbeam_channel::bounded::<()>(workers);
+        let (started, running) = crossbeam_channel::bounded::<()>(0);
         let mut spawned = 0_usize;
         for index in 0..workers {
             let (queue, done, started) = (queue.clone(), done.clone(), started.clone());

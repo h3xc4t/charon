@@ -4191,7 +4191,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(flight) = self.slots.get_mut(index, generation) else {
             return;
         };
-        let FlightPhase::Stream(ref mut state) = flight.phase else {
+        let FlightPhase::Stream(state) = &mut flight.phase else {
             return;
         };
         if state.canceling {
@@ -4265,7 +4265,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         match started {
             Start::Accepted
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase =>
+                    && let FlightPhase::Stream(state) = &mut flight.phase =>
             {
                 state.mode =
                     StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
@@ -4276,7 +4276,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     pool.abort_staged(buf_id).ok();
                 }
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.mode = StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
                 }
@@ -4381,7 +4381,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     return self.finish_stream_error(index, generation, id, event.more, error);
                 }
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.items_delivered = state.items_delivered.saturating_add(1);
                 }
@@ -4455,7 +4455,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     );
                 };
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.items_delivered = state.items_delivered.saturating_add(1);
                 }
@@ -4496,7 +4496,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         canceling: bool,
     ) -> PendingStreamOutput {
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
@@ -4585,7 +4585,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.finish_stream_error(index, generation, id, false, error);
         }
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
@@ -4627,7 +4627,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let in_flight = matches!(started, Start::Accepted);
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackAccept { in_flight };
         }
@@ -4648,10 +4648,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Option<PendingStreamOutput> {
         let (prev_buf, canceling, zero_read) = {
             let flight = self.slots.get_mut(index, generation)?;
-            let FlightPhase::Stream(ref mut state) = flight.phase else {
+            let FlightPhase::Stream(state) = &mut flight.phase else {
                 return None;
             };
-            let prev = if let StreamMode::FallbackRecv { ref mut staged_buf, .. } = state.mode {
+            let prev = if let StreamMode::FallbackRecv { staged_buf, .. } = &mut state.mode {
                 staged_buf.take()
             } else {
                 None
@@ -4715,7 +4715,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let next_mode = self.rearm_fallback_recv_after_data(index, generation);
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
             state.mode = next_mode;
@@ -4786,7 +4786,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackAccept { in_flight: true };
             return true;
@@ -4826,7 +4826,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
             return true;
@@ -4847,7 +4847,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Option<PendingStreamOutput> {
         if more {
             if let Some(flight) = self.slots.get_mut(index, generation)
-                && let FlightPhase::Stream(ref mut state) = flight.phase
+                && let FlightPhase::Stream(state) = &mut flight.phase
                 && state.pending_error.is_none()
             {
                 state.pending_error = Some(error);
@@ -4856,7 +4856,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return None;
         }
         let pending = self.slots.get_mut(index, generation).and_then(|flight| {
-            let FlightPhase::Stream(ref mut state) = flight.phase else {
+            let FlightPhase::Stream(state) = &mut flight.phase else {
                 return None;
             };
             state.pending_error.take()

@@ -2525,37 +2525,36 @@ mod os {
         if dur.is_zero() {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
-        #[cfg(target_os = "linux")]
-        {
-            let secs = if dur.subsec_nanos() > 0 {
-                dur.as_secs().checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?
-            } else {
-                dur.as_secs()
-            };
-            let val =
-                libc::c_int::try_from(secs).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val)
-        }
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        {
-            #[repr(C)]
-            struct AcceptFilterArg {
-                af_name: [u8; 16],
-                af_arg: [u8; 240],
-            }
-            const _: () =
-                assert!(size_of::<AcceptFilterArg>() == size_of::<libc::accept_filter_arg>());
-            let mut arg = AcceptFilterArg { af_name: [0; 16], af_arg: [0; 240] };
-            let name = b"dataready";
-            for (dst, &src) in arg.af_name.iter_mut().zip(name) {
-                *dst = src;
-            }
-            setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER, &arg)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly")))]
-        {
-            let _ = fd;
-            Err(Error::new(ErrorKind::Unsupported))
+        core::cfg_select! {
+            target_os = "linux" => {{
+                let secs = if dur.subsec_nanos() > 0 {
+                    dur.as_secs().checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?
+                } else {
+                    dur.as_secs()
+                };
+                let val =
+                    libc::c_int::try_from(secs).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val)
+            }}
+            any(target_os = "freebsd", target_os = "dragonfly") => {{
+                #[repr(C)]
+                struct AcceptFilterArg {
+                    af_name: [u8; 16],
+                    af_arg: [u8; 240],
+                }
+                const _: () =
+                    assert!(size_of::<AcceptFilterArg>() == size_of::<libc::accept_filter_arg>());
+                let mut arg = AcceptFilterArg { af_name: [0; 16], af_arg: [0; 240] };
+                let name = b"dataready";
+                for (dst, &src) in arg.af_name.iter_mut().zip(name) {
+                    *dst = src;
+                }
+                setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER, &arg)
+            }}
+            _ => {{
+                let _ = fd;
+                Err(Error::new(ErrorKind::Unsupported))
+            }}
         }
     }
 
@@ -2564,24 +2563,23 @@ mod os {
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt on Linux and FreeBSD")
     )]
     fn apply_freebind(fd: BorrowedFd<'_>) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
-        {
-            match socket_ip_family(fd)? {
-                IpFamily::V4 => sockopt::set_ip_freebind(fd, true).map_err(map_sockopt_errno),
-                IpFamily::V6 => sockopt::set_ipv6_freebind(fd, true).map_err(map_sockopt_errno),
-            }
-        }
-        #[cfg(target_os = "freebsd")]
-        {
-            match socket_ip_family(fd)? {
-                IpFamily::V4 => setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_BINDANY, 1),
-                IpFamily::V6 => setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY, 1),
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        {
-            let _ = fd;
-            Err(Error::new(ErrorKind::Unsupported))
+        core::cfg_select! {
+            target_os = "linux" => {{
+                match socket_ip_family(fd)? {
+                    IpFamily::V4 => sockopt::set_ip_freebind(fd, true).map_err(map_sockopt_errno),
+                    IpFamily::V6 => sockopt::set_ipv6_freebind(fd, true).map_err(map_sockopt_errno),
+                }
+            }}
+            target_os = "freebsd" => {{
+                match socket_ip_family(fd)? {
+                    IpFamily::V4 => setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_BINDANY, 1),
+                    IpFamily::V6 => setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY, 1),
+                }
+            }}
+            _ => {{
+                let _ = fd;
+                Err(Error::new(ErrorKind::Unsupported))
+            }}
         }
     }
 

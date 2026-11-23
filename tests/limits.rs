@@ -440,7 +440,7 @@ mod linux {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset: 0, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = engine.wait().expect("wait").expect("in flight");
-        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
+        core::assert_matches!(done.done, Done::MemMap, "a map completes as one");
         done.outcome
     }
 
@@ -613,7 +613,7 @@ mod linux {
             assert_eq!(back.as_c_str(), c"acheron", "{name}");
             assert_eq!(engine.in_flight(), 0, "{name}");
             assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
-            assert!(matches!(done.done, Done::OpenAt { file: None, .. }), "{name}");
+            core::assert_matches!(done.done, Done::OpenAt { file: None, .. }, "{name}");
             assert!(!std::fs::exists(dir.join("styx")).expect("look"), "{name}: not created");
 
             let _ticket = engine.submit(relative(held.as_fd().into())).expect("submit");
@@ -651,14 +651,15 @@ mod linux {
 
             for rejection in rejections {
                 let kind = rejection.expect_err(name);
-                assert!(
-                    matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput),
+                core::assert_matches!(
+                    kind,
+                    ErrorKind::Unsupported | ErrorKind::InvalidInput,
                     "{name}: {kind:?}"
                 );
             }
             let done = done.expect("the spare descriptor is free");
             assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}");
-            assert!(matches!(done.done, Done::Socket(Some(_))), "{name}");
+            core::assert_matches!(done.done, Done::Socket(Some(_)), "{name}");
         })
         .expect("engine");
     }

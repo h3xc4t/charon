@@ -510,13 +510,13 @@ run if the const had failed to catch it.
 
 - Make every function `const fn` when it can be (`missing_const_for_fn`). Under Rust 1.100,
   `const` evaluation also covers `Result::flatten` (`1.89`), `NonNull::{from_ref, from_mut}` and
-  provenance helpers (`1.89`), `TypeId::of` (`1.91`), `slice::{as_array, as_mut_array,
-  array_windows}` (`1.93–1.94`), `Layout::{repeat, repeat_packed, extend_packed, dangling_ptr,
+  provenance helpers (`1.89`), `TypeId::of` (`1.91`), `slice::{as_array, as_mut_array}` (`1.93`), `Layout::{repeat, repeat_packed, extend_packed, dangling_ptr,
   for_value_raw}` (`1.95`, `1.99`), `ControlFlow::{continue_ok, break_ok}` (`1.96`),
-  `bool::{ok_or, ok_or_else, toggle}` (`1.98–1.100`), `DropGuard::{new, dismiss}` (`1.100`),
+  `bool::toggle` (`1.100`),
   `UnsafeCell` accessors (`1.100`), `core::hint::cold_path` (`1.95`), and all integer/bit
   methods (§7, §16.1). Tables built from `const fn` are checked at compile time and placed in
-  flash/`.rodata`.
+  flash/`.rodata`. In Rust 1.100, `bool::{ok_or, ok_or_else}`, `slice::array_windows` and
+  `DropGuard::{new, dismiss}` are runtime APIs. Use explicit branches for const guards.
 - Check table invariants in a `const _: () = { .. }` block with a `while` loop (`for` is not yet
   usable in const). Checks like "every state has a `Stop` transition to `Idle`" become build
   errors.
@@ -634,9 +634,7 @@ validate everything first, then commit. Returning ownership on failure (`Err(val
     `for &[a, b] in xs.array_windows::<2>()`), `strip_circumfix` (`1.98`), and `trim_prefix` /
     `trim_suffix` (`1.100`).
   - Rely on edition 2024 match ergonomics: omit redundant `ref`/`ref mut` when matching `&T`/`&mut T`;
-    explicit `&`/`&mut` patterns peel one reference layer cleanly; `mut x` inside a match-ergonomics
-    binding preserves the reference binding mode; and `&mut` bindings cannot arise implicitly
-    behind `&`.
+    for example, `let [x] = xs;` binds `x: &mut String` when `xs: &mut [String; 1]`.
   - Destructure infallible `Result<T, !>` irrefutably (`let Ok(v) = res;`, `1.100`).
 - **Compact combinators and `cfg`:** use `?` with `ok_or`/`ok_or_else`/`map_err`,
   `Option`/`Result::map_or_default` (`1.98`), `is_some_and`/`is_none_or`, `Result::flatten`
@@ -668,9 +666,9 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record<'_>, ParseError> {
 pub fn first_adjacent_sum(bytes: &[u8], enabled: bool) -> u16 {
     match (enabled, parse_record(bytes)) {
         (true, Ok(rec))
-            if let Some(pair) = rec.payload.array_windows::<2>().find(|[a, b]| a == b) =>
+            if let Some(&[a, b]) = rec.payload.array_windows::<2>().find(|[a, b]| a == b) =>
         {
-            u16::from(pair[0]).wrapping_add(u16::from(pair[1]))
+            u16::from(a).wrapping_add(u16::from(b))
         }
         (true, Ok(_)) | (false, _) => 0,
         (true, Err(_)) => bytes.as_array::<2>().map_or_default(|&[a, _]| u16::from(a)),
@@ -1438,7 +1436,7 @@ a bit.
 - **Unwind safety.** Unless the profile aborts on panic, unsafe code must leave every invariant
   valid at every point where a panic can unwind: a user callback, an overflow check, an
   allocation, an `Index`. Commit state changes after the last call that can panic, or restore
-  them in **`core::mem::DropGuard`** (`1.100`, `const fn new` / `dismiss`) instead of rolling a
+  them in **`core::mem::DropGuard`** (`1.100`) instead of rolling a
   custom guard struct or pulling in `scopeguard`. A panic may leak; it must never leave a
   dangling pointer or a double-free behind.
 - **`MaybeUninit`, `NonNull`, and `UnsafeCell` helpers:** prefer `[MaybeUninit<T>]::{write_copy_of_slice,

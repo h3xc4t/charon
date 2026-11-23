@@ -885,7 +885,7 @@ impl DriverTrait for Driver<'_> {
         };
         if ok == 0 {
             let code = last_error();
-            (code == WAIT_TIMEOUT).ok_or(Error::from_win32(code))?;
+            (code == WAIT_TIMEOUT).ok_or_else(|| Error::from_win32(code))?;
             removed = 0;
         }
         for &entry in entries.iter().take(usize_from(removed)) {
