@@ -859,10 +859,8 @@ buffers.
   the entire graph intact. When lowering a graph, the engine fuses linear
   kernel chains onto `io_uring` `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` (with
   registered ids / eager descriptor persistence), routes parallel
-  fan-out branches to `CpuBound` or I/O backends, and supports bounded
-  long-running / multishot stages (e.g. multishot accept/recv or streaming
-  transform pipelines) that advance inside `reap`/`wait` without caller
-  round-trips. Cancelling a graph cancels in-flight nodes and marks unstarted
+  fan-out branches to I/O backends. Routing compute branches to `CpuBound`
+  and advancing downstream graph nodes for each multishot item are planned. Cancelling a graph cancels in-flight nodes and marks unstarted
   downstream nodes `Canceled(CancelEffect::NoEffect)`.
 - **Unified data-driven crypto, zero-copy and network dispatch:** high-level
   operations (`TlsSend`/`TlsRecv`, `AeadEncrypt`/`AeadDecrypt`, `NetOp` over
@@ -929,17 +927,16 @@ Insights from kernel TLS and NIC offloading
   produces *N* non-terminal CQEs (`IORING_CQE_F_MORE` set) followed by one
   terminal CQE (`F_MORE` cleared, e.g. `ECANCELED`, `ENOBUFS`, EOF or error).
   The engine keeps the slot live until the terminal CQE arrives, yielding
-  intermediate `StreamEvent` items (or feeding downstream DAG nodes) without
-  violating single-shot `Completion` semantics.
+  intermediate `StreamEvent` items through `next_stream_event` or
+  `wait_stream_event`. Feeding those items to downstream DAG nodes is planned.
 - **Provided buffer rings (`IORING_REGISTER_PBUF_RING`):** `RecvMultishot`
   cannot reuse one caller `IoBuf` across concurrent completions; it consumes
   entries from a pre-registered engine buffer ring (`bgid`). Each CQE hands
   out a ring-buffer token (`flags >> 16`) that is returned to the ring only
-  when the consumer or downstream DAG node finishes with it. `ENOBUFS` /
+  when the consumer drops its buffer lease. `ENOBUFS` /
   dropped `F_MORE` triggers an explicit recoverable re-arm once buffers are
-  replenished. Stream sockets preserve CQE sequence ordering into downstream
-  crypto/parse DAG nodes so parallel `CpuBound` tasks never reorder TLS
-  records.
+  replenished. Future graph stages must preserve receive order when feeding
+  downstream crypto or parsing operations.
 - **Listeners are set up by charon (`ListenerSetup`; decisions 42 and
   43; `SocketSetup` on `Socket` is built, see "Order from here", step 4):** the options the shard model rests on are typed intents,
   not raw flags, set in the order the kernel requires (before `bind`).
@@ -1007,14 +1004,12 @@ Insights from kernel TLS and NIC offloading
   - Cancel/pause `AcceptMultishot` on a shard when its `Engine::capacity`
     reaches high water (and pair with `Steering` where supported) to
     limit connection skew across shards.
-- **Software fallback on readiness, IOCP and older Linux kernels:** when
-  kernel multishot or buffer rings are unavailable (`epoll`, `kqueue`,
-  `IOCP`, Linux `< 5.19`/`6.0`), the engine implements a transparent
-  re-arming stream slot over single-shot `Accept`/`Recv` and a userspace
-  preallocated buffer ring (draining non-blocking `accept` bursts up to a
-  bounded budget per wakeup so other slots are not starved). On Windows,
-  where `SO_REUSEPORT` is absent, a shared `AcceptEx` listener distributes
-  accepted sockets across shards via cross-thread `Notifier` wakeups.
+- **Software fallback:** the engine re-arms one single-shot request per
+  stream on primaries supporting `Accept` or `Recv`. Receives lease a
+  buffer from the preallocated userspace pool. Both operations are wired
+  on epoll and kqueue. IOCP implements single-shot receive for registered,
+  port-associated handles. Windows socket registration and `AcceptEx`
+  remain open, including shared-listener distribution across shards.
 
 ### Novel kernel services and software fallbacks
 
@@ -1378,12 +1373,10 @@ Each phase unlocks the next without breaking earlier invariants:
        eligible linear chains on `io_uring` (`Progress::link_chain`);
        decisions 21, 39, 40, 41.)* Wire device-memory / sparse-binding
        sequences (`VmBindSparse`, `MemFlush`, `MemInvalidate`).
-   11. Add bounded long-running / multishot stages (`StreamTicket`,
-       `Bind` and `Listen` operations, `ListenerSetup` (`ReuseMode`,
-       `Steering`; decision 42) as the first fields of `SocketSetup`
-       (decision 43), `IORING_OP_ACCEPT` multishot per shard,
-       `RECV_MULTISHOT`, `IORING_REGISTER_PBUF_RING` and re-arming software
-       fallbacks on readiness/IOCP).
+   11. Standalone accept and receive streams are built, including native
+       io_uring multishot, provided buffers and single-shot re-arming as
+       described under “Software fallback”. Unix IP listener setup is built
+       (step 4 below). Graph integration remains open (step 6 below).
 5. **Crypto, KTLS & protocol dispatch (built on DAGs):**
    12. Add unified `Tls*` / `Aead*` / `Hash` ops: Linux/FreeBSD KTLS TX/RX
        offload (with `cmsg` record-type handling) and transparent per-direction
@@ -1456,7 +1449,11 @@ it needs:
    `COMPLETION-ENGINE:0133`): ordered execution on every primary
    *(done)*; graph-owned buffer handoff and two-step `Transfer` bounce
    cells *(done)*; `Shape::plan` wired with `IOSQE_IO_LINK` lowering on
-   io_uring *(done)*; multishot stages *(next)*.
+   io_uring *(done)*; standalone multishot accept and receive *(done)*.
+   **Next:** connect stream items to executable graph stages. The current
+   `*_after_stream` builders order single-shot nodes. A receive stage must
+   keep each buffer leased through its downstream users, bound the number
+   of items in flight, and settle outstanding items on cancellation or EOF.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
