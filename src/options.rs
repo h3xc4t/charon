@@ -1782,19 +1782,8 @@ fn parse_flags_u32(digits: &[u8]) -> Option<u32> {
 #[cfg(any(target_os = "linux", test))]
 fn format_fdinfo_path(raw_fd: u32, buf: &mut [u8; 48]) -> Option<&core::ffi::CStr> {
     const PREFIX: &[u8] = b"/proc/self/fdinfo/";
-    let mut digits = [0_u8; 10];
-    let mut n = raw_fd;
-    let mut start = digits.len();
-    for slot in digits.iter_mut().rev() {
-        let rem = u8::try_from(n % 10).ok()?;
-        *slot = b'0'.saturating_add(rem);
-        start = start.saturating_sub(1);
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let digit_slice = digits.get(start..)?;
+    let mut number = core::fmt::NumBuffer::new();
+    let digit_slice = raw_fd.format_into(&mut number).as_bytes();
     let (prefix_dst, rest) = buf.split_at_mut_checked(PREFIX.len())?;
     prefix_dst.copy_from_slice(PREFIX);
     let (digits_dst, tail) = rest.split_at_mut_checked(digit_slice.len())?;
@@ -3858,10 +3847,10 @@ map_flags:\t0x400\r\n";
             c_setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
             c_setup.linux.user_timeout = Some(Duration::from_millis(2500));
             apply_connect(client.as_fd(), &c_setup).expect("connect setup");
-            assert!(matches!(
+            core::assert_matches!(
                 rustix::net::connect(&client, &bound),
                 Ok(()) | Err(rustix::io::Errno::INPROGRESS)
-            ));
+            );
 
             let accepted =
                 rustix::net::accept_with(&listener, NetFlags::NONBLOCK | NetFlags::CLOEXEC)
@@ -3901,20 +3890,20 @@ map_flags:\t0x400\r\n";
                 shard_index: 0,
             }));
             let attach_err = apply_socket(listener.as_fd(), &bad_ebpf).unwrap_err();
-            assert!(matches!(
+            core::assert_matches!(
                 attach_err.kind(),
                 ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
-            ));
+            );
 
             // Raw `bpf(BPF_MAP_UPDATE_ELEM)` on an unprivileged process (or bad map
             // fd) fails cleanly with `PermissionDenied` or `BadDescriptor` /
             // `InvalidInput`.
             let raw_err =
                 linux::bpf_map_update_elem(&linux::BpfMapElemAttr::default()).unwrap_err();
-            assert!(matches!(
+            core::assert_matches!(
                 raw_err.kind(),
                 ErrorKind::PermissionDenied | ErrorKind::BadDescriptor | ErrorKind::InvalidInput
-            ));
+            );
         }
     }
 }

@@ -823,8 +823,9 @@ mod uring_inventory {
         for (op, kind, _) in OPCODES {
             let Some(kind) = kind else { continue };
             let cell = super::cell(kind, crate::backend::Backend::LinuxIoUring, super::Os::Linux);
-            assert!(
-                matches!(cell.route, super::Route::Native | super::Route::Planned),
+            core::assert_matches!(
+                cell.route,
+                super::Route::Native | super::Route::Planned,
                 "{op:?} names {kind:?}, which io_uring does not route"
             );
         }

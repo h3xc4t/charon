@@ -1153,7 +1153,7 @@ pub(crate) enum Primary<'env> {
     #[cfg(windows)]
     Iocp(iocp::Driver<'env>),
     #[doc(hidden)]
-    _Phantom(core::marker::PhantomData<&'env ()>, core::convert::Infallible),
+    _Phantom(core::marker::PhantomData<&'env ()>, !),
 }
 
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.

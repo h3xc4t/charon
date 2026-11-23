@@ -1426,7 +1426,7 @@ mod tests {
         let tail = IoBuf::new(Empty).widen::<Three, _>();
         assert_eq!(tail.capacity(), 0);
         assert_eq!(tail.protection(), Protection::ReadOnly);
-        assert!(matches!(tail.source, Cons::Tail(Cons::Tail(Cons::Head(_)))));
+        core::assert_matches!(tail.source, Cons::Tail(Cons::Tail(Cons::Head(_))));
     }
 
     #[test]

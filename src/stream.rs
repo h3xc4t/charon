@@ -800,7 +800,7 @@ mod tests {
         assert!(!end.more);
         assert!(end.is_terminal());
         assert_eq!(end.terminal, Some(TerminalOutcome::Completed(0)));
-        assert!(matches!(end.item, StreamItem::Ended));
+        core::assert_matches!(end.item, StreamItem::Ended);
 
         // Also cover `StreamEvent::finish` delivering a final buffer when `!more`.
         let (bid2, _raw2) = pool.stage_recv().expect("stage 2");

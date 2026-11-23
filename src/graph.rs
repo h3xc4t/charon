@@ -2799,8 +2799,7 @@ mod tests {
             }
             let refused = g.add(wait(7), &[]).expect_err("full");
             assert_eq!(refused.error.kind(), ErrorKind::Busy);
-            assert!(
-                matches!(refused.op, SyscallOp::Timeout { duration } if duration.as_millis() == 7)
+            core::assert_matches!(refused.op, SyscallOp::Timeout { duration } if duration.as_millis() == 7
             );
             assert_eq!(g.len(), MAX_NODES);
             Ok::<_, Refusal>(())
@@ -2817,7 +2816,7 @@ mod tests {
             let link = SyscallOp::LinkTimeout { duration: Duration::from_millis(3) };
             let refused = g.add(link, &[first]).expect_err("no chain");
             assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
-            assert!(matches!(refused.op, SyscallOp::LinkTimeout { .. }));
+            core::assert_matches!(refused.op, SyscallOp::LinkTimeout { .. });
             assert_eq!(g.len(), 1);
             Ok::<_, Refusal>(())
         })
@@ -3282,7 +3281,7 @@ mod tests {
         let splice_peers = 0b01_1111;
         let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers, 0);
         assert_eq!(planned.len(), 5);
-        assert!(matches!(
+        core::assert_matches!(
             planned.nodes().iter().map(|n| n.op).collect::<Vec<_>>().as_slice(),
             [
                 NodeOp::ReadSeekable { .. },
@@ -3291,7 +3290,7 @@ mod tests {
                 NodeOp::RecvSequential { .. },
                 NodeOp::SendSequential { .. },
             ]
-        ));
+        );
     }
 
     #[test]
@@ -3306,7 +3305,7 @@ mod tests {
 
         let unmerged = linear_reads.plan(&PlanCaps::default());
         assert_eq!(unmerged.len(), 3);
-        assert!(matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read)));
+        core::assert_matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read));
 
         let caps = PlanCaps { vectored_read: true, vectored_write: true, ..PlanCaps::default() };
         let merged = linear_reads.plan(&caps);
