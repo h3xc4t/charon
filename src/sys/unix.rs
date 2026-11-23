@@ -125,8 +125,8 @@ fn name(range: RawRange) -> Result<(), Errno> {
 /// Whether reservations can be named and their names read back: a page
 /// is reserved, named, and found intact in `/proc/self/maps`, so a
 /// kernel without names, or a `/proc` that is missing or reads
-/// otherwise, says no. Probed once per pool.
-#[cfg(target_os = "linux")]
+/// otherwise, says no. Probed once per pool, never under Miri.
+#[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn names() -> bool {
     let page = page_size();
     let Ok(base) = reserve(page) else { return false };

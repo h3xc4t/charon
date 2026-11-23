@@ -161,7 +161,6 @@ enum LeaseOwner<'b> {
     Nothing,
     Pool(&'b StreamBufPool),
     #[cfg(target_os = "linux")]
-    #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
     Ring(&'b KernelPbufRing),
 }
 
@@ -189,7 +188,6 @@ impl<'b> LeasedBuf<'b> {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
     const fn from_ring(
         ptr: NonNull<u8>,
         len: usize,
@@ -594,7 +592,6 @@ mod linux {
         ///   (`EINVAL`/`ENOSYS`/`ENODEV` on unsupported kernels, `EEXIST` if
         ///   `bgid` is already registered). If registration fails, all
         ///   allocations are cleanly released before returning `Err`.
-        #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
         pub(crate) fn register(
             ring_fd: BorrowedFd<'_>,
             bgid: u16,
@@ -642,7 +639,6 @@ mod linux {
             })
         }
 
-        #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
         fn alloc_ring_mapping(count: u16) -> Result<(NonNull<u8>, usize), Error> {
             let page = crate::sys::unix::page_size().max(1);
             let raw_bytes = usize::from(count)
@@ -749,7 +745,6 @@ mod linux {
         /// The kernel must have consumed `buf_id` from the ring and completed
         /// writing `len` bytes into it, and must not write to `buf_id` again
         /// until the returned [`LeasedBuf`] is dropped.
-        #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
         pub(crate) unsafe fn checkout(
             &self,
             buf_id: u16,
@@ -831,7 +826,6 @@ mod linux {
         /// # Errors
         ///
         /// The kernel error from `io_uring_register(UnregisterPbufRing)`.
-        #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
         pub(crate) fn unregister(&mut self, ring_fd: BorrowedFd<'_>) -> Result<(), Error> {
             if self.disarmed {
                 return Ok(());

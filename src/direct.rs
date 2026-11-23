@@ -82,16 +82,14 @@ impl DirectAlign {
         offset_align: usize,
         len_align: usize,
     ) -> Result<Self, ErrorKind> {
-        let Some(mem) = NonZeroUsize::new(mem_align) else {
-            return Err(ErrorKind::InvalidInput);
-        };
-        let Some(offset) = NonZeroUsize::new(offset_align) else {
-            return Err(ErrorKind::InvalidInput);
-        };
-        let Some(len) = NonZeroUsize::new(len_align) else {
-            return Err(ErrorKind::InvalidInput);
-        };
-        Self::new(mem, offset, len)
+        match (
+            NonZeroUsize::new(mem_align),
+            NonZeroUsize::new(offset_align),
+            NonZeroUsize::new(len_align),
+        ) {
+            (Some(mem), Some(offset), Some(len)) => Self::new(mem, offset, len),
+            _ => Err(ErrorKind::InvalidInput),
+        }
     }
 
     /// Attaches or clears an optional maximum transfer length in bytes.
@@ -138,18 +136,10 @@ impl DirectAlign {
     /// `mem_align`, `len` is not a multiple of `len_align`, or `len` exceeds
     /// `max_io_bytes`.
     pub fn check_segment(&self, ptr: *const u8, len: usize) -> Result<(), ErrorKind> {
-        if (ptr.addr() & self.mem_align.get().saturating_sub(1)) != 0 {
-            return Err(ErrorKind::InvalidInput);
-        }
-        if (len & self.len_align.get().saturating_sub(1)) != 0 {
-            return Err(ErrorKind::InvalidInput);
-        }
-        if let Some(max) = self.max_io_bytes
-            && len > max.get()
-        {
-            return Err(ErrorKind::InvalidInput);
-        }
-        Ok(())
+        (ptr.addr().is_multiple_of(self.mem_align.get())
+            && len.is_multiple_of(self.len_align.get())
+            && self.max_io_bytes.is_none_or(|max| len <= max.get()))
+        .ok_or(ErrorKind::InvalidInput)
     }
 
     /// Validates a file byte `offset` against `offset_align`.
@@ -159,11 +149,11 @@ impl DirectAlign {
     /// Returns [`ErrorKind::InvalidInput`] if `offset` is not a multiple of
     /// `offset_align`.
     pub const fn check_offset(&self, offset: u64) -> Result<(), ErrorKind> {
-        let mask = u64_from_usize(self.offset_align.get()).saturating_sub(1);
-        if (offset & mask) != 0 {
-            return Err(ErrorKind::InvalidInput);
+        if offset.is_multiple_of(u64_from_usize(self.offset_align.get())) {
+            Ok(())
+        } else {
+            Err(ErrorKind::InvalidInput)
         }
-        Ok(())
     }
 
     /// Validates a single-buffer direct transfer `(ptr, len, offset)`.

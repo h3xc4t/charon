@@ -539,8 +539,9 @@ impl<A: Access> Reservation<A> {
         self.core.count
     }
 
-    /// The granule table, for tests that change granules directly.
-    #[cfg(test)]
+    /// The granule table, for tests that change granules directly (none
+    /// runs under Miri).
+    #[cfg(all(test, not(miri)))]
     pub(crate) const fn core(&self) -> &Granules {
         &self.core
     }
@@ -873,6 +874,7 @@ unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     fn one() -> NonZeroU32 {
         NonZeroU32::MIN
     }
