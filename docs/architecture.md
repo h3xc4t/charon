@@ -789,7 +789,11 @@ the caller creates it, before the scope, as a slab's free list is.
   read as zero bytes, as on Unix.
 - **Blocking pool:** `crossbeam-channel` job and result channels, workers
   spawned with `std::thread::scope` that borrow a per-slot state array and
-  the notifier. Cancelling withdraws a job no worker has started; a running
+  the notifier. `Engine::scope` runs its closure only once every spawned
+  worker is running (each reports after setting itself up), so no worker
+  is still starting, or allocating its stacks, once the caller holds the
+  engine (`tests/limits.rs` lowers the address-space limit right then).
+  Cancelling withdraws a job no worker has started; a running
   job finishes. On Windows the pool runs "current position" transfers only
   on handles opened for synchronous I/O: without an `OVERLAPPED`, Windows
   does not wait for a transfer on an overlapped handle.
