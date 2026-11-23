@@ -1413,21 +1413,30 @@ fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
 #[derive(Debug)]
 enum PendingStreamItem {
     Accept(OwnedDescriptor),
+    Recv(ReceivedBuffer),
+    Ended,
+}
+
+/// A completed receive held by the engine before a consumer borrows its bytes.
+/// Moving this token preserves the selected ring entry or staged pool buffer.
+/// Its consumer must materialize or recycle it before the engine tears down.
+#[must_use]
+#[derive(Debug)]
+enum ReceivedBuffer {
     #[cfg_attr(
         not(target_os = "linux"),
         expect(dead_code, reason = "only io_uring uses pbuf ring")
     )]
-    RecvRing {
+    Ring {
         buf_id: u16,
         len: usize,
     },
-    RecvPool {
+    Pool {
         buf_id: u16,
         len: usize,
     },
     /// An empty message on a message socket ([`ZeroRead::EmptyMessage`]).
-    RecvEmpty,
-    Ended,
+    Empty,
 }
 
 #[derive(Debug)]
@@ -4144,36 +4153,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
         let item = match output.item {
             PendingStreamItem::Accept(fd) => StreamItem::Accept(fd),
-            #[cfg(target_os = "linux")]
-            PendingStreamItem::RecvRing { buf_id, len }
-                if let Some(ring) = self.primary.pbuf_ring()
-                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
-                    // with `len` received bytes and has not received it back.
-                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
-            {
-                StreamItem::Recv(StreamBuf::from_leased(leased))
-            }
-            PendingStreamItem::RecvPool { buf_id, len }
-                if let Some(pool) = &self.stream_pool
-                    // SAFETY: the fallback single-shot receive into `buf_id`
-                    // completed with `len` bytes and no driver holds it anymore.
-                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
-            {
-                StreamItem::Recv(StreamBuf::from_leased(leased))
-            }
-            PendingStreamItem::RecvEmpty => StreamItem::Recv(StreamBuf::empty()),
-            // The lease could not be taken: give the buffer back rather than
-            // leave it counted as leased, which would keep the pool's slab
-            // mapped for good when the pool drops.
-            PendingStreamItem::RecvRing { buf_id, .. } => {
-                self.recycle_ring_buf(buf_id);
-                StreamItem::Ended
-            }
-            PendingStreamItem::RecvPool { buf_id, .. } => {
-                if let Some(pool) = &self.stream_pool {
-                    pool.abort_staged(buf_id).ok();
-                }
-                StreamItem::Ended
+            PendingStreamItem::Recv(buffer) => {
+                self.lease_received_buffer(buffer).map_or(StreamItem::Ended, StreamItem::Recv)
             }
             PendingStreamItem::Ended => StreamItem::Ended,
         };
@@ -4181,6 +4162,46 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             (true, _) => StreamEvent::next(output.id, item),
             (false, Some(outcome)) => StreamEvent::finish(output.id, item, outcome),
             (false, None) => StreamEvent::ended(output.id, TerminalOutcome::Completed(0)),
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "each selected buffer can be claimed only once"
+    )]
+    fn lease_received_buffer(&self, buffer: ReceivedBuffer) -> Option<StreamBuf<'_, 'env>> {
+        match buffer {
+            #[cfg(target_os = "linux")]
+            ReceivedBuffer::Ring { buf_id, len }
+                if let Some(ring) = self.primary.pbuf_ring()
+                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
+                    // with `len` received bytes and has not received it back.
+                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
+            {
+                Some(StreamBuf::from_leased(leased))
+            }
+            ReceivedBuffer::Pool { buf_id, len }
+                if let Some(pool) = &self.stream_pool
+                    // SAFETY: the fallback single-shot receive into `buf_id`
+                    // completed with `len` bytes and no driver holds it anymore.
+                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
+            {
+                Some(StreamBuf::from_leased(leased))
+            }
+            ReceivedBuffer::Empty => Some(StreamBuf::empty()),
+            // The lease could not be taken: give the buffer back rather than
+            // leave it counted as leased, which would keep the pool's slab
+            // mapped for good when the pool drops.
+            ReceivedBuffer::Ring { buf_id, .. } => {
+                self.recycle_ring_buf(buf_id);
+                None
+            }
+            ReceivedBuffer::Pool { buf_id, .. } => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                None
+            }
         }
     }
 
@@ -4466,7 +4487,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     id,
                     more: event.more,
                     terminal: (!event.more).then_some(TerminalOutcome::Completed(bytes)),
-                    item: PendingStreamItem::RecvRing { buf_id, len: usize_from(bytes) },
+                    item: PendingStreamItem::Recv(ReceivedBuffer::Ring {
+                        buf_id,
+                        len: usize_from(bytes),
+                    }),
                 })
             }
             Err(error) => {
@@ -4500,7 +4524,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
-        let item = PendingStreamItem::RecvEmpty;
+        let item = PendingStreamItem::Recv(ReceivedBuffer::Empty);
         if more {
             return PendingStreamOutput { id, more: true, terminal: None, item };
         }
@@ -4667,7 +4691,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 {
                     pool.abort_staged(buf_id).ok();
                 }
-                (0, PendingStreamItem::RecvEmpty)
+                (0, PendingStreamItem::Recv(ReceivedBuffer::Empty))
             }
             Ok(n) if n > 0 => {
                 let Some(buf_id) = prev_buf else {
@@ -4679,7 +4703,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                         Error::new(ErrorKind::InvalidInput),
                     );
                 };
-                (n, PendingStreamItem::RecvPool { buf_id, len: usize_from(n) })
+                (n, PendingStreamItem::Recv(ReceivedBuffer::Pool { buf_id, len: usize_from(n) }))
             }
             Ok(_) => {
                 if let Some(buf_id) = prev_buf
@@ -17303,6 +17327,44 @@ mod tests {
                 assert!(end2.is_terminal());
                 core::assert_matches!(end2.item, StreamItem::Ended);
                 core::assert_matches!(end2.terminal, Some(TerminalOutcome::Canceled(_)));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn received_buffer_survives_graph_progress_and_stream_cancellation() {
+        use std::io::Write as _;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.write_all(b"held").expect("send");
+                let output = engine.wait_stream_output().expect("wait").expect("item");
+                let PendingStreamItem::Recv(buffer) = output.item else {
+                    panic!("expected received buffer");
+                };
+                let _canceling = engine.cancel_stream(stream);
+                let graph = OpGraph::build(|g| {
+                    g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[])?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("build graph");
+                let tickets = engine.submit_graph(graph).expect("submit graph");
+                assert_eq!(
+                    outcomes_of(&graph_done(engine, &tickets)),
+                    [TerminalOutcome::Completed(0)]
+                );
+                let end = engine.wait_stream_event().expect("wait").expect("end");
+                assert!(end.is_terminal());
+                drop(end);
+                let leased = engine.lease_received_buffer(buffer).expect("buffer still held");
+                assert_eq!(leased.as_slice(), b"held");
             })
             .expect("engine");
         }
