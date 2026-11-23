@@ -781,6 +781,38 @@ unexecuted and unverified by test here):
   decision 35), or `vm::Vouch` (T2 `unsafe`, decision 45), never as safe
   `CpuAccessible`/`CpuWritable` memory (P1).
 
+### Zero-byte receives on receive streams
+
+A receive that returns zero bytes means different things by socket type.
+`submit_recv_stream` reads `SO_TYPE` once, before any backend starts:
+
+- **Message sockets (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`):** zero bytes
+  are an empty message, delivered as an empty `StreamItem::Recv` (no
+  buffer, `buf_id() == None`), and the stream goes on. `io_uring` ends a
+  multishot receive on a zero-byte result (observed on Linux 7.3: no
+  `IORING_CQE_F_MORE`, no buffer selected), so the engine starts it
+  again under the same slot, falling back to single-shot receives where
+  it is declined. Each zero-byte result is one event for the caller,
+  never a silent re-arm, so a socket that kept reading zero bytes would
+  pace with the caller rather than spin the engine. Observed on raw
+  sockets only (Linux 7.3): after `shutdown(SHUT_RD)` a connected UDP
+  socket's blocking receive returns zero and its non-blocking one
+  `EAGAIN`, and a Unix datagram socket returns `EAGAIN`; the engine's
+  receive path on a shut-down socket is not exercised by a test.
+- **`SOCK_SEQPACKET`:** an empty record and a closed peer both read as
+  zero bytes, and nothing tells them apart. Zero bytes end the stream
+  (`Completed(0)`), so an empty record ends it too; treating zero as a
+  record would never end a stream whose peer closed. No opt-in: the
+  other answer loops forever.
+- **Byte streams, pipes, anything else, or a type that cannot be
+  read:** zero bytes are the end.
+
+Pinned by `recv_stream_delivers_empty_datagrams_and_goes_on`,
+`recv_stream_restart_after_empty_datagram_falls_back`,
+`recv_stream_cancel_racing_an_empty_datagram_ends_once`,
+`recv_stream_seqpacket_ends_at_zero_bytes` and
+`zero_read_tells_message_sockets_from_the_rest`.
+
 ## Q7: a map refused at the limit may lose its granules
 
 **Behaviour.** `mremap(2)` refuses a move at the limit of mappings

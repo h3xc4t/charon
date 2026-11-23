@@ -103,12 +103,12 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 61 harnesses on the development machine
+Run with `cargo kani --lib`: 62 harnesses on the development machine
 (x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
 covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`,
 one in `direct.rs`, two in `stream.rs`,
-and 44 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
-`options`, `slab`, `vm`, `sys::console`, `sys::fcntl`, `sys::maps`,
+and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
+`options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
 
 | Module | Harness | Property |
@@ -131,6 +131,7 @@ and 44 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
 | `path.rs` | `addresses_are_kept_in_order_and_all_counted` | For up to `CAPACITY + 1` addresses, `Addrs::collect` counts every one and keeps the first `CAPACITY` in order, so an `AddrBuf` reports truncation; a worker's write reads back through the buffer |
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
+| `sys/mod.rs` | `scatter_extend_accepts_only_whole_pages_within_the_limit` | For every page size that is a power of two up to 64 KiB (every one the targets use; the bound keeps division by a symbolic page tractable) and any address, length and starting page count, `scatter_extend` accepts exactly the members that are whole pages at a page boundary and keep a Windows scatter/gather list within `MAX_SCATTER_PAGES`, adding exactly their pages; `fill_scatter_segments` builds lists and graph fusion merges members by it, so a fused direct vectored node is never refused where its members would run. Negative control: admitting `MAX_SCATTER_PAGES + 1` |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
 | `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved (decision 37) |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |

@@ -467,6 +467,51 @@ impl HeldDescriptor {
     }
 }
 
+/// Most OS memory pages one Windows `ReadFileScatter` / `WriteFileGather`
+/// segment list covers (plus one null terminator entry).
+pub(crate) const MAX_SCATTER_PAGES: usize = 128;
+
+/// The pages a scatter/gather list covers once a member at `addr` of `len`
+/// bytes joins a list already covering `pages_so_far`, or `None` if the
+/// member is not whole pages at a page boundary or the list would pass
+/// [`MAX_SCATTER_PAGES`].
+///
+/// The one rule for Windows' page lists: `fill_scatter_segments` builds
+/// them by it and graph fusion only merges members that keep it, so a
+/// fused `ReadvDirect`/`WritevDirect` is never refused where its scalar
+/// members would run. Pure, so it is tested and proven on every target.
+pub(crate) const fn scatter_extend(
+    page: usize,
+    pages_so_far: usize,
+    addr: usize,
+    len: usize,
+) -> Option<usize> {
+    let (Some(0), Some(0), Some(pages)) =
+        (addr.checked_rem(page), len.checked_rem(page), len.checked_div(page))
+    else {
+        return None;
+    };
+    match pages_so_far.checked_add(pages) {
+        Some(total) if total <= MAX_SCATTER_PAGES => Some(total),
+        Some(_) | None => None,
+    }
+}
+
+/// What a receive that returns zero bytes means on a descriptor.
+///
+/// Asked once, when a receive stream starts ([`os::zero_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ZeroRead {
+    /// The peer is done: a byte stream at its end, a pipe, or a
+    /// `SOCK_SEQPACKET` socket, where an empty record and a closed peer
+    /// both read as zero bytes and only the second may be assumed
+    /// without looping forever.
+    EndOfStream,
+    /// An empty message (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`); more may
+    /// follow.
+    EmptyMessage,
+}
+
 /// An operation as a driver sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Request<'a> {
@@ -1539,7 +1584,25 @@ impl<'env> Primary<'env> {
 mod tests {
     use core::ptr::NonNull;
 
-    use super::RawBuf;
+    use super::{MAX_SCATTER_PAGES, RawBuf, scatter_extend};
+
+    #[test]
+    fn scatter_extend_takes_whole_aligned_pages_up_to_the_limit() {
+        const PAGE: usize = 4096;
+        assert_eq!(scatter_extend(PAGE, 0, PAGE, 2 * PAGE), Some(2));
+        assert_eq!(scatter_extend(PAGE, 3, 0, PAGE), Some(4));
+        assert_eq!(
+            scatter_extend(PAGE, MAX_SCATTER_PAGES - 1, PAGE, PAGE),
+            Some(MAX_SCATTER_PAGES)
+        );
+        // Negative controls: a sector-aligned address, a partial page, the
+        // limit passed, a zero page size.
+        assert_eq!(scatter_extend(PAGE, 0, 512, PAGE), None);
+        assert_eq!(scatter_extend(PAGE, 0, PAGE, PAGE + 512), None);
+        assert_eq!(scatter_extend(PAGE, MAX_SCATTER_PAGES, PAGE, PAGE), None);
+        assert_eq!(scatter_extend(PAGE, usize::MAX, PAGE, PAGE), None);
+        assert_eq!(scatter_extend(0, 0, PAGE, PAGE), None);
+    }
 
     #[test]
     fn raw_buf_subrange_checks_bounds_and_offsets_pointer() {
@@ -1564,5 +1627,38 @@ mod tests {
         assert_eq!(empty_end.len, 0);
         assert!(raw.subrange(3, 2).is_none());
         assert!(raw.subrange(u32::MAX, 1).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{MAX_SCATTER_PAGES, scatter_extend};
+
+    /// Whatever `scatter_extend` accepts is whole pages at a page boundary
+    /// and keeps the list within [`MAX_SCATTER_PAGES`]; it adds exactly the
+    /// member's pages; and it accepts every such member (no false refusal).
+    /// Any address, length and starting count; page sizes are the powers of
+    /// two up to 64 KiB (every page size the targets use), which keeps the
+    /// solver's division by a symbolic page tractable.
+    #[kani::proof]
+    fn scatter_extend_accepts_only_whole_pages_within_the_limit() {
+        let shift: u32 = kani::any();
+        kani::assume(shift <= 16);
+        let page = 1_usize << shift;
+        let mask = page - 1;
+        let so_far: usize = kani::any();
+        let addr: usize = kani::any();
+        let len: usize = kani::any();
+        let fits = addr & mask == 0
+            && len & mask == 0
+            && so_far <= MAX_SCATTER_PAGES
+            && (len >> shift) <= MAX_SCATTER_PAGES - so_far;
+        match scatter_extend(page, so_far, addr, len) {
+            Some(total) => {
+                assert!(fits);
+                assert!(total == so_far + (len >> shift));
+            }
+            None => assert!(!fits),
+        }
     }
 }

@@ -229,6 +229,21 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     Ok(if socket_type == SOCK_STREAM { ResourceKind::Sequential } else { ResourceKind::Datagram })
 }
 
+/// What a zero-byte receive on `handle` means, by `SO_TYPE`.
+///
+/// Anything that is not a message socket, including a handle that is
+/// not a socket or whose type cannot be read, reads zero bytes only at
+/// its end; that answer is the one that never loops.
+pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
+    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM};
+    match socket_option(handle, SO_TYPE) {
+        Ok(kind) if kind == SOCK_DGRAM || kind == SOCK_RAW || kind == SOCK_RDM => {
+            super::ZeroRead::EmptyMessage
+        }
+        Ok(_) | Err(_) => super::ZeroRead::EndOfStream,
+    }
+}
+
 /// `getsockopt(SOL_SOCKET, option)` for an integer option.
 fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> {
     use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, WSAGetLastError, getsockopt};
@@ -645,14 +660,13 @@ fn transfer_at(
     }
 }
 
-/// Maximum number of OS memory pages covered by one Win32 `ReadFileScatter`
-/// / `WriteFileGather` segment list (plus one null terminator entry).
-pub(crate) const MAX_SCATTER_PAGES: usize = 128;
+pub(crate) use super::MAX_SCATTER_PAGES;
 
 /// Fills `segments` with one [`FILE_SEGMENT_ELEMENT`] per OS memory page across
 /// `bufs`, followed by a null entry (`Alignment = 0`). Rejects non-page-aligned
 /// addresses, non-page-multiple segment sizes, empty lists, or lists past
-/// [`MAX_SCATTER_PAGES`] pages with [`ErrorKind::InvalidInput`].
+/// [`MAX_SCATTER_PAGES`] pages with [`ErrorKind::InvalidInput`]: the rule of
+/// [`super::scatter_extend`], which graph fusion keeps too.
 pub(crate) fn fill_scatter_segments(
     bufs: &RawBufs,
     segments: &mut [FILE_SEGMENT_ELEMENT; MAX_SCATTER_PAGES + 1],
@@ -662,12 +676,11 @@ pub(crate) fn fill_scatter_segments(
         return Err(Error::new(ErrorKind::InvalidInput));
     }
     let mut idx = 0_usize;
+    let mut pages = 0_usize;
     for raw in bufs.iter() {
         let len = usize_from(raw.len);
-        if raw.ptr.as_ptr().addr().checked_rem(page) != Some(0) || len.checked_rem(page) != Some(0)
-        {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        pages = super::scatter_extend(page, pages, raw.ptr.as_ptr().addr(), len)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
         let mut off = 0_usize;
         while off < len {
             let slot = segments

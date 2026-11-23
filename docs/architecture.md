@@ -2716,6 +2716,11 @@ The questions previously open here are settled by Design decisions 6,
     recycling `buf_id` on `StreamBuf` drop (`PbufBook`); elsewhere (`epoll`,
     `kqueue`, `IOCP` recv) and on `-EINVAL`, the engine falls back
     transparently to single-shot re-arming backed by `StreamBufPool`.
+    On a message socket (`SO_TYPE` read at submission) a zero-byte receive
+    is an empty item and the stream goes on, the native multishot started
+    again since the kernel ends it there; elsewhere, `SOCK_SEQPACKET`
+    included, zero bytes end the stream (`docs/quirks.md`, "Zero-byte
+    receives on receive streams").
     `Config::stream_cq_reserve` enforces `stream_cq_headroom` across streams
     and single-shot operations, and `AcceptSetup` is applied to each accepted
     socket in both single-shot `SyscallOp::Accept` and `submit_accept_stream`

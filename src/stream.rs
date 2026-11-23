@@ -247,6 +247,12 @@ impl<'b> StreamBuf<'b, '_> {
     pub(crate) const fn from_leased(inner: LeasedBuf<'b>) -> Self {
         Self { inner, brand: PhantomData }
     }
+
+    /// An empty message, which holds no buffer.
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self::from_leased(LeasedBuf::empty())
+    }
 }
 
 impl StreamBuf<'_, '_> {
@@ -268,9 +274,10 @@ impl StreamBuf<'_, '_> {
         self.inner.len() == 0
     }
 
-    /// Provided-buffer ring identifier returned to the owning pool/ring on drop.
+    /// Provided-buffer ring identifier returned to the owning pool/ring on
+    /// drop, or `None` for an empty message, which holds no buffer.
     #[must_use]
-    pub const fn buf_id(&self) -> u16 {
+    pub const fn buf_id(&self) -> Option<u16> {
         self.inner.buf_id()
     }
 }
@@ -296,6 +303,12 @@ pub enum StreamItem<'b, 'e> {
     /// A connection accepted by a multishot accept stream.
     Accept(OwnedDescriptor),
     /// A received data chunk backed by a leased provided buffer.
+    ///
+    /// On a message socket (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`) each item
+    /// is one message, and an empty message is an empty buffer
+    /// ([`StreamBuf::is_empty`]) holding no buffer
+    /// ([`StreamBuf::buf_id`] is `None`); the stream goes on. On any other
+    /// descriptor zero bytes end the stream instead.
     Recv(StreamBuf<'b, 'e>),
     /// Stream termination with no additional descriptor or buffer (for example
     /// EOF, cancellation, `ENOBUFS` ring exhaustion, or a fatal error).

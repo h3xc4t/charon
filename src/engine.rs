@@ -80,7 +80,7 @@ use crate::stream::{
 use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
     Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
-    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait,
+    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead, scatter_extend,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -1383,6 +1383,8 @@ struct StreamState {
     target: HeldDescriptor,
     registered: Option<ResourceId<'static>>,
     setup: Option<AcceptSetup>,
+    /// What a zero-byte receive means on `target` (receive streams only).
+    zero_read: ZeroRead,
     canceling: bool,
     items_delivered: u64,
     pending_error: Option<Error>,
@@ -1423,6 +1425,8 @@ enum PendingStreamItem {
         buf_id: u16,
         len: usize,
     },
+    /// An empty message on a message socket ([`ZeroRead::EmptyMessage`]).
+    RecvEmpty,
     Ended,
 }
 
@@ -2795,7 +2799,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Ok(heapless::Vec::new());
         }
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
-        let vectored_cont = graph_vectored_mask(&graph);
+        let vectored_cont = graph_vectored_mask(&graph, scatter_page());
         let planned = graph.shape().plan_for_engine(
             self.plan_caps(),
             pipe_nodes,
@@ -3923,7 +3927,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(mode) = mode else {
             return Err(Error::new(ErrorKind::Unsupported));
         };
-        self.insert_stream_slot(StreamKind::Accept, mode, held, reg_id, setup, (index, generation))
+        let per_kind = (setup, ZeroRead::EndOfStream);
+        self.insert_stream_slot(
+            StreamKind::Accept,
+            mode,
+            held,
+            reg_id,
+            per_kind,
+            (index, generation),
+        )
     }
 
     /// Starts a multishot receive stream on `target` using the configured
@@ -3933,6 +3945,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// `IORING_OP_RECV` with `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` and
     /// transparently falls back to single-shot `Recv` over an internal stream
     /// buffer pool on `EINVAL` or unsupported backends.
+    ///
+    /// On a message socket (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`) an empty
+    /// message is an empty [`StreamItem::Recv`] and the stream goes on; on
+    /// anything else, `SOCK_SEQPACKET` included, a zero-byte receive ends
+    /// the stream with `Completed(0)` (`docs/quirks.md`).
     ///
     /// # Errors
     ///
@@ -3967,6 +3984,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Busy));
         };
         let held = resolved.persist()?;
+        // Asked before any backend starts, so nothing in flight can be
+        // orphaned by it; it cannot fail (an unknown type ends at zero).
+        let zero_read = crate::sys::os::zero_read(held.borrow());
         let reg_id = match target {
             TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
             TargetDescriptor::Borrowed(_) => None,
@@ -3991,7 +4011,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(mode) = mode else {
             return Err(Error::new(ErrorKind::Unsupported));
         };
-        self.insert_stream_slot(StreamKind::Recv, mode, held, reg_id, None, (index, generation))
+        let per_kind = (None, zero_read);
+        self.insert_stream_slot(StreamKind::Recv, mode, held, reg_id, per_kind, (index, generation))
     }
 
     /// Requests cancellation of an active multishot stream.
@@ -4035,7 +4056,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         mode: StreamMode,
         held: HeldDescriptor,
         reg_id: Option<ResourceId<'static>>,
-        setup: Option<AcceptSetup>,
+        (setup, zero_read): (Option<AcceptSetup>, ZeroRead),
         key: (u32, u16),
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
         let Some(vacant) = self.slots.vacant() else {
@@ -4054,6 +4075,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             target: held,
             registered: reg_id,
             setup,
+            zero_read,
             canceling: false,
             items_delivered: 0,
             pending_error: None,
@@ -4161,9 +4183,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             {
                 StreamItem::Recv(StreamBuf::from_leased(leased))
             }
-            PendingStreamItem::Ended
-            | PendingStreamItem::RecvRing { .. }
-            | PendingStreamItem::RecvPool { .. } => StreamItem::Ended,
+            PendingStreamItem::RecvEmpty => StreamItem::Recv(StreamBuf::empty()),
+            // The lease could not be taken: give the buffer back rather than
+            // leave it counted as leased, which would keep the pool's slab
+            // mapped for good when the pool drops.
+            PendingStreamItem::RecvRing { buf_id, .. } => {
+                self.recycle_ring_buf(buf_id);
+                StreamItem::Ended
+            }
+            PendingStreamItem::RecvPool { buf_id, .. } => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                StreamItem::Ended
+            }
+            PendingStreamItem::Ended => StreamItem::Ended,
         };
         match (output.more, output.terminal) {
             (true, _) => StreamEvent::next(output.id, item),
@@ -4394,12 +4428,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         id: StreamId,
         event: Event,
     ) -> Option<PendingStreamOutput> {
-        let (canceling, items_delivered) = {
+        let (canceling, items_delivered, zero_read) = {
             let flight = self.slots.get(index, generation)?;
             let FlightPhase::Stream(ref state) = flight.phase else {
                 return None;
             };
-            (state.canceling, state.items_delivered)
+            (state.canceling, state.items_delivered, state.zero_read)
         };
         if !event.more
             && items_delivered == 0
@@ -4410,6 +4444,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return None;
         }
         match event.result {
+            Ok(0) if zero_read == ZeroRead::EmptyMessage => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                Some(self.native_empty_message(index, generation, id, event.more, canceling))
+            }
             Ok(0) => {
                 if let Some(buf_id) = event.buf_id {
                     self.recycle_ring_buf(buf_id);
@@ -4460,6 +4500,78 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    /// An empty message on a native receive stream: one event for the
+    /// caller, never a silent re-arm, so a descriptor that keeps reading
+    /// zero bytes paces with the caller instead of spinning in
+    /// [`wait_stream_event`](Self::wait_stream_event).
+    ///
+    /// `io_uring` ends a multishot receive on a zero-byte result (observed:
+    /// `more == false`, no buffer selected), so unless the stream is being
+    /// cancelled it is started again under the same cookie; a failed start
+    /// queues its error as the stream's terminal event.
+    fn native_empty_message(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        more: bool,
+        canceling: bool,
+    ) -> PendingStreamOutput {
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+        }
+        let item = PendingStreamItem::RecvEmpty;
+        if more {
+            return PendingStreamOutput { id, more: true, terminal: None, item };
+        }
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(0)),
+                item,
+            };
+        }
+        self.rearm_native_recv(index, generation);
+        PendingStreamOutput { id, more: true, terminal: None, item }
+    }
+
+    /// Starts the native multishot receive of a stream whose last one
+    /// ended; falls back to single-shot receives where it declines, and
+    /// queues the error as the stream's terminal event where neither
+    /// starts.
+    fn rearm_native_recv(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
+        let started = match self.primary.pbuf_bgid() {
+            Some(bgid) => {
+                let Some(flight) = self.slots.get(index, generation) else {
+                    return;
+                };
+                let FlightPhase::Stream(ref state) = flight.phase else {
+                    return;
+                };
+                let registered =
+                    state.registered.and_then(|id| self.files.get(id.index, id.generation));
+                let target = Target { descriptor: state.target.borrow(), registered };
+                self.primary.start(cookie, &Request::RecvMultishot { target, bgid })
+            }
+            None => Start::Declined,
+        };
+        let error = match started {
+            Start::Accepted => return,
+            Start::Declined if self.try_fallback_recv_from_native(index, generation) => return,
+            Start::Declined => Error::new(ErrorKind::Unsupported),
+            Start::Rejected(error) => error,
+        };
+        self.stream_ready.push_back(Event::new(cookie, Err(error)));
+    }
+
     fn step_fallback_accept(
         &mut self,
         index: u32,
@@ -4481,41 +4593,72 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 Error::new(ErrorKind::InvalidInput),
             );
         };
-        let (canceling, setup, rearm_started) = {
-            let flight = self.slots.get_mut(index, generation)?;
-            let FlightPhase::Stream(ref mut state) = flight.phase else {
+        let (canceling, setup) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
                 return None;
             };
-            if let Some(setup) = state.setup
-                && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
-            {
-                drop(fd);
-                return self.finish_stream_error(index, generation, id, false, error);
-            }
-            state.items_delivered = state.items_delivered.saturating_add(1);
-            if state.canceling {
-                (true, state.setup, Start::Declined)
-            } else {
-                let slot = u24::try_new(index).ok()?;
-                let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
-                let registered =
-                    state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
-                let target = Target { descriptor: state.target.borrow(), registered };
-                let started = self.primary.start(cookie, &Request::Accept { target });
-                (false, state.setup, started)
-            }
+            (state.canceling, state.setup)
         };
-        let _ = setup;
-        let more = !canceling && matches!(rearm_started, Start::Accepted);
-        if !more {
-            self.remove_stream_slot(index, generation);
+        if let Some(setup) = setup
+            && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
+        {
+            drop(fd);
+            return self.finish_stream_error(index, generation, id, false, error);
         }
-        Some(PendingStreamOutput {
-            id,
-            more,
-            terminal: (!more).then_some(TerminalOutcome::Completed(0)),
-            item: PendingStreamItem::Accept(fd),
-        })
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+        }
+        let item = PendingStreamItem::Accept(fd);
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return Some(PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(0)),
+                item,
+            });
+        }
+        self.rearm_fallback_accept(index, generation);
+        Some(PendingStreamOutput { id, more: true, terminal: None, item })
+    }
+
+    /// Starts the next single-shot accept of a fallback accept stream; a
+    /// failed start is queued as the stream's terminal event, after the
+    /// connection already accepted, as
+    /// [`rearm_fallback_recv_after_data`](Self::rearm_fallback_recv_after_data)
+    /// does for receives.
+    fn rearm_fallback_accept(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return;
+            };
+            let registered =
+                state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Accept { target })
+        };
+        let in_flight = matches!(started, Start::Accepted);
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackAccept { in_flight };
+        }
+        let error = match started {
+            Start::Accepted => return,
+            Start::Declined => Error::new(ErrorKind::Unsupported),
+            Start::Rejected(error) => error,
+        };
+        self.stream_ready.push_back(Event::new(cookie, Err(error)));
     }
 
     fn step_fallback_recv(
@@ -4525,7 +4668,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         id: StreamId,
         event: Event,
     ) -> Option<PendingStreamOutput> {
-        let (prev_buf, canceling) = {
+        let (prev_buf, canceling, zero_read) = {
             let flight = self.slots.get_mut(index, generation)?;
             let FlightPhase::Stream(ref mut state) = flight.phase else {
                 return None;
@@ -4535,10 +4678,31 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             } else {
                 None
             };
-            (prev, state.canceling)
+            (prev, state.canceling, state.zero_read)
         };
-        let bytes = match event.result {
-            Ok(n) if n > 0 => n,
+        let (bytes, item) = match event.result {
+            Ok(0) if zero_read == ZeroRead::EmptyMessage => {
+                // The staged buffer holds nothing: give it back now rather
+                // than pin it for an empty item.
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                (0, PendingStreamItem::RecvEmpty)
+            }
+            Ok(n) if n > 0 => {
+                let Some(buf_id) = prev_buf else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        false,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                (n, PendingStreamItem::RecvPool { buf_id, len: usize_from(n) })
+            }
             Ok(_) => {
                 if let Some(buf_id) = prev_buf
                     && let Some(pool) = self.stream_pool.as_ref()
@@ -4562,22 +4726,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return self.finish_stream_error(index, generation, id, false, error);
             }
         };
-        let Some(buf_id) = prev_buf else {
-            return self.finish_stream_error(
-                index,
-                generation,
-                id,
-                false,
-                Error::new(ErrorKind::InvalidInput),
-            );
-        };
         if canceling {
             self.remove_stream_slot(index, generation);
             return Some(PendingStreamOutput {
                 id,
                 more: false,
                 terminal: Some(TerminalOutcome::Completed(bytes)),
-                item: PendingStreamItem::RecvPool { buf_id, len: usize_from(bytes) },
+                item,
             });
         }
         let next_mode = self.rearm_fallback_recv_after_data(index, generation);
@@ -4587,12 +4742,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             state.items_delivered = state.items_delivered.saturating_add(1);
             state.mode = next_mode;
         }
-        Some(PendingStreamOutput {
-            id,
-            more: true,
-            terminal: None,
-            item: PendingStreamItem::RecvPool { buf_id, len: usize_from(bytes) },
-        })
+        Some(PendingStreamOutput { id, more: true, terminal: None, item })
     }
 
     fn rearm_fallback_recv_after_data(&mut self, index: u32, generation: u16) -> StreamMode {
@@ -5050,7 +5200,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .flatten();
         loop {
             while self.reap().is_some() {}
-            while self.next_stream_output().is_some() {}
+            while let Some(output) = self.next_stream_output() {
+                self.discard_stream_output(output);
+            }
             if self.slots.is_empty() {
                 return Ok(());
             }
@@ -5062,9 +5214,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 // A completion drained is dropped; `None` means the table is
                 // empty, which the next round reports.
                 None if self.slots.len() > usize_from(self.active_streams) => drop(self.wait()?),
-                None => drop(self.wait_stream_output()?),
+                None => self.wait_and_discard_stream_output()?,
             }
         }
+    }
+
+    /// Waits for the next stream event and discards it
+    /// ([`discard_stream_output`](Self::discard_stream_output)).
+    fn wait_and_discard_stream_output(&mut self) -> Result<(), Error> {
+        if let Some(output) = self.wait_stream_output()? {
+            self.discard_stream_output(output);
+        }
+        Ok(())
+    }
+
+    /// Drops a stream event no caller will see, through the same leases a
+    /// delivered one takes, so every buffer goes back to its pool or ring
+    /// and an accepted descriptor is closed.
+    fn discard_stream_output(&self, output: PendingStreamOutput) {
+        drop(self.materialize_stream_event(output));
     }
 
     /// Waits for an operation the kernel holds whatever the engine does,
@@ -5082,6 +5250,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.primary.poll_for(&mut self.incoming, left)?;
         self.sort_incoming();
         Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) fn stream_pool_available(&self) -> Option<u16> {
+        self.stream_pool.as_ref().map(StreamBufPool::available_count)
     }
 
     #[cfg(all(test, target_os = "linux", not(miri)))]
@@ -5930,6 +6103,8 @@ struct VectoredMemberMeta<'e> {
     mode: VectoredMode,
     offset: u64,
     len: u32,
+    /// The buffer's address, for page lists ([`scatter_page`]).
+    addr: usize,
 }
 
 fn vectored_member_meta<'e, S: KernelSource>(
@@ -5973,9 +6148,9 @@ fn vectored_read_meta<'e, S: KernelSource>(
     if buf.protection() != Protection::ReadWrite {
         return None;
     }
-    let (_, cap, _) = buf.raw_parts();
+    let (ptr, cap, _) = buf.raw_parts();
     let len = u32::try_from(cap).ok().filter(|&l| l > 0)?;
-    Some(VectoredMemberMeta { id, mode, offset, len })
+    Some(VectoredMemberMeta { id, mode, offset, len, addr: ptr.as_ptr().addr() })
 }
 
 fn vectored_write_meta<'e, S: KernelSource>(
@@ -5984,9 +6159,9 @@ fn vectored_write_meta<'e, S: KernelSource>(
     offset: u64,
     mode: VectoredMode,
 ) -> Option<VectoredMemberMeta<'e>> {
-    let (_, _, used) = buf.raw_parts();
+    let (ptr, _, used) = buf.raw_parts();
     let len = u32::try_from(used).ok().filter(|&l| l > 0)?;
-    Some(VectoredMemberMeta { id, mode, offset, len })
+    Some(VectoredMemberMeta { id, mode, offset, len, addr: ptr.as_ptr().addr() })
 }
 
 fn record_vectored_edge(
@@ -6009,7 +6184,40 @@ fn record_vectored_edge(
     }
 }
 
-fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>) -> u64 {
+/// The page size of the list direct vectored I/O is built from on this
+/// target (Windows' `ReadFileScatter` / `WriteFileGather`, the only route
+/// there), or `None` where no page list limits it.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other targets'")]
+fn scatter_page() -> Option<usize> {
+    Some(crate::sys::windows::page_size())
+}
+
+/// No page list limits vectored I/O off Windows.
+#[cfg(not(windows))]
+const fn scatter_page() -> Option<usize> {
+    None
+}
+
+/// The pages a run covers with `meta` appended to a run covering
+/// `so_far`: `Some(0)` where no page list applies (`page` is `None`),
+/// `None` where the member would break the list's rule
+/// ([`scatter_extend`]) or the run already does.
+fn run_pages(
+    page: Option<usize>,
+    so_far: Option<usize>,
+    meta: &VectoredMemberMeta<'_>,
+) -> Option<usize> {
+    let Some(page) = page else {
+        return Some(0);
+    };
+    scatter_extend(page, so_far?, meta.addr, usize_from(meta.len))
+}
+
+/// Which nodes continue a contiguous vectored run (`Shape::plan`'s
+/// `vectored_cont`). With `page`, a run also keeps Windows' page-list
+/// rule, so a fused node never fails where its members would not.
+fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>, page: Option<usize>) -> u64 {
     let mut in_count = [0_u16; MAX_NODES];
     let mut out_count = [0_u16; MAX_NODES];
     let mut sole_pred = [None; MAX_NODES];
@@ -6018,6 +6226,7 @@ fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>) -> u64 {
     }
     let mut run_len = [1_u8; MAX_NODES];
     let mut run_bytes = [0_u32; MAX_NODES];
+    let mut run_page_count = [None::<usize>; MAX_NODES];
     let mut mask = 0_u64;
     let metas: heapless::Vec<_, MAX_NODES> = graph.ops().iter().map(vectored_member_meta).collect();
     for cur in 0..graph.len() {
@@ -6026,6 +6235,9 @@ fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>) -> u64 {
         };
         if let Some(slot) = run_bytes.get_mut(cur) {
             *slot = cur_meta.len;
+        }
+        if let Some(slot) = run_page_count.get_mut(cur) {
+            *slot = run_pages(page, Some(0), cur_meta);
         }
         let Some(prev) = sole_pred.get(cur).copied().flatten().map(usize::from) else {
             continue;
@@ -6044,8 +6256,15 @@ fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>) -> u64 {
         let Some(new_bytes) = prev_bytes.checked_add(cur_meta.len) else {
             continue;
         };
+        let prev_pages = run_page_count.get(prev).copied().flatten();
+        let Some(new_pages) = run_pages(page, prev_pages, cur_meta) else {
+            continue;
+        };
         if contiguous && usize::from(prev_len) < MAX_IOV {
             mask |= steps::bit(cur);
+            if let Some(slot) = run_page_count.get_mut(cur) {
+                *slot = Some(new_pages);
+            }
             if let Some(slot) = run_len.get_mut(cur) {
                 *slot = prev_len.saturating_add(1);
             }
@@ -16493,6 +16712,60 @@ mod tests {
         }
     }
 
+    /// Fusion keeps Windows' page-list rule when a page size is given:
+    /// members must be whole pages at a page boundary and a run at most
+    /// `MAX_SCATTER_PAGES` pages; without one (every other target) only
+    /// contiguity and `MAX_IOV` limit it.
+    #[test]
+    fn vectored_fusion_keeps_the_page_list_rule() {
+        use crate::graph::NodeId;
+        use crate::sys::MAX_SCATTER_PAGES;
+
+        const PAGE: usize = 4096;
+        fn reads(id: ResourceId<'_>, bufs: [IoBuf<Heap, Unsubmitted>; 3]) -> OpGraph<'_, Heap> {
+            OpGraph::build(|g| {
+                let mut prev: Option<NodeId> = None;
+                let mut offset = 0_u64;
+                for buf in bufs {
+                    let len = u64::try_from(buf.raw_parts().1).expect("len");
+                    let deps: &[NodeId] = match &prev {
+                        Some(node) => core::slice::from_ref(node),
+                        None => &[],
+                    };
+                    let node = g.add(
+                        SyscallOp::Read { target: id.into(), buf, offset: Some(offset) },
+                        deps,
+                    )?;
+                    prev = Some(node);
+                    offset += len;
+                }
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph")
+        }
+        let aligned = |len| IoBuf::new(Heap::aligned(len, PAGE).expect("aligned"));
+        let both = steps::bit(1) | steps::bit(2);
+
+        each(&[EPOLL], |engine| {
+            let id = ResourceId::from(engine.register(memfd()).expect("register"));
+            // Whole aligned pages fuse with or without the rule.
+            let g = reads(id, [aligned(PAGE), aligned(2 * PAGE), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), both);
+
+            // A partial page fuses only without the rule (negative control).
+            let g = reads(id, [aligned(PAGE), aligned(512), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), 0);
+
+            // 64 + 64 pages reach the limit; a third member starts anew.
+            let half = MAX_SCATTER_PAGES / 2 * PAGE;
+            let g = reads(id, [aligned(half), aligned(half), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), steps::bit(1));
+        });
+    }
+
     #[test]
     fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
         each(&ALL, |engine| {
@@ -16961,6 +17234,37 @@ mod tests {
         });
     }
 
+    /// A fallback accept stream whose next accept cannot start delivers the
+    /// connection it accepted, then ends failed with that start's error
+    /// rather than as if it had completed.
+    #[test]
+    fn accept_stream_reports_a_failed_restart() {
+        let cfg = config(URING).with_stream_buffers(4);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            engine.decline_on_uring(SyscallOpKind::AcceptMultishot);
+            let (listener, addr) = listener();
+            let ticket =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept stream");
+            // The single-shot accept is in flight; the next one will be refused.
+            engine.decline_on_uring(SyscallOpKind::Accept);
+            let _client = std::net::TcpStream::connect(addr).expect("connect");
+            {
+                let ev = engine.wait_stream_event().expect("wait").expect("accepted");
+                assert_eq!(ev.id, ticket.id());
+                assert!(ev.more, "the accepted connection is not the end");
+                assert!(matches!(ev.item, StreamItem::Accept(_)));
+            }
+            let end = engine.wait_stream_event().expect("wait").expect("end");
+            assert!(end.is_terminal());
+            assert!(matches!(end.item, StreamItem::Ended));
+            assert!(matches!(
+                end.terminal,
+                Some(TerminalOutcome::Failed { error, .. }) if error.kind() == ErrorKind::Unsupported
+            ));
+        })
+        .expect("engine");
+    }
+
     #[test]
     fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
         use std::io::Write as _;
@@ -17071,6 +17375,172 @@ mod tests {
                     assert_eq!(buf2.as_slice(), b"second");
                 }
                 drop(tx);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Received bytes no caller collected go back to the stream pool at
+    /// teardown, so the pool's slab is freed rather than kept for good.
+    #[test]
+    fn teardown_returns_undelivered_stream_buffers_to_the_pool() {
+        use std::io::Write as _;
+
+        for (backends, force_decline) in [(URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                // A first item, collected, re-arms the receive...
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.write_all(b"first").expect("write first");
+                assert_eq!(next_recv(engine), (true, Some(b"first".to_vec()), None));
+                // ...which completes with bytes nobody collects.
+                tx.write_all(b"unread").expect("write unread");
+                thread::sleep(Duration::from_millis(50));
+                // Collect the completion into the stream queue (epoll reads
+                // on readiness here), so the cancel in `drain` finds it done.
+                assert!(engine.reap().is_none(), "no single-shot work");
+                engine.drain().expect("drain");
+                assert_eq!(engine.stream_pool_available(), Some(4), "every buffer returned");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Waits for the next event of a receive stream and returns what it
+    /// carried: `Some(bytes)` for a received item, `None` for `Ended`.
+    fn next_recv(
+        engine: &mut Engine<'_, Heap>,
+    ) -> (bool, Option<Vec<u8>>, Option<TerminalOutcome>) {
+        let ev = engine.wait_stream_event().expect("wait").expect("event");
+        assert!(!matches!(ev.item, StreamItem::Accept(_)), "accept item on a receive stream");
+        let bytes = match ev.item {
+            StreamItem::Recv(buf) => {
+                assert_eq!(
+                    buf.is_empty(),
+                    buf.buf_id().is_none(),
+                    "only an empty item holds no buffer"
+                );
+                Some(buf.as_slice().to_vec())
+            }
+            StreamItem::Ended | StreamItem::Accept(_) => None,
+        };
+        (ev.more, bytes, ev.terminal)
+    }
+
+    /// An empty datagram is an item, not the end: the stream delivers it
+    /// and the message after it, several times over (the native multishot,
+    /// which the kernel ends at zero bytes, is started again each time).
+    #[test]
+    fn recv_stream_delivers_empty_datagrams_and_goes_on() {
+        use std::os::unix::net::UnixDatagram;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = UnixDatagram::pair().expect("pair");
+                let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                for _ in 0..3 {
+                    tx.send(b"").expect("send empty");
+                    tx.send(b"next").expect("send next");
+                    assert_eq!(next_recv(engine), (true, Some(Vec::new()), None));
+                    assert_eq!(next_recv(engine), (true, Some(b"next".to_vec()), None));
+                }
+                let _canceling = engine.cancel_stream(ticket);
+                let (more, item, terminal) = next_recv(engine);
+                assert!(!more);
+                assert_eq!(item, None);
+                assert!(matches!(terminal, Some(TerminalOutcome::Canceled(_))));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// The native multishot started again after an empty datagram falls
+    /// back to single-shot receives when `io_uring` declines it.
+    #[test]
+    fn recv_stream_restart_after_empty_datagram_falls_back() {
+        use std::os::unix::net::UnixDatagram;
+
+        let cfg = config(URING).with_stream_buffers(4).with_stream_buffer_size(64);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let (tx, rx) = UnixDatagram::pair().expect("pair");
+            let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+            engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+            tx.send(b"").expect("send empty");
+            tx.send(b"next").expect("send next");
+            assert_eq!(next_recv(engine), (true, Some(Vec::new()), None));
+            assert_eq!(next_recv(engine), (true, Some(b"next".to_vec()), None));
+        })
+        .expect("engine");
+    }
+
+    /// A cancel racing an empty datagram ends the stream exactly once,
+    /// either cancelled or with the empty item as its last.
+    #[test]
+    fn recv_stream_cancel_racing_an_empty_datagram_ends_once() {
+        use std::os::unix::net::UnixDatagram;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = UnixDatagram::pair().expect("pair");
+                let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.send(b"").expect("send empty");
+                let _canceling = engine.cancel_stream(ticket);
+                loop {
+                    let (more, item, terminal) = next_recv(engine);
+                    if more {
+                        assert_eq!(item, Some(Vec::new()));
+                        continue;
+                    }
+                    assert!(matches!(
+                        (item, terminal),
+                        (None, Some(TerminalOutcome::Canceled(_)))
+                            | (Some(_), Some(TerminalOutcome::Completed(0)))
+                    ));
+                    break;
+                }
+                assert!(engine.wait_stream_event().expect("wait").is_none(), "ended once");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// `SOCK_SEQPACKET` keeps zero bytes as the end: its closed peer reads
+    /// exactly like an empty record, and only the end can be assumed
+    /// without looping forever (negative control for the datagram rule).
+    #[test]
+    fn recv_stream_seqpacket_ends_at_zero_bytes() {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = socketpair(
+                    AddressFamily::UNIX,
+                    SocketType::SEQPACKET,
+                    SocketFlags::CLOEXEC,
+                    None,
+                )
+                .expect("seqpacket");
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                rustix::net::send(&tx, b"rec", rustix::net::SendFlags::empty()).expect("send");
+                assert_eq!(next_recv(engine), (true, Some(b"rec".to_vec()), None));
+                drop(tx);
+                assert_eq!(next_recv(engine), (false, None, Some(TerminalOutcome::Completed(0))));
             })
             .expect("engine");
         }

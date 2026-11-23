@@ -157,6 +157,8 @@ impl fmt::Debug for BufferSlab {
 
 /// Which backing structure owns a [`LeasedBuf`] and receives `buf_id` on drop.
 enum LeaseOwner<'b> {
+    /// An empty message, received into no buffer: nothing to give back.
+    Nothing,
     Pool(&'b StreamBufPool),
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, expect(dead_code, reason = "kernel pbuf ring not created under Miri"))]
@@ -175,6 +177,13 @@ pub(crate) struct LeasedBuf<'b> {
 }
 
 impl<'b> LeasedBuf<'b> {
+    /// A zero-length view holding no buffer, for an empty message whose
+    /// receive left no buffer selected (a datagram on `io_uring`) or gave
+    /// its staged one back.
+    pub(crate) const fn empty() -> Self {
+        Self { ptr: NonNull::dangling(), len: 0, buf_id: 0, owner: LeaseOwner::Nothing }
+    }
+
     const fn from_pool(ptr: NonNull<u8>, len: usize, buf_id: u16, pool: &'b StreamBufPool) -> Self {
         Self { ptr, len, buf_id, owner: LeaseOwner::Pool(pool) }
     }
@@ -193,10 +202,12 @@ impl<'b> LeasedBuf<'b> {
     /// Read-only view of the `len` received bytes.
     #[must_use]
     pub(crate) const fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` points into the owning `BufferSlab`'s zero-initialised
-        // allocation for at least `buf_size >= self.len` bytes; `buf_id` is
-        // leased for the full lifetime of `self`, so neither the kernel nor any
-        // software driver writes to it until `Drop` releases it back.
+        // SAFETY: either `self.len` is 0 and `self.ptr` is non-null and
+        // aligned for `u8` (`empty`), or `self.ptr` points into the owning
+        // `BufferSlab`'s zero-initialised allocation for at least
+        // `buf_size >= self.len` bytes and `buf_id` is leased for the full
+        // lifetime of `self`, so neither the kernel nor any software driver
+        // writes to it until `Drop` releases it back.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
@@ -206,16 +217,23 @@ impl<'b> LeasedBuf<'b> {
         self.len
     }
 
-    /// Buffer identifier within the owning ring or pool.
+    /// Buffer identifier within the owning ring or pool, or `None` for an
+    /// empty message that holds no buffer.
     #[must_use]
-    pub(crate) const fn buf_id(&self) -> u16 {
-        self.buf_id
+    pub(crate) const fn buf_id(&self) -> Option<u16> {
+        match self.owner {
+            LeaseOwner::Nothing => None,
+            LeaseOwner::Pool(_) => Some(self.buf_id),
+            #[cfg(target_os = "linux")]
+            LeaseOwner::Ring(_) => Some(self.buf_id),
+        }
     }
 }
 
 impl Drop for LeasedBuf<'_> {
     fn drop(&mut self) {
         match self.owner {
+            LeaseOwner::Nothing => {}
             LeaseOwner::Pool(pool) => pool.recycle_from_drop(self.buf_id),
             #[cfg(target_os = "linux")]
             LeaseOwner::Ring(ring) => {
@@ -958,7 +976,7 @@ mod tests {
         // SAFETY: simulated write completed above.
         let leased0 = unsafe { pool.commit_staged(id0, payload.len()) }.expect("commit 0");
         let stream_buf = StreamBuf::from_leased(leased0);
-        assert_eq!(stream_buf.buf_id(), id0);
+        assert_eq!(stream_buf.buf_id(), Some(id0));
         assert_eq!(stream_buf.len(), payload.len());
         assert!(!stream_buf.is_empty());
         assert_eq!(stream_buf.as_slice(), payload);
@@ -1001,6 +1019,20 @@ mod tests {
         assert_eq!(StreamBufPool::new(0, 64).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(StreamBufPool::new(3, 64).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(StreamBufPool::new(4, 0).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn empty_message_holds_no_buffer_and_drops_without_touching_a_pool() {
+        let pool = StreamBufPool::new(4, 64).expect("pool");
+        let empty = StreamBuf::from_leased(LeasedBuf::empty());
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), b"");
+        assert_eq!(empty.buf_id(), None);
+        drop(empty);
+        // Negative control: the pool's books are untouched.
+        assert_eq!(pool.available_count(), 4);
+        assert_eq!(pool.leased_count(), 0);
     }
 
     #[cfg(target_os = "linux")]
