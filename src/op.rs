@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::options::{OpenSetup, SocketSetup};
+use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -97,6 +97,8 @@ flat_enum! {
         Socket,
         /// Accept a connection.
         Accept,
+        /// Accept multiple connections in a stream.
+        AcceptMultishot,
         /// Connect a socket.
         Connect,
         /// Give a socket its local address.
@@ -107,6 +109,8 @@ flat_enum! {
         Send,
         /// Receive on a socket.
         Recv,
+        /// Receive multiple chunks in a stream.
+        RecvMultishot,
         /// Send without copying into kernel buffers.
         SendZeroCopy,
         /// Receive without copying out of kernel buffers.
@@ -947,6 +951,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     Accept {
         /// The listening socket.
         target: TargetDescriptor<'e, 'fd>,
+        /// Optional options applied to each accepted socket before completion,
+        /// copied into the engine at submission.
+        setup: Option<&'fd AcceptSetup>,
     },
     /// Connect a socket to `address`. Readiness backends require a
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
@@ -1594,9 +1601,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
             Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
-            Self::Accept { target } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
-                SyscallOp::Accept { target: t }
+            Self::Accept { target, setup } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Accept { target, setup });
+                };
+                SyscallOp::Accept { target: t, setup }
             }
             Self::Connect { target, address } => {
                 let Some(t) = unbranded(target) else {
@@ -1765,7 +1774,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
             | Self::SendZeroCopy { target, .. }
-            | Self::Accept { target }
+            | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }

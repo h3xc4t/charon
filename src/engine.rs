@@ -59,10 +59,11 @@ use crate::graph::{
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, Endpoint,
-    FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind,
-    TargetDescriptor, TerminalOutcome, Ticket,
+    Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
+    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
+    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
+use crate::options::AcceptSetup;
 use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
@@ -72,9 +73,14 @@ use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind, Seek
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
+use crate::stream::{
+    PbufBook, StreamBuf, StreamCanceling, StreamEvent, StreamId, StreamItem, StreamKind,
+    StreamRunning, StreamTicket, stream_cq_headroom,
+};
+use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
-    Driver as _, Event, Medium, ModeChange, Moved, Notifier, Primary, RawBuf, RawBufs, RawRange,
-    RegisteredFile, Request, Start, Target, Wait,
+    Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
+    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -129,6 +135,17 @@ pub struct Config {
     /// The longest teardown waits for buffers the kernel still holds, under
     /// [`Quirks::LEAK_UNRELEASED_ZERO_COPY`]. Unused without it.
     pub release_grace: Duration,
+    /// Number of buffers allocated for multishot receive streams (must be a
+    /// power of two in `1..=32768`, or `0` to disable multishot receive
+    /// streams). On Linux `io_uring`, registered as a provided buffer ring;
+    /// elsewhere, backed by an internal [`StreamBufPool`].
+    pub stream_buffers: u16,
+    /// Capacity in bytes of each stream buffer when [`stream_buffers`](Self::stream_buffers)
+    /// is non-zero.
+    pub stream_buffer_size: usize,
+    /// Number of completion-queue entries reserved per active multishot stream
+    /// when admitting new single-shot operations or streams.
+    pub stream_cq_reserve: u32,
 }
 
 impl Default for Config {
@@ -146,6 +163,9 @@ impl Default for Config {
             handoff_buffer_size: 16 * 1024,
             quirks: Quirks::empty(),
             release_grace: Duration::from_secs(5),
+            stream_buffers: 0,
+            stream_buffer_size: 4096,
+            stream_cq_reserve: 0,
         }
     }
 }
@@ -234,6 +254,27 @@ impl Config {
         self.release_grace = grace;
         self
     }
+
+    /// Sets [`stream_buffers`](Self::stream_buffers).
+    #[must_use]
+    pub const fn with_stream_buffers(mut self, count: u16) -> Self {
+        self.stream_buffers = count;
+        self
+    }
+
+    /// Sets [`stream_buffer_size`](Self::stream_buffer_size).
+    #[must_use]
+    pub const fn with_stream_buffer_size(mut self, bytes: usize) -> Self {
+        self.stream_buffer_size = bytes;
+        self
+    }
+
+    /// Sets [`stream_cq_reserve`](Self::stream_cq_reserve).
+    #[must_use]
+    pub const fn with_stream_cq_reserve(mut self, reserve: u32) -> Self {
+        self.stream_cq_reserve = reserve;
+        self
+    }
 }
 
 /// In-flight state of a two-step [`Transfer`](SyscallOp::Transfer) running
@@ -308,7 +349,9 @@ enum Held<S: KernelSource, P: Phase> {
     Send(IoBuf<S, InFlight<P>>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     Socket,
-    Accept,
+    Accept {
+        setup: Option<AcceptSetup>,
+    },
     Connect,
     Bind,
     Listen,
@@ -405,7 +448,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
             SyscallOp::Socket { .. } => Self::Socket,
-            SyscallOp::Accept { .. } => Self::Accept,
+            SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
             SyscallOp::Connect { .. } => Self::Connect,
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
@@ -535,7 +578,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Send(buf) => Held::Send(buf.cancel()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
             Self::Socket => Held::Socket,
-            Self::Accept => Held::Accept,
+            Self::Accept { setup } => Held::Accept { setup },
             Self::Connect => Held::Connect,
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
@@ -605,7 +648,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Connect
             | Self::Bind
             | Self::Listen
@@ -653,7 +696,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Send(_) | Self::HandoffSend => SyscallOpKind::Send,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::Socket => SyscallOpKind::Socket,
-            Self::Accept => SyscallOpKind::Accept,
+            Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
@@ -689,7 +732,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
-            Self::Socket | Self::Accept | Self::OpenAt { .. } => true,
+            Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
             | Self::ReadDirect(_)
@@ -767,7 +810,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -839,7 +882,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -931,7 +974,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // zero-copy send only after the kernel's release notification.
             Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
             Self::Socket => Done::Socket(adopt()),
-            Self::Accept => Done::Accept(adopt()),
+            Self::Accept { .. } => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
@@ -1219,6 +1262,8 @@ impl Expect {
             | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
@@ -1323,12 +1368,80 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    NativeAccept,
+    NativeRecv,
+    FallbackAccept { in_flight: bool },
+    FallbackRecv { staged_buf: Option<u16>, needs_rearm: bool },
+}
+
+#[derive(Debug)]
+struct StreamState {
+    kind: StreamKind,
+    mode: StreamMode,
+    target: HeldDescriptor,
+    registered: Option<ResourceId<'static>>,
+    setup: Option<AcceptSetup>,
+    canceling: bool,
+    items_delivered: u64,
+    pending_error: Option<Error>,
+}
+
+const fn stream_cookie_kind(kind: StreamKind, mode: StreamMode) -> SyscallOpKind {
+    match (kind, mode) {
+        (StreamKind::Accept, StreamMode::NativeAccept) => SyscallOpKind::AcceptMultishot,
+        (StreamKind::Recv, StreamMode::NativeRecv) => SyscallOpKind::RecvMultishot,
+        (StreamKind::Accept, _) => SyscallOpKind::Accept,
+        (StreamKind::Recv, _) => SyscallOpKind::Recv,
+    }
+}
+
+fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
+    #[cfg(unix)]
+    {
+        std::os::fd::AsFd::as_fd(fd)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::io::AsHandle::as_handle(fd)
+    }
+}
+
+#[derive(Debug)]
+enum PendingStreamItem {
+    Accept(OwnedDescriptor),
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only io_uring uses pbuf ring")
+    )]
+    RecvRing {
+        buf_id: u16,
+        len: usize,
+    },
+    RecvPool {
+        buf_id: u16,
+        len: usize,
+    },
+    Ended,
+}
+
+#[derive(Debug)]
+struct PendingStreamOutput {
+    id: StreamId,
+    more: bool,
+    terminal: Option<TerminalOutcome>,
+    item: PendingStreamItem,
+}
+
 #[derive(Debug)]
 enum FlightPhase<'env, S: KernelSource> {
     /// A graph node waiting on its predecessors; no backend has seen it.
     Pending(PlannedOp<'env, S>),
     Running(Held<S, Running>),
     Canceling(Held<S, Canceling>),
+    /// Active multishot accept or receive stream.
+    Stream(StreamState),
     /// Producer slot of a fused pair (`CopyFileRange` or `Splice`): delegates
     /// execution to `carrier`, which wakes this slot as
     /// [`Resolved`](Self::Resolved) on completion.
@@ -1351,6 +1464,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
         match self {
             // Refused when it was to start.
             Self::Pending(_)
+            | Self::Stream(_)
             | Self::FusedPartner { .. }
             | Self::VectoredPartner { .. }
             | Self::Resolved(..) => FailureEffect::NoEffect,
@@ -1362,6 +1476,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             Self::Pending(_)
+            | Self::Stream(_)
             | Self::FusedPartner { .. }
             | Self::VectoredPartner { .. }
             | Self::Resolved(..) => CancelEffect::NoEffect,
@@ -1374,6 +1489,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     fn dont_need_range(&self) -> Option<(usize, usize)> {
         match self {
             Self::Pending(_)
+            | Self::Stream(_)
             | Self::FusedPartner { .. }
             | Self::VectoredPartner { .. }
             | Self::Resolved(..) => None,
@@ -1385,6 +1501,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     const fn creates_descriptor(&self) -> bool {
         match self {
             Self::Pending(_)
+            | Self::Stream(_)
             | Self::FusedPartner { .. }
             | Self::VectoredPartner { .. }
             | Self::Resolved(..) => false,
@@ -1408,6 +1525,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match self {
             Self::Pending(_)
+            | Self::Stream(_)
             | Self::FusedPartner { .. }
             | Self::VectoredPartner { .. }
             | Self::Resolved(..) => None,
@@ -1421,6 +1539,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.cookie_kind(),
             Self::Running(held) => held.kind(),
             Self::Canceling(held) => held.kind(),
+            Self::Stream(state) => stream_cookie_kind(state.kind, state.mode),
             Self::VectoredPartner { kind, .. } => *kind,
             Self::FusedPartner { .. } | Self::Resolved(..) => SyscallOpKind::Splice,
         }
@@ -1431,7 +1550,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.fused_partner(),
             Self::Running(held) => held.fused_partner(),
             Self::Canceling(held) => held.fused_partner(),
-            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => None,
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
         }
     }
 
@@ -1440,7 +1562,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Pending(op) => op.take_vectored_carrier(),
             Self::Running(held) => held.take_vectored(),
             Self::Canceling(held) => held.take_vectored(),
-            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => None,
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
         }
     }
 
@@ -1456,7 +1581,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             ),
             Self::Running(held) => held.direct_open(),
             Self::Canceling(held) => held.direct_open(),
-            Self::VectoredPartner { .. } | Self::FusedPartner { .. } | Self::Resolved(..) => false,
+            Self::Stream(_)
+            | Self::VectoredPartner { .. }
+            | Self::FusedPartner { .. }
+            | Self::Resolved(..) => false,
         }
     }
 
@@ -1470,9 +1598,10 @@ impl<S: KernelSource> FlightPhase<'_, S> {
             Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
-            Self::FusedPartner { .. } | Self::VectoredPartner { .. } | Self::Resolved(..) => {
-                Done::Handoff
-            }
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => Done::Handoff,
         }
     }
 }
@@ -1666,14 +1795,30 @@ pub struct Engine<'env, S: KernelSource> {
     graphs: Slots<GraphRecord>,
     /// Preallocated buffers for graph handoffs and two-step bounce transfers.
     handoff_pool: HandoffPool,
+    /// Software buffer pool used for multishot receive streams when no kernel
+    /// provided buffer ring is registered.
+    stream_pool: Option<StreamBufPool>,
+    /// Configured capacity of the stream buffer ring / pool (`0` disables
+    /// multishot receive streams).
+    stream_buffers: u16,
+    /// Configured per-buffer byte size for multishot receive streams.
+    stream_buffer_size: usize,
+    /// Configured CQ reserve per active multishot stream.
+    stream_cq_reserve: u32,
+    /// Number of currently live multishot stream slots in [`slots`](Self::slots).
+    active_streams: u32,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     primary: Primary<'env>,
     pool: Option<Pool<'env>>,
-    /// Terminal events taken from backends, not yet turned into
-    /// completions.
+    /// Scratch staging queue populated by driver polls and sorted by
+    /// [`sort_incoming`](Self::sort_incoming).
+    incoming: VecDeque<Event>,
+    /// Terminal events for non-stream operations.
     ready: VecDeque<Event>,
+    /// Events belonging to live multishot stream slots.
+    stream_ready: VecDeque<Event>,
     /// Shared with every [`Remote`] handed out.
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
@@ -1805,9 +1950,20 @@ impl<S: KernelSource> Engine<'_, S> {
         if config.handoff_buffers > 0 && config.handoff_buffer_size == 0 {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        if config.stream_buffers > 0
+            && (config.stream_buffers > PbufBook::MAX_CAPACITY
+                || !config.stream_buffers.is_power_of_two()
+                || config.stream_buffer_size == 0
+                || u32::try_from(config.stream_buffer_size).is_err())
+        {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
+        let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
+            .then(|| StreamBufPool::new(config.stream_buffers, config.stream_buffer_size))
+            .transpose()?;
         let parts = Parts {
             capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
             inline: allowed.contains(BackendMask::INLINE),
@@ -1816,6 +1972,10 @@ impl<S: KernelSource> Engine<'_, S> {
             graphs: config.graphs,
             handoff_buffers: config.handoff_buffers,
             handoff_buffer_size: config.handoff_buffer_size,
+            stream_pool,
+            stream_buffers: config.stream_buffers,
+            stream_buffer_size: config.stream_buffer_size,
+            stream_cq_reserve: config.stream_cq_reserve,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             quirks: config.quirks,
             release_grace: config.release_grace,
@@ -1839,6 +1999,10 @@ struct Parts<'env> {
     graphs: u32,
     handoff_buffers: u32,
     handoff_buffer_size: u32,
+    stream_pool: Option<StreamBufPool>,
+    stream_buffers: u16,
+    stream_buffer_size: usize,
+    stream_cq_reserve: u32,
     workers: usize,
     quirks: Quirks,
     release_grace: Duration,
@@ -1872,17 +2036,25 @@ impl<'env> Parts<'env> {
             notifier: self.shared.notifier().try_clone()?,
             pool: wake_sender,
         });
+        let cap_usize = usize_from(self.capacity);
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
             graphs: Slots::new(self.graphs),
             handoff_pool: HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size),
+            stream_pool: self.stream_pool,
+            stream_buffers: self.stream_buffers,
+            stream_buffer_size: self.stream_buffer_size,
+            stream_cq_reserve: self.stream_cq_reserve,
+            active_streams: 0,
             active,
             inline,
             primary,
             pool,
-            ready: VecDeque::with_capacity(usize_from(self.capacity)),
+            incoming: VecDeque::with_capacity(cap_usize),
+            ready: VecDeque::with_capacity(cap_usize),
+            stream_ready: VecDeque::with_capacity(cap_usize),
             remote,
             wake,
             quirks: self.quirks,
@@ -1944,11 +2116,45 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if kind == SyscallOpKind::Transfer {
             return TRANSFER_ROUTES.iter().any(|&route| self.supports(route));
         }
+        if kind == SyscallOpKind::AcceptMultishot {
+            return self.primary.supports(SyscallOpKind::AcceptMultishot)
+                || self.primary.supports(SyscallOpKind::Accept);
+        }
+        if kind == SyscallOpKind::RecvMultishot {
+            return (self.primary.supports(SyscallOpKind::RecvMultishot)
+                && self.primary.pbuf_bgid().is_some())
+                || (self.stream_pool.is_some() && self.primary.supports(SyscallOpKind::Recv));
+        }
         candidates(kind, self.active).any(|backend| match Lane::of(backend) {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
         })
+    }
+
+    /// Checks `stream_cq_headroom` when [`Config::stream_cq_reserve`] is set
+    /// and the primary driver has a bounded completion queue (`io_uring`).
+    fn has_cq_headroom(&self, extra_single_shot: u32, extra_streams: u32) -> bool {
+        if self.stream_cq_reserve == 0 {
+            return true;
+        }
+        let Some(cq_entries) = self.primary.cq_entries() else {
+            return true;
+        };
+        let Ok(in_flight_slots) = u32::try_from(self.slots.len()) else {
+            return false;
+        };
+        let current_single_shot = in_flight_slots.saturating_sub(self.active_streams);
+        let Some(single_shot) = current_single_shot.checked_add(extra_single_shot) else {
+            return false;
+        };
+        let Some(streams) = self.active_streams.checked_add(extra_streams) else {
+            return false;
+        };
+        let Some(reserve) = streams.checked_mul(self.stream_cq_reserve) else {
+            return false;
+        };
+        stream_cq_headroom(single_shot, reserve, cq_entries).is_some()
     }
 
     /// Graph planner capabilities derived from the active backends on this
@@ -2508,6 +2714,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         else {
             return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
         };
+        let extra = u32::try_from(N).unwrap_or(u32::MAX);
+        if self.active_streams > 0 && !self.has_cq_headroom(extra, 0) {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
+        }
         let backend = Backend::LinuxIoUring;
         match self.primary.start_chain(cookies.iter().copied().zip(requests.iter())) {
             Start::Accepted => {}
@@ -2599,7 +2809,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Err(error) => return Err(RejectedGraph { error, graph }),
         };
         let free = self.slots.capacity().saturating_sub(self.slots.len());
-        if free < graph.len() || self.handoff_pool.available() < buffers_needed {
+        let extra = u32::try_from(graph.len()).unwrap_or(u32::MAX);
+        if free < graph.len()
+            || self.handoff_pool.available() < buffers_needed
+            || (self.active_streams > 0 && !self.has_cq_headroom(extra, 0))
+        {
             return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
@@ -3001,6 +3215,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
+        if self.active_streams > 0 && !self.has_cq_headroom(1, 0) {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
         let Some(vacant) = self.slots.vacant() else {
             return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
@@ -3048,6 +3265,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some((ptr, _cap)) = self.handoff_pool.peek() else {
             return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
+        if self.active_streams > 0 && !self.has_cq_headroom(1, 0) {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
         let Some(vacant) = self.slots.vacant() else {
             return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
@@ -3127,6 +3347,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 self.cancel_node(member);
                 return;
             }
+            (FlightPhase::Stream(_), _) => {
+                self.request_stream_cancel(index, generation);
+                return;
+            }
             (
                 FlightPhase::Resolved(..) | FlightPhase::Running(_) | FlightPhase::Canceling(_),
                 _,
@@ -3149,6 +3373,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
                 other @ (FlightPhase::Pending(_)
                 | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
                 | FlightPhase::FusedPartner { .. }
                 | FlightPhase::VectoredPartner { .. }
                 | FlightPhase::Resolved(..)) => other,
@@ -3229,6 +3454,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
                 other @ (FlightPhase::Pending(_)
                 | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
                 | FlightPhase::FusedPartner { .. }
                 | FlightPhase::VectoredPartner { .. }
                 | FlightPhase::Resolved(..)) => other,
@@ -3307,6 +3533,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
                     other @ (FlightPhase::Running(_)
                     | FlightPhase::Canceling(_)
+                    | FlightPhase::Stream(_)
                     | FlightPhase::FusedPartner { .. }
                     | FlightPhase::VectoredPartner { .. }
                     | FlightPhase::Resolved(..)) => other,
@@ -3438,6 +3665,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
                 other @ (FlightPhase::Running(_)
                 | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
                 | FlightPhase::FusedPartner { .. }
                 | FlightPhase::VectoredPartner { .. }
                 | FlightPhase::Resolved(..)) => other,
@@ -3530,19 +3758,36 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
-    /// Moves every terminal event the backends have into `ready`.
+    /// Moves every event from `incoming` into `ready` or `stream_ready`.
+    fn sort_incoming(&mut self) {
+        while let Some(event) = self.incoming.pop_front() {
+            let is_stream = matches!(
+                self.slots.get(event.cookie.slot().value(), event.cookie.generation()),
+                Some(Flight { phase: FlightPhase::Stream(_), .. })
+            );
+            if is_stream {
+                self.stream_ready.push_back(event);
+            } else {
+                self.ready.push_back(event);
+            }
+        }
+    }
+
+    /// Moves every terminal event the backends have into `ready` (or
+    /// `stream_ready` for active multishot streams).
     fn collect(&mut self) {
         // Primary first: consuming its wakeup resets the notifier, and only
         // then is the pool's channel read. A worker that posts after that
         // read notifies again, so its result is never left behind while the
         // engine sleeps. A failing primary is reported by `wait`.
         if let Some(inline) = &mut self.inline {
-            inline.poll(&mut self.ready, Wait::No).ok();
+            inline.poll(&mut self.incoming, Wait::No).ok();
         }
-        self.primary.poll(&mut self.ready, Wait::No).ok();
+        self.primary.poll(&mut self.incoming, Wait::No).ok();
         if let Some(pool) = &mut self.pool {
-            pool.poll(&mut self.ready, Wait::No).ok();
+            pool.poll(&mut self.incoming, Wait::No).ok();
         }
+        self.sort_incoming();
     }
 
     /// Takes one finished operation, blocking until there is one.
@@ -3582,12 +3827,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if self.remote.requested.swap(false, Ordering::Acquire) {
                 return Ok(Wakeup::Remote);
             }
-            if self.slots.is_empty() {
+            if self.slots.len() <= usize_from(self.active_streams) {
                 return Ok(Wakeup::Idle);
             }
             match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => self.primary.poll(&mut self.ready, Wait::Yes)?,
-                (None, Some(pool)) => pool.wait(&mut self.ready, &self.wake)?,
+                (Some(_), _) => {
+                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
+                    self.sort_incoming();
+                }
+                (None, Some(pool)) => {
+                    pool.wait(&mut self.incoming, &self.wake)?;
+                    self.sort_incoming();
+                }
                 // No backend is active, so nothing can have been accepted.
                 (None, None) => return Ok(Wakeup::Idle),
             }
@@ -3600,6 +3851,907 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub fn remote(&self) -> Remote {
         Remote { shared: Arc::clone(&self.remote) }
+    }
+
+    /// Starts a multishot accept stream on `target`.
+    ///
+    /// On Linux `io_uring`, uses `IORING_OP_ACCEPT` with
+    /// `IORING_ACCEPT_MULTISHOT` (transparently falling back to single-shot
+    /// re-arming if the kernel returns `EINVAL` or the opcode is declined). On
+    /// readiness backends, transparently re-arms single-shot `Accept`
+    /// operations while delivering events through [`next_stream_event`](Self::next_stream_event)
+    /// and [`wait_stream_event`](Self::wait_stream_event).
+    ///
+    /// If `setup` is provided, [`apply_accept`](crate::options::apply_accept) is
+    /// applied to each accepted socket before delivery.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::Unsupported`] if no active primary accepts connections.
+    /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
+    /// * [`ErrorKind::Busy`] if the engine slot table or completion-queue
+    ///   headroom is exhausted.
+    /// * OS errors from duplicating a borrowed descriptor or starting accept.
+    pub fn submit_accept_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+        setup: Option<AcceptSetup>,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let try_native = self.primary.supports(SyscallOpKind::AcceptMultishot);
+        if !try_native && !self.primary.supports(SyscallOpKind::Accept) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let resolved = resolve(&self.files, target)?;
+        if !self.has_cq_headroom(0, 1) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let (index, generation) = {
+            let Some(vacant) = self.slots.vacant() else {
+                return Err(Error::new(ErrorKind::Busy));
+            };
+            vacant.key()
+        };
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        let held = resolved.persist()?;
+        let reg_id = match target {
+            TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
+            TargetDescriptor::Borrowed(_) => None,
+        };
+        let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+        let stream_target = Target { descriptor: held.borrow(), registered };
+
+        let mut mode = None;
+        if try_native {
+            let cookie =
+                CompletionCookie::for_slot(SyscallOpKind::AcceptMultishot, slot, generation);
+            match self.primary.start(cookie, &Request::AcceptMultishot { target: stream_target }) {
+                Start::Accepted => mode = Some(StreamMode::NativeAccept),
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        if mode.is_none() {
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+            match self.primary.start(cookie, &Request::Accept { target: stream_target }) {
+                Start::Accepted => mode = Some(StreamMode::FallbackAccept { in_flight: true }),
+                Start::Declined => return Err(Error::new(ErrorKind::Unsupported)),
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        let Some(mode) = mode else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        self.insert_stream_slot(StreamKind::Accept, mode, held, reg_id, setup, (index, generation))
+    }
+
+    /// Starts a multishot receive stream on `target` using the configured
+    /// stream buffers ([`Config::stream_buffers`]).
+    ///
+    /// On Linux `io_uring` with a registered provided buffer ring, issues
+    /// `IORING_OP_RECV` with `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` and
+    /// transparently falls back to single-shot `Recv` over [`StreamBufPool`] on
+    /// `EINVAL` or unsupported backends.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::Unsupported`] if no active primary supports receives.
+    /// * [`ErrorKind::InvalidInput`] if [`Config::stream_buffers`] is `0`.
+    /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
+    /// * [`ErrorKind::Busy`] if the slot table, stream buffer pool, or CQ headroom
+    ///   is exhausted.
+    pub fn submit_recv_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let try_native = self.primary.supports(SyscallOpKind::RecvMultishot)
+            && self.primary.pbuf_bgid().is_some();
+        if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        if self.stream_buffers == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let resolved = resolve(&self.files, target)?;
+        if !self.has_cq_headroom(0, 1) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let (index, generation) = {
+            let Some(vacant) = self.slots.vacant() else {
+                return Err(Error::new(ErrorKind::Busy));
+            };
+            vacant.key()
+        };
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        let held = resolved.persist()?;
+        let reg_id = match target {
+            TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
+            TargetDescriptor::Borrowed(_) => None,
+        };
+        let mut mode = None;
+        if try_native && let Some(bgid) = self.primary.pbuf_bgid() {
+            let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+            let stream_target = Target { descriptor: held.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
+            match self
+                .primary
+                .start(cookie, &Request::RecvMultishot { target: stream_target, bgid })
+            {
+                Start::Accepted => mode = Some(StreamMode::NativeRecv),
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        if mode.is_none() {
+            mode = Some(self.start_fallback_recv_stream(slot, generation, &held, reg_id)?);
+        }
+        let Some(mode) = mode else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        self.insert_stream_slot(StreamKind::Recv, mode, held, reg_id, None, (index, generation))
+    }
+
+    /// Requests cancellation of an active multishot stream.
+    ///
+    /// Consumes the running ticket so cancellation cannot be requested twice.
+    /// The stream continues emitting any already-completed events until its
+    /// final `more == false` event arrives through
+    /// [`next_stream_event`](Self::next_stream_event) or
+    /// [`wait_stream_event`](Self::wait_stream_event).
+    pub fn cancel_stream(
+        &mut self,
+        ticket: StreamTicket<'env, StreamRunning>,
+    ) -> StreamTicket<'env, StreamCanceling> {
+        self.request_stream_cancel(ticket.slot(), ticket.generation());
+        ticket.into_canceling()
+    }
+
+    /// Returns the next ready event from any active multishot stream without
+    /// blocking, or `None` if no stream event is ready.
+    pub fn next_stream_event(&mut self) -> Option<StreamEvent<'_, 'env>> {
+        let output = self.next_stream_output()?;
+        Some(self.materialize_stream_event(output))
+    }
+
+    /// Blocks until a multishot stream event is ready, returning `Ok(None)`
+    /// when no streams are active and none have buffered events.
+    ///
+    /// # Errors
+    ///
+    /// If waiting on the primary driver fails.
+    pub fn wait_stream_event(&mut self) -> Result<Option<StreamEvent<'_, 'env>>, Error> {
+        let Some(output) = self.wait_stream_output()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.materialize_stream_event(output)))
+    }
+
+    fn insert_stream_slot(
+        &mut self,
+        kind: StreamKind,
+        mode: StreamMode,
+        held: HeldDescriptor,
+        reg_id: Option<ResourceId<'static>>,
+        setup: Option<AcceptSetup>,
+        key: (u32, u16),
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let Some(vacant) = self.slots.vacant() else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        debug_assert_eq!(vacant.key(), key);
+        if let Some(id) = reg_id
+            && let Some(registered) = self.files.get_mut(id.index, id.generation)
+        {
+            registered.flights = registered.flights.saturating_add(1);
+        }
+        let on = [reg_id, None];
+        let phase = FlightPhase::Stream(StreamState {
+            kind,
+            mode,
+            target: held,
+            registered: reg_id,
+            setup,
+            canceling: false,
+            items_delivered: 0,
+            pending_error: None,
+        });
+        let backend = self.primary.backend();
+        vacant.insert(Flight { backend, phase, hold: [None, None], on, graph: None });
+        self.active_streams = self.active_streams.saturating_add(1);
+        Ok(StreamTicket::new(key.0, key.1, kind))
+    }
+
+    fn start_fallback_recv_stream(
+        &mut self,
+        slot: u24,
+        generation: u16,
+        held: &HeldDescriptor,
+        reg_id: Option<ResourceId<'static>>,
+    ) -> Result<StreamMode, Error> {
+        let (buf_id, raw) = {
+            if self.stream_pool.is_none() {
+                self.stream_pool =
+                    Some(StreamBufPool::new(self.stream_buffers, self.stream_buffer_size)?);
+            }
+            let Some(pool) = self.stream_pool.as_ref() else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            pool.stage_recv()?
+        };
+        let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+        let stream_target = Target { descriptor: held.borrow(), registered };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        match self.primary.start(cookie, &Request::Recv { target: stream_target, buf: raw }) {
+            Start::Accepted => {
+                Ok(StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false })
+            }
+            Start::Declined => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                Err(Error::new(ErrorKind::Unsupported))
+            }
+            Start::Rejected(error) => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn wait_stream_output(&mut self) -> Result<Option<PendingStreamOutput>, Error> {
+        loop {
+            if let Some(output) = self.next_stream_output() {
+                return Ok(Some(output));
+            }
+            if self.active_streams == 0 && self.stream_ready.is_empty() {
+                return Ok(None);
+            }
+            if self.primary.backend().is_none() {
+                return Ok(None);
+            }
+            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+            self.sort_incoming();
+        }
+    }
+
+    fn next_stream_output(&mut self) -> Option<PendingStreamOutput> {
+        loop {
+            self.rearm_fallback_streams();
+            if let out @ Some(_) = self.drain_stream_ready() {
+                return out;
+            }
+            self.collect();
+            if self.stream_ready.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    fn drain_stream_ready(&mut self) -> Option<PendingStreamOutput> {
+        while let Some(event) = self.stream_ready.pop_front() {
+            if let Some(output) = self.step_stream_event(event) {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
+        let item = match output.item {
+            PendingStreamItem::Accept(fd) => StreamItem::Accept(fd),
+            PendingStreamItem::Ended => StreamItem::Ended,
+            #[cfg(target_os = "linux")]
+            PendingStreamItem::RecvRing { buf_id, len } => {
+                if let Some(ring) = self.primary.pbuf_ring()
+                    // SAFETY: the kernel selected `buf_id` in this slot's CQE with
+                    // `len` received bytes and has not been handed ownership back yet.
+                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) }
+                {
+                    StreamItem::Recv(StreamBuf::from_leased(leased))
+                } else {
+                    StreamItem::Ended
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            PendingStreamItem::RecvRing { .. } => StreamItem::Ended,
+            PendingStreamItem::RecvPool { buf_id, len } => {
+                if let Some(pool) = &self.stream_pool
+                    // SAFETY: the fallback single-shot receive into `buf_id`
+                    // completed with `len` bytes and no driver holds it anymore.
+                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) }
+                {
+                    StreamItem::Recv(StreamBuf::from_leased(leased))
+                } else {
+                    StreamItem::Ended
+                }
+            }
+        };
+        match (output.more, output.terminal) {
+            (true, _) => StreamEvent::next(output.id, item),
+            (false, Some(outcome)) => StreamEvent::finish(output.id, item, outcome),
+            (false, None) => StreamEvent::ended(output.id, TerminalOutcome::Completed(0)),
+        }
+    }
+
+    fn request_stream_cancel(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let Some(flight) = self.slots.get_mut(index, generation) else {
+            return;
+        };
+        let FlightPhase::Stream(ref mut state) = flight.phase else {
+            return;
+        };
+        if state.canceling {
+            return;
+        }
+        state.canceling = true;
+        let cookie_kind = stream_cookie_kind(state.kind, state.mode);
+        let cookie = CompletionCookie::for_slot(cookie_kind, slot, generation);
+        let needs_synthetic_cancel = match state.mode {
+            StreamMode::NativeAccept | StreamMode::NativeRecv => false,
+            StreamMode::FallbackAccept { in_flight } => !in_flight,
+            StreamMode::FallbackRecv { needs_rearm, .. } => needs_rearm,
+        };
+        if needs_synthetic_cancel {
+            self.stream_ready.push_back(Event::canceled(cookie));
+        } else {
+            self.primary.cancel(cookie);
+        }
+    }
+
+    fn rearm_fallback_streams(&mut self) {
+        loop {
+            if self.stream_pool.as_ref().is_none_or(|p| p.available_count() == 0) {
+                return;
+            }
+            let next = self
+                .slots
+                .iter()
+                .filter(|(_, _, flight)| Self::is_rearmable_recv(flight))
+                .map(|(index, generation, _)| (index, generation))
+                .next();
+            let Some((index, generation)) = next else {
+                return;
+            };
+            self.rearm_single_recv(index, generation);
+        }
+    }
+
+    const fn is_rearmable_recv(flight: &Flight<'_, S>) -> bool {
+        let FlightPhase::Stream(ref state) = flight.phase else {
+            return false;
+        };
+        matches!(state.mode, StreamMode::FallbackRecv { needs_rearm: true, .. }) && !state.canceling
+    }
+
+    fn rearm_single_recv(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let Some(pool) = self.stream_pool.as_ref() else {
+            return;
+        };
+        let Ok((buf_id, raw)) = pool.stage_recv() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                pool.abort_staged(buf_id).ok();
+                return;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                pool.abort_staged(buf_id).ok();
+                return;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        match started {
+            Start::Accepted => {
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.mode =
+                        StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
+                }
+            }
+            Start::Declined | Start::Rejected(_) => {
+                if let Some(pool) = self.stream_pool.as_ref() {
+                    pool.abort_staged(buf_id).ok();
+                }
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.mode = StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+                }
+                let err = match started {
+                    Start::Rejected(error) => error,
+                    Start::Declined | Start::Accepted => Error::new(ErrorKind::Unsupported),
+                };
+                self.stream_ready.push_back(Event::new(cookie, Err(err)));
+            }
+        }
+    }
+
+    fn remove_stream_slot(&mut self, index: u32, generation: u16) {
+        if let Some(flight) = self.slots.remove(index, generation) {
+            uncount_flights(&mut self.files, flight.on);
+            self.active_streams = self.active_streams.saturating_sub(1);
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only io_uring has a provided buffer ring"
+        )
+    )]
+    fn recycle_ring_buf(&self, buf_id: u16) {
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = self.primary.pbuf_ring()
+            // SAFETY: `buf_id` arrived in an `io_uring` CQE with no data to
+            // hand out; dropping the lease immediately returns `buf_id` to
+            // the kernel ring.
+            && let Ok(leased) = unsafe { ring.checkout(buf_id, 0) }
+        {
+            drop(leased);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = buf_id;
+    }
+
+    fn step_stream_event(&mut self, event: Event) -> Option<PendingStreamOutput> {
+        let (index, generation) = (event.cookie.slot().value(), event.cookie.generation());
+        let (kind, mode) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.kind, state.mode)
+        };
+        let id = StreamId::new(index, generation, kind);
+        match mode {
+            StreamMode::NativeAccept => self.step_native_accept(index, generation, id, event),
+            StreamMode::NativeRecv => self.step_native_recv(index, generation, id, event),
+            StreamMode::FallbackAccept { .. } => {
+                self.step_fallback_accept(index, generation, id, event)
+            }
+            StreamMode::FallbackRecv { .. } => {
+                self.step_fallback_recv(index, generation, id, event)
+            }
+        }
+    }
+
+    fn step_native_accept(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (canceling, items_delivered, setup) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.canceling, state.items_delivered, state.setup)
+        };
+        if !event.more
+            && items_delivered == 0
+            && !canceling
+            && matches!(event.result, Err(error) if error.kind() == ErrorKind::InvalidInput)
+            && self.try_fallback_accept_from_native(index, generation)
+        {
+            return None;
+        }
+        match event.result {
+            Ok(raw) => {
+                // SAFETY: `io_uring` accepted a brand new descriptor in `raw`.
+                let Some(fd) = (unsafe { crate::sys::os::adopt(raw) }) else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        event.more,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                if let Some(setup) = setup
+                    && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
+                {
+                    drop(fd);
+                    return self.finish_stream_error(index, generation, id, event.more, error);
+                }
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.items_delivered = state.items_delivered.saturating_add(1);
+                }
+                if !event.more {
+                    self.remove_stream_slot(index, generation);
+                }
+                Some(PendingStreamOutput {
+                    id,
+                    more: event.more,
+                    terminal: (!event.more).then_some(TerminalOutcome::Completed(0)),
+                    item: PendingStreamItem::Accept(fd),
+                })
+            }
+            Err(error) => self.finish_stream_error(index, generation, id, event.more, error),
+        }
+    }
+
+    fn step_native_recv(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (canceling, items_delivered) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.canceling, state.items_delivered)
+        };
+        if !event.more
+            && items_delivered == 0
+            && !canceling
+            && matches!(event.result, Err(error) if error.kind() == ErrorKind::InvalidInput)
+            && self.try_fallback_recv_from_native(index, generation)
+        {
+            return None;
+        }
+        match event.result {
+            Ok(0) => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                if event.more {
+                    None
+                } else {
+                    self.remove_stream_slot(index, generation);
+                    Some(PendingStreamOutput {
+                        id,
+                        more: false,
+                        terminal: Some(TerminalOutcome::Completed(0)),
+                        item: PendingStreamItem::Ended,
+                    })
+                }
+            }
+            Ok(bytes) => {
+                let Some(buf_id) = event.buf_id else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        event.more,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.items_delivered = state.items_delivered.saturating_add(1);
+                }
+                if !event.more {
+                    self.remove_stream_slot(index, generation);
+                }
+                Some(PendingStreamOutput {
+                    id,
+                    more: event.more,
+                    terminal: (!event.more).then_some(TerminalOutcome::Completed(bytes)),
+                    item: PendingStreamItem::RecvRing { buf_id, len: usize_from(bytes) },
+                })
+            }
+            Err(error) => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                self.finish_stream_error(index, generation, id, event.more, error)
+            }
+        }
+    }
+
+    fn step_fallback_accept(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let Ok(raw) = event.result else {
+            let err = event.result.err().unwrap_or_else(|| Error::new(ErrorKind::Other));
+            return self.finish_stream_error(index, generation, id, false, err);
+        };
+        // SAFETY: fallback `Accept` returned a newly created socket in `raw`.
+        let Some(fd) = (unsafe { crate::sys::os::adopt(raw) }) else {
+            return self.finish_stream_error(
+                index,
+                generation,
+                id,
+                false,
+                Error::new(ErrorKind::InvalidInput),
+            );
+        };
+        let (canceling, setup, rearm_started) = {
+            let flight = self.slots.get_mut(index, generation)?;
+            let FlightPhase::Stream(ref mut state) = flight.phase else {
+                return None;
+            };
+            if let Some(setup) = state.setup
+                && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
+            {
+                drop(fd);
+                return self.finish_stream_error(index, generation, id, false, error);
+            }
+            state.items_delivered = state.items_delivered.saturating_add(1);
+            if state.canceling {
+                (true, state.setup, Start::Declined)
+            } else {
+                let slot = u24::try_new(index).ok()?;
+                let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+                let registered =
+                    state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
+                let target = Target { descriptor: state.target.borrow(), registered };
+                let started = self.primary.start(cookie, &Request::Accept { target });
+                (false, state.setup, started)
+            }
+        };
+        let _ = setup;
+        let more = !canceling && matches!(rearm_started, Start::Accepted);
+        if !more {
+            self.remove_stream_slot(index, generation);
+        }
+        Some(PendingStreamOutput {
+            id,
+            more,
+            terminal: (!more).then_some(TerminalOutcome::Completed(0)),
+            item: PendingStreamItem::Accept(fd),
+        })
+    }
+
+    fn step_fallback_recv(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (prev_buf, canceling) = {
+            let flight = self.slots.get_mut(index, generation)?;
+            let FlightPhase::Stream(ref mut state) = flight.phase else {
+                return None;
+            };
+            let prev = if let StreamMode::FallbackRecv { ref mut staged_buf, .. } = state.mode {
+                staged_buf.take()
+            } else {
+                None
+            };
+            (prev, state.canceling)
+        };
+        let bytes = match event.result {
+            Ok(n) if n > 0 => n,
+            Ok(_) => {
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                self.remove_stream_slot(index, generation);
+                return Some(PendingStreamOutput {
+                    id,
+                    more: false,
+                    terminal: Some(TerminalOutcome::Completed(0)),
+                    item: PendingStreamItem::Ended,
+                });
+            }
+            Err(error) => {
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                return self.finish_stream_error(index, generation, id, false, error);
+            }
+        };
+        let Some(buf_id) = prev_buf else {
+            return self.finish_stream_error(
+                index,
+                generation,
+                id,
+                false,
+                Error::new(ErrorKind::InvalidInput),
+            );
+        };
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return Some(PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(bytes)),
+                item: PendingStreamItem::RecvPool { buf_id, len: usize_from(bytes) },
+            });
+        }
+        let next_mode = self.rearm_fallback_recv_after_data(index, generation);
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+            state.mode = next_mode;
+        }
+        Some(PendingStreamOutput {
+            id,
+            more: true,
+            terminal: None,
+            item: PendingStreamItem::RecvPool { buf_id, len: usize_from(bytes) },
+        })
+    }
+
+    fn rearm_fallback_recv_after_data(&mut self, index: u32, generation: u16) -> StreamMode {
+        let Some(pool) = self.stream_pool.as_ref() else {
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let Ok((next_buf, raw)) = pool.stage_recv() else {
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let Some(slot) = u24::try_new(index).ok() else {
+            pool.abort_staged(next_buf).ok();
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                pool.abort_staged(next_buf).ok();
+                return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                pool.abort_staged(next_buf).ok();
+                return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        match started {
+            Start::Accepted => {
+                StreamMode::FallbackRecv { staged_buf: Some(next_buf), needs_rearm: false }
+            }
+            Start::Declined | Start::Rejected(_) => {
+                if let Some(pool) = self.stream_pool.as_ref() {
+                    pool.abort_staged(next_buf).ok();
+                }
+                let err = match started {
+                    Start::Rejected(error) => error,
+                    Start::Declined | Start::Accepted => Error::new(ErrorKind::Unsupported),
+                };
+                self.stream_ready.push_back(Event::new(cookie, Err(err)));
+                StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false }
+            }
+        }
+    }
+
+    fn try_fallback_accept_from_native(&mut self, index: u32, generation: u16) -> bool {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return false;
+        };
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return false;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return false;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+            self.primary.start(cookie, &Request::Accept { target })
+        };
+        if matches!(started, Start::Accepted)
+            && let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackAccept { in_flight: true };
+            return true;
+        }
+        false
+    }
+
+    fn try_fallback_recv_from_native(&mut self, index: u32, generation: u16) -> bool {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return false;
+        };
+        if self.stream_buffers == 0 {
+            return false;
+        }
+        if self.stream_pool.is_none() {
+            let Ok(pool) = StreamBufPool::new(self.stream_buffers, self.stream_buffer_size) else {
+                return false;
+            };
+            self.stream_pool = Some(pool);
+        }
+        let Some((buf_id, raw)) = self.stream_pool.as_ref().and_then(|p| p.stage_recv().ok())
+        else {
+            return false;
+        };
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return false;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return false;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        if matches!(started, Start::Accepted)
+            && let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
+            return true;
+        }
+        if let Some(pool) = self.stream_pool.as_ref() {
+            pool.abort_staged(buf_id).ok();
+        }
+        false
+    }
+
+    fn finish_stream_error(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        more: bool,
+        error: Error,
+    ) -> Option<PendingStreamOutput> {
+        if more {
+            if let Some(flight) = self.slots.get_mut(index, generation)
+                && let FlightPhase::Stream(ref mut state) = flight.phase
+                && state.pending_error.is_none()
+            {
+                state.pending_error = Some(error);
+            }
+            self.request_stream_cancel(index, generation);
+            return None;
+        }
+        let pending = self.slots.get_mut(index, generation).and_then(|flight| {
+            let FlightPhase::Stream(ref mut state) = flight.phase else {
+                return None;
+            };
+            state.pending_error.take()
+        });
+        self.remove_stream_slot(index, generation);
+        let final_err = pending.unwrap_or(error);
+        let outcome = if final_err.kind() == ErrorKind::Canceled {
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+        } else {
+            TerminalOutcome::Failed { error: final_err, effect: FailureEffect::NoEffect }
+        };
+        Some(PendingStreamOutput {
+            id,
+            more: false,
+            terminal: Some(outcome),
+            item: PendingStreamItem::Ended,
+        })
     }
 
     fn finish(&mut self, event: Event) -> Option<Completion<S>> {
@@ -3619,6 +4771,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 FlightPhase::Running(Held::TransferBounce(_))
                 | FlightPhase::Canceling(Held::TransferBounce(_)) => FinishMode::Bounce,
                 FlightPhase::Resolved(..) => FinishMode::Resolved,
+                FlightPhase::Stream(_) => return None,
                 FlightPhase::Pending(_)
                 | FlightPhase::Running(_)
                 | FlightPhase::Canceling(_)
@@ -3640,6 +4793,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let mut flight = self.slots.remove(index, generation)?;
         uncount_flights(&mut self.files, flight.on);
+        let accept_setup = Self::accept_setup_of(&flight.phase);
         let member = flight.graph;
         let started = matches!(flight.phase, FlightPhase::Running(_) | FlightPhase::Canceling(_));
         let fused_partner = flight.phase.fused_partner();
@@ -3664,7 +4818,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
         }
-        let outcome = if started {
+        let mut outcome = if started {
             outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel())
         } else {
             unstarted_outcome(event)
@@ -3676,7 +4830,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // holds no pointer into the operation's memory any more, and a
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
-        let done = unsafe { flight.phase.complete(outcome, created) };
+        let mut done = unsafe { flight.phase.complete(outcome, created) };
+        Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
         #[cfg(target_vendor = "apple")]
         if direct_open && let Done::OpenAt { file: Some(ref fd), .. } = done {
             self.record_apple_direct(fd);
@@ -3697,6 +4852,34 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             outcome
         };
         Some(Completion { cookie, outcome: reported_outcome, done })
+    }
+
+    const fn accept_setup_of(phase: &FlightPhase<'_, S>) -> Option<AcceptSetup> {
+        match phase {
+            FlightPhase::Running(Held::Accept { setup })
+            | FlightPhase::Canceling(Held::Accept { setup }) => *setup,
+            FlightPhase::Pending(_)
+            | FlightPhase::Running(_)
+            | FlightPhase::Canceling(_)
+            | FlightPhase::Stream(_)
+            | FlightPhase::FusedPartner { .. }
+            | FlightPhase::VectoredPartner { .. }
+            | FlightPhase::Resolved(..) => None,
+        }
+    }
+
+    fn apply_accept_setup(
+        accept_setup: Option<AcceptSetup>,
+        done: &mut Done<S>,
+        outcome: &mut TerminalOutcome,
+    ) {
+        if let Some(setup) = accept_setup
+            && let Done::Accept(Some(fd)) = done
+            && let Err(error) = crate::options::apply_accept(borrow_descriptor(fd), &setup)
+        {
+            *done = Done::Accept(None);
+            *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
+        }
     }
 
     fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
@@ -3850,14 +5033,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .filter_map(|(index, generation, flight)| {
                 // A pending graph node ends with its descendants; fused partners
                 // wait on their carrier, and resolved slots wait in `ready`.
-                if matches!(
-                    flight.phase,
+                match &flight.phase {
                     FlightPhase::Canceling(_)
-                        | FlightPhase::FusedPartner { .. }
-                        | FlightPhase::VectoredPartner { .. }
-                        | FlightPhase::Resolved(..)
-                ) {
-                    return None;
+                    | FlightPhase::FusedPartner { .. }
+                    | FlightPhase::VectoredPartner { .. }
+                    | FlightPhase::Resolved(..) => return None,
+                    FlightPhase::Stream(state) if state.canceling => return None,
+                    FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Stream(_) => {}
                 }
                 // Drivers key operations by the full cookie, kind included.
                 let slot = u24::try_new(index).ok()?;
@@ -3874,6 +5056,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .flatten();
         loop {
             while self.reap().is_some() {}
+            while self.next_stream_output().is_some() {}
             if self.slots.is_empty() {
                 return Ok(());
             }
@@ -3884,7 +5067,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 Some(deadline) => self.wait_held(deadline)?,
                 // A completion drained is dropped; `None` means the table is
                 // empty, which the next round reports.
-                None => drop(self.wait()?),
+                None if self.slots.len() > usize_from(self.active_streams) => drop(self.wait()?),
+                None => drop(self.wait_stream_output()?),
             }
         }
     }
@@ -3901,7 +5085,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if left.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut));
         }
-        self.primary.poll_for(&mut self.ready, left)
+        self.primary.poll_for(&mut self.incoming, left)?;
+        self.sort_incoming();
+        Ok(())
     }
 
     #[cfg(all(test, target_os = "linux", not(miri)))]
@@ -4301,6 +5487,8 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Send { target, .. }
         | Request::SendZeroCopy { target, .. }
         | Request::Accept { target }
+        | Request::AcceptMultishot { target }
+        | Request::RecvMultishot { target, .. }
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
@@ -4413,7 +5601,7 @@ fn describe<'a, S: KernelSource>(
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
         SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
-        SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
+        SyscallOp::Accept { target, .. } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
             Request::Connect { target: resolve(files, target)?, address }
         }
@@ -5877,6 +7065,7 @@ fn bounce_of<S: KernelSource>(
         FlightPhase::Pending(_)
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
         | FlightPhase::FusedPartner { .. }
         | FlightPhase::VectoredPartner { .. }
         | FlightPhase::Resolved(..) => None,
@@ -5897,6 +7086,7 @@ fn update_bounce_stage<S: KernelSource>(
         other @ (FlightPhase::Pending(_)
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
         | FlightPhase::FusedPartner { .. }
         | FlightPhase::VectoredPartner { .. }
         | FlightPhase::Resolved(..)) => other,
@@ -5917,6 +7107,7 @@ fn take_bounce_heap<S: KernelSource>(phase: FlightPhase<'_, S>) -> Option<Heap> 
         FlightPhase::Pending(_)
         | FlightPhase::Running(_)
         | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
         | FlightPhase::FusedPartner { .. }
         | FlightPhase::VectoredPartner { .. }
         | FlightPhase::Resolved(..) => None,
@@ -6316,7 +7507,7 @@ mod outcome_tests {
 
     fn event(result: Result<u32, Error>, moved: Moved) -> Event {
         let cookie = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(1), 0);
-        Event { cookie, result, moved }
+        Event { cookie, result, moved, more: false, buf_id: None }
     }
 
     #[test]
@@ -6388,7 +7579,10 @@ mod outcome_tests {
     fn only_connect_cancels_uncertainly() {
         use crate::buf::Heap;
         assert_eq!(Held::<Heap, Running>::Connect.quiet_cancel(), CancelEffect::Uncertain);
-        assert_eq!(Held::<Heap, Running>::Accept.quiet_cancel(), CancelEffect::NoEffect);
+        assert_eq!(
+            Held::<Heap, Running>::Accept { setup: None }.quiet_cancel(),
+            CancelEffect::NoEffect
+        );
         let got = outcome(
             event(Err(CANCELED), Moved::Nothing),
             FailureEffect::NoEffect,
@@ -6847,6 +8041,7 @@ mod tests {
                     K::MkdirAt,
                     K::Socket,
                     K::Accept,
+                    K::AcceptMultishot,
                     K::Connect,
                     K::Send,
                     K::Recv,
@@ -6891,6 +8086,7 @@ mod tests {
                     K::MkdirAt,
                     K::Socket,
                     K::Accept,
+                    K::AcceptMultishot,
                     K::Connect,
                     K::Send,
                     K::Recv,
@@ -10363,8 +11559,9 @@ mod tests {
                 let id = engine.register(listener).expect("register");
                 assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
                 if engine.supports(SyscallOpKind::Accept) {
-                    let _ticket =
-                        engine.submit(SyscallOp::Accept { target: id.into() }).expect("submit");
+                    let _ticket = engine
+                        .submit(SyscallOp::Accept { target: id.into(), setup: None })
+                        .expect("submit");
                     let _client = TcpStream::connect(address).expect("connect");
                     assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
                 }
@@ -10492,7 +11689,7 @@ mod tests {
                 let id = engine.register(OwnedFd::from(listener)).expect("register");
                 assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
                 let ticket = engine
-                    .submit(SyscallOp::Accept { target: kept.as_fd().into() })
+                    .submit(SyscallOp::Accept { target: kept.as_fd().into(), setup: None })
                     .expect("submit");
                 drop(engine.unregister(id).expect("unregister"));
                 assert_eq!(nonblocking(&kept), readiness, "the accept still needs it");
@@ -10973,7 +12170,7 @@ mod tests {
             let (listener, address) = listener();
             let client = new_socket(engine);
             let accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             let _connect = engine
                 .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
@@ -11049,8 +12246,9 @@ mod tests {
             let client = engine.register(client).expect("register client");
             let _connect =
                 engine.queue(SyscallOp::Connect { target: client.into(), address }).expect("queue");
-            let accept =
-                engine.submit(SyscallOp::Accept { target: listening.into() }).expect("accept");
+            let accept = engine
+                .submit(SyscallOp::Accept { target: listening.into(), setup: None })
+                .expect("accept");
             let mut server = None;
             while let Some(done) = engine.wait().expect("wait") {
                 if done.cookie == accept.cookie() {
@@ -11090,7 +12288,7 @@ mod tests {
         each(&POLLERS, |engine| {
             let (listener, address) = listener();
             let ticket = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             let _canceling = engine.cancel(ticket);
             let done = only(engine);
@@ -11099,7 +12297,7 @@ mod tests {
 
             let _client = std::net::TcpStream::connect(address).expect("connect");
             let _accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             drop(created(only(engine)));
         });
@@ -11113,7 +12311,7 @@ mod tests {
         listener.set_nonblocking(false).expect("blocking");
         each(&[EPOLL], |engine| {
             let rejected = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect_err("blocking listener");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             assert!(matches!(rejected.op, SyscallOp::Accept { .. }), "comes back intact");
@@ -11121,7 +12319,7 @@ mod tests {
         each(&[URING], |engine| {
             let _client = std::net::TcpStream::connect(address).expect("connect");
             let _accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             drop(created(only(engine)));
         });
@@ -11144,7 +12342,7 @@ mod tests {
             assert_eq!(rest, b"");
             // Waiting for a connection could block a worker forever.
             let rejected = engine
-                .submit(SyscallOp::Accept { target: left.as_fd().into() })
+                .submit(SyscallOp::Accept { target: left.as_fd().into(), setup: None })
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         });
@@ -11186,7 +12384,9 @@ mod tests {
             if !accepts {
                 return;
             }
-            let _accept = engine.submit(SyscallOp::Accept { target: id.into() }).expect("accept");
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: id.into(), setup: None })
+                .expect("accept");
             let server = created(only(engine));
             let peer = rustix::net::getpeername(&server).expect("peer").expect("named");
             let peer = core::net::SocketAddr::try_from(peer).expect("an IP address");
@@ -11625,7 +12825,10 @@ mod tests {
                                 );
                                 if engine.supports(SyscallOpKind::Accept) {
                                     let _ticket = engine
-                                        .submit(SyscallOp::Accept { target: id.into() })
+                                        .submit(SyscallOp::Accept {
+                                            target: id.into(),
+                                            setup: None,
+                                        })
                                         .expect("submit");
                                     let _client = TcpStream::connect(address).expect("connect");
                                     assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
@@ -15641,5 +16844,284 @@ mod tests {
             assert!(mbufs[1].as_slice().iter().all(|&b| b == 0x22));
         })
         .expect("engine");
+    }
+
+    #[test]
+    fn supported_kinds_include_recv_multishot_when_stream_buffers_configured() {
+        for backends in [URING, EPOLL] {
+            let cfg = config(backends).with_stream_buffers(8);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                assert!(engine.supports(SyscallOpKind::AcceptMultishot));
+                assert!(engine.supports(SyscallOpKind::RecvMultishot));
+            })
+            .expect("engine");
+        }
+        let pool_cfg = config(POOL).with_stream_buffers(8);
+        Engine::<Heap>::scope(&PCB, &pool_cfg, |engine| {
+            assert!(!engine.supports(SyscallOpKind::AcceptMultishot));
+            assert!(!engine.supports(SyscallOpKind::RecvMultishot));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() {
+        use rustix::net::sockopt;
+
+        use crate::options::AcceptFlags;
+
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+
+        each(&POLLERS, |engine| {
+            let (listener, address) = listener();
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: Some(&setup) })
+                .expect("accept with setup");
+            let _client = std::net::TcpStream::connect(address).expect("connect");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let accepted = created(done);
+            assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+
+            // Applying `TCP_NODELAY` on a Unix domain socket fails `apply_accept`,
+            // drops the accepted fd, and turns the completion into `Failed`.
+            let scratch = DirectScratch::new("accept-unix-err");
+            let sock_path = scratch.path.join("listener.sock");
+            let unix_listener =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix");
+            unix_listener.set_nonblocking(true).expect("nonblocking");
+            let _bad_accept = engine
+                .submit(SyscallOp::Accept {
+                    target: unix_listener.as_fd().into(),
+                    setup: Some(&setup),
+                })
+                .expect("submit unix accept");
+            let _unix_client =
+                std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
+            let bad_done = only(engine);
+            assert!(matches!(
+                bad_done.outcome,
+                TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+            ));
+            assert!(matches!(bad_done.done, Done::Accept(None)));
+        });
+    }
+
+    #[test]
+    fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
+        use rustix::net::sockopt;
+
+        use crate::options::AcceptFlags;
+
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::AcceptMultishot);
+                }
+                let (listener, address) = listener();
+                let id = engine.register(listener).expect("register listener");
+                let ticket =
+                    engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
+                assert_eq!(ticket.kind(), StreamKind::Accept);
+                // `wait()` returns `Idle` because no single-shot ops are in flight.
+                assert!(engine.wait().expect("wait single-shot").is_none());
+
+                let mut clients = Vec::new();
+                for _ in 0..3 {
+                    let client = std::net::TcpStream::connect(address).expect("connect");
+                    clients.push(client);
+                    let ev = engine.wait_stream_event().expect("wait stream").expect("event");
+                    assert_eq!(ev.id, ticket.id());
+                    assert!(ev.more);
+                    assert!(!ev.is_terminal());
+                    let StreamItem::Accept(accepted) = ev.item else {
+                        panic!("expected StreamItem::Accept");
+                    };
+                    assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+                }
+
+                // Cancelling ends the stream with a terminal event and frees the registration.
+                let _canceling = engine.cancel_stream(ticket);
+                {
+                    let end =
+                        engine.wait_stream_event().expect("wait cancel").expect("terminal event");
+                    assert!(end.is_terminal());
+                    assert!(!end.more);
+                    assert!(matches!(end.item, StreamItem::Ended));
+                    assert!(matches!(end.terminal, Some(TerminalOutcome::Canceled(_))));
+                }
+                drop(engine.unregister(id).expect("unregister after stream ended"));
+            })
+            .expect("engine");
+        }
+
+        each(&[POOL], |engine| {
+            let (listener, _) = listener();
+            let err = engine
+                .submit_accept_stream(listener.as_fd().into(), None)
+                .expect_err("pool cannot accept");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        });
+    }
+
+    #[test]
+    fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
+        use std::io::Write as _;
+
+        // Stream buffers must be configured for `submit_recv_stream`.
+        each(&[URING], |engine| {
+            let (left, _right) = tcp_pair();
+            let err = engine
+                .submit_recv_stream(left.as_fd().into())
+                .expect_err("zero stream buffers rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        });
+        Engine::<Heap>::scope(&PCB, &config(POOL).with_stream_buffers(4), |engine| {
+            let (left, _right) = tcp_pair();
+            let err = engine.submit_recv_stream(left.as_fd().into()).expect_err("pool cannot recv");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        })
+        .expect("engine");
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let rx_id = engine.register(rx).expect("register rx");
+                let ticket = engine.submit_recv_stream(rx_id.into()).expect("recv stream");
+                assert_eq!(ticket.kind(), StreamKind::Recv);
+
+                // Send 10 distinct chunks through a 4-buffer ring/pool to verify wrap/recycle.
+                let mut total = 0_usize;
+                let mut chunks = 0_usize;
+                for seq in 0_u8..10 {
+                    let payload = [b'a' + seq; 17];
+                    tx.write_all(&payload).expect("write");
+                    while total < usize::from(seq + 1) * payload.len() {
+                        let ev = engine.wait_stream_event().expect("wait recv").expect("event");
+                        assert_eq!(ev.id, ticket.id());
+                        assert!(ev.more);
+                        let StreamItem::Recv(sbuf) = ev.item else {
+                            panic!("expected StreamItem::Recv, got {:?}", ev.item);
+                        };
+                        assert!(!sbuf.is_empty());
+                        total += sbuf.len();
+                        chunks += 1;
+                    }
+                }
+                assert_eq!(total, 170);
+                assert!(chunks >= 10);
+
+                // Closing the writer delivers EOF termination.
+                drop(tx);
+                loop {
+                    let ev = engine.wait_stream_event().expect("wait eof").expect("eof event");
+                    if ev.is_terminal() {
+                        assert!(matches!(ev.item, StreamItem::Ended));
+                        assert_eq!(ev.terminal, Some(TerminalOutcome::Completed(0)));
+                        break;
+                    }
+                }
+                drop(engine.unregister(rx_id).expect("unregister after eof"));
+
+                // Also test cancelling an active recv stream.
+                let (_tx2, rx2) = tcp_pair();
+                let ticket2 = engine.submit_recv_stream(rx2.as_fd().into()).expect("recv stream 2");
+                let _canceling = engine.cancel_stream(ticket2);
+                let end2 = engine.wait_stream_event().expect("wait cancel").expect("end event");
+                assert!(end2.is_terminal());
+                assert!(matches!(end2.item, StreamItem::Ended));
+                assert!(matches!(end2.terminal, Some(TerminalOutcome::Canceled(_))));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn recv_stream_single_buffer_pool_rearms_after_drop() {
+        use std::io::Write as _;
+
+        // Force software `StreamBufPool` fallback with capacity 1 on EPOLL and URING.
+        for backends in [EPOLL, URING] {
+            let cfg = config(backends).with_stream_buffers(1).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if backends == URING {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+
+                tx.write_all(b"first").expect("write 1");
+                {
+                    let ev1 = engine.wait_stream_event().expect("wait 1").expect("ev 1");
+                    assert!(ev1.more);
+                    let StreamItem::Recv(buf1) = ev1.item else {
+                        panic!("expected Recv");
+                    };
+                    assert_eq!(buf1.as_slice(), b"first");
+                }
+
+                tx.write_all(b"second").expect("write 2");
+                {
+                    let ev2 = engine.wait_stream_event().expect("wait 2").expect("ev 2");
+                    assert!(ev2.more);
+                    let StreamItem::Recv(buf2) = ev2.item else {
+                        panic!("expected Recv");
+                    };
+                    assert_eq!(buf2.as_slice(), b"second");
+                }
+                drop(tx);
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn stream_cq_headroom_enforces_reserve_and_teardown_drains_active_streams() {
+        // Reserve 30 of 32 CQ entries (ring_entries = 8 -> cq_entries = 32 -> reserve = 30
+        // leaves room for only 0 single-shot ops once 1 stream is active).
+        let cfg = Config::default()
+            .with_capacity(8)
+            .with_ring_entries(8)
+            .with_backends(URING)
+            .with_stream_buffers(4)
+            .with_stream_buffer_size(64)
+            .with_stream_cq_reserve(30);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let (listener, _) = listener();
+            let _accept_stream =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("first stream");
+            let (_tx, rx) = tcp_pair();
+            let stream_full =
+                engine.submit_recv_stream(rx.as_fd().into()).expect_err("second stream exceeds CQ");
+            assert_eq!(stream_full.kind(), ErrorKind::Busy);
+
+            let single_full = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect_err("single-shot blocked by stream CQ reserve");
+            assert_eq!(single_full.error.kind(), ErrorKind::Busy);
+            // Exit scope with active uncancelled accept stream to verify `Engine::drain`.
+        })
+        .expect("engine drains active accept stream on drop");
+
+        // Also verify teardown drains an uncancelled active recv stream on EPOLL and URING.
+        for backends in [URING, EPOLL] {
+            let cfg2 = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg2, |engine| {
+                let (listener, _) = listener();
+                let (_tx, rx) = tcp_pair();
+                let _a =
+                    engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept");
+                let _r = engine.submit_recv_stream(rx.as_fd().into()).expect("recv");
+            })
+            .expect("teardown drains active streams cleanly");
+        }
     }
 }

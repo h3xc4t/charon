@@ -99,6 +99,7 @@ pub mod resource;
 pub mod slab;
 mod slots;
 pub mod state;
+pub mod stream;
 #[cfg(any(windows, test, kani, loom))]
 mod sync;
 mod sys;

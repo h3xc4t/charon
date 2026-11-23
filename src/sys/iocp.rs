@@ -738,7 +738,7 @@ impl<'env> Driver<'env> {
         // An aborted or failed transfer still reports what it moved.
         let moved =
             NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
-        out.push_back(Event { cookie, result, moved });
+        out.push_back(Event { cookie, result, moved, more: false, buf_id: None });
     }
 }
 
@@ -820,6 +820,8 @@ impl DriverTrait for Driver<'_> {
             | Request::Vm { .. } | Request::MemMap { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

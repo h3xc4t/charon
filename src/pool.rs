@@ -564,6 +564,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         // `Inline` runs them.
         | Request::Bind { .. }
@@ -794,10 +796,16 @@ fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
         let event = if !started {
             Event::canceled(cookie)
         } else if let Ok((result, moved)) = catch_unwind(AssertUnwindSafe(|| work.report(&local))) {
-            Event { cookie, result, moved }
+            Event { cookie, result, moved, more: false, buf_id: None }
         } else {
             // The work panicked part-way: nobody knows what it did.
-            Event { cookie, result: Err(Error::new(ErrorKind::Other)), moved: Moved::Unknown }
+            Event {
+                cookie,
+                result: Err(Error::new(ErrorKind::Other)),
+                moved: Moved::Unknown,
+                more: false,
+                buf_id: None,
+            }
         };
         // Close the duplicate before reporting, so the descriptor is
         // released by the time the caller sees the completion.
@@ -890,6 +898,8 @@ impl Driver for Pool<'_> {
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. } => {
                 return Start::Declined;
             }
@@ -949,6 +959,8 @@ impl Driver for Pool<'_> {
             | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

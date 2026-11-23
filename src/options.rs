@@ -1966,10 +1966,6 @@ pub(crate) const fn refused(setup: &SocketSetup<'_>) -> Result<(), Error> {
 /// # Errors
 ///
 /// As for [`apply_socket`].
-#[cfg_attr(
-    any(not(test), not(target_os = "linux"), miri),
-    expect(dead_code, reason = "unwired until Accept lands (decision 43; ruling 0096)")
-)]
 pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> Result<(), Error> {
     os::apply_common_accept(fd, &setup.common)?;
     #[cfg(unix)]

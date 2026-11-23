@@ -256,12 +256,12 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Networking.
         // `Inline` creates the sockets that come with a setup.
         K::Socket => URING_OR_POOL.union(B::INLINE),
-        K::Accept | K::Connect => NET,
+        K::Accept | K::AcceptMultishot | K::Connect => NET,
         // `bind` and `listen` on an IP socket never wait, so `Inline` runs
         // them; `IORING_OP_BIND` and `IORING_OP_LISTEN` (Linux 6.11) are
         // planned, for the sockets `Inline` declines.
         K::Bind | K::Listen => B::INLINE.union(B::LINUX_IO_URING),
-        K::Send | K::Recv => NET.union(B::WIN_RIO),
+        K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
@@ -528,11 +528,13 @@ mod tests {
             [
                 K::WatchVnode,
                 K::Accept,
+                K::AcceptMultishot,
                 K::Connect,
                 K::Bind,
                 K::Listen,
                 K::Send,
                 K::Recv,
+                K::RecvMultishot,
                 K::MsgRing,
                 K::Timeout,
                 K::LinkTimeout,
@@ -550,9 +552,11 @@ mod tests {
             [
                 K::WatchVnode,
                 K::Accept,
+                K::AcceptMultishot,
                 K::Connect,
                 K::Send,
                 K::Recv,
+                K::RecvMultishot,
                 K::MsgRing,
                 K::LinkTimeout,
                 K::SignalWait,

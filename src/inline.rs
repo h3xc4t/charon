@@ -80,6 +80,8 @@ impl Inline {
             | Request::SendZeroCopy { .. }
             | Request::Socket { setup: None, .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -212,6 +214,8 @@ impl Driver for Inline {
             // Without a setup, a backend that may run it later will do.
             | Request::Socket { setup: None, .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }

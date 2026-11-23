@@ -25,13 +25,14 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 use core::time::Duration;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::io_uring::{
-    IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags, IoringFeatureFlags, IoringFsyncFlags,
-    IoringOp, IoringOpFlags, IoringRegisterOp, IoringRsrcFlags, IoringSetupFlags, IoringSqFlags,
-    IoringSqeFlags, io_uring_cqe, io_uring_enter, io_uring_enter_arg, io_uring_files_update,
+    IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
+    IoringFeatureFlags, IoringFsyncFlags, IoringOp, IoringOpFlags, IoringRecvFlags,
+    IoringRegisterOp, IoringRsrcFlags, IoringSetupFlags, IoringSqFlags, IoringSqeFlags,
+    io_uring_cqe, io_uring_enter, io_uring_enter_arg, io_uring_files_update,
     io_uring_getevents_arg, io_uring_params, io_uring_ptr, io_uring_register,
     io_uring_rsrc_register, io_uring_rsrc_update2, io_uring_setup, io_uring_sqe,
     io_uring_user_data, iovec,
@@ -39,6 +40,7 @@ use rustix::io_uring::{
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
+use super::pbuf::{self, KernelPbufRing};
 use super::{
     Attachment, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, RawPath, Request, Start,
     Target, Wait,
@@ -96,6 +98,10 @@ struct Prepared {
 const OP_READV_FIXED: u8 = 60;
 /// `IORING_OP_WRITEV_FIXED` (Linux 6.15).
 const OP_WRITEV_FIXED: u8 = 61;
+
+/// Buffer group identifier used for the driver's single multishot provided
+/// buffer ring.
+const STREAM_BGID: u16 = 0;
 
 const _: () = assert!(core::mem::offset_of!(io_uring_sqe, opcode) == 0);
 
@@ -643,6 +649,9 @@ pub(crate) struct Driver<'env> {
     /// Pinned memory ranges `[start, end)` by buffer index, if the kernel
     /// has a sparse buffer table and the fixed opcodes; `None` otherwise.
     fixed_buffers: Option<FixedBuffers>,
+    /// Provided buffer ring for `IORING_OP_RECV` multishot streams, if enabled
+    /// and supported by the kernel.
+    pbuf_ring: Option<KernelPbufRing>,
     /// Fixed reads and writes issued, to show the lowering happens.
     #[cfg(test)]
     pub(crate) fixed_transfers: core::cell::Cell<u32>,
@@ -671,6 +680,8 @@ impl<'env> Driver<'env> {
         entries: u32,
         files: u32,
         buffers: u32,
+        stream_buffers: u16,
+        stream_buffer_size: usize,
         eventfd: BorrowedFd<'env>,
     ) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
@@ -701,6 +712,7 @@ impl<'env> Driver<'env> {
             waits: BySlot::new(usize_from(capacity)),
             fixed_files,
             fixed_buffers: None,
+            pbuf_ring: None,
             #[cfg(test)]
             fixed_transfers: core::cell::Cell::new(0),
             #[cfg(test)]
@@ -732,8 +744,29 @@ impl<'env> Driver<'env> {
                 ranges: Vec::with_capacity(usize_from(buffers)),
             });
         }
+        if stream_buffers > 0 && driver.opcode_supported(IoringOp::Recv) {
+            driver.pbuf_ring = KernelPbufRing::register(
+                driver.ring.fd.as_fd(),
+                STREAM_BGID,
+                stream_buffers,
+                stream_buffer_size,
+            )
+            .ok();
+        }
         driver.arm_wake();
         Ok(driver)
+    }
+
+    pub(crate) const fn cq_entries(&self) -> u32 {
+        self.ring.cq_entries
+    }
+
+    pub(crate) const fn pbuf_bgid(&self) -> Option<u16> {
+        if self.pbuf_ring.is_some() { Some(STREAM_BGID) } else { None }
+    }
+
+    pub(crate) const fn pbuf_ring(&self) -> Option<&KernelPbufRing> {
+        self.pbuf_ring.as_ref()
     }
 
     /// Operations that may be in flight at once (see [`capacity_for`]).
@@ -889,6 +922,19 @@ impl<'env> Driver<'env> {
                 set_target(&mut sqe, target);
                 // No peer address is asked for (`addr` and `addr2` stay 0).
                 sqe.op_flags.accept_flags = super::unix::socket_flags();
+            }
+            Request::AcceptMultishot { target } => {
+                sqe.opcode = IoringOp::Accept;
+                set_target(&mut sqe, target);
+                sqe.ioprio.accept_flags = IoringAcceptFlags::MULTISHOT;
+                sqe.op_flags.accept_flags = super::unix::socket_flags();
+            }
+            Request::RecvMultishot { target, bgid } => {
+                sqe.opcode = IoringOp::Recv;
+                set_target(&mut sqe, target);
+                sqe.flags |= IoringSqeFlags::BUFFER_SELECT;
+                sqe.ioprio.recv_flags = IoringRecvFlags::MULTISHOT;
+                sqe.buf.buf_group = bgid;
             }
             Request::Connect { target, address } => {
                 let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
@@ -1353,6 +1399,16 @@ impl<'env> Driver<'env> {
     }
 }
 
+impl Drop for Driver<'_> {
+    fn drop(&mut self) {
+        if let Some(ref mut pbuf_ring) = self.pbuf_ring {
+            // Best-effort unregister; on failure `KernelPbufRing::drop` leaks
+            // the mappings so the kernel cannot UAF them.
+            pbuf_ring.unregister(self.ring.fd.as_fd()).ok();
+        }
+    }
+}
+
 impl DriverTrait for Driver<'_> {
     fn backend(&self) -> Backend {
         Backend::LinuxIoUring
@@ -1363,6 +1419,9 @@ impl DriverTrait for Driver<'_> {
         // `Quirks::LEAK_UNRELEASED_ZERO_COPY` can bound teardown; every
         // kernel with `SEND_ZC` has it, and one without is refused here.
         if kind == SyscallOpKind::SendZeroCopy && !self.ring.ext_arg {
+            return false;
+        }
+        if kind == SyscallOpKind::RecvMultishot && self.pbuf_ring.is_none() {
             return false;
         }
         opcode(kind).is_some_and(|op| self.opcode_supported(op))
@@ -1488,6 +1547,17 @@ impl Driver<'_> {
         res: i32,
         flags: IoringCqeFlags,
     ) -> Option<Event> {
+        if matches!(
+            cookie.kind(),
+            Some(SyscallOpKind::AcceptMultishot | SyscallOpKind::RecvMultishot)
+        ) {
+            let more = flags.contains(IoringCqeFlags::MORE);
+            let buf_id = pbuf::cqe_buffer_id(flags);
+            if !more {
+                self.dirs.remove(cookie);
+            }
+            return Some(Event::stream(cookie, result_of(cookie, res), more, buf_id));
+        }
         if flags.contains(IoringCqeFlags::MORE) {
             // The slot holds nothing else while the send is in flight;
             // should it, the first result is kept and still nothing is
@@ -1603,6 +1673,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Close { .. }
         | Request::Timeout { .. } => true,
@@ -1625,7 +1697,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Listen { .. }
         | Request::LinkTimeout { .. }
         // Never linked: `submit_chain` refuses it, since `terminal` may
-        // submit it again.
+        // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. } => false,
     }
@@ -1642,11 +1714,11 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Readv | K::ReadvDirect => Some(IoringOp::Readv),
         K::Writev | K::WritevDirect => Some(IoringOp::Writev),
         K::FsSync => Some(IoringOp::Fsync),
-        K::Recv => Some(IoringOp::Recv),
+        K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
         K::SendZeroCopy => Some(IoringOp::SendZc),
         K::Socket => Some(IoringOp::Socket),
-        K::Accept => Some(IoringOp::Accept),
+        K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
         K::Shutdown => Some(IoringOp::Shutdown),
         K::OpenAt => Some(IoringOp::Openat),
@@ -1762,6 +1834,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
@@ -1832,6 +1906,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }

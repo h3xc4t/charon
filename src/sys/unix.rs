@@ -883,6 +883,8 @@ pub(crate) fn perform_blocking(
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -1928,6 +1930,8 @@ pub(crate) fn perform_ready(
         | Request::ResolveDns { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }

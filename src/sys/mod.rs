@@ -50,6 +50,7 @@ pub(crate) mod lookup;
 pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, test, kani))]
 pub(crate) mod modes;
+pub(crate) mod pbuf;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -534,6 +535,17 @@ pub(crate) enum Request<'a> {
     Accept {
         target: Target<'a>,
     },
+    AcceptMultishot {
+        target: Target<'a>,
+    },
+    RecvMultishot {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only io_uring uses bgid")
+        )]
+        bgid: u16,
+    },
     Connect {
         target: Target<'a>,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend connects yet"))]
@@ -861,6 +873,8 @@ impl<'a> Request<'a> {
             | Self::MemMap { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
+            | Self::AcceptMultishot { .. }
+            | Self::RecvMultishot { .. }
             | Self::ResolveDns { .. } => return None,
         };
         Some((target, attempt))
@@ -883,6 +897,8 @@ impl<'a> Request<'a> {
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
+            Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,
+            Self::RecvMultishot { .. } => SyscallOpKind::RecvMultishot,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
@@ -948,23 +964,42 @@ pub(crate) enum Moved {
     Unknown,
 }
 
-/// The terminal result of one operation.
+/// The result (terminal or intermediate multishot) of one operation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Event {
     pub(crate) cookie: CompletionCookie,
     pub(crate) result: Result<u32, Error>,
     /// Meaningful only when `result` is an error.
     pub(crate) moved: Moved,
+    /// Whether this event belongs to a live multishot stream that stays armed.
+    pub(crate) more: bool,
+    /// Selected buffer identifier from `IORING_CQE_F_BUFFER`, when present.
+    pub(crate) buf_id: Option<u16>,
 }
 
 impl Event {
     /// A result whose error, if any, moved nothing.
     pub(crate) const fn new(cookie: CompletionCookie, result: Result<u32, Error>) -> Self {
-        Self { cookie, result, moved: Moved::Nothing }
+        Self { cookie, result, moved: Moved::Nothing, more: false, buf_id: None }
     }
 
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
         Self::new(cookie, Err(Error::new(ErrorKind::Canceled)))
+    }
+
+    /// A multishot stream completion (`more` indicates whether `F_MORE` kept
+    /// the operation armed).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only io_uring emits native stream events")
+    )]
+    pub(crate) const fn stream(
+        cookie: CompletionCookie,
+        result: Result<u32, Error>,
+        more: bool,
+        buf_id: Option<u16>,
+    ) -> Self {
+        Self { cookie, result, moved: Moved::Nothing, more, buf_id }
     }
 }
 
@@ -1180,6 +1215,8 @@ impl<'env> Primary<'env> {
                 config.ring_entries,
                 config.registered_files,
                 config.registered_buffers,
+                config.stream_buffers,
+                config.stream_buffer_size,
                 eventfd,
             )
         {
@@ -1233,6 +1270,35 @@ impl<'env> Primary<'env> {
 
     pub(crate) fn backend(&self) -> Option<Backend> {
         with_primary!(self, driver => Some(driver.backend()), None => None)
+    }
+
+    /// Buffer group ID of the registered `io_uring` provided buffer ring, if active.
+    pub(crate) const fn pbuf_bgid(&self) -> Option<u16> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.pbuf_bgid(),
+            _ => None,
+        }
+    }
+
+    /// Completion-queue entry count of the primary driver, if bounded (`io_uring`).
+    pub(crate) const fn cq_entries(&self) -> Option<u32> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => Some(driver.cq_entries()),
+            Self::_Phantom(_, p) => match *p {},
+            _ => None,
+        }
+    }
+
+    /// The `io_uring` provided buffer ring, when configured and supported.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn pbuf_ring(&self) -> Option<&pbuf::KernelPbufRing> {
+        match self {
+            Self::Uring(driver) => driver.pbuf_ring(),
+            Self::Epoll(_) | Self::None => None,
+            Self::_Phantom(_, p) => match *p {},
+        }
     }
 
     pub(crate) fn supports(&self, kind: SyscallOpKind) -> bool {
