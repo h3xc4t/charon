@@ -200,12 +200,20 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,
             K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::Readv,
+            K::Writev,
+            K::ReadvDirect,
+            K::WritevDirect,
             K::FsSync,
             K::Recv,
+            K::RecvMultishot,
             K::Send,
             K::SendZeroCopy,
             K::Socket,
             K::Accept,
+            K::AcceptMultishot,
             K::Connect,
             K::Shutdown,
             K::OpenAt,
@@ -233,6 +241,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
             K::Read,
             K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::ReadvDirect,
+            K::WritevDirect,
             K::Recv,
             K::Send,
             K::Timeout,
@@ -240,38 +252,52 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::ResolveDns,
             K::AsyncCancel,
         ]),
-        (Backend::BlockingPool, _) => {
-            let mut set = KindSet::of(&[K::Read, K::Write, K::FsSync, K::AsyncCancel]);
-            // Commits that fail up front: populated on Linux, charged on
-            // Windows. Decommits that free the pages.
-            if matches!(os, Os::Linux | Os::Windows) {
-                set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
-            }
-            if matches!(os, Os::Linux) {
-                set = set.union(KindSet::of(&[
-                    K::Statx,
-                    K::Fallocate,
-                    K::CopyFileRange,
-                    K::MemAdvise,
-                    K::MemMap,
-                    K::MemUnmap,
-                ]));
-            }
-            if os.is_unix() {
-                set = set.union(KindSet::of(&[
-                    K::Socket,
-                    K::Shutdown,
-                    K::OpenAt,
-                    K::Close,
-                    K::MkdirAt,
-                    K::UnlinkAt,
-                    K::RenameAt,
-                ]));
-            }
-            set
-        }
+        (Backend::BlockingPool, _) => lowered_pool(os),
         _ => KindSet::EMPTY,
     }
+}
+
+const fn lowered_pool(os: Os) -> KindSet {
+    use SyscallOpKind as K;
+    let mut set = KindSet::of(&[
+        K::Read,
+        K::Write,
+        K::ReadDirect,
+        K::WriteDirect,
+        K::ReadvDirect,
+        K::WritevDirect,
+        K::FsSync,
+        K::AsyncCancel,
+    ]);
+    // Commits that fail up front: populated on Linux, charged on
+    // Windows. Decommits that free the pages.
+    if matches!(os, Os::Linux | Os::Windows) {
+        set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
+    }
+    if matches!(os, Os::Linux) {
+        set = set.union(KindSet::of(&[
+            K::Statx,
+            K::Fallocate,
+            K::CopyFileRange,
+            K::MemAdvise,
+            K::MemMap,
+            K::MemUnmap,
+        ]));
+    }
+    if os.is_unix() {
+        set = set.union(KindSet::of(&[
+            K::Readv,
+            K::Writev,
+            K::Socket,
+            K::Shutdown,
+            K::OpenAt,
+            K::Close,
+            K::MkdirAt,
+            K::UnlinkAt,
+            K::RenameAt,
+        ]));
+    }
+    set
 }
 
 /// What the Unix readiness drivers take on every system. `Send` is added
@@ -280,6 +306,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
 const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Read,
     SyscallOpKind::Write,
+    SyscallOpKind::Readv,
+    SyscallOpKind::Writev,
     SyscallOpKind::Recv,
     SyscallOpKind::Accept,
     SyscallOpKind::Connect,
@@ -395,6 +423,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         | (
             K::Read
             | K::Write
+            | K::Readv
+            | K::Writev
             | K::Recv
             | K::Send
             | K::Accept
@@ -704,8 +734,8 @@ mod uring_inventory {
     /// and what it does.
     const OPCODES: [(Op, Option<K>, &str); 63] = [
         (Op::IORING_OP_NOP, None, "no operation"),
-        (Op::IORING_OP_READV, None, "vectored read"),
-        (Op::IORING_OP_WRITEV, None, "vectored write"),
+        (Op::IORING_OP_READV, Some(K::Readv), "vectored read"),
+        (Op::IORING_OP_WRITEV, Some(K::Writev), "vectored write"),
         (Op::IORING_OP_FSYNC, Some(K::FsSync), "flush a file"),
         (Op::IORING_OP_READ_FIXED, Some(K::ReadFixed), "read into a registered buffer"),
         (Op::IORING_OP_WRITE_FIXED, Some(K::WriteFixed), "write from a registered buffer"),
@@ -763,8 +793,12 @@ mod uring_inventory {
         (Op::IORING_OP_LISTEN, Some(K::Listen), "listen on a socket"),
         (Op::IORING_OP_RECV_ZC, Some(K::RecvZeroCopy), "zero-copy receive"),
         (Op::IORING_OP_EPOLL_WAIT, None, "wait on an epoll set"),
-        (Op::IORING_OP_READV_FIXED, None, "vectored read into registered buffers"),
-        (Op::IORING_OP_WRITEV_FIXED, None, "vectored write from registered buffers"),
+        (Op::IORING_OP_READV_FIXED, Some(K::ReadvFixed), "vectored read into registered buffers"),
+        (
+            Op::IORING_OP_WRITEV_FIXED,
+            Some(K::WritevFixed),
+            "vectored write from registered buffers",
+        ),
         (Op::IORING_OP_PIPE, None, "create a pipe"),
     ];
 

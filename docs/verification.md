@@ -103,9 +103,13 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 32 harnesses, about 100 seconds on the
-development machine (x86-64 Linux), most of it the four `slots.rs`
-operation proofs at 15–25 seconds each.
+Run with `cargo kani --lib`: 62 harnesses on the development machine
+(x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
+covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`,
+one in `direct.rs`, two in `stream.rs`,
+and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
+`options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
+`sys::modes`, `sys::signal`, `sys::uring`).
 
 | Module | Harness | Property |
 |---|---|---|
@@ -113,7 +117,8 @@ operation proofs at 15–25 seconds each.
 | | `user_cookies_are_injective` | Equal cookies mean equal kind, slot and generation |
 | | `internal_cookies_are_disjoint` | No internal cookie equals a user cookie |
 | | `any_bits_decode_safely` | Any 64 bits decode to a kind exactly when the low byte is a valid discriminant |
-| `num.rs` | `usize_from_is_lossless`, `split_u64_recombines` | The casts and splits lose nothing |
+| `num.rs` | `usize_from_is_lossless`, `u64_from_usize_is_lossless`, `split_u64_recombines` | The casts and splits lose nothing |
+| `direct.rs` | `direct_alignment_enforces_mem_offset_and_len` | For every power-of-two `mem_align`, `offset_align`, `len_align` (`1..=65536`), optional `max_io_bytes`, symbolic strict-provenance address `addr: usize`, `len: usize`, and `offset: u64`, `DirectAlign::check_single` admits iff all mathematical `%` alignment checks and `max_io_bytes` hold (returning `InvalidInput` otherwise), and non-zero/non-power-of-two inputs are rejected. Negative control: omitting `check_offset` in `DirectAlign::check_single` |
 | | `round_up_to_millis_never_fires_early` | Never shorter, less than 1 ms longer, whole milliseconds unless saturated at `Duration::MAX` |
 | | `element_index_is_exact_for_*`, `element_index_rejects_zero_sizes` | `Some(i)` exactly for the address of element `i`, for element sizes 3, 32 (`OVERLAPPED`) and 4096 |
 | `slots.rs` | `new_tables_are_valid` | A new table is empty, its free list complete |
@@ -126,6 +131,7 @@ operation proofs at 15–25 seconds each.
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
 | `path.rs` | `addresses_are_kept_in_order_and_all_counted` | For up to `CAPACITY + 1` addresses, `Addrs::collect` counts every one and keeps the first `CAPACITY` in order, so an `AddrBuf` reports truncation; a worker's write reads back through the buffer |
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
+| `sys/mod.rs` | `scatter_extend_accepts_only_whole_pages_within_the_limit` | For every page size that is a power of two up to 64 KiB (every one the targets use; the bound keeps division by a symbolic page tractable) and any address, length and starting page count, `scatter_extend` accepts exactly the members that are whole pages at a page boundary and keep a Windows scatter/gather list within `MAX_SCATTER_PAGES`, adding exactly their pages; `fill_scatter_segments` builds lists and graph fusion merges members by it, so a fused direct vectored node is never refused where its members would run. Negative control: admitting `MAX_SCATTER_PAGES + 1` |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
 | `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved (decision 37) |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |
@@ -137,6 +143,22 @@ operation proofs at 15–25 seconds each.
 | | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts; only a map or unmap that ended unknown poisons, and a file's mapping comes only from a map (or an unmap undone) |
 | | `granules_are_backed_only_as_their_access_allows` | For every access rule (`Backs`), caller's word (`Assurance`), starting granule, change and ending: a change `admits`, starting where `refusal` lets it, leaves a granule backed only as the rule allows, so anonymous memory never lies in a sealed file's reservation, and a file comes to lie in an anonymous one only by a map on the caller's word (`vm::Vouch`, T2) or an unmap that left a file already there; by induction, every file in an anonymous reservation was mapped on a word. Negative control: `admits` ignoring the word |
 | | `releases_exactly_the_unpoisoned_runs` | For every table of up to four granules: a dropped reservation releases nothing while one is changing or taken, and otherwise releases ordered, disjoint, maximal runs that cover exactly the granules that are not poisoned |
+| `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it |
+| | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
+| | `vectored_outcomes_conserve_bytes_and_bounds` | For merged vectored chains up to `MAX_IOV` segments, per-member outcomes conserve transferred bytes without overflow or negative/out-of-bounds splits |
+| | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
+| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
+| | `splice_fusion_requires_eligible_endpoints` | Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least one pipe endpoint (`pipe_nodes`), and splice-eligible peers on both endpoints (`splice_peers`). Negative control: dropping the `pipe_nodes` check in `SpliceMask::allows` |
+| `stream.rs` | `pbuf_book_never_double_leases_or_overwrites` | For a 4-buffer `PbufBook` across any initial wrapping `u16` `ring_tail` and any sequence of `acquire`, `acquire_next`, and `release_slot` calls, buffers are never double-leased, slots never overwrite kernel-owned entries, and `ring_tail` wraps mod `u16` matching free-queue counts |
+| | `stream_cq_headroom_preserves_single_shot_budget` | For every `(single_shot, reserve, cq_entries)` triple in `u32`, `stream_cq_headroom` matches exact `u64` `single_shot * 3 + reserve + 2 <= cq_entries` without overflow and agrees with `max_single_shot_with_reserve` |
+| `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
+| | `seekable_source_never_reports_loss` | For a `Seekable` source, neither `step` nor `write_refused` emits `PartialLoss`, Step 2 finishes in one attempt, and reported transferred bytes never exceed `read`. Negative control: returning `PartialLoss` in `write_refused` for `Seekable` |
+| `graph/steps.rs` | `begin_is_valid` | For every graph of up to four nodes, starting the roots yields a valid state |
+| | `link_chain_keeps_every_rule` | Accepting a kernel-linked linear chain keeps `valid()`, checks a running head, unique single-predecessor pending tail edges in order, and never modifies `ended` or `succeeded` (leaving state unchanged on rejection). Negative control: omitting `pred != bit(cursor)` in `Progress::link_chain` |
+| | `finish_keeps_every_rule` | From any valid state, a running node's end keeps the state valid, starts and ends only pending nodes, each node once, and starts a node only after its predecessors succeeded; a failure ends every pending descendant; an event for a node that is not running changes nothing. Covers a cancelled node that succeeds anyway |
+| | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing. In both, the nodes ended are exactly the pending descendants: none is left pending, and none is ended that does not descend |
+| | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`), a running node's cancellation ending nothing (fails `cancel`), ending every pending node (fails `finish` and `cancel`) |
+| | `handoff_buffer_released_only_when_no_holder_can_run` | Whenever a buffer's holders (`producer \| consumers`) have all ended (`holders & !progress.ended() == 0`), none is running or pending and no later `finish` or `cancel` can start any holder, and `progress.is_done(len)` implies every buffer's holders have ended. Negative control: releasing when only the producer ended, ignoring consumer holders |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index

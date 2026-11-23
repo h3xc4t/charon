@@ -23,7 +23,46 @@ pushed (docs/releasing.md).
 - Operations for files, sockets, memory (slabs, reservations, mappings),
   signals, timers, name lookups and `Transfer` between endpoints; the
   per-backend coverage is in docs/coverage.md.
-- Typed setup for sockets charon creates (decision 43), and the
+- Operation graphs: `OpGraph` holds up to 64 operations with
+  dependencies, and `Engine::submit_graph` runs them on every primary.
+  Each operation starts once its predecessors succeeded. A failed,
+  cancelled, short or timed-out operation cancels the operations that
+  wait on it, which then complete without effect. `OpBuilder` also
+  supports graph-owned intermediate buffer handoff stages (`read_seekable`,
+  `recv_sequential`, `recv_sequential_after_stream`, `write_seekable`,
+  `send_sequential`, `send_sequential_after_stream`) backed by
+  preallocated `Config::handoff_buffers` (`Done::Handoff`), released when
+  the producer and all downstream consumers end. `Engine::submit_graph`
+  now runs `Shape::plan` (`Engine::plan_caps()`) to fuse eligible
+  seekable handoffs into zero-buffer `CopyFileRange` and pipe-involving
+  handoffs into zero-buffer `Splice`, and automatically lowers eligible
+  linear chains to `io_uring` `IOSQE_IO_LINK` chains (`Inline` priority
+  preserved).
+- Two-step `Transfer` bounce copies for descriptor-to-descriptor pairs
+  without a direct kernel route (`Config::handoff_buffers` ×
+  `Config::handoff_buffer_size`), tracking sequential-source losses in
+  `CancelEffect::PartialLoss` and `FailureEffect::PartialLoss`
+  (`TerminalOutcome::lost()`).
+- Direct I/O (`OpenSetup`, `DirectAlign`, `ReadDirect`, `WriteDirect`,
+  `ReadvDirect`, `WritevDirect`): OS direct-open flags (`O_DIRECT`,
+  `F_NOCACHE`, `FILE_FLAG_NO_BUFFERING`), registration alignment probes
+  (`Engine::direct_align`), strict cached/direct mutual exclusion, and
+  `io_uring` fixed-slab lowering.
+- Vectored I/O (`Readv`, `Writev`, `ReadvFixed`, `WritevFixed`,
+  `ReadvDirect`, `WritevDirect`), multi-slab buffer-set registration
+  (`Includes`, `Engine::register_slab` over `SlabSlice` buffer sets), and
+  automatic `OpGraph` linear chain merging for contiguous `Read`/`Write`/
+  `ReadDirect`/`WriteDirect` runs with proven byte-conserving outcome
+  splitting.
+- Multishot streams (`AcceptMultishot`, `RecvMultishot`, `StreamTicket`,
+  `StreamEvent`, `StreamBuf`, `KernelPbufRing`, `StreamBufPool`,
+  `stream_cq_headroom`), `AcceptSetup` applied to single-shot `Accept`
+  and `submit_accept_stream`, and transparent single-shot fallback
+  re-arming on readiness backends and `EINVAL`.
+- Typed setup for files and sockets charon opens, creates, or accepts
+  (`OpenSetup`, `SocketSetup`, `AcceptSetup`, decision 43), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
-- Kani proofs of the bookkeeping, Miri for code without system calls, and
-  loom models of the console signal state.
+- Kani proofs of the bookkeeping (61 harnesses), Miri for code without
+  system calls, and loom models of the console signal state.
+- Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
+  across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.

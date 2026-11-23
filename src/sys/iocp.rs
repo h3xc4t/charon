@@ -51,15 +51,21 @@ use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExCancel, GetAddrInfoExW, NS_ALL, SOCK_STREAM,
     WSA_IO_PENDING,
 };
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SEGMENT_ELEMENT, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
     PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
-use super::windows::{check, eof_as_zero, last_error, split_offset};
-use super::{Attachment, Driver as DriverTrait, Event, Moved, RawBuf, Request, Start, Wait};
+use super::windows::{
+    MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments, issue_scatter_gather, last_error,
+    split_offset,
+};
+use super::{
+    Attachment, Direction, Driver as DriverTrait, Event, Moved, RawBuf, RawBufs, Request, Start,
+    Wait,
+};
 use super::{console, lookup};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -298,10 +304,19 @@ struct Resolving {
     port: u16,
 }
 
+struct SegmentList([FILE_SEGMENT_ELEMENT; MAX_SCATTER_PAGES + 1]);
+
+impl Default for SegmentList {
+    fn default() -> Self {
+        Self([FILE_SEGMENT_ELEMENT { Alignment: 0 }; MAX_SCATTER_PAGES + 1])
+    }
+}
+
 /// The completion-port driver.
 pub(crate) struct Driver<'env> {
     port: BorrowedHandle<'env>,
     overlapped: RawArray<OVERLAPPED>,
+    segments: RawArray<SegmentList>,
     /// Handles kept open for operations in flight, by engine slot.
     pending: BySlot<Arc<OwnedHandle>>,
     timers: Timers,
@@ -338,7 +353,87 @@ impl core::fmt::Debug for Driver<'_> {
     }
 }
 
+enum TransferKind<'a> {
+    Single(RawBuf),
+    Vectored(&'a RawBufs),
+}
+
 impl<'env> Driver<'env> {
+    fn start_transfer(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        payload: TransferKind<'_>,
+        offset: Option<u64>,
+        read: bool,
+    ) -> Start {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Start::Declined;
+        };
+        if offset.is_none() && super::windows::is_disk(target.descriptor).unwrap_or(true) {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        }
+        let slot_index = usize_from(cookie.slot().value());
+        let Some(entry) = self.overlapped.get(slot_index) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        let seg_ptr = match payload {
+            TransferKind::Single(_) => None,
+            TransferKind::Vectored(bufs) => {
+                let Some(seg_slot) = self.segments.get(slot_index) else {
+                    return Start::Rejected(Error::new(ErrorKind::Busy));
+                };
+                // SAFETY: the slot's segment array is not in use while free.
+                let segs = unsafe { &mut (*seg_slot).0 };
+                if let Err(error) = fill_scatter_segments(bufs, segs) {
+                    return Start::Rejected(error);
+                }
+                Some((segs.as_ptr(), bufs.total_bytes()))
+            }
+        };
+        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let mut overlapped = OVERLAPPED::default();
+        let (low, high) = split_offset(offset.unwrap_or(0));
+        overlapped.Anonymous.Anonymous.Offset = low;
+        overlapped.Anonymous.Anonymous.OffsetHigh = high;
+        // SAFETY: the slot's entry is not in use and lies inside the array.
+        unsafe { entry.write(overlapped) };
+        let handle = target.descriptor.as_raw_handle();
+        let ok = match (payload, seg_ptr, read) {
+            (TransferKind::Single(buf), _, true) => {
+                // SAFETY: handle and buffer stay live until packet arrival.
+                unsafe { ReadFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
+            }
+            (TransferKind::Single(buf), _, false) => {
+                // SAFETY: as above.
+                unsafe { WriteFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
+            }
+            (TransferKind::Vectored(_), Some((segs, total)), true) => {
+                // SAFETY: `segs` and `entry` stay pinned in the slot arrays until completion.
+                unsafe { issue_scatter_gather(handle, segs, total, Direction::Read, entry) }
+            }
+            (TransferKind::Vectored(_), Some((segs, total)), false) => {
+                // SAFETY: as above.
+                unsafe { issue_scatter_gather(handle, segs, total, Direction::Write, entry) }
+            }
+            (TransferKind::Vectored(_), None, _) => {
+                return Start::Rejected(Error::new(ErrorKind::Busy));
+            }
+        };
+        if ok == 0 {
+            let code = last_error();
+            if code != ERROR_IO_PENDING {
+                self.pending.remove(cookie);
+                self.ready.push_back(Event::new(cookie, eof_as_zero(code)));
+            }
+        }
+        Start::Accepted
+    }
+
     pub(crate) fn new(
         port: BorrowedHandle<'env>,
         capacity: usize,
@@ -349,6 +444,7 @@ impl<'env> Driver<'env> {
         Self {
             port,
             overlapped: RawArray::new(capacity),
+            segments: RawArray::new(capacity),
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
             waiters: BySlot::new(capacity),
@@ -642,7 +738,7 @@ impl<'env> Driver<'env> {
         // An aborted or failed transfer still reports what it moved.
         let moved =
             NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
-        out.push_back(Event { cookie, result, moved });
+        out.push_back(Event { cookie, result, moved, more: false, buf_id: None });
     }
 }
 
@@ -680,14 +776,38 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let (target, buf, offset, read) = match *request {
-            Request::Read { target, buf, offset } => (target, buf, offset, true),
-            Request::Write { target, buf, offset } => (target, buf, offset, false),
+        match *request {
+            Request::Read { target, buf, offset } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), offset, true)
+            }
+            Request::Write { target, buf, offset } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), offset, false)
+            }
+            Request::ReadDirect { target, buf, offset } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), Some(offset), true)
+            }
+            Request::WriteDirect { target, buf, offset } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), Some(offset), false)
+            }
+            Request::ReadvDirect { target, ref bufs, offset } => {
+                self.start_transfer(cookie, target, TransferKind::Vectored(bufs), Some(offset), true)
+            }
+            Request::WritevDirect { target, ref bufs, offset } => self.start_transfer(
+                cookie,
+                target,
+                TransferKind::Vectored(bufs),
+                Some(offset),
+                false,
+            ),
             // A registered socket handle reads and writes like a pipe, and
             // Windows raises no signal for a vanished peer.
-            Request::Recv { target, buf } => (target, buf, None, true),
-            Request::Send { target, buf } => (target, buf, None, false),
-            Request::Timeout { duration } => return self.start_timer(cookie, duration),
+            Request::Recv { target, buf } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), None, true)
+            }
+            Request::Send { target, buf } => {
+                self.start_transfer(cookie, target, TransferKind::Single(buf), None, false)
+            }
+            Request::Timeout { duration } => self.start_timer(cookie, duration),
             // AcceptEx and ConnectEx are not wired up yet; socket
             // creation, shutdown and path operations would need the pool.
             Request::FsSync { .. }
@@ -700,6 +820,8 @@ impl DriverTrait for Driver<'_> {
             | Request::Vm { .. } | Request::MemMap { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
@@ -710,60 +832,15 @@ impl DriverTrait for Driver<'_> {
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
-            // Only io_uring links operations.
-            | Request::LinkTimeout { .. } => return Start::Declined,
+            // Only io_uring links operations; cached vectored I/O is Unix-only.
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::LinkTimeout { .. } => Start::Declined,
             Request::ResolveDns { host, port, family, out } => {
-                return self.start_lookup(cookie, host, port, family, out);
+                self.start_lookup(cookie, host, port, family, out)
             }
-            Request::SignalWait { signals, out } => {
-                return self.start_signal_wait(cookie, signals, out);
-            }
-        };
-        let Some(registered) =
-            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
-        else {
-            return Start::Declined;
-        };
-        // An overlapped handle has no file position; refuse rather than
-        // pick an offset for the caller.
-        if offset.is_none() && super::windows::is_disk(target.descriptor).unwrap_or(true) {
-            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+            Request::SignalWait { signals, out } => self.start_signal_wait(cookie, signals, out),
         }
-        let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
-            return Start::Rejected(Error::new(ErrorKind::Busy));
-        };
-        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
-            return Start::Rejected(Error::new(ErrorKind::Busy));
-        }
-
-        let mut overlapped = OVERLAPPED::default();
-        let (low, high) = split_offset(offset.unwrap_or(0));
-        overlapped.Anonymous.Anonymous.Offset = low;
-        overlapped.Anonymous.Anonymous.OffsetHigh = high;
-        // SAFETY: the slot's entry is not in use (its slot had no pending
-        // operation) and lies inside the array.
-        unsafe { entry.write(overlapped) };
-
-        let handle = target.descriptor.as_raw_handle();
-        let ok = if read {
-            // SAFETY: the handle is valid, the buffer is in flight until the
-            // packet arrives, and the entry stays allocated until then.
-            unsafe { ReadFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
-        } else {
-            // SAFETY: as for `ReadFile`.
-            unsafe { WriteFile(handle, buf.ptr.as_ptr(), buf.len, ptr::null_mut(), entry) }
-        };
-        if ok == 0 {
-            let code = last_error();
-            if code != ERROR_IO_PENDING {
-                // Failed at once: no packet will be queued.
-                self.pending.remove(cookie);
-                self.ready.push_back(Event::new(cookie, eof_as_zero(code)));
-            }
-        }
-        // Success or pending: a packet will be queued either way, since
-        // completion-on-success skipping is not enabled.
-        Start::Accepted
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {

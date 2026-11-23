@@ -13,6 +13,45 @@ pub(crate) const fn usize_from(value: u32) -> usize {
     value as usize
 }
 
+// Every supported target has a pointer width of at most 64 bits, so
+// `usize -> u64` never truncates.
+const _: () = assert!(usize::BITS <= u64::BITS, "usize must fit in u64");
+
+/// Widens a `usize` to `u64`.
+#[expect(
+    clippy::as_conversions,
+    reason = "lossless: usize is at most 64 bits (asserted above); `From` is not implemented"
+)]
+pub(crate) const fn u64_from_usize(value: usize) -> u64 {
+    value as u64
+}
+
+#[cfg(test)]
+mod u64_tests {
+    use super::u64_from_usize;
+
+    #[test]
+    fn u64_from_usize_preserves_extremes() {
+        assert_eq!(u64_from_usize(0), 0);
+        assert_eq!(u64_from_usize(1), 1);
+        assert_eq!(u64_from_usize(usize::MAX), usize::MAX.try_into().unwrap_or(u64::MAX));
+        // Exact round-trip back to usize.
+        assert_eq!(usize::try_from(u64_from_usize(usize::MAX)), Ok(usize::MAX));
+    }
+}
+
+#[cfg(kani)]
+mod u64_proofs {
+    use super::u64_from_usize;
+
+    #[kani::proof]
+    fn u64_from_usize_is_lossless() {
+        let value: usize = kani::any();
+        let widened = u64_from_usize(value);
+        assert_eq!(usize::try_from(widened), Ok(value));
+    }
+}
+
 /// Widens a `u8` to `u32` in a `const fn`, where `From` cannot be called.
 #[expect(clippy::as_conversions, reason = "lossless: u32 holds every u8")]
 pub(crate) const fn u32_from_u8(value: u8) -> u32 {

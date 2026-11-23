@@ -37,6 +37,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 use core::time::Duration;
 use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
@@ -46,28 +47,40 @@ use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
-use crate::buf::{IoBuf, KernelSource, Protection};
+use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
+use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::graph::steps::{self, Ending, Progress, Step};
+use crate::graph::{
+    FusedRole, GraphOp, MAX_NODES, NodeOp, OpGraph, OutcomeTarget, PlanCaps, PlannedGraph,
+    VectoredLinks, map_fused_outcome,
+};
 use crate::inline::Inline;
 use crate::num::usize_from;
 use crate::op::{
-    Advice, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done, Endpoint,
-    FailureEffect, FileAccess, OwnedDescriptor, SignalInfo, SyscallOp, SyscallOpKind,
-    TargetDescriptor, TerminalOutcome, Ticket,
+    Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
+    Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
+    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
 };
+use crate::options::AcceptSetup;
 use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
 use crate::process::ProcessControlBlock;
 use crate::quirks::Quirks;
-use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind};
+use crate::resource::{Kind, Registered, Resource, ResourceId, ResourceKind, Seekable};
 use crate::slab::{Pinning, Slab, SlabSlice};
 use crate::slots::Slots;
 use crate::state::{Backs, Canceling, InFlight, Phase, Running, Unsubmitted};
+use crate::stream::{
+    PbufBook, StreamBuf, StreamCanceling, StreamEvent, StreamId, StreamItem, StreamKind,
+    StreamRunning, StreamTicket, stream_cq_headroom,
+};
+use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
-    Driver as _, Event, Medium, ModeChange, Moved, Notifier, Primary, RawBuf, RawRange,
-    RegisteredFile, Request, Start, Target, Wait,
+    Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
+    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead, scatter_extend,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -103,12 +116,36 @@ pub struct Config {
     /// Most reservations registered at once
     /// ([`Engine::register_reservation`]).
     pub registered_reservations: u32,
+    /// Most operation graphs in flight at once
+    /// ([`Engine::submit_graph`]). Each takes about 3.6 KiB, allocated
+    /// up front.
+    pub graphs: u32,
+    /// Preallocated engine-owned buffers for graph buffer handoffs
+    /// ([`OpBuilder`](crate::graph::OpBuilder)) and two-step
+    /// [`Transfer`](SyscallOp::Transfer) bounce copies. Zero disables
+    /// both (each rejects with [`ErrorKind::Busy`]).
+    pub handoff_buffers: u32,
+    /// Size in bytes of each preallocated handoff/bounce buffer. When
+    /// [`handoff_buffers`](Self::handoff_buffers) is non-zero, zero fails
+    /// [`Engine::scope`] with [`ErrorKind::InvalidInput`].
+    pub handoff_buffer_size: u32,
     /// How the engine handles operating-system quirks; empty takes every
     /// default. See [`Quirks`] and `docs/quirks.md`.
     pub quirks: Quirks,
     /// The longest teardown waits for buffers the kernel still holds, under
     /// [`Quirks::LEAK_UNRELEASED_ZERO_COPY`]. Unused without it.
     pub release_grace: Duration,
+    /// Number of buffers allocated for multishot receive streams (must be a
+    /// power of two in `1..=32768`, or `0` to disable multishot receive
+    /// streams). On Linux `io_uring`, registered as a provided buffer ring;
+    /// elsewhere, backed by an internal stream buffer pool.
+    pub stream_buffers: u16,
+    /// Capacity in bytes of each stream buffer when [`stream_buffers`](Self::stream_buffers)
+    /// is non-zero.
+    pub stream_buffer_size: usize,
+    /// Number of completion-queue entries reserved per active multishot stream
+    /// when admitting new single-shot operations or streams.
+    pub stream_cq_reserve: u32,
 }
 
 impl Default for Config {
@@ -121,8 +158,14 @@ impl Default for Config {
             registered_files: 1024,
             registered_buffers: 16,
             registered_reservations: 16,
+            graphs: 16,
+            handoff_buffers: 16,
+            handoff_buffer_size: 16 * 1024,
             quirks: Quirks::empty(),
             release_grace: Duration::from_secs(5),
+            stream_buffers: 0,
+            stream_buffer_size: 4096,
+            stream_cq_reserve: 0,
         }
     }
 }
@@ -177,6 +220,27 @@ impl Config {
         self
     }
 
+    /// Sets [`graphs`](Self::graphs).
+    #[must_use]
+    pub const fn with_graphs(mut self, graphs: u32) -> Self {
+        self.graphs = graphs;
+        self
+    }
+
+    /// Sets [`handoff_buffers`](Self::handoff_buffers).
+    #[must_use]
+    pub const fn with_handoff_buffers(mut self, buffers: u32) -> Self {
+        self.handoff_buffers = buffers;
+        self
+    }
+
+    /// Sets [`handoff_buffer_size`](Self::handoff_buffer_size).
+    #[must_use]
+    pub const fn with_handoff_buffer_size(mut self, bytes: u32) -> Self {
+        self.handoff_buffer_size = bytes;
+        self
+    }
+
     /// Sets [`quirks`](Self::quirks).
     #[must_use]
     pub const fn with_quirks(mut self, quirks: Quirks) -> Self {
@@ -190,6 +254,72 @@ impl Config {
         self.release_grace = grace;
         self
     }
+
+    /// Sets [`stream_buffers`](Self::stream_buffers).
+    #[must_use]
+    pub const fn with_stream_buffers(mut self, count: u16) -> Self {
+        self.stream_buffers = count;
+        self
+    }
+
+    /// Sets [`stream_buffer_size`](Self::stream_buffer_size).
+    #[must_use]
+    pub const fn with_stream_buffer_size(mut self, bytes: usize) -> Self {
+        self.stream_buffer_size = bytes;
+        self
+    }
+
+    /// Sets [`stream_cq_reserve`](Self::stream_cq_reserve).
+    #[must_use]
+    pub const fn with_stream_cq_reserve(mut self, reserve: u32) -> Self {
+        self.stream_cq_reserve = reserve;
+        self
+    }
+}
+
+/// In-flight state of a two-step [`Transfer`](SyscallOp::Transfer) running
+/// through an engine-owned bounce buffer.
+#[derive(Debug)]
+struct BounceTransfer<P: Phase> {
+    buf: IoBuf<Heap, InFlight<P>>,
+    source: BounceSource,
+    dest: BounceDest,
+    stage: BounceStage,
+}
+
+impl BounceTransfer<Running> {
+    fn cancel(self) -> BounceTransfer<Canceling> {
+        BounceTransfer {
+            buf: self.buf.cancel(),
+            source: self.source,
+            dest: self.dest,
+            stage: self.stage,
+        }
+    }
+}
+
+/// Destination endpoint of a two-step bounce transfer, unbranded for storage
+/// inside a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BounceDest {
+    Seekable { file: ResourceId<'static>, offset: u64 },
+    Sequential(ResourceId<'static>),
+}
+
+impl BounceDest {
+    const fn id(self) -> ResourceId<'static> {
+        match self {
+            Self::Seekable { file, .. } => file,
+            Self::Sequential(stream) => stream,
+        }
+    }
+}
+
+/// Partner slots and segment lengths carried by a graph-merged vectored node.
+#[derive(Debug)]
+struct VectoredCarrier {
+    partners: heapless::Vec<CompletionCookie, MAX_IOV>,
+    links: VectoredLinks,
 }
 
 /// An operation parked in the slot table while a backend owns it.
@@ -197,11 +327,31 @@ impl Config {
 enum Held<S: KernelSource, P: Phase> {
     Read(IoBuf<S, InFlight<P>>),
     Write(IoBuf<S, InFlight<P>>),
+    ReadDirect(IoBuf<S, InFlight<P>>),
+    WriteDirect(IoBuf<S, InFlight<P>>),
+    Readv {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    Writev {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    ReadvDirect {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
+    WritevDirect {
+        bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+        vectored: Option<VectoredCarrier>,
+    },
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     Socket,
-    Accept,
+    Accept {
+        setup: Option<AcceptSetup>,
+    },
     Connect,
     Bind,
     Listen,
@@ -209,6 +359,8 @@ enum Held<S: KernelSource, P: Phase> {
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
+        #[cfg(target_vendor = "apple")]
+        cache: crate::options::CacheMode,
     },
     /// Not dropped with the operation: once the backend may have closed
     /// it, the number can name another file. `complete` hands it back only
@@ -235,6 +387,24 @@ enum Held<S: KernelSource, P: Phase> {
     TransferOut(IoBuf<S, InFlight<P>>),
     /// A `Transfer` between two descriptors, lowered to the kind named.
     Transfer(SyscallOpKind),
+    /// A two-step `Transfer` through an engine-owned bounce buffer.
+    TransferBounce(BounceTransfer<P>),
+    /// A graph handoff read into an engine-owned intermediate buffer.
+    HandoffRead,
+    /// A graph handoff receive/read from a stream into an intermediate buffer.
+    HandoffRecv,
+    /// A graph handoff write from an intermediate buffer to a seekable file.
+    HandoffWrite,
+    /// A graph handoff send/write from an intermediate buffer to a stream.
+    HandoffSend,
+    /// A fused `ReadSeekable -> WriteSeekable` lowered to `CopyFileRange`.
+    FusedCopyFileRange {
+        partner: CompletionCookie,
+    },
+    /// A fused pipe-involving handoff lowered to `Splice`.
+    FusedSplice {
+        partner: CompletionCookie,
+    },
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
@@ -258,16 +428,41 @@ impl<S: KernelSource> Held<S, Running> {
         match op {
             SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
             SyscallOp::Write { buf, .. } => Self::Write(buf.submit()),
+            SyscallOp::ReadDirect { buf, .. } => Self::ReadDirect(buf.submit()),
+            SyscallOp::WriteDirect { buf, .. } => Self::WriteDirect(buf.submit()),
+            SyscallOp::Readv { bufs, .. } => {
+                Self::Readv { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            }
+            SyscallOp::Writev { bufs, .. } => {
+                Self::Writev { bufs: bufs.into_iter().map(IoBuf::submit).collect(), vectored: None }
+            }
+            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: None,
+            },
+            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: None,
+            },
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
             SyscallOp::Socket { .. } => Self::Socket,
-            SyscallOp::Accept { .. } => Self::Accept,
+            SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
             SyscallOp::Connect { .. } => Self::Connect,
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
-            SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
+            SyscallOp::OpenAt { path, disposition, setup, .. } => {
+                #[cfg(not(target_vendor = "apple"))]
+                let _ = setup;
+                Self::OpenAt {
+                    path,
+                    disposition,
+                    #[cfg(target_vendor = "apple")]
+                    cache: setup.cache,
+                }
+            }
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
             SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
@@ -306,20 +501,99 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
+    fn submit_vectored(op: SyscallOp<'_, '_, S>, carrier: Option<VectoredCarrier>) -> Self {
+        match op {
+            SyscallOp::Readv { bufs, .. } => Self::Readv {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::Writev { bufs, .. } => Self::Writev {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::ReadvDirect { bufs, .. } => Self::ReadvDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            SyscallOp::WritevDirect { bufs, .. } => Self::WritevDirect {
+                bufs: bufs.into_iter().map(IoBuf::submit).collect(),
+                vectored: carrier,
+            },
+            other @ (SyscallOp::Read { .. }
+            | SyscallOp::Write { .. }
+            | SyscallOp::ReadDirect { .. }
+            | SyscallOp::WriteDirect { .. }
+            | SyscallOp::Recv { .. }
+            | SyscallOp::Send { .. }
+            | SyscallOp::SendZeroCopy { .. }
+            | SyscallOp::Socket { .. }
+            | SyscallOp::Accept { .. }
+            | SyscallOp::Connect { .. }
+            | SyscallOp::Bind { .. }
+            | SyscallOp::Listen { .. }
+            | SyscallOp::Shutdown { .. }
+            | SyscallOp::OpenAt { .. }
+            | SyscallOp::Close { .. }
+            | SyscallOp::Statx { .. }
+            | SyscallOp::MkdirAt { .. }
+            | SyscallOp::UnlinkAt { .. }
+            | SyscallOp::RenameAt { .. }
+            | SyscallOp::FsSync { .. }
+            | SyscallOp::Fallocate { .. }
+            | SyscallOp::Splice { .. }
+            | SyscallOp::Tee { .. }
+            | SyscallOp::CopyFileRange { .. }
+            | SyscallOp::Transfer { .. }
+            | SyscallOp::MemAdvise { .. }
+            | SyscallOp::VmCommit { .. }
+            | SyscallOp::VmDecommit { .. }
+            | SyscallOp::MemMap { .. }
+            | SyscallOp::MemUnmap { .. }
+            | SyscallOp::Timeout { .. }
+            | SyscallOp::LinkTimeout { .. }
+            | SyscallOp::SignalWait { .. }
+            | SyscallOp::ResolveDns { .. }) => Self::submit(other),
+        }
+    }
+
     fn cancel(self) -> Held<S, Canceling> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
             Self::Write(buf) => Held::Write(buf.cancel()),
+            Self::ReadDirect(buf) => Held::ReadDirect(buf.cancel()),
+            Self::WriteDirect(buf) => Held::WriteDirect(buf.cancel()),
+            Self::Readv { bufs, vectored } => {
+                Held::Readv { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::Writev { bufs, vectored } => {
+                Held::Writev { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::ReadvDirect { bufs, vectored } => {
+                Held::ReadvDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
+            Self::WritevDirect { bufs, vectored } => {
+                Held::WritevDirect { bufs: bufs.into_iter().map(IoBuf::cancel).collect(), vectored }
+            }
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
             Self::Socket => Held::Socket,
-            Self::Accept => Held::Accept,
+            Self::Accept { setup } => Held::Accept { setup },
             Self::Connect => Held::Connect,
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
             Self::Shutdown => Held::Shutdown,
-            Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
+            Self::OpenAt {
+                path,
+                disposition,
+                #[cfg(target_vendor = "apple")]
+                cache,
+            } => Held::OpenAt {
+                path,
+                disposition,
+                #[cfg(target_vendor = "apple")]
+                cache,
+            },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
             Self::MkdirAt(path) => Held::MkdirAt(path),
@@ -333,6 +607,13 @@ impl<S: KernelSource> Held<S, Running> {
             Self::TransferIn(buf) => Held::TransferIn(buf.cancel()),
             Self::TransferOut(buf) => Held::TransferOut(buf.cancel()),
             Self::Transfer(via) => Held::Transfer(via),
+            Self::TransferBounce(bounce) => Held::TransferBounce(bounce.cancel()),
+            Self::HandoffRead => Held::HandoffRead,
+            Self::HandoffRecv => Held::HandoffRecv,
+            Self::HandoffWrite => Held::HandoffWrite,
+            Self::HandoffSend => Held::HandoffSend,
+            Self::FusedCopyFileRange { partner } => Held::FusedCopyFileRange { partner },
+            Self::FusedSplice { partner } => Held::FusedSplice { partner },
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
@@ -357,11 +638,17 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MemUnmap(range) => Some((range, Change::Unmap)),
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Connect
             | Self::Bind
             | Self::Listen
@@ -380,6 +667,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::Transfer(_)
+            | Self::TransferBounce(_)
+            | Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -390,13 +684,19 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
 
     const fn kind(&self) -> SyscallOpKind {
         match self {
-            Self::Read(_) => SyscallOpKind::Read,
-            Self::Write(_) => SyscallOpKind::Write,
-            Self::Recv(_) => SyscallOpKind::Recv,
-            Self::Send(_) => SyscallOpKind::Send,
+            Self::Read(_) | Self::HandoffRead => SyscallOpKind::Read,
+            Self::Write(_) | Self::HandoffWrite => SyscallOpKind::Write,
+            Self::ReadDirect(_) => SyscallOpKind::ReadDirect,
+            Self::WriteDirect(_) => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
+            Self::Recv(_) | Self::HandoffRecv => SyscallOpKind::Recv,
+            Self::Send(_) | Self::HandoffSend => SyscallOpKind::Send,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::Socket => SyscallOpKind::Socket,
-            Self::Accept => SyscallOpKind::Accept,
+            Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
@@ -409,12 +709,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::Fallocate => SyscallOpKind::Fallocate,
-            Self::Splice => SyscallOpKind::Splice,
+            Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
-            Self::CopyFileRange => SyscallOpKind::CopyFileRange,
-            Self::TransferIn(_) | Self::TransferOut(_) | Self::Transfer(_) => {
-                SyscallOpKind::Transfer
-            }
+            Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::TransferIn(_)
+            | Self::TransferOut(_)
+            | Self::Transfer(_)
+            | Self::TransferBounce(_) => SyscallOpKind::Transfer,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::VmCommit(_) => SyscallOpKind::VmCommit,
             Self::VmDecommit(_) => SyscallOpKind::VmDecommit,
@@ -431,9 +732,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
-            Self::Socket | Self::Accept | Self::OpenAt { .. } => true,
+            Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
@@ -454,6 +761,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::Transfer(_)
+            | Self::TransferBounce(_)
+            | Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit(_)
             | Self::VmDecommit(_)
@@ -475,16 +789,28 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
         match self {
             // As for the operation it lowered to.
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
-            Self::TransferIn(_) | Self::TransferOut(_) | Self::Transfer(_) => {
-                FailureEffect::NoEffect
-            }
-            Self::Read(_)
+            Self::TransferIn(_)
+            | Self::TransferOut(_)
+            | Self::Transfer(_)
+            | Self::TransferBounce(_)
+            | Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedSplice { .. }
+            | Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -519,6 +845,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FsSync
             | Self::Fallocate
             | Self::CopyFileRange
+            | Self::FusedCopyFileRange { .. }
             | Self::Connect
             | Self::OpenAt { .. }
             | Self::Close(_) => FailureEffect::Uncertain,
@@ -545,11 +872,17 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect => CancelEffect::Uncertain,
             Self::Read(_)
             | Self::Write(_)
+            | Self::ReadDirect(_)
+            | Self::WriteDirect(_)
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
-            | Self::Accept
+            | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -567,6 +900,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::Transfer(_)
+            | Self::TransferBounce(_)
+            | Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. }
             | Self::MemAdvise { .. }
             | Self::Timeout
             | Self::LinkTimeout
@@ -602,6 +942,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 // SAFETY: forwarded from the caller.
                 Done::Read(unsafe { buf.complete_with_len(len) })
             }
+            Self::ReadDirect(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller.
+                Done::ReadDirect(unsafe { buf.complete_with_len(len) })
+            }
             Self::Recv(buf) => {
                 let len = usize_from(transferred);
                 // SAFETY: forwarded from the caller.
@@ -609,13 +954,27 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::Write(buf) => Done::Write(unsafe { buf.complete() }),
+            Self::Readv { bufs, .. } => Done::Readv(complete_readv_bufs(bufs, transferred)),
+            Self::Writev { bufs, .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::Writev(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+            }
+            Self::ReadvDirect { bufs, .. } => {
+                Done::ReadvDirect(complete_readv_bufs(bufs, transferred))
+            }
+            Self::WritevDirect { bufs, .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::WritevDirect(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+            }
+            // SAFETY: forwarded from the caller.
+            Self::WriteDirect(buf) => Done::WriteDirect(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller; the driver reports a
             // zero-copy send only after the kernel's release notification.
             Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
             Self::Socket => Done::Socket(adopt()),
-            Self::Accept => Done::Accept(adopt()),
+            Self::Accept { .. } => Done::Accept(adopt()),
             Self::Connect => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
@@ -653,6 +1012,17 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // SAFETY: forwarded from the caller.
             Self::TransferOut(buf) => Done::Transfer(Some(unsafe { buf.complete() })),
             Self::Transfer(_) => Done::Transfer(None),
+            Self::TransferBounce(bounce) => {
+                // SAFETY: forwarded from the caller.
+                drop(unsafe { bounce.buf.complete() });
+                Done::Transfer(None)
+            }
+            Self::HandoffRead
+            | Self::HandoffRecv
+            | Self::HandoffWrite
+            | Self::HandoffSend
+            | Self::FusedCopyFileRange { .. }
+            | Self::FusedSplice { .. } => Done::Handoff,
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(_) => Done::VmCommit,
@@ -673,6 +1043,47 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
         }
     }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        let (Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner }) = *self else {
+            return None;
+        };
+        Some(partner)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    const fn direct_open(&self) -> bool {
+        matches!(self, Self::OpenAt { cache: crate::options::CacheMode::Direct, .. })
+    }
+
+    const fn take_vectored(&mut self) -> Option<VectoredCarrier> {
+        if let Self::Readv { vectored, .. }
+        | Self::Writev { vectored, .. }
+        | Self::ReadvDirect { vectored, .. }
+        | Self::WritevDirect { vectored, .. } = self
+        {
+            vectored.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn complete_readv_bufs<S: KernelSource, P: Phase>(
+    bufs: heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>,
+    transferred: u32,
+) -> heapless::Vec<IoBuf<S, crate::state::Completed>, MAX_IOV> {
+    let mut rem = transferred;
+    bufs.into_iter()
+        .map(|buf| {
+            let (_, cap, _) = buf.raw_parts();
+            let take = usize_from(rem).min(cap);
+            let taken = u32::try_from(take).unwrap_or(u32::MAX);
+            rem = rem.saturating_sub(taken);
+            // SAFETY: caller holds ownership of this completed slot's buffers.
+            unsafe { buf.complete_with_len(take) }
+        })
+        .collect()
 }
 
 /// Classifies a driver's terminal event. `quiet_failure` and
@@ -713,21 +1124,179 @@ const fn outcome(
     TerminalOutcome::Failed { error, effect }
 }
 
-/// A slot's content: which backend runs it, and whether it is running or in
-/// limbo after a cancellation request.
+/// A slot's content: which backend runs it, and whether it waits on a
+/// graph's predecessors, runs, or is in limbo after a cancellation request.
 #[derive(Debug)]
-struct Flight<S: KernelSource> {
-    backend: Backend,
-    phase: FlightPhase<S>,
-    /// The registered descriptor a linked operation acts on, held until its
-    /// completion so `unregister` reports `Busy` meanwhile: the kernel may
-    /// look a link's file up only when the link starts (assumed, not
-    /// pinned; holding is safe either way).
-    hold: Option<Arc<OwnedDescriptor>>,
+struct Flight<'env, S: KernelSource> {
+    /// `None` while the operation waits to start (`FlightPhase::Pending`).
+    backend: Option<Backend>,
+    phase: FlightPhase<'env, S>,
+    /// The registered descriptors a linked operation acts on, held until
+    /// its completion so `unregister` reports `Busy` meanwhile: the kernel
+    /// may look a link's file up only when the link starts (assumed, not
+    /// pinned; holding is safe either way). A waiting graph node holds
+    /// every one it names until it starts.
+    #[expect(dead_code, reason = "held for its strong count, which `unregister` reads")]
+    hold: [Option<Arc<OwnedDescriptor>>; 2],
     /// The registrations it names, each counted in its `flights` until
     /// the completion (decision 46). Unbranded: a slot outlives no
     /// engine, and the generation keeps a reused registration apart.
     on: [Option<ResourceId<'static>>; 2],
+    /// The graph node it is, if it came from
+    /// [`submit_graph`](Engine::submit_graph).
+    graph: Option<Member>,
+}
+
+/// A graph node's place: its graph's key in `Engine::graphs` and its
+/// index in the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Member {
+    graph: (u32, u16),
+    node: usize,
+}
+
+/// Preallocated engine-owned buffers for graph intermediate handoffs
+/// ([`OpBuilder`](crate::graph::OpBuilder)) and two-step
+/// [`Transfer`](SyscallOp::Transfer) bounce copies.
+#[derive(Debug)]
+struct HandoffPool {
+    free: Vec<Heap>,
+    buffer_size: u32,
+    total: usize,
+}
+
+impl HandoffPool {
+    fn new(count: u32, buffer_size: u32) -> Self {
+        let total = usize_from(count);
+        let cap = usize_from(buffer_size);
+        let mut free = Vec::with_capacity(total);
+        for _ in 0..total {
+            free.push(Heap::new(cap));
+        }
+        Self { free, buffer_size, total }
+    }
+
+    const fn available(&self) -> usize {
+        self.free.len()
+    }
+
+    const fn total(&self) -> usize {
+        self.total
+    }
+
+    const fn buffer_size(&self) -> u32 {
+        if self.total == 0 { 0 } else { self.buffer_size }
+    }
+
+    fn peek(&self) -> Option<(NonNull<u8>, u32)> {
+        let heap = self.free.last()?;
+        let cap = u32::try_from(heap.capacity()).unwrap_or(self.buffer_size);
+        Some((heap.as_ptr(), cap))
+    }
+
+    fn take(&mut self) -> Option<Heap> {
+        self.free.pop()
+    }
+
+    fn give_back(&mut self, buf: Heap) {
+        self.free.push(buf);
+    }
+}
+
+/// An engine-owned intermediate buffer leased for a graph node until the node
+/// and every downstream consumer of it have ended.
+#[derive(Debug)]
+struct GraphBuf {
+    memory: Heap,
+    len: u32,
+    holders: u64,
+}
+
+/// A graph with a node not yet ended: its edges, its nodes' cookies,
+/// intermediate buffers, and where each node stands (`graph::steps`).
+#[derive(Debug)]
+struct GraphRecord {
+    /// `preds[j]`: the nodes node `j` waits on, one bit each.
+    preds: heapless::Vec<u64, MAX_NODES>,
+    /// The cookie of each node's slot.
+    cookies: heapless::Vec<CompletionCookie, MAX_NODES>,
+    /// How many bytes each started node must move to let its successors
+    /// start, read off its request when it starts.
+    expected: [Expect; MAX_NODES],
+    /// Leased buffers keyed by producer node index (for handoff producers and
+    /// unstarted two-step transfers).
+    buffers: [Option<GraphBuf>; MAX_NODES],
+    progress: Progress,
+}
+
+/// What a graph node's completion must report to let its successors
+/// start (ruling 0142).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Expect {
+    /// Any success.
+    Success,
+    /// A success moving every one of this many bytes: a short read,
+    /// write, splice or tee ends its dependents, as `IOSQE_IO_LINK` does.
+    Bytes(u32),
+    /// Nothing: an expiring timeout ends its dependents, as the kernel's
+    /// `-ETIME` breaks a link.
+    Never,
+}
+
+impl Expect {
+    /// What `request`, a node that just started, must report.
+    const fn of(request: &Request<'_>) -> Self {
+        match *request {
+            Request::Read { buf, .. }
+            | Request::Write { buf, .. }
+            | Request::ReadDirect { buf, .. }
+            | Request::WriteDirect { buf, .. } => Self::Bytes(buf.len),
+            Request::Readv { bufs, .. }
+            | Request::Writev { bufs, .. }
+            | Request::ReadvDirect { bufs, .. }
+            | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
+            Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
+            Request::Timeout { .. } => Self::Never,
+            Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
+            | Request::Socket { .. }
+            | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
+            | Request::Connect { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
+            | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
+            | Request::Statx { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. }
+            | Request::FsSync { .. }
+            | Request::Fallocate { .. }
+            | Request::CopyFileRange { .. }
+            | Request::MemAdvise { .. }
+            | Request::Vm { .. }
+            | Request::MemMap { .. }
+            | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
+            | Request::ResolveDns { .. } => Self::Success,
+        }
+    }
+
+    /// How a started node that reported `outcome` ended.
+    const fn ending(self, outcome: TerminalOutcome) -> Ending {
+        let TerminalOutcome::Completed(moved) = outcome else {
+            return Ending::Failed;
+        };
+        match self {
+            Self::Success => Ending::Succeeded,
+            Self::Bytes(wanted) if moved >= wanted => Ending::Succeeded,
+            Self::Bytes(_) | Self::Never => Ending::Failed,
+        }
+    }
 }
 
 /// Whether a [`SyscallOp::LinkTimeout`] bounds an operation.
@@ -738,14 +1307,171 @@ enum Deadline {
 }
 
 #[derive(Debug)]
-enum FlightPhase<S: KernelSource> {
-    Running(Held<S, Running>),
-    Canceling(Held<S, Canceling>),
+#[expect(
+    clippy::large_enum_variant,
+    reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+)]
+enum PlannedOp<'env, S: KernelSource> {
+    Direct(GraphOp<'env, S>),
+    Vectored {
+        op: SyscallOp<'env, 'static, S>,
+        carrier: Option<VectoredCarrier>,
+    },
+    FusedCopyFileRange {
+        from: Registered<'env, Seekable>,
+        from_offset: u64,
+        to: Registered<'env, Seekable>,
+        to_offset: u64,
+        len: u32,
+        partner: CompletionCookie,
+    },
+    FusedSplice {
+        from: ResourceId<'env>,
+        from_offset: Option<u64>,
+        to: ResourceId<'env>,
+        to_offset: Option<u64>,
+        len: u32,
+        partner: CompletionCookie,
+    },
 }
 
-impl<S: KernelSource> FlightPhase<S> {
+impl<'env, S: KernelSource> PlannedOp<'env, S> {
+    const fn cookie_kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Direct(op) => op.cookie_kind(),
+            Self::Vectored { op, .. } => op.kind(),
+            Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::FusedSplice { .. } => SyscallOpKind::Splice,
+        }
+    }
+
+    const fn registrations(&self) -> [Option<ResourceId<'env>>; 2] {
+        match self {
+            Self::Direct(op) => op.registrations(),
+            Self::Vectored { op, .. } => op.registrations(),
+            Self::FusedCopyFileRange { from, to, .. } => [Some(from.id()), Some(to.id())],
+            Self::FusedSplice { from, to, .. } => [Some(*from), Some(*to)],
+        }
+    }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        match *self {
+            Self::Direct(_) | Self::Vectored { .. } => None,
+            Self::FusedCopyFileRange { partner, .. } | Self::FusedSplice { partner, .. } => {
+                Some(partner)
+            }
+        }
+    }
+
+    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+        if let Self::Vectored { carrier, .. } = self { carrier.take() } else { None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    NativeAccept,
+    NativeRecv,
+    FallbackAccept { in_flight: bool },
+    FallbackRecv { staged_buf: Option<u16>, needs_rearm: bool },
+}
+
+#[derive(Debug)]
+struct StreamState {
+    kind: StreamKind,
+    mode: StreamMode,
+    target: HeldDescriptor,
+    registered: Option<ResourceId<'static>>,
+    setup: Option<AcceptSetup>,
+    /// What a zero-byte receive means on `target` (receive streams only).
+    zero_read: ZeroRead,
+    canceling: bool,
+    items_delivered: u64,
+    pending_error: Option<Error>,
+}
+
+const fn stream_cookie_kind(kind: StreamKind, mode: StreamMode) -> SyscallOpKind {
+    match (kind, mode) {
+        (StreamKind::Accept, StreamMode::NativeAccept) => SyscallOpKind::AcceptMultishot,
+        (StreamKind::Recv, StreamMode::NativeRecv) => SyscallOpKind::RecvMultishot,
+        (StreamKind::Accept, _) => SyscallOpKind::Accept,
+        (StreamKind::Recv, _) => SyscallOpKind::Recv,
+    }
+}
+
+fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
+    #[cfg(unix)]
+    {
+        std::os::fd::AsFd::as_fd(fd)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::io::AsHandle::as_handle(fd)
+    }
+}
+
+#[derive(Debug)]
+enum PendingStreamItem {
+    Accept(OwnedDescriptor),
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only io_uring uses pbuf ring")
+    )]
+    RecvRing {
+        buf_id: u16,
+        len: usize,
+    },
+    RecvPool {
+        buf_id: u16,
+        len: usize,
+    },
+    /// An empty message on a message socket ([`ZeroRead::EmptyMessage`]).
+    RecvEmpty,
+    Ended,
+}
+
+#[derive(Debug)]
+struct PendingStreamOutput {
+    id: StreamId,
+    more: bool,
+    terminal: Option<TerminalOutcome>,
+    item: PendingStreamItem,
+}
+
+#[derive(Debug)]
+enum FlightPhase<'env, S: KernelSource> {
+    /// A graph node waiting on its predecessors; no backend has seen it.
+    Pending(PlannedOp<'env, S>),
+    Running(Held<S, Running>),
+    Canceling(Held<S, Canceling>),
+    /// Active multishot accept or receive stream.
+    Stream(StreamState),
+    /// Producer slot of a fused pair (`CopyFileRange` or `Splice`): delegates
+    /// execution to `carrier`, which wakes this slot as
+    /// [`Resolved`](Self::Resolved) on completion.
+    FusedPartner {
+        carrier: CompletionCookie,
+    },
+    /// Non-tail member slot of a merged vectored transfer (`Readv`/`Writev`):
+    /// delegates execution to `carrier`, which wakes this slot as
+    /// [`Resolved`](Self::Resolved) with its split outcome and own buffer.
+    VectoredPartner {
+        carrier: CompletionCookie,
+        kind: SyscallOpKind,
+    },
+    /// Partner slot whose carrier completed and queued its event.
+    Resolved(TerminalOutcome, Done<S>),
+}
+
+impl<S: KernelSource> FlightPhase<'_, S> {
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            // Refused when it was to start.
+            Self::Pending(_)
+            | Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => FailureEffect::NoEffect,
             Self::Running(held) => held.quiet_failure(),
             Self::Canceling(held) => held.quiet_failure(),
         }
@@ -753,6 +1479,11 @@ impl<S: KernelSource> FlightPhase<S> {
 
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
+            Self::Pending(_)
+            | Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => CancelEffect::NoEffect,
             Self::Running(held) => held.quiet_cancel(),
             Self::Canceling(held) => held.quiet_cancel(),
         }
@@ -761,6 +1492,11 @@ impl<S: KernelSource> FlightPhase<S> {
     #[cfg(target_os = "linux")]
     fn dont_need_range(&self) -> Option<(usize, usize)> {
         match self {
+            Self::Pending(_)
+            | Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
             Self::Running(held) => held.dont_need_range(),
             Self::Canceling(held) => held.dont_need_range(),
         }
@@ -768,6 +1504,11 @@ impl<S: KernelSource> FlightPhase<S> {
 
     const fn creates_descriptor(&self) -> bool {
         match self {
+            Self::Pending(_)
+            | Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => false,
             Self::Running(held) => held.creates_descriptor(),
             Self::Canceling(held) => held.creates_descriptor(),
         }
@@ -787,8 +1528,67 @@ impl<S: KernelSource> FlightPhase<S> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match self {
+            Self::Pending(_)
+            | Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
             Self::Running(held) => held.change(),
             Self::Canceling(held) => held.change(),
+        }
+    }
+
+    const fn kind(&self) -> SyscallOpKind {
+        match self {
+            Self::Pending(op) => op.cookie_kind(),
+            Self::Running(held) => held.kind(),
+            Self::Canceling(held) => held.kind(),
+            Self::Stream(state) => stream_cookie_kind(state.kind, state.mode),
+            Self::VectoredPartner { kind, .. } => *kind,
+            Self::FusedPartner { .. } | Self::Resolved(..) => SyscallOpKind::Splice,
+        }
+    }
+
+    const fn fused_partner(&self) -> Option<CompletionCookie> {
+        match self {
+            Self::Pending(op) => op.fused_partner(),
+            Self::Running(held) => held.fused_partner(),
+            Self::Canceling(held) => held.fused_partner(),
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
+        }
+    }
+
+    const fn take_vectored_carrier(&mut self) -> Option<VectoredCarrier> {
+        match self {
+            Self::Pending(op) => op.take_vectored_carrier(),
+            Self::Running(held) => held.take_vectored(),
+            Self::Canceling(held) => held.take_vectored(),
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => None,
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    const fn direct_open(&self) -> bool {
+        match self {
+            Self::Pending(op) => matches!(
+                op,
+                PlannedOp::Direct(GraphOp::Syscall(SyscallOp::OpenAt {
+                    setup: crate::options::OpenSetup { cache: crate::options::CacheMode::Direct },
+                    ..
+                }))
+            ),
+            Self::Running(held) => held.direct_open(),
+            Self::Canceling(held) => held.direct_open(),
+            Self::Stream(_)
+            | Self::VectoredPartner { .. }
+            | Self::FusedPartner { .. }
+            | Self::Resolved(..) => false,
         }
     }
 
@@ -797,12 +1597,138 @@ impl<S: KernelSource> FlightPhase<S> {
     /// As for [`Held::complete`].
     unsafe fn complete(self, outcome: TerminalOutcome, created: Option<u32>) -> Done<S> {
         match self {
+            Self::Pending(op) => unstarted(op),
             // SAFETY: forwarded from the caller.
             Self::Running(held) => unsafe { held.complete(outcome, created) },
             // SAFETY: forwarded from the caller.
             Self::Canceling(held) => unsafe { held.complete(outcome, created) },
+            Self::Stream(_)
+            | Self::FusedPartner { .. }
+            | Self::VectoredPartner { .. }
+            | Self::Resolved(..) => Done::Handoff,
         }
     }
+}
+
+/// How a graph node that never started ended: cancelled, or refused when
+/// it was to start; either way without effect (ruling 0142).
+const fn unstarted_outcome(event: Event) -> TerminalOutcome {
+    match event.result {
+        Err(error) if !matches!(error.kind(), ErrorKind::Canceled) => {
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+        }
+        // Only cancellations and refusals end a node that never started.
+        Ok(_) | Err(_) => TerminalOutcome::Canceled(CancelEffect::NoEffect),
+    }
+}
+
+/// What a graph node that never started hands back: caller ops keep their
+/// operands intact, and buffer-handoff nodes return [`Done::Handoff`].
+fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
+    match op {
+        PlannedOp::Direct(GraphOp::Syscall(op)) | PlannedOp::Vectored { op, .. } => {
+            unstarted_syscall(op)
+        }
+        PlannedOp::Direct(
+            GraphOp::ReadSeekable { .. }
+            | GraphOp::RecvSequential { .. }
+            | GraphOp::WriteSeekable { .. }
+            | GraphOp::SendSequential { .. },
+        )
+        | PlannedOp::FusedCopyFileRange { .. }
+        | PlannedOp::FusedSplice { .. } => Done::Handoff,
+    }
+}
+
+/// What a standalone graph node that never started hands back: everything it
+/// was given, a receiving buffer with nothing received, a descriptor to close
+/// still open, and nothing created or decoded.
+fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
+    match op {
+        SyscallOp::Read { buf, .. } => Done::Read(buf.unread()),
+        SyscallOp::ReadDirect { buf, .. } => Done::ReadDirect(buf.unread()),
+        SyscallOp::Recv { buf, .. } => Done::Recv(buf.unread()),
+        SyscallOp::Write { buf, .. } => Done::Write(buf.unsent()),
+        SyscallOp::WriteDirect { buf, .. } => Done::WriteDirect(buf.unsent()),
+        SyscallOp::Readv { bufs, .. } => Done::Readv(bufs.into_iter().map(IoBuf::unread).collect()),
+        SyscallOp::Writev { bufs, .. } => {
+            Done::Writev(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
+        SyscallOp::ReadvDirect { bufs, .. } => {
+            Done::ReadvDirect(bufs.into_iter().map(IoBuf::unread).collect())
+        }
+        SyscallOp::WritevDirect { bufs, .. } => {
+            Done::WritevDirect(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
+        SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
+        SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
+        SyscallOp::Socket { .. } => Done::Socket(None),
+        SyscallOp::Accept { .. } => Done::Accept(None),
+        SyscallOp::Connect { .. } => Done::Connect,
+        SyscallOp::Bind { .. } => Done::Bind,
+        SyscallOp::Listen { .. } => Done::Listen,
+        SyscallOp::Shutdown { .. } => Done::Shutdown,
+        SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
+        SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
+        SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
+        SyscallOp::MkdirAt { path, .. } => Done::MkdirAt(path),
+        SyscallOp::UnlinkAt { path, .. } => Done::UnlinkAt(path),
+        SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
+        SyscallOp::FsSync { .. } => Done::FsSync,
+        SyscallOp::Fallocate { .. } => Done::Fallocate,
+        SyscallOp::Splice { .. } => Done::Splice,
+        SyscallOp::Tee { .. } => Done::Tee,
+        SyscallOp::CopyFileRange { .. } => Done::CopyFileRange,
+        SyscallOp::Transfer { from, to, .. } => Done::Transfer(match (from, to) {
+            (_, Endpoint::Buffer(buf)) => Some(buf.unread()),
+            (Endpoint::Buffer(buf), _) => Some(buf.unsent()),
+            (Endpoint::Seekable { .. } | Endpoint::Sequential(_), _) => None,
+        }),
+        SyscallOp::MemAdvise { buf, .. } => Done::MemAdvise(buf.unsent()),
+        SyscallOp::VmCommit { .. } => Done::VmCommit,
+        SyscallOp::VmDecommit { .. } => Done::VmDecommit,
+        SyscallOp::MemMap { .. } => Done::MemMap,
+        SyscallOp::MemUnmap { .. } => Done::MemUnmap,
+        SyscallOp::Timeout { .. } => Done::Timeout,
+        SyscallOp::LinkTimeout { .. } => Done::LinkTimeout,
+        SyscallOp::SignalWait { buf } => Done::SignalWait { info: None, buf },
+        SyscallOp::ResolveDns { host, mut buf, .. } => {
+            buf.clear();
+            Done::ResolveDns { host, buf }
+        }
+    }
+}
+
+/// The range a change of granules names, and for a map its file looked
+/// up; `None` for every other operation.
+///
+/// # Errors
+///
+/// As [`resolve`], for a map's file.
+fn granule_change<S: KernelSource>(
+    op: &SyscallOp<'_, '_, S>,
+    files: &Slots<RegisteredFile>,
+) -> Result<Option<HeldRange>, Error> {
+    if let SyscallOp::MemMap { target, range, .. } = *op {
+        resolve(files, target)?;
+        return Ok(Some(range.unbranded()));
+    }
+    let (SyscallOp::VmCommit { range }
+    | SyscallOp::VmDecommit { range }
+    | SyscallOp::MemUnmap { range }) = *op
+    else {
+        return Ok(None);
+    };
+    Ok(Some(range.unbranded()))
+}
+
+/// `submit_graph` counted the free slots before taking them, and
+/// `Engine::scope` caps the table at what a cookie's slot field holds; a
+/// slot missing is a broken invariant of this crate.
+#[expect(clippy::panic, reason = "broken internal invariant: free slots were counted first")]
+#[cold]
+fn slot_vanished() -> ! {
+    panic!("a graph node found no free slot")
 }
 
 /// An operation parcel names nothing of any engine, since `detach_op`
@@ -825,6 +1751,8 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::LimitReached`] if no descriptor was left for the
     /// duplicate the backend keeps, or whatever error a
     /// [`Socket`](SyscallOp::Socket)'s setup met (the socket closed).
+    /// From [`OpBuilder::add`](crate::graph::OpBuilder::add), why the
+    /// graph has no room for it, or [`ErrorKind::InvalidInput`].
     pub error: Error,
     /// The operation, buffers included, exactly as submitted.
     pub op: SyscallOp<'e, 'fd, S>,
@@ -841,6 +1769,20 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
     pub ops: [SyscallOp<'e, 'static, S>; N],
 }
 
+/// An operation graph the engine did not accept, handed back intact.
+#[derive(Debug)]
+pub struct RejectedGraph<'e, S: KernelSource> {
+    /// Why it was not accepted: [`ErrorKind::Unsupported`] if no active
+    /// backend takes one of its operations, [`ErrorKind::BadDescriptor`]
+    /// if one names a stale registration, [`ErrorKind::Busy`] if fewer
+    /// slots are free than it has nodes or [`Config::graphs`] graphs run
+    /// already, or why an operation without a predecessor could not be
+    /// described to a backend.
+    pub error: Error,
+    /// The graph, operations and buffers included, exactly as submitted.
+    pub graph: OpGraph<'e, S>,
+}
+
 /// A completion engine: one primary backend (io_uring or epoll on Linux,
 /// kqueue on macOS and FreeBSD, an I/O completion port on Windows) plus
 /// the blocking pool.
@@ -848,18 +1790,39 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
 /// Not `Send` or `Sync`: one engine belongs to one thread.
 #[derive(Debug)]
 pub struct Engine<'env, S: KernelSource> {
-    slots: Slots<Flight<S>>,
+    slots: Slots<Flight<'env, S>>,
     files: Slots<RegisteredFile>,
     /// Reservations registered for the engine's life; never removed.
     reservations: Slots<Registration>,
+    /// Operation graphs with a node not yet ended
+    /// ([`submit_graph`](Self::submit_graph)).
+    graphs: Slots<GraphRecord>,
+    /// Preallocated buffers for graph handoffs and two-step bounce transfers.
+    handoff_pool: HandoffPool,
+    /// Software buffer pool used for multishot receive streams when no kernel
+    /// provided buffer ring is registered.
+    stream_pool: Option<StreamBufPool>,
+    /// Configured capacity of the stream buffer ring / pool (`0` disables
+    /// multishot receive streams).
+    stream_buffers: u16,
+    /// Configured per-buffer byte size for multishot receive streams.
+    stream_buffer_size: usize,
+    /// Configured CQ reserve per active multishot stream.
+    stream_cq_reserve: u32,
+    /// Number of currently live multishot stream slots in [`slots`](Self::slots).
+    active_streams: u32,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     primary: Primary<'env>,
     pool: Option<Pool<'env>>,
-    /// Terminal events taken from backends, not yet turned into
-    /// completions.
+    /// Scratch staging queue populated by driver polls and sorted by
+    /// [`sort_incoming`](Self::sort_incoming).
+    incoming: VecDeque<Event>,
+    /// Terminal events for non-stream operations.
     ready: VecDeque<Event>,
+    /// Events belonging to live multishot stream slots.
+    stream_ready: VecDeque<Event>,
     /// Shared with every [`Remote`] handed out.
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
@@ -870,6 +1833,10 @@ pub struct Engine<'env, S: KernelSource> {
     release_grace: Duration,
     /// The process's state, shared with every other engine.
     pcb: &'env ProcessControlBlock,
+    /// Apple `F_NOCACHE` opens recorded at `OpenAt` completion until `register`
+    /// consumes them (XNU `F_GETFL` cannot report `F_NOCACHE`).
+    #[cfg(target_vendor = "apple")]
+    opened_direct: Vec<AppleDirectKey>,
     _thread: PhantomData<*const ()>,
     /// Makes `'env` invariant: it brands the engine's ids
     /// ([`ResourceId`]), so no other engine's lifetime may stand in for it.
@@ -935,6 +1902,26 @@ const _: () = {
     assert_remote::<Remote>();
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectoredMode {
+    CachedRead,
+    CachedWrite,
+    DirectRead,
+    DirectWrite,
+}
+
+const fn vectored_member_done<S: KernelSource>(
+    mode: VectoredMode,
+    buf: IoBuf<S, crate::state::Completed>,
+) -> Done<S> {
+    match mode {
+        VectoredMode::CachedRead => Done::Read(buf),
+        VectoredMode::CachedWrite => Done::Write(buf),
+        VectoredMode::DirectRead => Done::ReadDirect(buf),
+        VectoredMode::DirectWrite => Done::WriteDirect(buf),
+    }
+}
+
 impl<S: KernelSource> Engine<'_, S> {
     /// Creates an engine, runs `f` with it, and tears it down.
     ///
@@ -949,8 +1936,11 @@ impl<S: KernelSource> Engine<'_, S> {
     ///
     /// # Errors
     ///
-    /// If a notifier or pool threads could not be created. A primary
-    /// backend that fails its probe is skipped instead (see
+    /// Returns [`ErrorKind::InvalidInput`] if [`Config::ring_entries`] exceeds
+    /// the ring maximum while io_uring is allowed or [`Config::handoff_buffers`]
+    /// is non-zero with a zero [`Config::handoff_buffer_size`], or the error
+    /// if a notifier or pool threads could not be created. A primary backend
+    /// that fails its probe is skipped instead (see
     /// [`active_backends`](Self::active_backends)).
     pub fn scope<R>(
         pcb: &ProcessControlBlock,
@@ -961,14 +1951,35 @@ impl<S: KernelSource> Engine<'_, S> {
         if allowed.contains(BackendMask::LINUX_IO_URING) && config.ring_entries > MAX_RING_ENTRIES {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        if config.handoff_buffers > 0 && config.handoff_buffer_size == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        if config.stream_buffers > 0
+            && (config.stream_buffers > PbufBook::MAX_CAPACITY
+                || !config.stream_buffers.is_power_of_two()
+                || config.stream_buffer_size == 0
+                || u32::try_from(config.stream_buffer_size).is_err())
+        {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
+        let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
+            .then(|| StreamBufPool::new(config.stream_buffers, config.stream_buffer_size))
+            .transpose()?;
         let parts = Parts {
             capacity: primary.capacity().map_or(limit, |cap| cap.min(limit)),
             inline: allowed.contains(BackendMask::INLINE),
             files: config.registered_files,
             reservations: config.registered_reservations,
+            graphs: config.graphs,
+            handoff_buffers: config.handoff_buffers,
+            handoff_buffer_size: config.handoff_buffer_size,
+            stream_pool,
+            stream_buffers: config.stream_buffers,
+            stream_buffer_size: config.stream_buffer_size,
+            stream_cq_reserve: config.stream_cq_reserve,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             quirks: config.quirks,
             release_grace: config.release_grace,
@@ -989,6 +2000,13 @@ struct Parts<'env> {
     inline: bool,
     files: u32,
     reservations: u32,
+    graphs: u32,
+    handoff_buffers: u32,
+    handoff_buffer_size: u32,
+    stream_pool: Option<StreamBufPool>,
+    stream_buffers: u16,
+    stream_buffer_size: usize,
+    stream_cq_reserve: u32,
     workers: usize,
     quirks: Quirks,
     release_grace: Duration,
@@ -1022,20 +2040,32 @@ impl<'env> Parts<'env> {
             notifier: self.shared.notifier().try_clone()?,
             pool: wake_sender,
         });
+        let cap_usize = usize_from(self.capacity);
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
+            graphs: Slots::new(self.graphs),
+            handoff_pool: HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size),
+            stream_pool: self.stream_pool,
+            stream_buffers: self.stream_buffers,
+            stream_buffer_size: self.stream_buffer_size,
+            stream_cq_reserve: self.stream_cq_reserve,
+            active_streams: 0,
             active,
             inline,
             primary,
             pool,
-            ready: VecDeque::with_capacity(usize_from(self.capacity)),
+            incoming: VecDeque::with_capacity(cap_usize),
+            ready: VecDeque::with_capacity(cap_usize),
+            stream_ready: VecDeque::with_capacity(cap_usize),
             remote,
             wake,
             quirks: self.quirks,
             release_grace: self.release_grace,
             pcb: self.pcb,
+            #[cfg(target_vendor = "apple")]
+            opened_direct: Vec::new(),
             _thread: PhantomData,
             _brand: PhantomData,
         };
@@ -1051,6 +2081,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+
+    /// Byte capacity of each engine-owned handoff/bounce buffer, or zero when
+    /// [`Config::handoff_buffers`] is zero.
+    #[must_use]
+    pub const fn handoff_buffer_size(&self) -> u32 {
+        self.handoff_pool.buffer_size()
     }
 
     /// The backends this engine routes to: its primary backend, if one
@@ -1083,11 +2120,61 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if kind == SyscallOpKind::Transfer {
             return TRANSFER_ROUTES.iter().any(|&route| self.supports(route));
         }
+        if kind == SyscallOpKind::AcceptMultishot {
+            return self.primary.supports(SyscallOpKind::AcceptMultishot)
+                || self.primary.supports(SyscallOpKind::Accept);
+        }
+        if kind == SyscallOpKind::RecvMultishot {
+            return (self.primary.supports(SyscallOpKind::RecvMultishot)
+                && self.primary.pbuf_bgid().is_some())
+                || (self.stream_pool.is_some() && self.primary.supports(SyscallOpKind::Recv));
+        }
         candidates(kind, self.active).any(|backend| match Lane::of(backend) {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
         })
+    }
+
+    /// Checks `stream_cq_headroom` when [`Config::stream_cq_reserve`] is set
+    /// and the primary driver has a bounded completion queue (`io_uring`).
+    fn has_cq_headroom(&self, extra_single_shot: u32, extra_streams: u32) -> bool {
+        if self.stream_cq_reserve == 0 {
+            return true;
+        }
+        let Some(cq_entries) = self.primary.cq_entries() else {
+            return true;
+        };
+        let Ok(in_flight_slots) = u32::try_from(self.slots.len()) else {
+            return false;
+        };
+        let current_single_shot = in_flight_slots.saturating_sub(self.active_streams);
+        let Some(single_shot) = current_single_shot.checked_add(extra_single_shot) else {
+            return false;
+        };
+        let Some(streams) = self.active_streams.checked_add(extra_streams) else {
+            return false;
+        };
+        let Some(reserve) = streams.checked_mul(self.stream_cq_reserve) else {
+            return false;
+        };
+        stream_cq_headroom(single_shot, reserve, cq_entries).is_some()
+    }
+
+    /// Graph planner capabilities derived from the active backends on this
+    /// engine (and passed to [`Shape::plan`](crate::graph::Shape::plan)
+    /// during [`submit_graph`](Self::submit_graph)).
+    #[must_use]
+    pub fn plan_caps(&self) -> PlanCaps {
+        PlanCaps {
+            has_splice: self.supports(SyscallOpKind::Splice),
+            has_copy_file_range: self.supports(SyscallOpKind::CopyFileRange),
+            cpu_bound: false,
+            vectored_read: self.supports(SyscallOpKind::Readv),
+            vectored_write: self.supports(SyscallOpKind::Writev),
+            vectored_read_direct: self.supports(SyscallOpKind::ReadvDirect),
+            vectored_write_direct: self.supports(SyscallOpKind::WritevDirect),
+        }
     }
 
     /// Hands `descriptor` to the engine, which owns it from now on, and
@@ -1175,6 +2262,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(medium) => medium,
             Err(error) => return Err((error, descriptor)),
         };
+        #[cfg(not(target_vendor = "apple"))]
+        let direct = match crate::sys::os::probe_direct(borrowed) {
+            Ok(direct) => direct,
+            Err(error) => return Err((error, descriptor)),
+        };
+        #[cfg(target_vendor = "apple")]
+        let (apple_key, direct) = match self.apple_direct_for(borrowed) {
+            Ok(Some((key, align))) => (Some(key), Some(align)),
+            Ok(None) => (None, None),
+            Err(error) => return Err((error, descriptor)),
+        };
         let kind = match expected {
             None => found,
             Some(wanted) => match crate::sys::os::accepts(borrowed, found, wanted) {
@@ -1199,17 +2297,79 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return Err((error, descriptor));
             }
         };
+        let inline = RegisteredFile::classify(&descriptor);
         let (index, generation) = vacant.insert(RegisteredFile {
-            inline: RegisteredFile::classify(&descriptor),
+            inline,
             medium,
+            direct,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
             flights: 0,
         });
+        #[cfg(target_vendor = "apple")]
+        if let Some(key) = apple_key {
+            self.opened_direct.retain(|entry| *entry != key);
+        }
         Ok((ResourceId::new(index, generation), kind))
     }
 
+    /// Direct I/O alignment requirements of a registered descriptor, or
+    /// `None` if it was not opened in direct mode.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more).
+    pub fn direct_align(
+        &self,
+        id: impl Into<ResourceId<'env>>,
+    ) -> Result<Option<crate::direct::DirectAlign>, Error> {
+        let id = id.into();
+        let registered =
+            self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        Ok(registered.direct)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleDirectKey {
+    raw: crate::sys::RawDescriptor,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(target_vendor = "apple")]
+impl<S: KernelSource> Engine<'_, S> {
+    fn record_apple_direct(&mut self, fd: &OwnedDescriptor) {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let raw = fd.as_raw_fd();
+        self.opened_direct.retain(|entry| entry.raw != raw);
+        if let Ok((dev, ino)) = crate::sys::os::file_identity(fd.as_fd()) {
+            self.opened_direct.push(AppleDirectKey { raw, dev, ino });
+        }
+    }
+
+    fn apple_direct_for(
+        &self,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<(AppleDirectKey, crate::direct::DirectAlign)>, Error> {
+        use std::os::fd::AsRawFd as _;
+        let raw = fd.as_raw_fd();
+        let Ok((dev, ino)) = crate::sys::os::file_identity(fd) else {
+            return Ok(None);
+        };
+        let key = AppleDirectKey { raw, dev, ino };
+        if self.opened_direct.contains(&key) {
+            let align = crate::sys::os::probe_direct_align(fd)?;
+            Ok(align.map(|align| (key, align)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<'env, S: KernelSource> Engine<'env, S> {
     /// Takes a registered descriptor back.
     ///
     /// # Errors
@@ -1303,10 +2463,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.primary.unregister(registered.attachment)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
-        let (mode, inline, medium) = (registered.mode, registered.inline, registered.medium);
+        let (mode, inline, medium, direct) =
+            (registered.mode, registered.inline, registered.medium, registered.direct);
         let descriptor =
             Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
-        Ok(parcel::Descriptor::new(parcel::Contents { descriptor, mode, inline, medium }, pcb))
+        Ok(parcel::Descriptor::new(
+            parcel::Contents { descriptor, mode, inline, medium, direct },
+            pcb,
+        ))
     }
 
     /// Registers a descriptor another engine [`detach`](Self::detach)ed,
@@ -1372,6 +2536,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let (index, generation) = vacant.insert(RegisteredFile {
             inline: contents.inline,
             medium: contents.medium,
+            direct: contents.direct,
             descriptor: Arc::new(contents.descriptor),
             attachment,
             mode,
@@ -1496,7 +2661,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
-    /// Operation graphs will link on every backend.
+    /// [`submit_graph`](Self::submit_graph) orders operations on every
+    /// backend.
     ///
     /// The kernel may look a linked operation's target up only when the
     /// operation starts, after its predecessor finished, so targets must be
@@ -1552,6 +2718,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         else {
             return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
         };
+        let extra = u32::try_from(N).unwrap_or(u32::MAX);
+        if self.active_streams > 0 && !self.has_cq_headroom(extra, 0) {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
+        }
         let backend = Backend::LinuxIoUring;
         match self.primary.start_chain(cookies.iter().copied().zip(requests.iter())) {
             Start::Accepted => {}
@@ -1560,7 +2730,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             Start::Rejected(error) => return Err(RejectedChain { error, ops }),
         }
-        let holds = requests.each_ref().map(registration);
+        let holds = requests.each_ref().map(|request| [registration(request), None]);
         for ((op, cookie), hold) in ops.into_iter().zip(cookies).zip(holds) {
             let on = count_flights(&mut self.files, &op);
             let phase = FlightPhase::Running(Held::submit(op));
@@ -1572,9 +2742,451 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 continue;
             };
             debug_assert_eq!(vacant.key(), (cookie.slot().value(), cookie.generation()));
-            vacant.insert(Flight { backend, phase, hold, on });
+            vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
         }
         Ok(cookies.map(Ticket::new))
+    }
+
+    /// Runs `graph`: each operation starts once every operation it was
+    /// added after has completed in full, on whichever backend takes it,
+    /// with any primary. Operations without a predecessor start now.
+    ///
+    /// An operation that fails, is cancelled, or falls short ends every
+    /// operation that waits on it, directly or through others: each
+    /// completes with [`TerminalOutcome::Canceled`] without effect,
+    /// having never started (ruling 0133). Short means a read, write,
+    /// splice or tee, or a [`Transfer`](SyscallOp::Transfer) lowered to
+    /// one, that moved fewer bytes than asked; a short
+    /// [`Recv`](SyscallOp::Recv) or [`Send`](SyscallOp::Send) is a
+    /// success. A [`Timeout`](SyscallOp::Timeout) that expires reports
+    /// [`TerminalOutcome::Completed`] but ends the operations after it,
+    /// as in [`submit_chain`](Self::submit_chain). An operation that
+    /// cannot start when its turn comes (a change of granules that the
+    /// state its predecessors left refuses, a backend that refuses it)
+    /// completes with [`TerminalOutcome::Failed`] without effect, and
+    /// ends the operations after it (ruling 0142).
+    ///
+    /// Every operation holds a slot from now until its completion, so
+    /// [`in_flight`](Self::in_flight) counts the ones still waiting, and a
+    /// registered file one of them names cannot be unregistered until it
+    /// starts. The tickets come in node order; cancelling one that waits
+    /// ends it at once with the operations after it, and cancelling one
+    /// that runs ends those at once, and itself when its backend reports.
+    ///
+    /// An empty graph is accepted and yields no ticket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the graph back, untouched, if no active backend takes one
+    /// of its operations ([`ErrorKind::Unsupported`]), one names a stale
+    /// registration ([`ErrorKind::BadDescriptor`]), fewer slots are free
+    /// than it has operations or [`Config::graphs`] graphs run already
+    /// ([`ErrorKind::Busy`]), or an operation without a predecessor is
+    /// refused before any backend sees it, for the reasons
+    /// [`submit`](Self::submit) gives (a change of granules the
+    /// reservation's state refuses, a buffer too large). A change of
+    /// granules with a predecessor is checked when it starts, and a
+    /// backend's refusal at start is the operation's failure, as above.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the graph comes back whole, as a rejected operation does, without allocating"
+    )]
+    pub fn submit_graph(
+        &mut self,
+        graph: OpGraph<'env, S>,
+    ) -> Result<heapless::Vec<Ticket<'env, Running>, MAX_NODES>, RejectedGraph<'env, S>> {
+        if graph.is_empty() {
+            return Ok(heapless::Vec::new());
+        }
+        let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
+        let vectored_cont = graph_vectored_mask(&graph, scatter_page());
+        let planned = graph.shape().plan_for_engine(
+            self.plan_caps(),
+            pipe_nodes,
+            splice_peers,
+            vectored_cont,
+        );
+        let preds = planned.preds();
+        let sources = planned_sources(&planned);
+        let buffers_needed = match self.check_planned_graph(&graph, &planned, &preds, &sources) {
+            Ok(needed) => needed,
+            Err(error) => return Err(RejectedGraph { error, graph }),
+        };
+        let free = self.slots.capacity().saturating_sub(self.slots.len());
+        let extra = u32::try_from(graph.len()).unwrap_or(u32::MAX);
+        if free < graph.len()
+            || self.handoff_pool.available() < buffers_needed
+            || (self.active_streams > 0 && !self.has_cq_headroom(extra, 0))
+        {
+            return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
+        }
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        let Some(record) = self.graphs.vacant() else {
+            return Err(RejectedGraph { error: Error::new(ErrorKind::Busy), graph });
+        };
+        let key = record.key();
+        let planned_len = planned.len();
+        let (mut planned_ops, orig_kinds) = build_planned_ops(graph, &planned, &sources);
+        let buffers = lease_graph_buffers(
+            &self.files,
+            &mut self.handoff_pool,
+            &planned_ops,
+            planned_len,
+            has_copy,
+            has_splice,
+        );
+        let (tickets, cookies) = insert_graph_slots(
+            &mut self.slots,
+            &mut self.files,
+            key,
+            &planned,
+            &orig_kinds,
+            &mut planned_ops,
+        );
+        let (progress, step) = Progress::begin(&preds);
+        record.insert(GraphRecord {
+            preds,
+            cookies,
+            expected: [Expect::Success; MAX_NODES],
+            buffers,
+            progress,
+        });
+        self.advance(key, step);
+        Ok(tickets)
+    }
+
+    fn graph_splice_masks(&self, graph: &OpGraph<'env, S>) -> (u64, u64) {
+        let mut pipes = 0_u64;
+        let mut peers = 0_u64;
+        for (node, op) in graph.ops().iter().enumerate() {
+            let bit = steps::bit(node);
+            let (is_pipe, is_peer) = node_splice_flags(&self.files, op);
+            if is_pipe {
+                pipes |= bit;
+            }
+            if is_peer {
+                peers |= bit;
+            }
+        }
+        (pipes, peers)
+    }
+
+    /// Whether every operation of `planned` could be accepted: a backend runs
+    /// its kind, what it names is registered, and any unfused handoff buffer
+    /// length fits [`Config::handoff_buffer_size`]. Returns how many
+    /// preallocated handoff/bounce buffers the planned graph needs.
+    fn check_planned_graph(
+        &self,
+        graph: &OpGraph<'env, S>,
+        planned: &PlannedGraph,
+        preds: &[u64],
+        sources: &PlanSources,
+    ) -> Result<usize, Error> {
+        let mut buffers_needed = 0_usize;
+        for ((p_node, &pred), source) in
+            planned.nodes().iter().zip(preds).zip(sources.iter().take(planned.len()))
+        {
+            match source {
+                PlanSource::Direct(orig) => {
+                    let op = graph
+                        .ops()
+                        .get(usize::from(*orig))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    self.check_unfused_node(graph, op, pred, &mut buffers_needed)?;
+                }
+                PlanSource::Fused(Some(prod), Some(cons)) => {
+                    let prod_op = graph
+                        .ops()
+                        .get(usize::from(*prod))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    let cons_op = graph
+                        .ops()
+                        .get(usize::from(*cons))
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                    self.check_fused_node(p_node.op, prod_op, cons_op)?;
+                }
+                PlanSource::Vectored(members) => {
+                    self.check_vectored_node(graph, p_node.op, members, pred, &mut buffers_needed)?;
+                }
+                PlanSource::Unset | PlanSource::Fused(..) => {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+            }
+        }
+        Ok(buffers_needed)
+    }
+
+    fn check_vectored_node(
+        &self,
+        graph: &OpGraph<'env, S>,
+        planned_op: NodeOp,
+        members: &[Option<u16>],
+        pred: u64,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        let kind = match planned_op {
+            NodeOp::Readv => SyscallOpKind::Readv,
+            NodeOp::Writev => SyscallOpKind::Writev,
+            NodeOp::ReadvDirect => SyscallOpKind::ReadvDirect,
+            NodeOp::WritevDirect => SyscallOpKind::WritevDirect,
+            NodeOp::SeekableSource
+            | NodeOp::SequentialSource { .. }
+            | NodeOp::BufferSource { .. }
+            | NodeOp::ReadSeekable { .. }
+            | NodeOp::WriteSeekable { .. }
+            | NodeOp::SendSequential { .. }
+            | NodeOp::RecvSequential { .. }
+            | NodeOp::AeadEncrypt { .. }
+            | NodeOp::CpuTransform { .. }
+            | NodeOp::Splice
+            | NodeOp::CopyFileRange
+            | NodeOp::FusedCpuTransform { .. }
+            | NodeOp::Barrier
+            | NodeOp::Syscall(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        };
+        self.ensure_routable(kind)?;
+        for member in members {
+            let orig = (*member).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let GraphOp::Syscall(sys_op) =
+                graph.ops().get(usize::from(orig)).ok_or(Error::new(ErrorKind::InvalidInput))?
+            else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            self.check_syscall_node(sys_op, pred, buffers_needed)?;
+        }
+        Ok(())
+    }
+
+    fn check_unfused_node(
+        &self,
+        graph: &OpGraph<'env, S>,
+        op: &GraphOp<'env, S>,
+        pred: u64,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        match op {
+            GraphOp::Syscall(sys_op) => {
+                self.check_syscall_node(sys_op, pred, buffers_needed)?;
+            }
+            GraphOp::ReadSeekable { file, offset, len } => {
+                self.check_handoff_read(file.id(), *offset, *len, true)?;
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            GraphOp::RecvSequential { stream, len } => {
+                self.check_handoff_read(stream.id(), 0, *len, false)?;
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            GraphOp::WriteSeekable { file, offset, source } => {
+                let len = handoff_producer_len(graph, *source);
+                self.check_handoff_write(file.id(), Some(*offset), true, len)?;
+            }
+            GraphOp::SendSequential { stream, source } => {
+                let len = handoff_producer_len(graph, *source);
+                self.check_handoff_write(stream.id(), None, false, len)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fused_node(
+        &self,
+        planned_op: NodeOp,
+        prod: &GraphOp<'env, S>,
+        cons: &GraphOp<'env, S>,
+    ) -> Result<(), Error> {
+        if planned_op == NodeOp::CopyFileRange {
+            let (
+                GraphOp::ReadSeekable { file: from, offset: from_off, .. },
+                GraphOp::WriteSeekable { file: to, offset: to_off, .. },
+            ) = (prod, cons)
+            else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            self.ensure_routable(SyscallOpKind::CopyFileRange)?;
+            file_offset(*from_off)?;
+            file_offset(*to_off)?;
+            resolve(&self.files, (*from).into())?;
+            resolve(&self.files, (*to).into())?;
+            return Ok(());
+        }
+        if planned_op == NodeOp::Splice {
+            self.ensure_routable(SyscallOpKind::Splice)?;
+            let (from, from_off, _) =
+                handoff_in_end(prod).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let (to, to_off) = handoff_out_end(cons).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            if let Some(off) = from_off {
+                file_offset(off)?;
+            }
+            if let Some(off) = to_off {
+                file_offset(off)?;
+            }
+            resolve(&self.files, from.into())?;
+            resolve(&self.files, to.into())?;
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::InvalidInput))
+    }
+
+    fn check_syscall_node(
+        &self,
+        op: &SyscallOp<'env, 'static, S>,
+        pred: u64,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        if let SyscallOp::Transfer { from, to, len } = op {
+            return self.check_transfer_node(from, to, *len, buffers_needed);
+        }
+        self.ensure_routable(op.kind())?;
+        let region = if pred == 0 { None } else { granule_change(op, &self.files)? };
+        match region {
+            Some(range) => {
+                let (index, generation) = (range.index, range.generation);
+                self.reservations
+                    .get(index, generation)
+                    .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            }
+            None => {
+                describe(op, &self.files, &self.reservations, &self.primary, self.pcb)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_transfer_node(
+        &self,
+        from: &Endpoint<'env, S>,
+        to: &Endpoint<'env, S>,
+        len: u32,
+        buffers_needed: &mut usize,
+    ) -> Result<(), Error> {
+        match self.transfer_route_for(from, to, len)? {
+            TransferRoute::Direct(request) => self.ensure_routable(request.kind()),
+            TransferRoute::Bounce(plan) => {
+                self.validate_bounce_plan(plan)?;
+                *buffers_needed = buffers_needed.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    fn ensure_routable(&self, kind: SyscallOpKind) -> Result<(), Error> {
+        if candidates(kind, self.active).next().is_none() {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        Ok(())
+    }
+
+    fn check_handoff_read(
+        &self,
+        id: ResourceId<'env>,
+        offset: u64,
+        len: u32,
+        seekable: bool,
+    ) -> Result<(), Error> {
+        if seekable {
+            file_offset(offset)?;
+        }
+        let target = resolve(&self.files, id.into())?;
+        if seekable {
+            reject_direct(target)?;
+        }
+        if !self.can_route_end(target, seekable, Flow::In, len) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        if self.handoff_pool.total() > 0 && len > self.handoff_pool.buffer_size() {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        Ok(())
+    }
+
+    fn check_handoff_write(
+        &self,
+        id: ResourceId<'env>,
+        offset: Option<u64>,
+        seekable: bool,
+        len: u32,
+    ) -> Result<(), Error> {
+        if let Some(off) = offset {
+            file_offset(off)?;
+        }
+        let target = resolve(&self.files, id.into())?;
+        if seekable {
+            reject_direct(target)?;
+        }
+        if !self.can_route_end(target, seekable, Flow::Out, len) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        Ok(())
+    }
+
+    fn effective_bounce_len(&self, requested: u32) -> u32 {
+        if self.handoff_pool.total() > 0 {
+            requested.min(self.handoff_pool.buffer_size())
+        } else {
+            requested
+        }
+    }
+
+    fn validate_bounce_plan(&self, plan: BouncePlan) -> Result<u32, Error> {
+        let step_len = self.effective_bounce_len(plan.len);
+        let from_target = resolve(&self.files, plan.from_id.into())?;
+        let to_target = resolve(&self.files, plan.dest.id().into())?;
+        let from_seekable = matches!(plan.source, BounceSource::Seekable);
+        let to_seekable = matches!(plan.dest, BounceDest::Seekable { .. });
+        if from_seekable {
+            reject_direct(from_target)?;
+        }
+        if to_seekable {
+            reject_direct(to_target)?;
+        }
+        if !self.can_route_end(from_target, from_seekable, Flow::In, step_len)
+            || !self.can_route_end(to_target, to_seekable, Flow::Out, step_len)
+        {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        if let BounceDest::Seekable { offset, .. } = plan.dest {
+            let end =
+                offset.checked_add(u64::from(step_len)).filter(|&end| i64::try_from(end).is_ok());
+            if end.is_none() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+        }
+        Ok(step_len)
+    }
+
+    fn transfer_route_for(
+        &self,
+        from: &Endpoint<'_, S>,
+        to: &Endpoint<'_, S>,
+        len: u32,
+    ) -> Result<TransferRoute<'_>, Error> {
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        transfer_route(&self.files, from, to, len, has_copy, has_splice)
+    }
+
+    fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
+        let kind = end_op_kind(medium(target), seekable, flow);
+        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
+            Lane::Inline => {
+                self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
+                    && !seekable
+                    && target.registered.is_some_and(|registered| registered.inline)
+                    && len <= crate::inline::MAX_BYTES
+            }
+            Lane::Primary => {
+                if !self.primary.supports(kind) {
+                    return false;
+                }
+                if backend.mask().intersects(BackendMask::ALL_READINESS) {
+                    !seekable && !target.registered.is_some_and(|registered| registered.inline)
+                } else {
+                    true
+                }
+            }
+            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
+        })
     }
 
     fn admit<'fd>(
@@ -1592,11 +3204,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
         }
+        if let SyscallOp::Transfer { ref from, ref to, len } = op {
+            let plan = match self.transfer_route_for(from, to, len) {
+                Ok(TransferRoute::Direct(_)) => None,
+                Ok(TransferRoute::Bounce(plan)) => Some(plan),
+                Err(error) => return Err(Rejected { error, op }),
+            };
+            if let Some(plan) = plan {
+                return self.admit_bounce(op, plan, entry);
+            }
+        }
         let request = match describe(&op, &self.files, &self.reservations, &self.primary, self.pcb)
         {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
+        if self.active_streams > 0 && !self.has_cq_headroom(1, 0) {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
         let Some(vacant) = self.slots.vacant() else {
             return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
@@ -1605,34 +3230,87 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
         };
         let cookie = CompletionCookie::for_slot(kind, slot, generation);
-
-        let mut error = Error::new(ErrorKind::Unsupported);
-        // A `Transfer` is routed as the operation it lowered to.
-        for backend in candidates(request.kind(), self.active) {
-            let lanes = Lanes {
-                inline: self.inline.as_mut(),
-                primary: &mut self.primary,
-                pool: self.pool.as_mut(),
-            };
-            match lanes.offer(backend, cookie, &request, entry) {
-                Start::Accepted => {
-                    begin_change(&self.reservations, &op);
-                    let on = count_flights(&mut self.files, &op);
-                    let phase = FlightPhase::Running(Held::submit(op));
-                    // Backends that act after `submit` returns hold their own
-                    // reference (the kernel's, or `Target::persist`), and
-                    // `unregister` hands staged entries over first.
-                    vacant.insert(Flight { backend, phase, hold: None, on });
-                    return Ok(Ticket::new(cookie));
-                }
-                Start::Declined => {}
-                Start::Rejected(rejected) => {
-                    error = rejected;
-                    break;
-                }
+        let mut lanes = Lanes {
+            inline: self.inline.as_mut(),
+            primary: &mut self.primary,
+            pool: self.pool.as_mut(),
+        };
+        match lanes.offer_all(self.active, cookie, &request, entry) {
+            Ok(backend) => {
+                begin_change(&self.reservations, &op);
+                let on = count_flights(&mut self.files, &op);
+                let phase = FlightPhase::Running(Held::submit(op));
+                // Backends that act after `submit` returns hold their own
+                // reference (the kernel's, or `Target::persist`), and
+                // `unregister` hands staged entries over first.
+                vacant.insert(Flight {
+                    backend: Some(backend),
+                    phase,
+                    hold: [None, None],
+                    on,
+                    graph: None,
+                });
+                Ok(Ticket::new(cookie))
             }
+            Err(error) => Err(Rejected { error, op }),
         }
-        Err(Rejected { error, op })
+    }
+
+    fn admit_bounce<'fd>(
+        &mut self,
+        op: SyscallOp<'env, 'fd, S>,
+        plan: BouncePlan,
+        entry: Entry,
+    ) -> Result<Ticket<'env, Running>, Rejected<'env, 'fd, S>> {
+        let step_len = match self.validate_bounce_plan(plan) {
+            Ok(step_len) => step_len,
+            Err(error) => return Err(Rejected { error, op }),
+        };
+        let Some((ptr, _cap)) = self.handoff_pool.peek() else {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        };
+        if self.active_streams > 0 && !self.has_cq_headroom(1, 0) {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        }
+        let Some(vacant) = self.slots.vacant() else {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        };
+        let (index, generation) = vacant.key();
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Transfer, slot, generation);
+        let buf = RawBuf::new(ptr, usize_from(step_len));
+        let request = match bounce_read_request(&self.files, plan, buf) {
+            Ok(request) => request,
+            Err(error) => return Err(Rejected { error, op }),
+        };
+        let mut lanes = Lanes {
+            inline: self.inline.as_mut(),
+            primary: &mut self.primary,
+            pool: self.pool.as_mut(),
+        };
+        let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
+            Ok(backend) => backend,
+            Err(error) => return Err(Rejected { error, op }),
+        };
+        let Some(heap) = self.handoff_pool.take() else {
+            // `peek` saw a buffer just above; return Busy intact.
+            return Err(Rejected { error: Error::new(ErrorKind::Busy), op });
+        };
+        let on = count_flights(&mut self.files, &op);
+        let hold = on.map(|id| {
+            let registered = self.files.get(id?.index, id?.generation)?;
+            Some(Arc::clone(&registered.descriptor))
+        });
+        let phase = FlightPhase::Running(Held::TransferBounce(BounceTransfer {
+            buf: IoBuf::new(heap).submit(),
+            source: plan.source,
+            dest: plan.dest,
+            stage: BounceStage::Reading,
+        }));
+        vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
+        Ok(Ticket::new(cookie))
     }
 
     /// Asks the backend running the operation behind `ticket` to cancel it.
@@ -1649,14 +3327,42 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn request_cancel(&mut self, cookie: CompletionCookie) {
         let (index, generation) = (cookie.slot().value(), cookie.generation());
-        // Only a running operation gets a cancel request; this keeps
-        // io_uring's completion-queue budget of two entries per operation.
-        let Some(Flight { backend, phase: FlightPhase::Running(_), .. }) =
-            self.slots.get(index, generation)
-        else {
+        let Some(flight) = self.slots.get(index, generation) else {
             return;
         };
-        match Lane::of(*backend) {
+        let member = flight.graph;
+        // Only a running operation gets a cancel request; this keeps
+        // io_uring's completion-queue budget of two entries per operation.
+        // A graph node that has not started ends with its descendants.
+        // A fused partner slot forwards to its carrier; an already-resolved
+        // partner is waiting in `ready`.
+        let backend = match (&flight.phase, flight.backend) {
+            (
+                FlightPhase::FusedPartner { carrier }
+                | FlightPhase::VectoredPartner { carrier, .. },
+                _,
+            ) => {
+                let carrier = *carrier;
+                self.request_cancel(carrier);
+                return;
+            }
+            (FlightPhase::Running(_), Some(backend)) => backend,
+            (FlightPhase::Pending(_), _) => {
+                self.cancel_node(member);
+                return;
+            }
+            (FlightPhase::Stream(_), _) => {
+                self.request_stream_cancel(index, generation);
+                return;
+            }
+            (
+                FlightPhase::Resolved(..) | FlightPhase::Running(_) | FlightPhase::Canceling(_),
+                _,
+            ) => {
+                return;
+            }
+        };
+        match Lane::of(backend) {
             // An inline operation has finished already.
             Lane::Inline => {}
             Lane::Primary => self.primary.cancel(cookie),
@@ -1667,14 +3373,377 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         }
         self.slots.update(index, generation, |flight| Flight {
-            backend: flight.backend,
             phase: match flight.phase {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
-                limbo @ FlightPhase::Canceling(_) => limbo,
+                other @ (FlightPhase::Pending(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
             },
-            hold: flight.hold,
-            on: flight.on,
+            ..flight
         });
+        // Its pending descendants end now; linked descendants get a backend
+        // cancel request; it ends with its own event.
+        self.cancel_node(member);
+    }
+
+    /// Cancels graph node `member` in its graph's progress
+    /// (`Progress::cancel`). A graph already forgotten has ended every
+    /// node: a pending one's event is queued, waiting to be reaped.
+    fn cancel_node(&mut self, member: Option<Member>) {
+        let Some(member) = member else {
+            return;
+        };
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else {
+            return;
+        };
+        let step = record.progress.cancel(&record.preds, member.node);
+        self.advance(member.graph, step);
+    }
+
+    /// Carries out what a graph's progress asked for, and what starting
+    /// nodes leads to, until nothing is left to do: ended nodes are
+    /// queued as cancelled without effect, linked descendants receive a
+    /// backend cancel request, started ones offered to their backends
+    /// (linking linear chains onto `io_uring` `IOSQE_IO_LINK` where safe),
+    /// and a node no backend takes fails without effect, ending its
+    /// pending descendants (ruling 0142). Releases any handoff buffers whose
+    /// holders have all ended and forgets the graph once all nodes ended.
+    fn advance(&mut self, key: (u32, u16), first: Step) {
+        let mut step = first;
+        while step != Step::default() {
+            for node in steps::nodes(step.end) {
+                self.end_unstarted(key, node);
+            }
+            for node in steps::nodes(step.cancel_linked) {
+                self.cancel_linked_member(key, node);
+            }
+            let mut next = Step::default();
+            for node in steps::nodes(step.start) {
+                let failed = self.start_from(key, node);
+                next.start |= failed.start;
+                next.end |= failed.end;
+                next.cancel_linked |= failed.cancel_linked;
+            }
+            step = next;
+        }
+        self.release_graph_buffers(key);
+        let done = self
+            .graphs
+            .get(key.0, key.1)
+            .is_some_and(|record| record.progress.is_done(record.preds.len()));
+        if done && let Some(record) = self.graphs.remove(key.0, key.1) {
+            debug_assert!(record.buffers.iter().all(Option::is_none));
+        }
+    }
+
+    fn cancel_linked_member(&mut self, key: (u32, u16), node: usize) {
+        let Some(cookie) = self.node_cookie(key, node) else {
+            return;
+        };
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let Some(Flight {
+            phase: FlightPhase::Running(_),
+            backend: Some(Backend::LinuxIoUring),
+            ..
+        }) = self.slots.get(index, generation)
+        else {
+            return;
+        };
+        self.primary.cancel(cookie);
+        self.slots.update(index, generation, |flight| Flight {
+            phase: match flight.phase {
+                FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
+                other @ (FlightPhase::Pending(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
+            },
+            ..flight
+        });
+    }
+
+    fn start_from(&mut self, key: (u32, u16), head: usize) -> Step {
+        if !self.primary.links() || self.primary.max_chain_len() < 2 {
+            return self.start_member(key, head);
+        }
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        let has_inline = self.inline.is_some();
+        let limit = self.primary.max_chain_len().min(MAX_NODES);
+        let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
+        let mut chain_items: heapless::Vec<(CompletionCookie, Request<'_>, Expect), MAX_NODES> =
+            heapless::Vec::new();
+        let mut pending_reads = [None::<u32>; MAX_NODES];
+        let mut cur = Some(head);
+        while let Some(node) = cur {
+            if chain_nodes.len() >= limit {
+                break;
+            }
+            let Some(candidate) = chain_candidate(
+                &self.files,
+                &self.reservations,
+                &self.graphs,
+                &self.primary,
+                self.pcb,
+                &self.slots,
+                has_inline,
+                has_copy,
+                has_splice,
+                key,
+                node,
+                &pending_reads,
+            ) else {
+                break;
+            };
+            chain_nodes.push(node).ok();
+            chain_items.push((candidate.cookie, candidate.request, candidate.expect)).ok();
+            if let Some((buf_node, len)) = candidate.produced_read
+                && let Some(slot) = pending_reads.get_mut(buf_node)
+            {
+                *slot = Some(len);
+            }
+            cur = candidate.can_precede.then(|| self.pending_linear_successor(key, node)).flatten();
+        }
+        if chain_nodes.len() < 2 {
+            drop(chain_items);
+            return self.start_member(key, head);
+        }
+        let start = self
+            .primary
+            .start_chain(chain_items.iter().map(|(cookie, request, _)| (*cookie, request)));
+        if !matches!(start, Start::Accepted) {
+            drop(chain_items);
+            return self.start_member(key, head);
+        }
+        let accepted: heapless::Vec<(usize, CompletionCookie, Expect), MAX_NODES> = chain_nodes
+            .iter()
+            .zip(chain_items.iter())
+            .map(|(&node, (cookie, _, expect))| (node, *cookie, *expect))
+            .collect();
+        drop(chain_items);
+        if let Some(record) = self.graphs.get_mut(key.0, key.1) {
+            record_linked_chain(record, &chain_nodes, &accepted);
+        }
+        for (_, cookie, _) in accepted {
+            let (index, generation) = (cookie.slot().value(), cookie.generation());
+            self.slots.update(index, generation, |flight| Flight {
+                backend: Some(Backend::LinuxIoUring),
+                phase: match flight.phase {
+                    FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
+                    other @ (FlightPhase::Running(_)
+                    | FlightPhase::Canceling(_)
+                    | FlightPhase::Stream(_)
+                    | FlightPhase::FusedPartner { .. }
+                    | FlightPhase::VectoredPartner { .. }
+                    | FlightPhase::Resolved(..)) => other,
+                },
+                // Keep `hold` until completion so the kernel can resolve linked
+                // descriptors when queued SQEs start.
+                ..flight
+            });
+        }
+        Step::default()
+    }
+
+    fn pending_linear_successor(&self, key: (u32, u16), cur: usize) -> Option<usize> {
+        let record = self.graphs.get(key.0, key.1)?;
+        sole_linear_successor(&record.preds, record.progress, cur)
+    }
+
+    fn release_graph_buffers(&mut self, key: (u32, u16)) {
+        let Some(record) = self.graphs.get_mut(key.0, key.1) else {
+            return;
+        };
+        let ended = record.progress.ended();
+        for entry in &mut record.buffers {
+            let release = entry.as_ref().is_some_and(|buf| buf.holders & !ended == 0);
+            if release && let Some(buf) = entry.take() {
+                self.handoff_pool.give_back(buf.memory);
+            }
+        }
+    }
+
+    /// Queues node `node` of graph `key`, which never started, as
+    /// cancelled.
+    fn end_unstarted(&mut self, key: (u32, u16), node: usize) {
+        if let Some(cookie) = self.node_cookie(key, node) {
+            self.ready.push_back(Event::canceled(cookie));
+        }
+    }
+
+    /// Starts node `node` of graph `key`; if it cannot start, queues its
+    /// failure and returns what that asks of the graph.
+    fn start_member(&mut self, key: (u32, u16), node: usize) -> Step {
+        let Some(cookie) = self.node_cookie(key, node) else {
+            return Step::default();
+        };
+        let started = self.start_node(cookie);
+        let Some(record) = self.graphs.get_mut(key.0, key.1) else {
+            return Step::default();
+        };
+        match started {
+            Ok(expect) => {
+                if let Some(slot) = record.expected.get_mut(node) {
+                    *slot = expect;
+                }
+                Step::default()
+            }
+            Err(error) => {
+                self.ready.push_back(Event::new(cookie, Err(error)));
+                record.progress.finish(&record.preds, node, Ending::Failed)
+            }
+        }
+    }
+
+    /// The cookie of node `node` of graph `key`.
+    fn node_cookie(&self, key: (u32, u16), node: usize) -> Option<CompletionCookie> {
+        self.graphs.get(key.0, key.1)?.cookies.get(node).copied()
+    }
+
+    /// Offers the pending graph node behind `cookie` to its backends, as
+    /// [`submit`](Self::submit) offers an operation, and returns what its
+    /// completion must report to let its successors start.
+    ///
+    /// # Errors
+    ///
+    /// As for [`submit`](Self::submit), checked now: a change of
+    /// granules meets the state its predecessors left. The node stays
+    /// pending, for its failure to complete it.
+    fn start_node(&mut self, cookie: CompletionCookie) -> Result<Expect, Error> {
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        let (member, maybe_bounce) = {
+            let Some(Flight { phase: FlightPhase::Pending(op), graph, .. }) =
+                self.slots.get(index, generation)
+            else {
+                // `Progress` starts each node once, and only a pending one.
+                debug_assert!(false, "started a graph node that is not pending: {cookie:?}");
+                return Ok(Expect::Success);
+            };
+            let bounce = planned_bounce_plan(&self.files, op, has_copy, has_splice)?;
+            (*graph, bounce)
+        };
+        if let Some(plan) = maybe_bounce {
+            return self.start_node_bounce(cookie, member, plan);
+        }
+        let Some(Flight { phase: FlightPhase::Pending(op), .. }) =
+            self.slots.get(index, generation)
+        else {
+            return Ok(Expect::Success);
+        };
+        let (request, expect) = start_node_request(
+            &self.files,
+            &self.reservations,
+            &self.graphs,
+            &self.primary,
+            self.pcb,
+            has_copy,
+            has_splice,
+            op,
+            member,
+            None,
+        )?;
+        let mut lanes = Lanes {
+            inline: self.inline.as_mut(),
+            primary: &mut self.primary,
+            pool: self.pool.as_mut(),
+        };
+        let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
+        if let Some(Flight {
+            phase: FlightPhase::Pending(PlannedOp::Direct(GraphOp::Syscall(sys_op))),
+            ..
+        }) = self.slots.get(index, generation)
+        {
+            begin_change(&self.reservations, sys_op);
+        }
+        self.slots.update(index, generation, |flight| Flight {
+            backend: Some(backend),
+            hold: [None, None],
+            phase: match flight.phase {
+                FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
+                other @ (FlightPhase::Running(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::Stream(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. }
+                | FlightPhase::Resolved(..)) => other,
+            },
+            ..flight
+        });
+        Ok(expect)
+    }
+
+    fn start_node_bounce(
+        &mut self,
+        cookie: CompletionCookie,
+        member: Option<Member>,
+        plan: BouncePlan,
+    ) -> Result<Expect, Error> {
+        let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let step_len = self.validate_bounce_plan(plan)?;
+        let (ptr, cap) = {
+            let record = self
+                .graphs
+                .get(member.graph.0, member.graph.1)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let buf = record
+                .buffers
+                .get(member.node)
+                .and_then(Option::as_ref)
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+            (buf.memory.as_ptr(), cap)
+        };
+        let raw = RawBuf::new(ptr, usize_from(plan.len.min(step_len).min(cap)));
+        let request = bounce_read_request(&self.files, plan, raw)?;
+        let mut lanes = Lanes {
+            inline: self.inline.as_mut(),
+            primary: &mut self.primary,
+            pool: self.pool.as_mut(),
+        };
+        let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
+        let memory = self
+            .graphs
+            .get_mut(member.graph.0, member.graph.1)
+            .and_then(|record| record.buffers.get_mut(member.node))
+            .and_then(Option::take)
+            .ok_or(Error::new(ErrorKind::Busy))?
+            .memory;
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        self.slots.update(index, generation, |flight| Flight {
+            backend: Some(backend),
+            phase: FlightPhase::Running(Held::TransferBounce(BounceTransfer {
+                buf: IoBuf::new(memory).submit(),
+                source: plan.source,
+                dest: plan.dest,
+                stage: BounceStage::Reading,
+            })),
+            // Keep `hold` across both bounce steps so neither registration
+            // can be unregistered before Step 2 finishes.
+            ..flight
+        });
+        Ok(Expect::Success)
+    }
+
+    /// Records how the started graph node `member` ended, updates any handed-off
+    /// intermediate buffer length, and starts or ends the nodes waiting on it.
+    fn node_ended(&mut self, member: Member, outcome: TerminalOutcome) {
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else {
+            return;
+        };
+        if let Some(Some(buf)) = record.buffers.get_mut(member.node) {
+            let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+            buf.len = outcome.transferred().min(cap);
+        }
+        let ending = record.expected.get(member.node).map_or(Ending::Failed, |e| e.ending(outcome));
+        let step = record.progress.finish(&record.preds, member.node, ending);
+        self.advance(member.graph, step);
     }
 
     /// Takes one finished operation, without blocking.
@@ -1693,19 +3762,36 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
-    /// Moves every terminal event the backends have into `ready`.
+    /// Moves every event from `incoming` into `ready` or `stream_ready`.
+    fn sort_incoming(&mut self) {
+        while let Some(event) = self.incoming.pop_front() {
+            let is_stream = matches!(
+                self.slots.get(event.cookie.slot().value(), event.cookie.generation()),
+                Some(Flight { phase: FlightPhase::Stream(_), .. })
+            );
+            if is_stream {
+                self.stream_ready.push_back(event);
+            } else {
+                self.ready.push_back(event);
+            }
+        }
+    }
+
+    /// Moves every terminal event the backends have into `ready` (or
+    /// `stream_ready` for active multishot streams).
     fn collect(&mut self) {
         // Primary first: consuming its wakeup resets the notifier, and only
         // then is the pool's channel read. A worker that posts after that
         // read notifies again, so its result is never left behind while the
         // engine sleeps. A failing primary is reported by `wait`.
         if let Some(inline) = &mut self.inline {
-            inline.poll(&mut self.ready, Wait::No).ok();
+            inline.poll(&mut self.incoming, Wait::No).ok();
         }
-        self.primary.poll(&mut self.ready, Wait::No).ok();
+        self.primary.poll(&mut self.incoming, Wait::No).ok();
         if let Some(pool) = &mut self.pool {
-            pool.poll(&mut self.ready, Wait::No).ok();
+            pool.poll(&mut self.incoming, Wait::No).ok();
         }
+        self.sort_incoming();
     }
 
     /// Takes one finished operation, blocking until there is one.
@@ -1745,12 +3831,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if self.remote.requested.swap(false, Ordering::Acquire) {
                 return Ok(Wakeup::Remote);
             }
-            if self.slots.is_empty() {
+            if self.slots.len() <= usize_from(self.active_streams) {
                 return Ok(Wakeup::Idle);
             }
             match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => self.primary.poll(&mut self.ready, Wait::Yes)?,
-                (None, Some(pool)) => pool.wait(&mut self.ready, &self.wake)?,
+                (Some(_), _) => {
+                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
+                    self.sort_incoming();
+                }
+                (None, Some(pool)) => {
+                    pool.wait(&mut self.incoming, &self.wake)?;
+                    self.sort_incoming();
+                }
                 // No backend is active, so nothing can have been accepted.
                 (None, None) => return Ok(Wakeup::Idle),
             }
@@ -1765,13 +3857,1091 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Remote { shared: Arc::clone(&self.remote) }
     }
 
-    fn finish(&mut self, event: Event) -> Option<Completion<S>> {
-        let cookie = event.cookie;
-        let Some(flight) = self.slots.remove(cookie.slot().value(), cookie.generation()) else {
-            debug_assert!(false, "completion for an unknown operation: {cookie:?}");
-            return None;
+    /// Starts a multishot accept stream on `target`.
+    ///
+    /// On Linux `io_uring`, uses `IORING_OP_ACCEPT` with
+    /// `IORING_ACCEPT_MULTISHOT` (transparently falling back to single-shot
+    /// re-arming if the kernel returns `EINVAL` or the opcode is declined). On
+    /// readiness backends, transparently re-arms single-shot `Accept`
+    /// operations while delivering events through [`next_stream_event`](Self::next_stream_event)
+    /// and [`wait_stream_event`](Self::wait_stream_event).
+    ///
+    /// If `setup` is provided, its [`AcceptSetup`] options are applied to each
+    /// accepted socket before delivery.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::Unsupported`] if no active primary accepts connections.
+    /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
+    /// * [`ErrorKind::Busy`] if the engine slot table or completion-queue
+    ///   headroom is exhausted.
+    /// * OS errors from duplicating a borrowed descriptor or starting accept.
+    pub fn submit_accept_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+        setup: Option<AcceptSetup>,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let try_native = self.primary.supports(SyscallOpKind::AcceptMultishot);
+        if !try_native && !self.primary.supports(SyscallOpKind::Accept) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let resolved = resolve(&self.files, target)?;
+        if !self.has_cq_headroom(0, 1) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let (index, generation) = {
+            let Some(vacant) = self.slots.vacant() else {
+                return Err(Error::new(ErrorKind::Busy));
+            };
+            vacant.key()
         };
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        let held = resolved.persist()?;
+        let reg_id = match target {
+            TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
+            TargetDescriptor::Borrowed(_) => None,
+        };
+        let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+        let stream_target = Target { descriptor: held.borrow(), registered };
+
+        let mut mode = None;
+        if try_native {
+            let cookie =
+                CompletionCookie::for_slot(SyscallOpKind::AcceptMultishot, slot, generation);
+            match self.primary.start(cookie, &Request::AcceptMultishot { target: stream_target }) {
+                Start::Accepted => mode = Some(StreamMode::NativeAccept),
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        if mode.is_none() {
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+            match self.primary.start(cookie, &Request::Accept { target: stream_target }) {
+                Start::Accepted => mode = Some(StreamMode::FallbackAccept { in_flight: true }),
+                Start::Declined => return Err(Error::new(ErrorKind::Unsupported)),
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        let Some(mode) = mode else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        let per_kind = (setup, ZeroRead::EndOfStream);
+        self.insert_stream_slot(
+            StreamKind::Accept,
+            mode,
+            held,
+            reg_id,
+            per_kind,
+            (index, generation),
+        )
+    }
+
+    /// Starts a multishot receive stream on `target` using the configured
+    /// stream buffers ([`Config::stream_buffers`]).
+    ///
+    /// On Linux `io_uring` with a registered provided buffer ring, issues
+    /// `IORING_OP_RECV` with `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` and
+    /// transparently falls back to single-shot `Recv` over an internal stream
+    /// buffer pool on `EINVAL` or unsupported backends.
+    ///
+    /// On a message socket (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`) an empty
+    /// message is an empty [`StreamItem::Recv`] and the stream goes on; on
+    /// anything else, `SOCK_SEQPACKET` included, a zero-byte receive ends
+    /// the stream with `Completed(0)` (`docs/quirks.md`).
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::Unsupported`] if no active primary supports receives.
+    /// * [`ErrorKind::InvalidInput`] if [`Config::stream_buffers`] is `0`.
+    /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
+    /// * [`ErrorKind::Busy`] if the slot table, stream buffer pool, or CQ headroom
+    ///   is exhausted.
+    pub fn submit_recv_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let try_native = self.primary.supports(SyscallOpKind::RecvMultishot)
+            && self.primary.pbuf_bgid().is_some();
+        if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        if self.stream_buffers == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let resolved = resolve(&self.files, target)?;
+        if !self.has_cq_headroom(0, 1) {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let (index, generation) = {
+            let Some(vacant) = self.slots.vacant() else {
+                return Err(Error::new(ErrorKind::Busy));
+            };
+            vacant.key()
+        };
+        let Ok(slot) = u24::try_new(index) else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        let held = resolved.persist()?;
+        // Asked before any backend starts, so nothing in flight can be
+        // orphaned by it; it cannot fail (an unknown type ends at zero).
+        let zero_read = crate::sys::os::zero_read(held.borrow());
+        let reg_id = match target {
+            TargetDescriptor::Registered(id) => Some(ResourceId::new(id.index, id.generation)),
+            TargetDescriptor::Borrowed(_) => None,
+        };
+        let mut mode = None;
+        if try_native && let Some(bgid) = self.primary.pbuf_bgid() {
+            let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+            let stream_target = Target { descriptor: held.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
+            match self
+                .primary
+                .start(cookie, &Request::RecvMultishot { target: stream_target, bgid })
+            {
+                Start::Accepted => mode = Some(StreamMode::NativeRecv),
+                Start::Declined => {}
+                Start::Rejected(error) => return Err(error),
+            }
+        }
+        if mode.is_none() {
+            mode = Some(self.start_fallback_recv_stream(slot, generation, &held, reg_id)?);
+        }
+        let Some(mode) = mode else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        let per_kind = (None, zero_read);
+        self.insert_stream_slot(StreamKind::Recv, mode, held, reg_id, per_kind, (index, generation))
+    }
+
+    /// Requests cancellation of an active multishot stream.
+    ///
+    /// Consumes the running ticket so cancellation cannot be requested twice.
+    /// The stream continues emitting any already-completed events until its
+    /// final `more == false` event arrives through
+    /// [`next_stream_event`](Self::next_stream_event) or
+    /// [`wait_stream_event`](Self::wait_stream_event).
+    pub fn cancel_stream(
+        &mut self,
+        ticket: StreamTicket<'env, StreamRunning>,
+    ) -> StreamTicket<'env, StreamCanceling> {
+        self.request_stream_cancel(ticket.slot(), ticket.generation());
+        ticket.into_canceling()
+    }
+
+    /// Returns the next ready event from any active multishot stream without
+    /// blocking, or `None` if no stream event is ready.
+    pub fn next_stream_event(&mut self) -> Option<StreamEvent<'_, 'env>> {
+        let output = self.next_stream_output()?;
+        Some(self.materialize_stream_event(output))
+    }
+
+    /// Blocks until a multishot stream event is ready, returning `Ok(None)`
+    /// when no streams are active and none have buffered events.
+    ///
+    /// # Errors
+    ///
+    /// If waiting on the primary driver fails.
+    pub fn wait_stream_event(&mut self) -> Result<Option<StreamEvent<'_, 'env>>, Error> {
+        let Some(output) = self.wait_stream_output()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.materialize_stream_event(output)))
+    }
+
+    fn insert_stream_slot(
+        &mut self,
+        kind: StreamKind,
+        mode: StreamMode,
+        held: HeldDescriptor,
+        reg_id: Option<ResourceId<'static>>,
+        (setup, zero_read): (Option<AcceptSetup>, ZeroRead),
+        key: (u32, u16),
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let Some(vacant) = self.slots.vacant() else {
+            return Err(Error::new(ErrorKind::Busy));
+        };
+        debug_assert_eq!(vacant.key(), key);
+        if let Some(id) = reg_id
+            && let Some(registered) = self.files.get_mut(id.index, id.generation)
+        {
+            registered.flights = registered.flights.saturating_add(1);
+        }
+        let on = [reg_id, None];
+        let phase = FlightPhase::Stream(StreamState {
+            kind,
+            mode,
+            target: held,
+            registered: reg_id,
+            setup,
+            zero_read,
+            canceling: false,
+            items_delivered: 0,
+            pending_error: None,
+        });
+        let backend = self.primary.backend();
+        vacant.insert(Flight { backend, phase, hold: [None, None], on, graph: None });
+        self.active_streams = self.active_streams.saturating_add(1);
+        Ok(StreamTicket::new(key.0, key.1, kind))
+    }
+
+    fn start_fallback_recv_stream(
+        &mut self,
+        slot: u24,
+        generation: u16,
+        held: &HeldDescriptor,
+        reg_id: Option<ResourceId<'static>>,
+    ) -> Result<StreamMode, Error> {
+        let (buf_id, raw) = {
+            if self.stream_pool.is_none() {
+                self.stream_pool =
+                    Some(StreamBufPool::new(self.stream_buffers, self.stream_buffer_size)?);
+            }
+            let Some(pool) = self.stream_pool.as_ref() else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            pool.stage_recv()?
+        };
+        let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
+        let stream_target = Target { descriptor: held.borrow(), registered };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        match self.primary.start(cookie, &Request::Recv { target: stream_target, buf: raw }) {
+            Start::Accepted => {
+                Ok(StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false })
+            }
+            Start::Declined => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                Err(Error::new(ErrorKind::Unsupported))
+            }
+            Start::Rejected(error) => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn wait_stream_output(&mut self) -> Result<Option<PendingStreamOutput>, Error> {
+        loop {
+            if let Some(output) = self.next_stream_output() {
+                return Ok(Some(output));
+            }
+            if self.active_streams == 0 && self.stream_ready.is_empty() {
+                return Ok(None);
+            }
+            if self.primary.backend().is_none() {
+                return Ok(None);
+            }
+            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+            self.sort_incoming();
+        }
+    }
+
+    fn next_stream_output(&mut self) -> Option<PendingStreamOutput> {
+        loop {
+            self.rearm_fallback_streams();
+            if let out @ Some(_) = self.drain_stream_ready() {
+                return out;
+            }
+            self.collect();
+            if self.stream_ready.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    fn drain_stream_ready(&mut self) -> Option<PendingStreamOutput> {
+        while let Some(event) = self.stream_ready.pop_front() {
+            if let Some(output) = self.step_stream_event(event) {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
+        let item = match output.item {
+            PendingStreamItem::Accept(fd) => StreamItem::Accept(fd),
+            #[cfg(target_os = "linux")]
+            PendingStreamItem::RecvRing { buf_id, len }
+                if let Some(ring) = self.primary.pbuf_ring()
+                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
+                    // with `len` received bytes and has not received it back.
+                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
+            {
+                StreamItem::Recv(StreamBuf::from_leased(leased))
+            }
+            PendingStreamItem::RecvPool { buf_id, len }
+                if let Some(pool) = &self.stream_pool
+                    // SAFETY: the fallback single-shot receive into `buf_id`
+                    // completed with `len` bytes and no driver holds it anymore.
+                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
+            {
+                StreamItem::Recv(StreamBuf::from_leased(leased))
+            }
+            PendingStreamItem::RecvEmpty => StreamItem::Recv(StreamBuf::empty()),
+            // The lease could not be taken: give the buffer back rather than
+            // leave it counted as leased, which would keep the pool's slab
+            // mapped for good when the pool drops.
+            PendingStreamItem::RecvRing { buf_id, .. } => {
+                self.recycle_ring_buf(buf_id);
+                StreamItem::Ended
+            }
+            PendingStreamItem::RecvPool { buf_id, .. } => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                StreamItem::Ended
+            }
+            PendingStreamItem::Ended => StreamItem::Ended,
+        };
+        match (output.more, output.terminal) {
+            (true, _) => StreamEvent::next(output.id, item),
+            (false, Some(outcome)) => StreamEvent::finish(output.id, item, outcome),
+            (false, None) => StreamEvent::ended(output.id, TerminalOutcome::Completed(0)),
+        }
+    }
+
+    fn request_stream_cancel(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let Some(flight) = self.slots.get_mut(index, generation) else {
+            return;
+        };
+        let FlightPhase::Stream(ref mut state) = flight.phase else {
+            return;
+        };
+        if state.canceling {
+            return;
+        }
+        state.canceling = true;
+        let cookie_kind = stream_cookie_kind(state.kind, state.mode);
+        let cookie = CompletionCookie::for_slot(cookie_kind, slot, generation);
+        let needs_synthetic_cancel = match state.mode {
+            StreamMode::NativeAccept | StreamMode::NativeRecv => false,
+            StreamMode::FallbackAccept { in_flight } => !in_flight,
+            StreamMode::FallbackRecv { needs_rearm, .. } => needs_rearm,
+        };
+        if needs_synthetic_cancel {
+            self.stream_ready.push_back(Event::canceled(cookie));
+        } else {
+            self.primary.cancel(cookie);
+        }
+    }
+
+    fn rearm_fallback_streams(&mut self) {
+        loop {
+            if self.stream_pool.as_ref().is_none_or(|p| p.available_count() == 0) {
+                return;
+            }
+            let next = self
+                .slots
+                .iter()
+                .filter(|(_, _, flight)| Self::is_rearmable_recv(flight))
+                .map(|(index, generation, _)| (index, generation))
+                .next();
+            let Some((index, generation)) = next else {
+                return;
+            };
+            self.rearm_single_recv(index, generation);
+        }
+    }
+
+    const fn is_rearmable_recv(flight: &Flight<'_, S>) -> bool {
+        let FlightPhase::Stream(ref state) = flight.phase else {
+            return false;
+        };
+        matches!(state.mode, StreamMode::FallbackRecv { needs_rearm: true, .. }) && !state.canceling
+    }
+
+    fn rearm_single_recv(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let Some(pool) = self.stream_pool.as_ref() else {
+            return;
+        };
+        let Ok((buf_id, raw)) = pool.stage_recv() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                pool.abort_staged(buf_id).ok();
+                return;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                pool.abort_staged(buf_id).ok();
+                return;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        match started {
+            Start::Accepted
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase =>
+            {
+                state.mode =
+                    StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
+            }
+            Start::Accepted => {}
+            Start::Declined | Start::Rejected(_) => {
+                if let Some(pool) = self.stream_pool.as_ref() {
+                    pool.abort_staged(buf_id).ok();
+                }
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.mode = StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+                }
+                let err = match started {
+                    Start::Rejected(error) => error,
+                    Start::Declined | Start::Accepted => Error::new(ErrorKind::Unsupported),
+                };
+                self.stream_ready.push_back(Event::new(cookie, Err(err)));
+            }
+        }
+    }
+
+    fn remove_stream_slot(&mut self, index: u32, generation: u16) {
+        if let Some(flight) = self.slots.remove(index, generation) {
+            uncount_flights(&mut self.files, flight.on);
+            self.active_streams = self.active_streams.saturating_sub(1);
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only io_uring has a provided buffer ring"
+        )
+    )]
+    fn recycle_ring_buf(&self, buf_id: u16) {
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = self.primary.pbuf_ring()
+            // SAFETY: `buf_id` arrived in an `io_uring` CQE with no data to
+            // hand out; dropping the lease immediately returns `buf_id` to
+            // the kernel ring.
+            && let Ok(leased) = unsafe { ring.checkout(buf_id, 0) }
+        {
+            drop(leased);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = buf_id;
+    }
+
+    fn step_stream_event(&mut self, event: Event) -> Option<PendingStreamOutput> {
+        let (index, generation) = (event.cookie.slot().value(), event.cookie.generation());
+        let (kind, mode) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.kind, state.mode)
+        };
+        let id = StreamId::new(index, generation, kind);
+        match mode {
+            StreamMode::NativeAccept => self.step_native_accept(index, generation, id, event),
+            StreamMode::NativeRecv => self.step_native_recv(index, generation, id, event),
+            StreamMode::FallbackAccept { .. } => {
+                self.step_fallback_accept(index, generation, id, event)
+            }
+            StreamMode::FallbackRecv { .. } => {
+                self.step_fallback_recv(index, generation, id, event)
+            }
+        }
+    }
+
+    fn step_native_accept(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (canceling, items_delivered, setup) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.canceling, state.items_delivered, state.setup)
+        };
+        if !event.more
+            && items_delivered == 0
+            && !canceling
+            && matches!(event.result, Err(error) if error.kind() == ErrorKind::InvalidInput)
+            && self.try_fallback_accept_from_native(index, generation)
+        {
+            return None;
+        }
+        match event.result {
+            Ok(raw) => {
+                // SAFETY: `io_uring` accepted a brand new descriptor in `raw`.
+                let Some(fd) = (unsafe { crate::sys::os::adopt(raw) }) else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        event.more,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                if let Some(setup) = setup
+                    && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
+                {
+                    drop(fd);
+                    return self.finish_stream_error(index, generation, id, event.more, error);
+                }
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.items_delivered = state.items_delivered.saturating_add(1);
+                }
+                if !event.more {
+                    self.remove_stream_slot(index, generation);
+                }
+                Some(PendingStreamOutput {
+                    id,
+                    more: event.more,
+                    terminal: (!event.more).then_some(TerminalOutcome::Completed(0)),
+                    item: PendingStreamItem::Accept(fd),
+                })
+            }
+            Err(error) => self.finish_stream_error(index, generation, id, event.more, error),
+        }
+    }
+
+    fn step_native_recv(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (canceling, items_delivered, zero_read) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.canceling, state.items_delivered, state.zero_read)
+        };
+        if !event.more
+            && items_delivered == 0
+            && !canceling
+            && matches!(event.result, Err(error) if error.kind() == ErrorKind::InvalidInput)
+            && self.try_fallback_recv_from_native(index, generation)
+        {
+            return None;
+        }
+        match event.result {
+            Ok(0) if zero_read == ZeroRead::EmptyMessage => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                Some(self.native_empty_message(index, generation, id, event.more, canceling))
+            }
+            Ok(0) => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                if event.more {
+                    None
+                } else {
+                    self.remove_stream_slot(index, generation);
+                    Some(PendingStreamOutput {
+                        id,
+                        more: false,
+                        terminal: Some(TerminalOutcome::Completed(0)),
+                        item: PendingStreamItem::Ended,
+                    })
+                }
+            }
+            Ok(bytes) => {
+                let Some(buf_id) = event.buf_id else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        event.more,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                if let Some(flight) = self.slots.get_mut(index, generation)
+                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                {
+                    state.items_delivered = state.items_delivered.saturating_add(1);
+                }
+                if !event.more {
+                    self.remove_stream_slot(index, generation);
+                }
+                Some(PendingStreamOutput {
+                    id,
+                    more: event.more,
+                    terminal: (!event.more).then_some(TerminalOutcome::Completed(bytes)),
+                    item: PendingStreamItem::RecvRing { buf_id, len: usize_from(bytes) },
+                })
+            }
+            Err(error) => {
+                if let Some(buf_id) = event.buf_id {
+                    self.recycle_ring_buf(buf_id);
+                }
+                self.finish_stream_error(index, generation, id, event.more, error)
+            }
+        }
+    }
+
+    /// An empty message on a native receive stream: one event for the
+    /// caller, never a silent re-arm, so a descriptor that keeps reading
+    /// zero bytes paces with the caller instead of spinning in
+    /// [`wait_stream_event`](Self::wait_stream_event).
+    ///
+    /// `io_uring` ends a multishot receive on a zero-byte result (observed:
+    /// `more == false`, no buffer selected), so unless the stream is being
+    /// cancelled it is started again under the same cookie; a failed start
+    /// queues its error as the stream's terminal event.
+    fn native_empty_message(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        more: bool,
+        canceling: bool,
+    ) -> PendingStreamOutput {
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+        }
+        let item = PendingStreamItem::RecvEmpty;
+        if more {
+            return PendingStreamOutput { id, more: true, terminal: None, item };
+        }
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(0)),
+                item,
+            };
+        }
+        self.rearm_native_recv(index, generation);
+        PendingStreamOutput { id, more: true, terminal: None, item }
+    }
+
+    /// Starts the native multishot receive of a stream whose last one
+    /// ended; falls back to single-shot receives where it declines, and
+    /// queues the error as the stream's terminal event where neither
+    /// starts.
+    fn rearm_native_recv(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
+        let started = match self.primary.pbuf_bgid() {
+            Some(bgid) => {
+                let Some(flight) = self.slots.get(index, generation) else {
+                    return;
+                };
+                let FlightPhase::Stream(ref state) = flight.phase else {
+                    return;
+                };
+                let registered =
+                    state.registered.and_then(|id| self.files.get(id.index, id.generation));
+                let target = Target { descriptor: state.target.borrow(), registered };
+                self.primary.start(cookie, &Request::RecvMultishot { target, bgid })
+            }
+            None => Start::Declined,
+        };
+        let error = match started {
+            Start::Accepted => return,
+            Start::Declined if self.try_fallback_recv_from_native(index, generation) => return,
+            Start::Declined => Error::new(ErrorKind::Unsupported),
+            Start::Rejected(error) => error,
+        };
+        self.stream_ready.push_back(Event::new(cookie, Err(error)));
+    }
+
+    fn step_fallback_accept(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let Ok(raw) = event.result else {
+            let err = event.result.err().unwrap_or_else(|| Error::new(ErrorKind::Other));
+            return self.finish_stream_error(index, generation, id, false, err);
+        };
+        // SAFETY: fallback `Accept` returned a newly created socket in `raw`.
+        let Some(fd) = (unsafe { crate::sys::os::adopt(raw) }) else {
+            return self.finish_stream_error(
+                index,
+                generation,
+                id,
+                false,
+                Error::new(ErrorKind::InvalidInput),
+            );
+        };
+        let (canceling, setup) = {
+            let flight = self.slots.get(index, generation)?;
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return None;
+            };
+            (state.canceling, state.setup)
+        };
+        if let Some(setup) = setup
+            && let Err(error) = crate::options::apply_accept(borrow_descriptor(&fd), &setup)
+        {
+            drop(fd);
+            return self.finish_stream_error(index, generation, id, false, error);
+        }
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+        }
+        let item = PendingStreamItem::Accept(fd);
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return Some(PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(0)),
+                item,
+            });
+        }
+        self.rearm_fallback_accept(index, generation);
+        Some(PendingStreamOutput { id, more: true, terminal: None, item })
+    }
+
+    /// Starts the next single-shot accept of a fallback accept stream; a
+    /// failed start is queued as the stream's terminal event, after the
+    /// connection already accepted, as
+    /// [`rearm_fallback_recv_after_data`](Self::rearm_fallback_recv_after_data)
+    /// does for receives.
+    fn rearm_fallback_accept(&mut self, index: u32, generation: u16) {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return;
+            };
+            let registered =
+                state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Accept { target })
+        };
+        let in_flight = matches!(started, Start::Accepted);
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackAccept { in_flight };
+        }
+        let error = match started {
+            Start::Accepted => return,
+            Start::Declined => Error::new(ErrorKind::Unsupported),
+            Start::Rejected(error) => error,
+        };
+        self.stream_ready.push_back(Event::new(cookie, Err(error)));
+    }
+
+    fn step_fallback_recv(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        event: Event,
+    ) -> Option<PendingStreamOutput> {
+        let (prev_buf, canceling, zero_read) = {
+            let flight = self.slots.get_mut(index, generation)?;
+            let FlightPhase::Stream(ref mut state) = flight.phase else {
+                return None;
+            };
+            let prev = if let StreamMode::FallbackRecv { ref mut staged_buf, .. } = state.mode {
+                staged_buf.take()
+            } else {
+                None
+            };
+            (prev, state.canceling, state.zero_read)
+        };
+        let (bytes, item) = match event.result {
+            Ok(0) if zero_read == ZeroRead::EmptyMessage => {
+                // The staged buffer holds nothing: give it back now rather
+                // than pin it for an empty item.
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                (0, PendingStreamItem::RecvEmpty)
+            }
+            Ok(n) if n > 0 => {
+                let Some(buf_id) = prev_buf else {
+                    return self.finish_stream_error(
+                        index,
+                        generation,
+                        id,
+                        false,
+                        Error::new(ErrorKind::InvalidInput),
+                    );
+                };
+                (n, PendingStreamItem::RecvPool { buf_id, len: usize_from(n) })
+            }
+            Ok(_) => {
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                self.remove_stream_slot(index, generation);
+                return Some(PendingStreamOutput {
+                    id,
+                    more: false,
+                    terminal: Some(TerminalOutcome::Completed(0)),
+                    item: PendingStreamItem::Ended,
+                });
+            }
+            Err(error) => {
+                if let Some(buf_id) = prev_buf
+                    && let Some(pool) = self.stream_pool.as_ref()
+                {
+                    pool.abort_staged(buf_id).ok();
+                }
+                return self.finish_stream_error(index, generation, id, false, error);
+            }
+        };
+        if canceling {
+            self.remove_stream_slot(index, generation);
+            return Some(PendingStreamOutput {
+                id,
+                more: false,
+                terminal: Some(TerminalOutcome::Completed(bytes)),
+                item,
+            });
+        }
+        let next_mode = self.rearm_fallback_recv_after_data(index, generation);
+        if let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.items_delivered = state.items_delivered.saturating_add(1);
+            state.mode = next_mode;
+        }
+        Some(PendingStreamOutput { id, more: true, terminal: None, item })
+    }
+
+    fn rearm_fallback_recv_after_data(&mut self, index: u32, generation: u16) -> StreamMode {
+        let Some(pool) = self.stream_pool.as_ref() else {
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let Ok((next_buf, raw)) = pool.stage_recv() else {
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let Some(slot) = u24::try_new(index).ok() else {
+            pool.abort_staged(next_buf).ok();
+            return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                pool.abort_staged(next_buf).ok();
+                return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                pool.abort_staged(next_buf).ok();
+                return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        match started {
+            Start::Accepted => {
+                StreamMode::FallbackRecv { staged_buf: Some(next_buf), needs_rearm: false }
+            }
+            Start::Declined | Start::Rejected(_) => {
+                if let Some(pool) = self.stream_pool.as_ref() {
+                    pool.abort_staged(next_buf).ok();
+                }
+                let err = match started {
+                    Start::Rejected(error) => error,
+                    Start::Declined | Start::Accepted => Error::new(ErrorKind::Unsupported),
+                };
+                self.stream_ready.push_back(Event::new(cookie, Err(err)));
+                StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false }
+            }
+        }
+    }
+
+    fn try_fallback_accept_from_native(&mut self, index: u32, generation: u16) -> bool {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return false;
+        };
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return false;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return false;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
+            self.primary.start(cookie, &Request::Accept { target })
+        };
+        if matches!(started, Start::Accepted)
+            && let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackAccept { in_flight: true };
+            return true;
+        }
+        false
+    }
+
+    fn try_fallback_recv_from_native(&mut self, index: u32, generation: u16) -> bool {
+        let Some(slot) = u24::try_new(index).ok() else {
+            return false;
+        };
+        if self.stream_buffers == 0 {
+            return false;
+        }
+        if self.stream_pool.is_none() {
+            let Ok(pool) = StreamBufPool::new(self.stream_buffers, self.stream_buffer_size) else {
+                return false;
+            };
+            self.stream_pool = Some(pool);
+        }
+        let Some((buf_id, raw)) = self.stream_pool.as_ref().and_then(|p| p.stage_recv().ok())
+        else {
+            return false;
+        };
+        let started = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return false;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return false;
+            };
+            let registered =
+                state.registered.and_then(|id| self.files.get(id.index, id.generation));
+            let target = Target { descriptor: state.target.borrow(), registered };
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
+            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+        };
+        if matches!(started, Start::Accepted)
+            && let Some(flight) = self.slots.get_mut(index, generation)
+            && let FlightPhase::Stream(ref mut state) = flight.phase
+        {
+            state.mode = StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
+            return true;
+        }
+        if let Some(pool) = self.stream_pool.as_ref() {
+            pool.abort_staged(buf_id).ok();
+        }
+        false
+    }
+
+    fn finish_stream_error(
+        &mut self,
+        index: u32,
+        generation: u16,
+        id: StreamId,
+        more: bool,
+        error: Error,
+    ) -> Option<PendingStreamOutput> {
+        if more {
+            if let Some(flight) = self.slots.get_mut(index, generation)
+                && let FlightPhase::Stream(ref mut state) = flight.phase
+                && state.pending_error.is_none()
+            {
+                state.pending_error = Some(error);
+            }
+            self.request_stream_cancel(index, generation);
+            return None;
+        }
+        let pending = self.slots.get_mut(index, generation).and_then(|flight| {
+            let FlightPhase::Stream(ref mut state) = flight.phase else {
+                return None;
+            };
+            state.pending_error.take()
+        });
+        self.remove_stream_slot(index, generation);
+        let final_err = pending.unwrap_or(error);
+        let outcome = if final_err.kind() == ErrorKind::Canceled {
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+        } else {
+            TerminalOutcome::Failed { error: final_err, effect: FailureEffect::NoEffect }
+        };
+        Some(PendingStreamOutput {
+            id,
+            more: false,
+            terminal: Some(outcome),
+            item: PendingStreamItem::Ended,
+        })
+    }
+
+    fn finish(&mut self, event: Event) -> Option<Completion<S>> {
+        enum FinishMode {
+            Normal,
+            Bounce,
+            Resolved,
+        }
+        let cookie = event.cookie;
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let mode = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                debug_assert!(false, "completion for an unknown operation: {cookie:?}");
+                return None;
+            };
+            match &flight.phase {
+                FlightPhase::Running(Held::TransferBounce(_))
+                | FlightPhase::Canceling(Held::TransferBounce(_)) => FinishMode::Bounce,
+                FlightPhase::Resolved(..) => FinishMode::Resolved,
+                FlightPhase::Stream(_) => return None,
+                FlightPhase::Pending(_)
+                | FlightPhase::Running(_)
+                | FlightPhase::Canceling(_)
+                | FlightPhase::FusedPartner { .. }
+                | FlightPhase::VectoredPartner { .. } => FinishMode::Normal,
+            }
+        };
+        match mode {
+            FinishMode::Bounce => return self.finish_bounce(event),
+            FinishMode::Resolved => {
+                let flight = self.slots.remove(index, generation)?;
+                uncount_flights(&mut self.files, flight.on);
+                let FlightPhase::Resolved(outcome, done) = flight.phase else {
+                    return None;
+                };
+                return Some(Completion { cookie, outcome, done });
+            }
+            FinishMode::Normal => {}
+        }
+        let mut flight = self.slots.remove(index, generation)?;
         uncount_flights(&mut self.files, flight.on);
+        let accept_setup = Self::accept_setup_of(&flight.phase);
+        let member = flight.graph;
+        let started = matches!(flight.phase, FlightPhase::Running(_) | FlightPhase::Canceling(_));
+        let fused_partner = flight.phase.fused_partner();
+        let vectored_carrier = flight.phase.take_vectored_carrier();
         let mut event = event;
         // A created descriptor is a resource, not a byte count.
         let created = match event.result {
@@ -1781,19 +4951,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             Ok(_) | Err(_) => None,
         };
-        // io_uring cancels an operation blocked in one of its worker threads
-        // by interrupting it, so it ends with `EINTR`: the cancellation took
-        // effect (`cancelled_splice_moves_nothing`). Only where a failure
-        // means no effect; otherwise the interruption stays an uncertain
-        // failure.
-        if flight.backend == Backend::LinuxIoUring
-            && matches!(flight.phase, FlightPhase::Canceling(_))
-            && matches!(flight.phase.quiet_failure(), FailureEffect::NoEffect)
-            && let Err(error) = event.result
-            && error.kind() == ErrorKind::Interrupted
-        {
-            event.result = Err(Error::new(ErrorKind::Canceled));
-        }
+        normalise_uring_cancel(flight.backend, &flight.phase, &mut event);
         // A zero-copy send charges the pages it locks before it sends
         // anything; its `ENOMEM` is the locked-memory limit (decision 37,
         // `tests/limits.rs`).
@@ -1804,15 +4962,203 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             event.result = Err(Error::with_os_code(ErrorKind::LimitReached, error.os_code()));
         }
-        let outcome = outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel());
+        let mut outcome = if started {
+            outcome(event, flight.phase.quiet_failure(), flight.phase.quiet_cancel())
+        } else {
+            unstarted_outcome(event)
+        };
+        #[cfg(target_vendor = "apple")]
+        let direct_open = flight.phase.direct_open();
         let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
-        let done = unsafe { flight.phase.complete(outcome, created) };
+        let mut done = unsafe { flight.phase.complete(outcome, created) };
+        Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
+        #[cfg(target_vendor = "apple")]
+        if direct_open && let Done::OpenAt { file: Some(ref fd), .. } = done {
+            self.record_apple_direct(fd);
+        }
         self.end_change(change, outcome);
-        Some(Completion { cookie, outcome, done })
+        if started && let Some(member) = member {
+            self.node_ended(member, outcome);
+        }
+        if let Some(carrier) = vectored_carrier {
+            let (carrier_outcome, carrier_done) =
+                self.resolve_vectored_members(carrier, outcome, done);
+            return Some(Completion { cookie, outcome: carrier_outcome, done: carrier_done });
+        }
+        let reported_outcome = if let Some(partner) = fused_partner {
+            self.resolve_fused_partner(partner, outcome);
+            map_fused_outcome(outcome, FusedRole::Consumer)
+        } else {
+            outcome
+        };
+        Some(Completion { cookie, outcome: reported_outcome, done })
+    }
+
+    const fn accept_setup_of(phase: &FlightPhase<'_, S>) -> Option<AcceptSetup> {
+        match phase {
+            FlightPhase::Running(Held::Accept { setup })
+            | FlightPhase::Canceling(Held::Accept { setup }) => *setup,
+            FlightPhase::Pending(_)
+            | FlightPhase::Running(_)
+            | FlightPhase::Canceling(_)
+            | FlightPhase::Stream(_)
+            | FlightPhase::FusedPartner { .. }
+            | FlightPhase::VectoredPartner { .. }
+            | FlightPhase::Resolved(..) => None,
+        }
+    }
+
+    fn apply_accept_setup(
+        accept_setup: Option<AcceptSetup>,
+        done: &mut Done<S>,
+        outcome: &mut TerminalOutcome,
+    ) {
+        if let Some(setup) = accept_setup
+            && let Done::Accept(Some(fd)) = done
+            && let Err(error) = crate::options::apply_accept(borrow_descriptor(fd), &setup)
+        {
+            *done = Done::Accept(None);
+            *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
+        }
+    }
+
+    fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
+        let producer_outcome = map_fused_outcome(outcome, FusedRole::Producer);
+        self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
+            phase: FlightPhase::Resolved(producer_outcome, Done::Handoff),
+            ..flight
+        });
+        self.ready.push_back(Event::new(partner, Ok(0)));
+    }
+
+    fn resolve_vectored_members(
+        &mut self,
+        carrier: VectoredCarrier,
+        outcome: TerminalOutcome,
+        done: Done<S>,
+    ) -> (TerminalOutcome, Done<S>) {
+        let (mode, bufs) = match done {
+            Done::Readv(bufs) => (VectoredMode::CachedRead, bufs),
+            Done::Writev(bufs) => (VectoredMode::CachedWrite, bufs),
+            Done::ReadvDirect(bufs) => (VectoredMode::DirectRead, bufs),
+            Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
+            other @ (Done::Read(_)
+            | Done::Write(_)
+            | Done::ReadDirect(_)
+            | Done::WriteDirect(_)
+            | Done::Recv(_)
+            | Done::Send(_)
+            | Done::SendZeroCopy(_)
+            | Done::Socket(_)
+            | Done::Accept(_)
+            | Done::Connect
+            | Done::Bind
+            | Done::Listen
+            | Done::Shutdown
+            | Done::OpenAt { .. }
+            | Done::Close(_)
+            | Done::Statx { .. }
+            | Done::MkdirAt(_)
+            | Done::UnlinkAt(_)
+            | Done::RenameAt { .. }
+            | Done::FsSync
+            | Done::Fallocate
+            | Done::Splice
+            | Done::Tee
+            | Done::CopyFileRange
+            | Done::Transfer(_)
+            | Done::Handoff
+            | Done::MemAdvise(_)
+            | Done::VmCommit
+            | Done::VmDecommit
+            | Done::MemMap
+            | Done::MemUnmap
+            | Done::Timeout
+            | Done::LinkTimeout
+            | Done::SignalWait { .. }
+            | Done::ResolveDns { .. }) => return (outcome, other),
+        };
+        let split = carrier.links.split_outcome(outcome);
+        let mut iter = bufs.into_iter().zip(split);
+        for partner in carrier.partners {
+            if let Some((buf, member_outcome)) = iter.next() {
+                let member_done = vectored_member_done(mode, buf);
+                self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
+                    phase: FlightPhase::Resolved(member_outcome, member_done),
+                    ..flight
+                });
+                self.ready.push_back(Event::new(partner, Ok(0)));
+            }
+        }
+        match iter.next() {
+            Some((buf, member_outcome)) => (member_outcome, vectored_member_done(mode, buf)),
+            None => (outcome, Done::Handoff),
+        }
+    }
+
+    fn finish_bounce(&mut self, mut event: Event) -> Option<Completion<S>> {
+        let cookie = event.cookie;
+        let (index, generation) = (cookie.slot().value(), cookie.generation());
+        let (source, dest, stage, ptr, buf_cap, canceling) = {
+            let flight = self.slots.get(index, generation)?;
+            normalise_uring_cancel(flight.backend, &flight.phase, &mut event);
+            bounce_of(&flight.phase)?
+        };
+        let step_outcome = outcome(event, FailureEffect::NoEffect, CancelEffect::NoEffect);
+        let final_outcome = match bounce::step(source, stage, canceling, buf_cap, step_outcome) {
+            BounceAction::StartWrite { read, written } => {
+                match self.start_bounce_write(cookie, dest, ptr, read, written) {
+                    Ok(next_backend) => {
+                        self.slots.update(index, generation, |flight| Flight {
+                            backend: Some(next_backend),
+                            phase: update_bounce_stage(
+                                flight.phase,
+                                BounceStage::Writing { read, written },
+                            ),
+                            ..flight
+                        });
+                        return None;
+                    }
+                    Err(error) => bounce::write_refused(source, read, written, error),
+                }
+            }
+            BounceAction::Finish(final_outcome) => final_outcome,
+        };
+        let flight = self.slots.remove(index, generation)?;
+        uncount_flights(&mut self.files, flight.on);
+        let member = flight.graph;
+        if let Some(heap) = take_bounce_heap(flight.phase) {
+            self.handoff_pool.give_back(heap);
+        }
+        if let Some(member) = member {
+            self.node_ended(member, final_outcome);
+        }
+        Some(Completion { cookie, outcome: final_outcome, done: Done::Transfer(None) })
+    }
+
+    fn start_bounce_write(
+        &mut self,
+        cookie: CompletionCookie,
+        dest: BounceDest,
+        ptr: NonNull<u8>,
+        read: u32,
+        written: u32,
+    ) -> Result<Backend, Error> {
+        let remaining = read.saturating_sub(written);
+        let sub_buf = RawBuf::new(ptr, usize_from(read))
+            .subrange(written, remaining)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let request = bounce_write_request(&self.files, dest, written, sub_buf)?;
+        let mut lanes = Lanes {
+            inline: self.inline.as_mut(),
+            primary: &mut self.primary,
+            pool: self.pool.as_mut(),
+        };
+        lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
 
     /// Cancels everything and waits until every backend has released every
@@ -1829,12 +5175,19 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .slots
             .iter()
             .filter_map(|(index, generation, flight)| {
-                let FlightPhase::Running(held) = &flight.phase else {
-                    return None;
-                };
+                // A pending graph node ends with its descendants; fused partners
+                // wait on their carrier, and resolved slots wait in `ready`.
+                match &flight.phase {
+                    FlightPhase::Canceling(_)
+                    | FlightPhase::FusedPartner { .. }
+                    | FlightPhase::VectoredPartner { .. }
+                    | FlightPhase::Resolved(..) => return None,
+                    FlightPhase::Stream(state) if state.canceling => return None,
+                    FlightPhase::Pending(_) | FlightPhase::Running(_) | FlightPhase::Stream(_) => {}
+                }
                 // Drivers key operations by the full cookie, kind included.
                 let slot = u24::try_new(index).ok()?;
-                Some(CompletionCookie::for_slot(held.kind(), slot, generation))
+                Some(CompletionCookie::for_slot(flight.phase.kind(), slot, generation))
             })
             .collect();
         for cookie in running {
@@ -1847,6 +5200,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .flatten();
         loop {
             while self.reap().is_some() {}
+            while let Some(output) = self.next_stream_output() {
+                self.discard_stream_output(output);
+            }
             if self.slots.is_empty() {
                 return Ok(());
             }
@@ -1857,9 +5213,26 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 Some(deadline) => self.wait_held(deadline)?,
                 // A completion drained is dropped; `None` means the table is
                 // empty, which the next round reports.
-                None => drop(self.wait()?),
+                None if self.slots.len() > usize_from(self.active_streams) => drop(self.wait()?),
+                None => self.wait_and_discard_stream_output()?,
             }
         }
+    }
+
+    /// Waits for the next stream event and discards it
+    /// ([`discard_stream_output`](Self::discard_stream_output)).
+    fn wait_and_discard_stream_output(&mut self) -> Result<(), Error> {
+        if let Some(output) = self.wait_stream_output()? {
+            self.discard_stream_output(output);
+        }
+        Ok(())
+    }
+
+    /// Drops a stream event no caller will see, through the same leases a
+    /// delivered one takes, so every buffer goes back to its pool or ring
+    /// and an accepted descriptor is closed.
+    fn discard_stream_output(&self, output: PendingStreamOutput) {
+        drop(self.materialize_stream_event(output));
     }
 
     /// Waits for an operation the kernel holds whatever the engine does,
@@ -1874,7 +5247,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if left.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut));
         }
-        self.primary.poll_for(&mut self.ready, left)
+        self.primary.poll_for(&mut self.incoming, left)?;
+        self.sort_incoming();
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) fn stream_pool_available(&self) -> Option<u16> {
+        self.stream_pool.as_ref().map(StreamBufPool::available_count)
     }
 
     #[cfg(all(test, target_os = "linux", not(miri)))]
@@ -1892,13 +5272,30 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             driver.forget_fixed_files();
         }
     }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const fn handoff_buffers_available(&self) -> usize {
+        self.handoff_pool.available()
+    }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    pub(crate) const fn handoff_buffers_total(&self) -> usize {
+        self.handoff_pool.total()
+    }
+
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
+    pub(crate) fn linked_chains(&self) -> Option<u64> {
+        if let Primary::Uring(driver) = &self.primary { Some(driver.linked_chains) } else { None }
+    }
 }
 
-/// Slabs, for an engine whose buffers are slab slices.
-impl<'s> Engine<'_, SlabSlice<'s>> {
+/// Slabs, for an engine whose buffers can hold slab slices.
+impl<S: KernelSource> Engine<'_, S> {
     /// Pins `slab` in the kernel where the primary supports it (io_uring's
     /// buffer table). Reads and writes whose buffer lies in a pinned slab
-    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`).
+    /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`,
+    /// `READV_FIXED`/`WRITEV_FIXED`).
     /// Unpinned, the slab still works as ordinary memory on every backend.
     ///
     /// The slab is borrowed for as long as the engine's slices are, so it
@@ -1915,7 +5312,10 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     /// may be (1 GiB), [`ErrorKind::LimitReached`] when the pinned pages
     /// would exceed the locked-memory limit (`RLIMIT_MEMLOCK`; nothing is
     /// registered), or the kernel's error.
-    pub fn register_slab(&mut self, slab: &'s Slab) -> Result<Pinning, Error> {
+    pub fn register_slab<'s, I>(&mut self, slab: &'s Slab) -> Result<Pinning, Error>
+    where
+        S: crate::buf::Includes<SlabSlice<'s>, I>,
+    {
         let (base, len) = slab.range();
         #[cfg(target_os = "linux")]
         if self.would_pin_dont_need(base, len) {
@@ -1941,7 +5341,7 @@ impl<'s> Engine<'_, SlabSlice<'s>> {
     /// fixed transfers while the advice gives the buffer fresh ones. Only
     /// io_uring pins.
     #[cfg(target_os = "linux")]
-    fn would_pin_dont_need(&self, base: core::ptr::NonNull<u8>, len: usize) -> bool {
+    fn would_pin_dont_need(&self, base: NonNull<u8>, len: usize) -> bool {
         if !matches!(self.primary, Primary::Uring(_)) {
             return false;
         }
@@ -2015,6 +5415,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             // A backend may still write into these buffers; never free
             // them.
             self.slots.leak();
+            self.graphs.leak();
         }
         // Duplicates the caller kept see the mode registration found.
         // Nothing can report a failure here; the descriptor closes anyway.
@@ -2034,22 +5435,47 @@ struct Lanes<'a, 'env> {
 impl Lanes<'_, '_> {
     /// Offers `request` to the driver that runs `backend`.
     fn offer(
-        self,
+        &mut self,
         backend: Backend,
         cookie: CompletionCookie,
         request: &Request<'_>,
         entry: Entry,
     ) -> Start {
         match Lane::of(backend) {
-            Lane::Inline => {
-                self.inline.map_or(Start::Declined, |inline| inline.start(cookie, request))
-            }
+            Lane::Inline => self
+                .inline
+                .as_deref_mut()
+                .map_or(Start::Declined, |inline| inline.start(cookie, request)),
             Lane::Primary => match entry {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
             },
-            Lane::Pool => self.pool.map_or(Start::Declined, |pool| pool.start(cookie, request)),
+            Lane::Pool => {
+                self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
+            }
         }
+    }
+
+    /// Offers `request` to every active candidate backend in priority order.
+    fn offer_all(
+        &mut self,
+        active: BackendMask,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+        entry: Entry,
+    ) -> Result<Backend, Error> {
+        let mut error = Error::new(ErrorKind::Unsupported);
+        for backend in candidates(request.kind(), active) {
+            match self.offer(backend, cookie, request, entry) {
+                Start::Accepted => return Ok(backend),
+                Start::Declined => {}
+                Start::Rejected(rejected) => {
+                    error = rejected;
+                    break;
+                }
+            }
+        }
+        Err(error)
     }
 }
 
@@ -2143,6 +5569,30 @@ fn raw<S: KernelSource>(buf: &IoBuf<S, Unsubmitted>, flow: Flow) -> Result<RawBu
     })
 }
 
+fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Result<RawBufs, Error> {
+    if bufs.is_empty() || bufs.len() > MAX_IOV {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let len = u8::try_from(bufs.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut array = [RawBuf::new(NonNull::dangling(), 0); MAX_IOV];
+    let mut total = 0_u32;
+    for (dst, buf) in array.iter_mut().zip(bufs) {
+        let (address, capacity, used) = buf.raw_parts();
+        let seg_bytes = match (flow, buf.protection()) {
+            (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => used,
+            (Flow::In, Protection::ReadWrite) => capacity,
+            (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
+        };
+        if seg_bytes == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        let seg_len = u32::try_from(seg_bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        total = total.checked_add(seg_len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+        *dst = RawBuf::new(address, seg_bytes);
+    }
+    Ok(RawBufs::new(array, len, total))
+}
+
 /// What the backends are told about an operation that is still
 /// unsubmitted. The buffer's address is stable across moves (the
 /// `KernelSource` contract), so it stays valid once the operation is
@@ -2194,10 +5644,18 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
         Request::Read { target, .. }
         | Request::Write { target, .. }
+        | Request::ReadDirect { target, .. }
+        | Request::WriteDirect { target, .. }
+        | Request::Readv { target, .. }
+        | Request::Writev { target, .. }
+        | Request::ReadvDirect { target, .. }
+        | Request::WritevDirect { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
         | Request::SendZeroCopy { target, .. }
         | Request::Accept { target }
+        | Request::AcceptMultishot { target }
+        | Request::RecvMultishot { target, .. }
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
@@ -2269,10 +5727,36 @@ fn describe<'a, S: KernelSource>(
 ) -> Result<Request<'a>, Error> {
     Ok(match *op {
         SyscallOp::Read { target, ref buf, offset } => {
-            Request::Read { target: resolve(files, target)?, buf: raw(buf, Flow::In)?, offset }
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Read { target, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
-            Request::Write { target: resolve(files, target)?, buf: raw(buf, Flow::Out)?, offset }
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Write { target, buf: raw(buf, Flow::Out)?, offset }
+        }
+        SyscallOp::ReadDirect { target, ref buf, offset } => {
+            direct_request(files, target, buf, offset, Flow::In)?
+        }
+        SyscallOp::WriteDirect { target, ref buf, offset } => {
+            direct_request(files, target, buf, offset, Flow::Out)?
+        }
+        SyscallOp::Readv { target, ref bufs, offset } => {
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
+        }
+        SyscallOp::Writev { target, ref bufs, offset } => {
+            let target = resolve(files, target)?;
+            reject_direct(target)?;
+            Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
+        }
+        SyscallOp::ReadvDirect { target, ref bufs, offset } => {
+            direct_vectored_request(files, target, bufs, offset, Flow::In)?
+        }
+        SyscallOp::WritevDirect { target, ref bufs, offset } => {
+            direct_vectored_request(files, target, bufs, offset, Flow::Out)?
         }
         SyscallOp::Recv { target, ref buf } => {
             Request::Recv { target: resolve(files, target)?, buf: raw(buf, Flow::In)? }
@@ -2284,7 +5768,7 @@ fn describe<'a, S: KernelSource>(
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
         SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
-        SyscallOp::Accept { target } => Request::Accept { target: resolve(files, target)? },
+        SyscallOp::Accept { target, .. } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
             Request::Connect { target: resolve(files, target)?, address }
         }
@@ -2297,8 +5781,8 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
         }
-        SyscallOp::OpenAt { dir, ref path, access, disposition } => {
-            open_at(resolve_dir(files, dir)?, path, access, disposition)?
+        SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
+            open_at(resolve_dir(files, dir)?, path, access, disposition, setup)?
         }
         SyscallOp::Close { ref descriptor } => {
             Request::Close { descriptor: crate::sys::os::raw(descriptor) }
@@ -2362,7 +5846,12 @@ fn describe<'a, S: KernelSource>(
                 len,
             }
         }
-        SyscallOp::Transfer { ref from, ref to, len } => transfer(files, from, to, len)?,
+        SyscallOp::Transfer { ref from, ref to, len } => {
+            match transfer_route(files, from, to, len, true, true)? {
+                TransferRoute::Direct(request) => request,
+                TransferRoute::Bounce(_) => return Err(Error::new(ErrorKind::Unsupported)),
+            }
+        }
         SyscallOp::MemAdvise { ref buf, advice } => {
             Request::MemAdvise { buf: advised(buf, advice, primary)?, advice }
         }
@@ -2379,101 +5868,1462 @@ fn describe<'a, S: KernelSource>(
     })
 }
 
-/// The single operation a `Transfer` lowers to (decision 39), by its
-/// endpoints' kinds and, for a `Sequential`, what carries its bytes.
+#[derive(Debug, Clone, Copy)]
+struct BouncePlan {
+    source: BounceSource,
+    from_id: ResourceId<'static>,
+    from_offset: Option<u64>,
+    dest: BounceDest,
+    len: u32,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "kept inline to avoid per-operation heap allocation (AGENTS.md §0)"
+)]
+enum TransferRoute<'a> {
+    Direct(Request<'a>),
+    Bounce(BouncePlan),
+}
+
+const fn unbrand_id(id: ResourceId<'_>) -> ResourceId<'static> {
+    ResourceId::new(id.index, id.generation)
+}
+
+/// Lowers a `Transfer` either to one direct request or to a two-step bounce
+/// plan through an engine-owned buffer (decision 39).
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Unsupported`] for a cell with no single-operation route
-/// (two buffers; no pipe at either end of a splice, or a device at one);
-/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX` or a
-/// read-only destination buffer; [`ErrorKind::BadDescriptor`] for an id
-/// no longer registered.
-fn transfer<'a, S: KernelSource>(
+/// [`ErrorKind::Unsupported`] for two buffers (planned until `CpuBound`);
+/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX` or a read-only
+/// destination buffer; [`ErrorKind::BadDescriptor`] for an id no longer
+/// registered.
+fn transfer_route<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     from: &Endpoint<'_, S>,
     to: &Endpoint<'_, S>,
     len: u32,
-) -> Result<Request<'a>, Error> {
-    let unsupported = || Error::new(ErrorKind::Unsupported);
+    has_copy_file_range: bool,
+    has_splice: bool,
+) -> Result<TransferRoute<'a>, Error> {
     let capped = |buf, flow| raw(buf, flow).map(|raw| RawBuf { len: raw.len.min(len), ..raw });
-    Ok(match (from, to) {
-        (Endpoint::Buffer(_), Endpoint::Buffer(_)) => return Err(unsupported()),
-        (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => Request::Write {
-            target: resolve(files, (*file).into())?,
-            buf: capped(buf, Flow::Out)?,
-            offset: Some(file_offset(*offset)?),
-        },
+    match (from, to) {
+        (Endpoint::Buffer(_), Endpoint::Buffer(_)) => Err(Error::new(ErrorKind::Unsupported)),
+        (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => {
+            let target = resolve(files, (*file).into())?;
+            reject_direct(target)?;
+            Ok(TransferRoute::Direct(Request::Write {
+                target,
+                buf: capped(buf, Flow::Out)?,
+                offset: Some(file_offset(*offset)?),
+            }))
+        }
         (Endpoint::Buffer(buf), Endpoint::Sequential(stream)) => {
             let target = resolve(files, (*stream).into())?;
             let buf = capped(buf, Flow::Out)?;
-            match medium(target) {
-                Medium::Socket => Request::Send { target, buf },
-                Medium::Pipe | Medium::Other => Request::Write { target, buf, offset: None },
-            }
+            Ok(TransferRoute::Direct(sequential_request(target, buf, Flow::Out)))
         }
-        (Endpoint::Seekable { file, offset }, Endpoint::Buffer(buf)) => Request::Read {
-            target: resolve(files, (*file).into())?,
-            buf: capped(buf, Flow::In)?,
-            offset: Some(file_offset(*offset)?),
-        },
+        (Endpoint::Seekable { file, offset }, Endpoint::Buffer(buf)) => {
+            let target = resolve(files, (*file).into())?;
+            reject_direct(target)?;
+            Ok(TransferRoute::Direct(Request::Read {
+                target,
+                buf: capped(buf, Flow::In)?,
+                offset: Some(file_offset(*offset)?),
+            }))
+        }
         (Endpoint::Sequential(stream), Endpoint::Buffer(buf)) => {
             let target = resolve(files, (*stream).into())?;
             let buf = capped(buf, Flow::In)?;
-            match medium(target) {
-                Medium::Socket => Request::Recv { target, buf },
-                Medium::Pipe | Medium::Other => Request::Read { target, buf, offset: None },
-            }
+            Ok(TransferRoute::Direct(sequential_request(target, buf, Flow::In)))
         }
+        _ => transfer_end_to_end(files, from, to, len, has_copy_file_range, has_splice),
+    }
+}
+
+fn sequential_request(target: Target<'_>, buf: RawBuf, flow: Flow) -> Request<'_> {
+    match (medium(target), flow) {
+        (Medium::Socket, Flow::In) => Request::Recv { target, buf },
+        (Medium::Socket, Flow::Out) => Request::Send { target, buf },
+        (Medium::Pipe | Medium::Other, Flow::In) => Request::Read { target, buf, offset: None },
+        (Medium::Pipe | Medium::Other, Flow::Out) => Request::Write { target, buf, offset: None },
+    }
+}
+
+fn transfer_end_to_end<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    from: &Endpoint<'_, S>,
+    to: &Endpoint<'_, S>,
+    len: u32,
+    has_copy_file_range: bool,
+    has_splice: bool,
+) -> Result<TransferRoute<'a>, Error> {
+    let splice = |from, from_offset, to, to_offset| {
+        TransferRoute::Direct(Request::Splice { from, from_offset, to, to_offset, len })
+    };
+    Ok(match (from, to) {
         (
             Endpoint::Seekable { file: from, offset: from_offset },
             Endpoint::Seekable { file: to, offset: to_offset },
-        ) => Request::CopyFileRange {
-            from: resolve(files, (*from).into())?,
-            from_offset: Some(file_offset(*from_offset)?),
-            to: resolve(files, (*to).into())?,
-            to_offset: Some(file_offset(*to_offset)?),
-            len,
-        },
-        (Endpoint::Seekable { file, offset }, Endpoint::Sequential(stream)) => {
-            let to = resolve(files, (*stream).into())?;
-            if medium(to) != Medium::Pipe {
-                return Err(unsupported());
+        ) => {
+            let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
+            reject_direct(from_t)?;
+            reject_direct(to_t)?;
+            let (from_off, to_off) = (file_offset(*from_offset)?, file_offset(*to_offset)?);
+            if has_copy_file_range {
+                TransferRoute::Direct(Request::CopyFileRange {
+                    from: from_t,
+                    from_offset: Some(from_off),
+                    to: to_t,
+                    to_offset: Some(to_off),
+                    len,
+                })
+            } else {
+                TransferRoute::Bounce(BouncePlan {
+                    source: BounceSource::Seekable,
+                    from_id: unbrand_id(from.id()),
+                    from_offset: Some(from_off),
+                    dest: BounceDest::Seekable { file: unbrand_id(to.id()), offset: to_off },
+                    len,
+                })
             }
-            let from = resolve(files, (*file).into())?;
-            Request::Splice {
-                from,
-                from_offset: Some(file_offset(*offset)?),
-                to,
-                to_offset: None,
-                len,
+        }
+        (Endpoint::Seekable { file, offset }, Endpoint::Sequential(stream)) => {
+            let (from_t, to_t) =
+                (resolve(files, (*file).into())?, resolve(files, (*stream).into())?);
+            reject_direct(from_t)?;
+            let from_off = file_offset(*offset)?;
+            if medium(to_t) == Medium::Pipe && has_splice {
+                splice(from_t, Some(from_off), to_t, None)
+            } else {
+                TransferRoute::Bounce(BouncePlan {
+                    source: BounceSource::Seekable,
+                    from_id: unbrand_id(file.id()),
+                    from_offset: Some(from_off),
+                    dest: BounceDest::Sequential(unbrand_id(stream.id())),
+                    len,
+                })
             }
         }
         (Endpoint::Sequential(stream), Endpoint::Seekable { file, offset }) => {
-            let from = resolve(files, (*stream).into())?;
-            if medium(from) != Medium::Pipe {
-                return Err(unsupported());
-            }
-            let to = resolve(files, (*file).into())?;
-            Request::Splice {
-                from,
-                from_offset: None,
-                to,
-                to_offset: Some(file_offset(*offset)?),
-                len,
+            let (from_t, to_t) =
+                (resolve(files, (*stream).into())?, resolve(files, (*file).into())?);
+            reject_direct(to_t)?;
+            let to_off = file_offset(*offset)?;
+            if medium(from_t) == Medium::Pipe && has_splice {
+                splice(from_t, None, to_t, Some(to_off))
+            } else {
+                TransferRoute::Bounce(BouncePlan {
+                    source: BounceSource::Sequential,
+                    from_id: unbrand_id(stream.id()),
+                    from_offset: None,
+                    dest: BounceDest::Seekable { file: unbrand_id(file.id()), offset: to_off },
+                    len,
+                })
             }
         }
         (Endpoint::Sequential(from), Endpoint::Sequential(to)) => {
-            let (from, to) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
-            // A pipe at one end, and a pipe or socket at the other: a
-            // device may not splice at all.
-            match (medium(from), medium(to)) {
-                (Medium::Pipe, Medium::Pipe | Medium::Socket) | (Medium::Socket, Medium::Pipe) => {}
-                (Medium::Pipe | Medium::Socket | Medium::Other, _) => return Err(unsupported()),
+            let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
+            reject_direct(from_t)?;
+            reject_direct(to_t)?;
+            let splice_ok = has_splice
+                && matches!(
+                    (medium(from_t), medium(to_t)),
+                    (Medium::Pipe, Medium::Pipe | Medium::Socket) | (Medium::Socket, Medium::Pipe)
+                );
+            if splice_ok {
+                splice(from_t, None, to_t, None)
+            } else {
+                TransferRoute::Bounce(BouncePlan {
+                    source: BounceSource::Sequential,
+                    from_id: unbrand_id(from.id()),
+                    from_offset: None,
+                    dest: BounceDest::Sequential(unbrand_id(to.id())),
+                    len,
+                })
             }
-            Request::Splice { from, from_offset: None, to, to_offset: None, len }
+        }
+        (Endpoint::Buffer(_), _) | (_, Endpoint::Buffer(_)) => {
+            return Err(Error::new(ErrorKind::Unsupported));
         }
     })
+}
+
+#[derive(Clone, Copy)]
+enum EndOp {
+    Read,
+    Write,
+    Recv,
+    Send,
+}
+
+impl EndOp {
+    const fn as_kind(self) -> SyscallOpKind {
+        match self {
+            Self::Read => SyscallOpKind::Read,
+            Self::Write => SyscallOpKind::Write,
+            Self::Recv => SyscallOpKind::Recv,
+            Self::Send => SyscallOpKind::Send,
+        }
+    }
+}
+
+const fn end_op(medium: Medium, seekable: bool, flow: Flow) -> EndOp {
+    if seekable {
+        return match flow {
+            Flow::In => EndOp::Read,
+            Flow::Out => EndOp::Write,
+        };
+    }
+    match (medium, flow) {
+        (Medium::Socket, Flow::In) => EndOp::Recv,
+        (Medium::Socket, Flow::Out) => EndOp::Send,
+        (Medium::Pipe | Medium::Other, Flow::In) => EndOp::Read,
+        (Medium::Pipe | Medium::Other, Flow::Out) => EndOp::Write,
+    }
+}
+
+const fn end_op_kind(medium: Medium, seekable: bool, flow: Flow) -> SyscallOpKind {
+    end_op(medium, seekable, flow).as_kind()
+}
+
+enum PlanSource {
+    Unset,
+    Direct(u16),
+    Fused(Option<u16>, Option<u16>),
+    Vectored(heapless::Vec<Option<u16>, MAX_IOV>),
+}
+
+type PlanSources = [PlanSource; MAX_NODES];
+
+#[derive(Clone, Copy)]
+struct VectoredMemberMeta<'e> {
+    id: ResourceId<'e>,
+    mode: VectoredMode,
+    offset: u64,
+    len: u32,
+    /// The buffer's address, for page lists ([`scatter_page`]).
+    addr: usize,
+}
+
+fn vectored_member_meta<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<VectoredMemberMeta<'e>> {
+    match op {
+        GraphOp::Syscall(SyscallOp::Read {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset: Some(offset),
+        }) => vectored_read_meta(*id, buf, *offset, VectoredMode::CachedRead),
+        GraphOp::Syscall(SyscallOp::Write {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset: Some(offset),
+        }) => vectored_write_meta(*id, buf, *offset, VectoredMode::CachedWrite),
+        GraphOp::Syscall(SyscallOp::ReadDirect {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset,
+        }) => vectored_read_meta(*id, buf, *offset, VectoredMode::DirectRead),
+        GraphOp::Syscall(SyscallOp::WriteDirect {
+            target: TargetDescriptor::Registered(id),
+            buf,
+            offset,
+        }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
+        GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. }
+        | GraphOp::WriteSeekable { .. }
+        | GraphOp::SendSequential { .. }
+        | GraphOp::Syscall(_) => None,
+    }
+}
+
+fn vectored_read_meta<'e, S: KernelSource>(
+    id: ResourceId<'e>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    mode: VectoredMode,
+) -> Option<VectoredMemberMeta<'e>> {
+    if buf.protection() != Protection::ReadWrite {
+        return None;
+    }
+    let (ptr, cap, _) = buf.raw_parts();
+    let len = u32::try_from(cap).ok().filter(|&l| l > 0)?;
+    Some(VectoredMemberMeta { id, mode, offset, len, addr: ptr.as_ptr().addr() })
+}
+
+fn vectored_write_meta<'e, S: KernelSource>(
+    id: ResourceId<'e>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    mode: VectoredMode,
+) -> Option<VectoredMemberMeta<'e>> {
+    let (ptr, _, used) = buf.raw_parts();
+    let len = u32::try_from(used).ok().filter(|&l| l > 0)?;
+    Some(VectoredMemberMeta { id, mode, offset, len, addr: ptr.as_ptr().addr() })
+}
+
+fn record_vectored_edge(
+    out_count: &mut [u16; MAX_NODES],
+    in_count: &mut [u16; MAX_NODES],
+    sole_pred: &mut [Option<u16>; MAX_NODES],
+    edge: crate::graph::GraphEdge,
+) {
+    let linear =
+        edge.kind == crate::graph::EdgeKind::Dependency && edge.port == crate::graph::Port::NoData;
+    if let Some(slot) = out_count.get_mut(usize::from(edge.src)) {
+        *slot = slot.saturating_add(1);
+    }
+    let Some(slot) = in_count.get_mut(usize::from(edge.dst)) else {
+        return;
+    };
+    *slot = slot.saturating_add(1);
+    if let Some(pred) = sole_pred.get_mut(usize::from(edge.dst)) {
+        *pred = if *slot == 1 && linear { Some(edge.src) } else { None };
+    }
+}
+
+/// The page size of the list direct vectored I/O is built from on this
+/// target (Windows' `ReadFileScatter` / `WriteFileGather`, the only route
+/// there), or `None` where no page list limits it.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other targets'")]
+fn scatter_page() -> Option<usize> {
+    Some(crate::sys::windows::page_size())
+}
+
+/// No page list limits vectored I/O off Windows.
+#[cfg(not(windows))]
+const fn scatter_page() -> Option<usize> {
+    None
+}
+
+/// The pages a run covers with `meta` appended to a run covering
+/// `so_far`: `Some(0)` where no page list applies (`page` is `None`),
+/// `None` where the member would break the list's rule
+/// ([`scatter_extend`]) or the run already does.
+fn run_pages(
+    page: Option<usize>,
+    so_far: Option<usize>,
+    meta: &VectoredMemberMeta<'_>,
+) -> Option<usize> {
+    let Some(page) = page else {
+        return Some(0);
+    };
+    scatter_extend(page, so_far?, meta.addr, usize_from(meta.len))
+}
+
+/// Which nodes continue a contiguous vectored run (`Shape::plan`'s
+/// `vectored_cont`). With `page`, a run also keeps Windows' page-list
+/// rule, so a fused node never fails where its members would not.
+fn graph_vectored_mask<S: KernelSource>(graph: &OpGraph<'_, S>, page: Option<usize>) -> u64 {
+    let mut in_count = [0_u16; MAX_NODES];
+    let mut out_count = [0_u16; MAX_NODES];
+    let mut sole_pred = [None; MAX_NODES];
+    for &edge in graph.shape().edges() {
+        record_vectored_edge(&mut out_count, &mut in_count, &mut sole_pred, edge);
+    }
+    let mut run_len = [1_u8; MAX_NODES];
+    let mut run_bytes = [0_u32; MAX_NODES];
+    let mut run_page_count = [None::<usize>; MAX_NODES];
+    let mut mask = 0_u64;
+    let metas: heapless::Vec<_, MAX_NODES> = graph.ops().iter().map(vectored_member_meta).collect();
+    for cur in 0..graph.len() {
+        let Some(Some(cur_meta)) = metas.get(cur) else {
+            continue;
+        };
+        if let Some(slot) = run_bytes.get_mut(cur) {
+            *slot = cur_meta.len;
+        }
+        if let Some(slot) = run_page_count.get_mut(cur) {
+            *slot = run_pages(page, Some(0), cur_meta);
+        }
+        let Some(prev) = sole_pred.get(cur).copied().flatten().map(usize::from) else {
+            continue;
+        };
+        if out_count.get(prev).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(Some(prev_meta)) = metas.get(prev) else {
+            continue;
+        };
+        let prev_len = run_len.get(prev).copied().unwrap_or(1);
+        let prev_bytes = run_bytes.get(prev).copied().unwrap_or(0);
+        let contiguous = prev_meta.id == cur_meta.id
+            && prev_meta.mode == cur_meta.mode
+            && prev_meta.offset.checked_add(u64::from(prev_meta.len)) == Some(cur_meta.offset);
+        let Some(new_bytes) = prev_bytes.checked_add(cur_meta.len) else {
+            continue;
+        };
+        let prev_pages = run_page_count.get(prev).copied().flatten();
+        let Some(new_pages) = run_pages(page, prev_pages, cur_meta) else {
+            continue;
+        };
+        if contiguous && usize::from(prev_len) < MAX_IOV {
+            mask |= steps::bit(cur);
+            if let Some(slot) = run_page_count.get_mut(cur) {
+                *slot = Some(new_pages);
+            }
+            if let Some(slot) = run_len.get_mut(cur) {
+                *slot = prev_len.saturating_add(1);
+            }
+            if let Some(slot) = run_bytes.get_mut(cur) {
+                *slot = new_bytes;
+            }
+        }
+    }
+    mask
+}
+
+fn node_splice_flags<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    op: &GraphOp<'_, S>,
+) -> (bool, bool) {
+    match op {
+        GraphOp::ReadSeekable { .. } | GraphOp::WriteSeekable { .. } => (false, true),
+        GraphOp::RecvSequential { stream, .. } | GraphOp::SendSequential { stream, .. } => {
+            let Ok(target) = resolve(files, stream.id().into()) else {
+                return (false, false);
+            };
+            match medium(target) {
+                Medium::Pipe => (true, true),
+                Medium::Socket => (false, true),
+                Medium::Other => (false, false),
+            }
+        }
+        GraphOp::Syscall(_) => (false, false),
+    }
+}
+
+fn planned_sources(planned: &PlannedGraph) -> PlanSources {
+    let mut sources: PlanSources = [const { PlanSource::Unset }; MAX_NODES];
+    for (orig, target) in planned.outcome_map().iter().enumerate() {
+        let Ok(orig_u16) = u16::try_from(orig) else {
+            continue;
+        };
+        match *target {
+            OutcomeTarget::Direct(p) if let Some(slot) = sources.get_mut(usize::from(p)) => {
+                *slot = PlanSource::Direct(orig_u16);
+            }
+            OutcomeTarget::Direct(_) => {}
+            OutcomeTarget::FromFused { planned_node: p, role } => {
+                record_fused_source(sources.get_mut(usize::from(p)), role, orig_u16);
+            }
+            OutcomeTarget::FromVectored { planned_node: p, member_index } => {
+                record_vectored_source(sources.get_mut(usize::from(p)), member_index, orig_u16);
+            }
+        }
+    }
+    sources
+}
+
+fn record_fused_source(slot: Option<&mut PlanSource>, role: FusedRole, orig: u16) {
+    let Some(slot) = slot else {
+        return;
+    };
+    match (role, &mut *slot) {
+        (FusedRole::Producer, PlanSource::Fused(prod, _)) => *prod = Some(orig),
+        (FusedRole::Consumer, PlanSource::Fused(_, cons)) => *cons = Some(orig),
+        (
+            FusedRole::Producer,
+            PlanSource::Unset | PlanSource::Direct(_) | PlanSource::Vectored(_),
+        ) => {
+            *slot = PlanSource::Fused(Some(orig), None);
+        }
+        (
+            FusedRole::Consumer,
+            PlanSource::Unset | PlanSource::Direct(_) | PlanSource::Vectored(_),
+        ) => {
+            *slot = PlanSource::Fused(None, Some(orig));
+        }
+    }
+}
+
+fn record_vectored_source(slot: Option<&mut PlanSource>, member_index: u8, orig: u16) {
+    let Some(slot) = slot else {
+        return;
+    };
+    let idx = usize::from(member_index);
+    if idx >= MAX_IOV {
+        return;
+    }
+    if !matches!(slot, PlanSource::Vectored(_)) {
+        *slot = PlanSource::Vectored(heapless::Vec::new());
+    }
+    if let PlanSource::Vectored(vec) = slot {
+        if vec.len() <= idx {
+            vec.resize(idx + 1, None).ok();
+        }
+        if let Some(entry) = vec.get_mut(idx) {
+            *entry = Some(orig);
+        }
+    }
+}
+
+fn lease_graph_buffers<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    handoff_pool: &mut HandoffPool,
+    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_len: usize,
+    has_copy: bool,
+    has_splice: bool,
+) -> [Option<GraphBuf>; MAX_NODES] {
+    let mut holders = [0_u64; MAX_NODES];
+    let mut needs_buf = [false; MAX_NODES];
+    for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
+        let Some(PlannedOp::Direct(op)) = slot else {
+            continue;
+        };
+        record_buffer_holder(files, op, node, has_copy, has_splice, &mut holders, &mut needs_buf);
+    }
+    let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
+    for (node, (&need, &mask)) in needs_buf.iter().zip(holders.iter()).enumerate().take(planned_len)
+    {
+        if need && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take()) {
+            *slot = Some(GraphBuf { memory, len: 0, holders: mask });
+        }
+    }
+    buffers
+}
+
+fn record_buffer_holder<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    op: &GraphOp<'_, S>,
+    node: usize,
+    has_copy: bool,
+    has_splice: bool,
+    holders: &mut [u64; MAX_NODES],
+    needs_buf: &mut [bool; MAX_NODES],
+) {
+    match op {
+        GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => {
+            set_mask_and_need(holders, needs_buf, node);
+        }
+        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
+            if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+        {
+            *mask |= steps::bit(node);
+        }
+        GraphOp::Syscall(SyscallOp::Transfer { from, to, len }) => {
+            if matches!(
+                transfer_route(files, from, to, *len, has_copy, has_splice),
+                Ok(TransferRoute::Bounce(_))
+            ) {
+                set_mask_and_need(holders, needs_buf, node);
+            }
+        }
+        GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } | GraphOp::Syscall(_) => {}
+    }
+}
+
+fn set_mask_and_need(
+    holders: &mut [u64; MAX_NODES],
+    needs_buf: &mut [bool; MAX_NODES],
+    node: usize,
+) {
+    if let Some(mask) = holders.get_mut(node) {
+        *mask |= steps::bit(node);
+    }
+    if let Some(flag) = needs_buf.get_mut(node) {
+        *flag = true;
+    }
+}
+
+fn push_vectored_partner(
+    partners: &mut [heapless::Vec<CompletionCookie, MAX_IOV>; MAX_NODES],
+    planned_idx: usize,
+    cookie: CompletionCookie,
+) {
+    if let Some(list) = partners.get_mut(planned_idx) {
+        list.push(cookie).ok();
+    }
+}
+
+fn insert_graph_slots<'env, S: KernelSource>(
+    slots: &mut Slots<Flight<'env, S>>,
+    files: &mut Slots<RegisteredFile>,
+    key: (u32, u16),
+    planned: &PlannedGraph,
+    orig_kinds: &[SyscallOpKind; MAX_NODES],
+    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+) -> (heapless::Vec<Ticket<'env, Running>, MAX_NODES>, heapless::Vec<CompletionCookie, MAX_NODES>) {
+    let mut partner_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
+    let mut vectored_partners: [heapless::Vec<CompletionCookie, MAX_IOV>; MAX_NODES] =
+        [const { heapless::Vec::new() }; MAX_NODES];
+    let mut planned_cookies: [Option<CompletionCookie>; MAX_NODES] = [None; MAX_NODES];
+    let mut tickets = heapless::Vec::new();
+    for (orig, &target) in planned.outcome_map().iter().enumerate() {
+        let cookie = match target {
+            OutcomeTarget::FromFused { planned_node, role: FusedRole::Producer } => {
+                let kind = orig_kinds.get(orig).copied().unwrap_or(SyscallOpKind::Read);
+                let c = insert_fused_partner_slot(slots, kind);
+                store_cookie(&mut partner_cookies, usize::from(planned_node), c);
+                c
+            }
+            OutcomeTarget::FromFused { planned_node, role: FusedRole::Consumer } => {
+                let p = usize::from(planned_node);
+                let partner = partner_cookies.get(p).copied().flatten();
+                let c = insert_planned_slot(slots, files, key, p, planned_ops, partner);
+                store_cookie(&mut planned_cookies, p, c);
+                c
+            }
+            OutcomeTarget::FromVectored { planned_node, member_index } => {
+                let p = usize::from(planned_node);
+                let total = vectored_member_count(planned_ops, p);
+                if usize::from(member_index) + 1 < total {
+                    let kind = orig_kinds.get(orig).copied().unwrap_or(SyscallOpKind::Read);
+                    let c = insert_vectored_partner_slot(slots, kind);
+                    push_vectored_partner(&mut vectored_partners, p, c);
+                    c
+                } else {
+                    let partners = vectored_partners.get_mut(p).map(core::mem::take);
+                    attach_vectored_partners(planned_ops, p, partners);
+                    let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                    store_cookie(&mut planned_cookies, p, c);
+                    c
+                }
+            }
+            OutcomeTarget::Direct(planned_node) => {
+                let p = usize::from(planned_node);
+                let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                store_cookie(&mut planned_cookies, p, c);
+                c
+            }
+        };
+        tickets.push(Ticket::new(cookie)).ok();
+    }
+    let cookies = planned_cookies.into_iter().take(planned.len()).flatten().collect();
+    (tickets, cookies)
+}
+
+fn vectored_member_count<S: KernelSource>(
+    planned_ops: &[Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_node: usize,
+) -> usize {
+    let Some(Some(PlannedOp::Vectored { carrier: Some(carrier), .. })) =
+        planned_ops.get(planned_node)
+    else {
+        return 0;
+    };
+    carrier.links.len()
+}
+
+fn attach_vectored_partners<S: KernelSource>(
+    planned_ops: &mut [Option<PlannedOp<'_, S>>; MAX_NODES],
+    planned_node: usize,
+    partners: Option<heapless::Vec<CompletionCookie, MAX_IOV>>,
+) {
+    if let (Some(partners), Some(Some(PlannedOp::Vectored { carrier: Some(carrier), .. }))) =
+        (partners, planned_ops.get_mut(planned_node))
+    {
+        carrier.partners = partners;
+    }
+}
+
+fn insert_vectored_partner_slot<S: KernelSource>(
+    slots: &mut Slots<Flight<'_, S>>,
+    kind: SyscallOpKind,
+) -> CompletionCookie {
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(kind, slot, generation);
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::VectoredPartner { carrier: cookie, kind },
+        hold: [None, None],
+        on: [None, None],
+        graph: None,
+    });
+    cookie
+}
+
+fn store_cookie(
+    table: &mut [Option<CompletionCookie>; MAX_NODES],
+    idx: usize,
+    cookie: CompletionCookie,
+) {
+    if let Some(slot) = table.get_mut(idx) {
+        *slot = Some(cookie);
+    }
+}
+
+fn insert_fused_partner_slot<S: KernelSource>(
+    slots: &mut Slots<Flight<'_, S>>,
+    kind: SyscallOpKind,
+) -> CompletionCookie {
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(kind, slot, generation);
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::FusedPartner { carrier: cookie },
+        hold: [None, None],
+        on: [None, None],
+        graph: None,
+    });
+    cookie
+}
+
+fn insert_planned_slot<'env, S: KernelSource>(
+    slots: &mut Slots<Flight<'env, S>>,
+    files: &mut Slots<RegisteredFile>,
+    key: (u32, u16),
+    planned_node: usize,
+    planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
+    partner: Option<CompletionCookie>,
+) -> CompletionCookie {
+    let Some(mut op) = planned_ops.get_mut(planned_node).and_then(Option::take) else {
+        slot_vanished();
+    };
+    if let Some(partner_cookie) = partner {
+        set_fused_partner(&mut op, partner_cookie);
+    }
+    let Some(vacant) = slots.vacant() else {
+        slot_vanished();
+    };
+    let (index, generation) = vacant.key();
+    let Ok(slot) = u24::try_new(index) else {
+        slot_vanished();
+    };
+    let cookie = CompletionCookie::for_slot(op.cookie_kind(), slot, generation);
+    let vectored_partners = if let PlannedOp::Vectored { carrier: Some(carrier), .. } = &op {
+        Some((carrier.partners.clone(), op.cookie_kind()))
+    } else {
+        None
+    };
+    let on = count_flights_for_regs(files, op.registrations());
+    let hold = on.map(|id| {
+        let registered = files.get(id?.index, id?.generation)?;
+        Some(Arc::clone(&registered.descriptor))
+    });
+    vacant.insert(Flight {
+        backend: None,
+        phase: FlightPhase::Pending(op),
+        hold,
+        on,
+        graph: Some(Member { graph: key, node: planned_node }),
+    });
+    if let Some(partner_cookie) = partner {
+        slots.update(partner_cookie.slot().value(), partner_cookie.generation(), |flight| Flight {
+            phase: FlightPhase::FusedPartner { carrier: cookie },
+            ..flight
+        });
+    }
+    if let Some((partners, _)) = vectored_partners {
+        for p_cookie in partners {
+            slots.update(p_cookie.slot().value(), p_cookie.generation(), |flight| {
+                let member_kind = flight.phase.kind();
+                Flight {
+                    phase: FlightPhase::VectoredPartner { carrier: cookie, kind: member_kind },
+                    ..flight
+                }
+            });
+        }
+    }
+    cookie
+}
+
+fn record_linked_chain(
+    record: &mut GraphRecord,
+    chain_nodes: &[usize],
+    accepted: &[(usize, CompletionCookie, Expect)],
+) {
+    let linked = record.progress.link_chain(&record.preds, chain_nodes);
+    debug_assert!(linked, "validated linear chain must link on graph progress");
+    for &(node, _, expect) in accepted {
+        if let Some(slot) = record.expected.get_mut(node) {
+            *slot = expect;
+        }
+    }
+}
+
+const fn handoff_in_end<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<(ResourceId<'e>, Option<u64>, u32)> {
+    match *op {
+        GraphOp::ReadSeekable { file, offset, len } => Some((file.id(), Some(offset), len)),
+        GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
+        GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } => {
+            None
+        }
+    }
+}
+
+const fn handoff_out_end<'e, S: KernelSource>(
+    op: &GraphOp<'e, S>,
+) -> Option<(ResourceId<'e>, Option<u64>)> {
+    match *op {
+        GraphOp::WriteSeekable { file, offset, .. } => Some((file.id(), Some(offset))),
+        GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
+        GraphOp::Syscall(_) | GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => None,
+    }
+}
+
+fn build_planned_ops<'env, S: KernelSource>(
+    graph: OpGraph<'env, S>,
+    planned: &PlannedGraph,
+    sources: &PlanSources,
+) -> ([Option<PlannedOp<'env, S>>; MAX_NODES], [SyscallOpKind; MAX_NODES]) {
+    let planned_nodes = planned.nodes();
+    let mut orig_slots: [Option<GraphOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
+    let mut orig_kinds = [SyscallOpKind::Timeout; MAX_NODES];
+    for (orig, op) in graph.into_ops().into_iter().enumerate() {
+        if let Some(kind_slot) = orig_kinds.get_mut(orig) {
+            *kind_slot = op.cookie_kind();
+        }
+        if let Some(slot) = orig_slots.get_mut(orig) {
+            *slot = Some(op);
+        }
+    }
+    let placeholder = CompletionCookie::for_slot(SyscallOpKind::Splice, u24::new(0), 0);
+    let mut planned_ops: [Option<PlannedOp<'env, S>>; MAX_NODES] = [const { None }; MAX_NODES];
+    for (p, (p_node, source)) in planned_nodes.iter().zip(sources.iter()).enumerate() {
+        let built = match source {
+            PlanSource::Direct(orig) => {
+                orig_slots.get_mut(usize::from(*orig)).and_then(Option::take).map(|mut op| {
+                    remap_handoff_source(planned, &mut op);
+                    PlannedOp::Direct(op)
+                })
+            }
+            PlanSource::Fused(Some(prod), Some(cons)) => {
+                let prod_op = orig_slots.get_mut(usize::from(*prod)).and_then(Option::take);
+                let cons_op = orig_slots.get_mut(usize::from(*cons)).and_then(Option::take);
+                build_fused_op(p_node.op, prod_op.as_ref(), cons_op.as_ref(), placeholder)
+            }
+            PlanSource::Vectored(members) => build_vectored_op(p_node.op, &mut orig_slots, members),
+            PlanSource::Unset | PlanSource::Fused(..) => None,
+        };
+        if let Some(slot) = planned_ops.get_mut(p) {
+            *slot = built;
+        }
+    }
+    (planned_ops, orig_kinds)
+}
+
+struct VectoredMember<'e, S: KernelSource> {
+    target: TargetDescriptor<'e, 'static>,
+    buf: IoBuf<S, Unsubmitted>,
+    offset: Option<u64>,
+    len: u32,
+}
+
+fn extract_vectored_member<'e, S: KernelSource>(
+    mode: VectoredMode,
+    sys_op: SyscallOp<'e, 'static, S>,
+) -> Option<VectoredMember<'e, S>> {
+    match (mode, sys_op) {
+        (VectoredMode::CachedRead, SyscallOp::Read { target, buf, offset }) => {
+            let (_, cap, _) = buf.raw_parts();
+            Some(VectoredMember { target, buf, offset, len: u32::try_from(cap).ok()? })
+        }
+        (VectoredMode::CachedWrite, SyscallOp::Write { target, buf, offset }) => {
+            let (_, _, used) = buf.raw_parts();
+            Some(VectoredMember { target, buf, offset, len: u32::try_from(used).ok()? })
+        }
+        (VectoredMode::DirectRead, SyscallOp::ReadDirect { target, buf, offset }) => {
+            let (_, cap, _) = buf.raw_parts();
+            Some(VectoredMember {
+                target,
+                buf,
+                offset: Some(offset),
+                len: u32::try_from(cap).ok()?,
+            })
+        }
+        (VectoredMode::DirectWrite, SyscallOp::WriteDirect { target, buf, offset }) => {
+            let (_, _, used) = buf.raw_parts();
+            Some(VectoredMember {
+                target,
+                buf,
+                offset: Some(offset),
+                len: u32::try_from(used).ok()?,
+            })
+        }
+        (
+            _,
+            SyscallOp::Read { .. }
+            | SyscallOp::Write { .. }
+            | SyscallOp::ReadDirect { .. }
+            | SyscallOp::WriteDirect { .. }
+            | SyscallOp::Readv { .. }
+            | SyscallOp::Writev { .. }
+            | SyscallOp::ReadvDirect { .. }
+            | SyscallOp::WritevDirect { .. }
+            | SyscallOp::Recv { .. }
+            | SyscallOp::Send { .. }
+            | SyscallOp::SendZeroCopy { .. }
+            | SyscallOp::Socket { .. }
+            | SyscallOp::Accept { .. }
+            | SyscallOp::Connect { .. }
+            | SyscallOp::Bind { .. }
+            | SyscallOp::Listen { .. }
+            | SyscallOp::Shutdown { .. }
+            | SyscallOp::OpenAt { .. }
+            | SyscallOp::Close { .. }
+            | SyscallOp::Statx { .. }
+            | SyscallOp::MkdirAt { .. }
+            | SyscallOp::UnlinkAt { .. }
+            | SyscallOp::RenameAt { .. }
+            | SyscallOp::FsSync { .. }
+            | SyscallOp::Fallocate { .. }
+            | SyscallOp::Splice { .. }
+            | SyscallOp::Tee { .. }
+            | SyscallOp::CopyFileRange { .. }
+            | SyscallOp::Transfer { .. }
+            | SyscallOp::MemAdvise { .. }
+            | SyscallOp::VmCommit { .. }
+            | SyscallOp::VmDecommit { .. }
+            | SyscallOp::MemMap { .. }
+            | SyscallOp::MemUnmap { .. }
+            | SyscallOp::Timeout { .. }
+            | SyscallOp::LinkTimeout { .. }
+            | SyscallOp::SignalWait { .. }
+            | SyscallOp::ResolveDns { .. },
+        ) => None,
+    }
+}
+
+fn build_vectored_op<'env, S: KernelSource>(
+    node_op: NodeOp,
+    orig_slots: &mut [Option<GraphOp<'env, S>>; MAX_NODES],
+    members: &[Option<u16>],
+) -> Option<PlannedOp<'env, S>> {
+    let mode = match node_op {
+        NodeOp::Readv => VectoredMode::CachedRead,
+        NodeOp::Writev => VectoredMode::CachedWrite,
+        NodeOp::ReadvDirect => VectoredMode::DirectRead,
+        NodeOp::WritevDirect => VectoredMode::DirectWrite,
+        NodeOp::SeekableSource
+        | NodeOp::SequentialSource { .. }
+        | NodeOp::BufferSource { .. }
+        | NodeOp::ReadSeekable { .. }
+        | NodeOp::WriteSeekable { .. }
+        | NodeOp::SendSequential { .. }
+        | NodeOp::RecvSequential { .. }
+        | NodeOp::AeadEncrypt { .. }
+        | NodeOp::CpuTransform { .. }
+        | NodeOp::Splice
+        | NodeOp::CopyFileRange
+        | NodeOp::FusedCpuTransform { .. }
+        | NodeOp::Barrier
+        | NodeOp::Syscall(_) => return None,
+    };
+    let mut target = None;
+    let mut first_offset = None;
+    let mut seg_lens: heapless::Vec<u32, MAX_IOV> = heapless::Vec::new();
+    let mut bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> = heapless::Vec::new();
+    for (idx, orig_opt) in members.iter().enumerate() {
+        let orig = usize::from((*orig_opt)?);
+        let GraphOp::Syscall(sys_op) = orig_slots.get_mut(orig).and_then(Option::take)? else {
+            return None;
+        };
+        let VectoredMember { target: t, buf, offset: off, len: seg_len } =
+            extract_vectored_member(mode, sys_op)?;
+        if idx == 0 {
+            target = Some(t);
+            first_offset = off;
+        }
+        seg_lens.push(seg_len).ok()?;
+        bufs.push(buf).ok()?;
+    }
+    let links = VectoredLinks::new(&seg_lens).ok()?;
+    let target = target?;
+    let op = match mode {
+        VectoredMode::CachedRead => SyscallOp::Readv { target, bufs, offset: first_offset },
+        VectoredMode::CachedWrite => SyscallOp::Writev { target, bufs, offset: first_offset },
+        VectoredMode::DirectRead => SyscallOp::ReadvDirect { target, bufs, offset: first_offset? },
+        VectoredMode::DirectWrite => {
+            SyscallOp::WritevDirect { target, bufs, offset: first_offset? }
+        }
+    };
+    Some(PlannedOp::Vectored {
+        op,
+        carrier: Some(VectoredCarrier { partners: heapless::Vec::new(), links }),
+    })
+}
+
+fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphOp<'_, S>) {
+    let (GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }) = op
+    else {
+        return;
+    };
+    if let Some(OutcomeTarget::Direct(prod_p)) = planned.outcome_target(usize::from(*source)) {
+        *source = prod_p;
+    }
+}
+
+const fn build_fused_op<'env, S: KernelSource>(
+    node_op: NodeOp,
+    prod_op: Option<&GraphOp<'env, S>>,
+    cons_op: Option<&GraphOp<'env, S>>,
+    partner: CompletionCookie,
+) -> Option<PlannedOp<'env, S>> {
+    let (Some(prod), Some(cons)) = (prod_op, cons_op) else {
+        return None;
+    };
+    if matches!(node_op, NodeOp::CopyFileRange)
+        && let (
+            GraphOp::ReadSeekable { file: from, offset: from_offset, len },
+            GraphOp::WriteSeekable { file: to, offset: to_offset, .. },
+        ) = (prod, cons)
+    {
+        return Some(PlannedOp::FusedCopyFileRange {
+            from: *from,
+            from_offset: *from_offset,
+            to: *to,
+            to_offset: *to_offset,
+            len: *len,
+            partner,
+        });
+    }
+    if matches!(node_op, NodeOp::Splice)
+        && let (Some((from, from_offset, len)), Some((to, to_offset))) =
+            (handoff_in_end(prod), handoff_out_end(cons))
+    {
+        return Some(PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, partner });
+    }
+    None
+}
+
+const fn set_fused_partner<S: KernelSource>(
+    op: &mut PlannedOp<'_, S>,
+    new_partner: CompletionCookie,
+) {
+    if let PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } =
+        op
+    {
+        *partner = new_partner;
+    }
+}
+
+fn sole_linear_successor(preds: &[u64], progress: Progress, cur: usize) -> Option<usize> {
+    let cur_bit = steps::bit(cur);
+    let mut only = None;
+    for (node, &pred) in preds.iter().enumerate() {
+        if pred & cur_bit == 0 {
+            continue;
+        }
+        if only.is_some() || pred != cur_bit || !progress.is_pending(steps::bit(node)) {
+            return None;
+        }
+        only = Some(node);
+    }
+    only
+}
+
+struct ChainCandidate<'a> {
+    cookie: CompletionCookie,
+    request: Request<'a>,
+    expect: Expect,
+    can_precede: bool,
+    produced_read: Option<(usize, u32)>,
+}
+
+#[expect(clippy::too_many_arguments, reason = "disjoint engine borrows keep lanes free")]
+fn chain_candidate<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    reservations: &Slots<Registration>,
+    graphs: &Slots<GraphRecord>,
+    primary: &Primary<'_>,
+    pcb: &ProcessControlBlock,
+    slots: &Slots<Flight<'_, S>>,
+    has_inline: bool,
+    has_copy: bool,
+    has_splice: bool,
+    key: (u32, u16),
+    node: usize,
+    pending_reads: &[Option<u32>; MAX_NODES],
+) -> Option<ChainCandidate<'a>> {
+    let record = graphs.get(key.0, key.1)?;
+    let cookie = record.cookies.get(node).copied()?;
+    let Flight { phase: FlightPhase::Pending(op), graph, .. } =
+        slots.get(cookie.slot().value(), cookie.generation())?
+    else {
+        return None;
+    };
+    if matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
+        || matches!(planned_bounce_plan(files, op, has_copy, has_splice), Ok(Some(_)) | Err(_))
+    {
+        return None;
+    }
+    let override_len = match op {
+        PlannedOp::Direct(
+            GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. },
+        ) => pending_reads.get(usize::from(*source)).copied().flatten(),
+        PlannedOp::Direct(_)
+        | PlannedOp::Vectored { .. }
+        | PlannedOp::FusedCopyFileRange { .. }
+        | PlannedOp::FusedSplice { .. } => None,
+    };
+    let (request, expect) = start_node_request(
+        files,
+        reservations,
+        graphs,
+        primary,
+        pcb,
+        has_copy,
+        has_splice,
+        op,
+        *graph,
+        override_len,
+    )
+    .ok()?;
+    let inline_takes = has_inline && Inline::handles(&request);
+    if !primary.supports(request.kind())
+        || inline_takes
+        || matches!(request.kind(), SyscallOpKind::SignalWait | SyscallOpKind::LinkTimeout)
+    {
+        return None;
+    }
+    let can_precede = !matches!(op, PlannedOp::Direct(GraphOp::RecvSequential { .. }))
+        && !matches!(request, Request::Send { .. } | Request::SendZeroCopy { .. });
+    let produced_read = if let PlannedOp::Direct(GraphOp::ReadSeekable { len, .. }) = *op {
+        Some((node, len))
+    } else {
+        None
+    };
+    Some(ChainCandidate { cookie, request, expect, can_precede, produced_read })
+}
+
+fn planned_granule_change<S: KernelSource>(
+    op: &PlannedOp<'_, S>,
+    files: &Slots<RegisteredFile>,
+) -> Result<Option<HeldRange>, Error> {
+    let PlannedOp::Direct(GraphOp::Syscall(sys_op)) = op else {
+        return Ok(None);
+    };
+    granule_change(sys_op, files)
+}
+
+fn planned_bounce_plan<S: KernelSource>(
+    files: &Slots<RegisteredFile>,
+    op: &PlannedOp<'_, S>,
+    has_copy: bool,
+    has_splice: bool,
+) -> Result<Option<BouncePlan>, Error> {
+    let PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) = op else {
+        return Ok(None);
+    };
+    match transfer_route(files, from, to, *len, has_copy, has_splice)? {
+        TransferRoute::Bounce(plan) => Ok(Some(plan)),
+        TransferRoute::Direct(_) => Ok(None),
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "disjoint engine borrows keep lanes free")]
+fn start_node_request<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    reservations: &Slots<Registration>,
+    graphs: &Slots<GraphRecord>,
+    primary: &Primary<'_>,
+    pcb: &ProcessControlBlock,
+    has_copy: bool,
+    has_splice: bool,
+    op: &PlannedOp<'_, S>,
+    member: Option<Member>,
+    override_len: Option<u32>,
+) -> Result<(Request<'a>, Expect), Error> {
+    match op {
+        PlannedOp::Direct(GraphOp::Syscall(SyscallOp::Transfer { from, to, len })) => {
+            let TransferRoute::Direct(request) =
+                transfer_route(files, from, to, *len, has_copy, has_splice)?
+            else {
+                return Err(Error::new(ErrorKind::Unsupported));
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::Direct(GraphOp::Syscall(other)) | PlannedOp::Vectored { op: other, .. } => {
+            let request = describe(other, files, reservations, primary, pcb)?;
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
+            let request =
+                graph_read_request(files, graphs, member, file.id(), Some(*offset), true, *len)?;
+            Ok((request, Expect::Bytes(*len)))
+        }
+        PlannedOp::Direct(GraphOp::RecvSequential { stream, len }) => {
+            let request =
+                graph_read_request(files, graphs, member, stream.id(), None, false, *len)?;
+            Ok((request, Expect::Success))
+        }
+        PlannedOp::Direct(GraphOp::WriteSeekable { file, offset, source }) => {
+            let request = graph_write_request(
+                files,
+                graphs,
+                member,
+                file.id(),
+                Some(*offset),
+                true,
+                *source,
+                override_len,
+            )?;
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::Direct(GraphOp::SendSequential { stream, source }) => {
+            let request = graph_write_request(
+                files,
+                graphs,
+                member,
+                stream.id(),
+                None,
+                false,
+                *source,
+                override_len,
+            )?;
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::FusedCopyFileRange { from, from_offset, to, to_offset, len, .. } => {
+            let request = Request::CopyFileRange {
+                from: resolve(files, (*from).into())?,
+                from_offset: Some(file_offset(*from_offset)?),
+                to: resolve(files, (*to).into())?,
+                to_offset: Some(file_offset(*to_offset)?),
+                len: *len,
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+        PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, .. } => {
+            let from_offset = from_offset.map(file_offset).transpose()?;
+            let to_offset = to_offset.map(file_offset).transpose()?;
+            let request = Request::Splice {
+                from: resolve(files, (*from).into())?,
+                from_offset,
+                to: resolve(files, (*to).into())?,
+                to_offset,
+                len: *len,
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
+    }
+}
+
+fn graph_read_request<'a>(
+    files: &'a Slots<RegisteredFile>,
+    graphs: &Slots<GraphRecord>,
+    member: Option<Member>,
+    id: ResourceId<'_>,
+    offset: Option<u64>,
+    seekable: bool,
+    len: u32,
+) -> Result<Request<'a>, Error> {
+    let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let buf = graphs
+        .get(member.graph.0, member.graph.1)
+        .and_then(|record| record.buffers.get(member.node))
+        .and_then(Option::as_ref)
+        .ok_or(Error::new(ErrorKind::Busy))?;
+    let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+    if len > cap {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
+    end_request(files, id, offset, seekable, raw, Flow::In)
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit graph handoff endpoint arguments")]
+fn graph_write_request<'a>(
+    files: &'a Slots<RegisteredFile>,
+    graphs: &Slots<GraphRecord>,
+    member: Option<Member>,
+    id: ResourceId<'_>,
+    offset: Option<u64>,
+    seekable: bool,
+    source: u16,
+    override_len: Option<u32>,
+) -> Result<Request<'a>, Error> {
+    let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let buf = graphs
+        .get(member.graph.0, member.graph.1)
+        .and_then(|record| record.buffers.get(usize::from(source)))
+        .and_then(Option::as_ref)
+        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+    let len = override_len.unwrap_or(buf.len);
+    if len > cap {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
+    end_request(files, id, offset, seekable, raw, Flow::Out)
+}
+
+fn end_request<'a>(
+    files: &'a Slots<RegisteredFile>,
+    id: ResourceId<'_>,
+    offset: Option<u64>,
+    seekable: bool,
+    buf: RawBuf,
+    flow: Flow,
+) -> Result<Request<'a>, Error> {
+    let target = resolve(files, id.into())?;
+    Ok(match end_op(medium(target), seekable, flow) {
+        EndOp::Recv => Request::Recv { target, buf },
+        EndOp::Send => Request::Send { target, buf },
+        EndOp::Read => Request::Read { target, buf, offset },
+        EndOp::Write => Request::Write { target, buf, offset },
+    })
+}
+
+fn bounce_read_request(
+    files: &Slots<RegisteredFile>,
+    plan: BouncePlan,
+    buf: RawBuf,
+) -> Result<Request<'_>, Error> {
+    let seekable = matches!(plan.source, BounceSource::Seekable);
+    end_request(files, plan.from_id, plan.from_offset, seekable, buf, Flow::In)
+}
+
+fn bounce_write_request(
+    files: &Slots<RegisteredFile>,
+    dest: BounceDest,
+    written: u32,
+    buf: RawBuf,
+) -> Result<Request<'_>, Error> {
+    match dest {
+        BounceDest::Seekable { file, offset } => {
+            let at = offset
+                .checked_add(u64::from(written))
+                .filter(|&o| i64::try_from(o).is_ok())
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            end_request(files, file, Some(at), true, buf, Flow::Out)
+        }
+        BounceDest::Sequential(stream) => end_request(files, stream, None, false, buf, Flow::Out),
+    }
+}
+
+fn count_flights_for_regs(
+    files: &mut Slots<RegisteredFile>,
+    regs: [Option<ResourceId<'_>>; 2],
+) -> [Option<ResourceId<'static>>; 2] {
+    regs.map(|id| {
+        let id = id?;
+        let registered = files.get_mut(id.index, id.generation)?;
+        registered.flights = registered.flights.saturating_add(1);
+        Some(unbrand_id(id))
+    })
+}
+
+fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running> {
+    match op {
+        PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
+        PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
+        PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
+        PlannedOp::Direct(GraphOp::RecvSequential { .. }) => Held::HandoffRecv,
+        PlannedOp::Direct(GraphOp::WriteSeekable { .. }) => Held::HandoffWrite,
+        PlannedOp::Direct(GraphOp::SendSequential { .. }) => Held::HandoffSend,
+        PlannedOp::FusedCopyFileRange { partner, .. } => Held::FusedCopyFileRange { partner },
+        PlannedOp::FusedSplice { partner, .. } => Held::FusedSplice { partner },
+    }
+}
+
+fn handoff_producer_len<S: KernelSource>(graph: &OpGraph<'_, S>, source: u16) -> u32 {
+    match graph.ops().get(usize::from(source)) {
+        Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
+        Some(
+            GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. },
+        )
+        | None => 0,
+    }
+}
+
+/// io_uring cancels an operation blocked in one of its worker threads
+/// by interrupting it, so it ends with `EINTR`: the cancellation took
+/// effect (`cancelled_splice_moves_nothing`). Only where a failure means
+/// no effect; otherwise the interruption stays an uncertain failure.
+fn normalise_uring_cancel<S: KernelSource>(
+    backend: Option<Backend>,
+    phase: &FlightPhase<'_, S>,
+    event: &mut Event,
+) {
+    if backend == Some(Backend::LinuxIoUring)
+        && matches!(phase, FlightPhase::Canceling(_))
+        && matches!(phase.quiet_failure(), FailureEffect::NoEffect)
+        && let Err(error) = event.result
+        && error.kind() == ErrorKind::Interrupted
+    {
+        event.result = Err(Error::new(ErrorKind::Canceled));
+    }
+}
+
+fn bounce_of<S: KernelSource>(
+    phase: &FlightPhase<'_, S>,
+) -> Option<(BounceSource, BounceDest, BounceStage, NonNull<u8>, u32, bool)> {
+    match phase {
+        FlightPhase::Running(Held::TransferBounce(bounce)) => {
+            let (ptr, cap, _) = bounce.buf.raw_parts();
+            let cap = u32::try_from(cap).unwrap_or(u32::MAX);
+            Some((bounce.source, bounce.dest, bounce.stage, ptr, cap, false))
+        }
+        FlightPhase::Canceling(Held::TransferBounce(bounce)) => {
+            let (ptr, cap, _) = bounce.buf.raw_parts();
+            let cap = u32::try_from(cap).unwrap_or(u32::MAX);
+            Some((bounce.source, bounce.dest, bounce.stage, ptr, cap, true))
+        }
+        FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..) => None,
+    }
+}
+
+fn update_bounce_stage<S: KernelSource>(
+    phase: FlightPhase<'_, S>,
+    stage: BounceStage,
+) -> FlightPhase<'_, S> {
+    match phase {
+        FlightPhase::Running(Held::TransferBounce(bounce)) => {
+            FlightPhase::Running(Held::TransferBounce(BounceTransfer { stage, ..bounce }))
+        }
+        FlightPhase::Canceling(Held::TransferBounce(bounce)) => {
+            FlightPhase::Canceling(Held::TransferBounce(BounceTransfer { stage, ..bounce }))
+        }
+        other @ (FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..)) => other,
+    }
+}
+
+fn take_bounce_heap<S: KernelSource>(phase: FlightPhase<'_, S>) -> Option<Heap> {
+    match phase {
+        FlightPhase::Running(Held::TransferBounce(bounce)) => {
+            // SAFETY: both bounce steps finished or Step 2 was refused, so no
+            // backend holds a pointer into the buffer.
+            Some(unsafe { bounce.buf.complete() }.into_source())
+        }
+        FlightPhase::Canceling(Held::TransferBounce(bounce)) => {
+            // SAFETY: as above.
+            Some(unsafe { bounce.buf.complete() }.into_source())
+        }
+        FlightPhase::Pending(_)
+        | FlightPhase::Running(_)
+        | FlightPhase::Canceling(_)
+        | FlightPhase::Stream(_)
+        | FlightPhase::FusedPartner { .. }
+        | FlightPhase::VectoredPartner { .. }
+        | FlightPhase::Resolved(..) => None,
+    }
 }
 
 /// What carries a registered target's bytes. A transfer's ends are always
@@ -2596,6 +7446,80 @@ fn map_request<'a>(
     Ok(Request::MemMap { target, offset, range, view })
 }
 
+const fn reject_direct(target: Target<'_>) -> Result<(), Error> {
+    if let Some(registered) = target.registered
+        && registered.direct.is_some()
+    {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(())
+}
+
+fn direct_align<'a>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+) -> Result<(Target<'a>, crate::direct::DirectAlign), Error> {
+    let target = resolve(files, target)?;
+    let align = match target.registered {
+        Some(registered) => registered.direct,
+        None => crate::sys::os::probe_direct(target.descriptor)?,
+    }
+    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    Ok((target, align))
+}
+
+fn direct_request<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+    buf: &IoBuf<S, Unsubmitted>,
+    offset: u64,
+    flow: Flow,
+) -> Result<Request<'a>, Error> {
+    let (target, align) = direct_align(files, target)?;
+    let offset = file_offset(offset)?;
+    let raw_buf = raw(buf, flow)?;
+    let requested = match (flow, buf.protection()) {
+        (Flow::Out, Protection::ReadWrite | Protection::ReadOnly) => buf.raw_parts().2,
+        (Flow::In, Protection::ReadWrite) => buf.raw_parts().1,
+        (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
+    };
+    if u32::try_from(requested).is_err() {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    align
+        .check_single(raw_buf.ptr.as_ptr(), usize_from(raw_buf.len), offset)
+        .map_err(Error::new)?;
+    Ok(match flow {
+        Flow::In => Request::ReadDirect { target, buf: raw_buf, offset },
+        Flow::Out => Request::WriteDirect { target, buf: raw_buf, offset },
+    })
+}
+
+fn direct_vectored_request<'a, S: KernelSource>(
+    files: &'a Slots<RegisteredFile>,
+    target: TargetDescriptor<'_, 'a>,
+    bufs: &[IoBuf<S, Unsubmitted>],
+    offset: u64,
+    flow: Flow,
+) -> Result<Request<'a>, Error> {
+    let (target, align) = direct_align(files, target)?;
+    let offset = file_offset(offset)?;
+    align.check_offset(offset).map_err(Error::new)?;
+    let bufs = raw_bufs(bufs, flow)?;
+    for seg in bufs.iter() {
+        align.check_segment(seg.ptr.as_ptr(), usize_from(seg.len)).map_err(Error::new)?;
+    }
+    if let Some(max) = align.max_io_bytes()
+        && usize_from(bufs.total_bytes()) > max.get()
+    {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(match flow {
+        Flow::In => Request::ReadvDirect { target, bufs, offset },
+        Flow::Out => Request::WritevDirect { target, bufs, offset },
+    })
+}
+
 /// An open's request. `O_TRUNC` without write access is unspecified
 /// (POSIX), so it is rejected.
 const fn open_at<'a>(
@@ -2603,11 +7527,12 @@ const fn open_at<'a>(
     path: &KernelPath,
     access: FileAccess,
     disposition: Disposition,
+    setup: crate::options::OpenSetup,
 ) -> Result<Request<'a>, Error> {
     if disposition.truncates() && matches!(access, FileAccess::Read) {
         return Err(Error::new(ErrorKind::InvalidInput));
     }
-    Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition })
+    Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition, setup })
 }
 
 /// A signal wait's request. Its signals must be blocked on this thread, or
@@ -2737,13 +7662,24 @@ const fn advised<S: KernelSource>(
 impl<'env, S: KernelSource> Engine<'env, S> {
     /// The backend running an operation, while it is in flight.
     fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
-        self.slots.get(cookie.slot().value(), cookie.generation()).map(|flight| flight.backend)
+        self.slots.get(cookie.slot().value(), cookie.generation()).and_then(|flight| flight.backend)
     }
 
     /// Fixed reads and writes io_uring has issued, if it is the primary.
     const fn fixed_transfers(&self) -> Option<u32> {
         if let Primary::Uring(driver) = &self.primary {
             Some(driver.fixed_transfers.get())
+        } else {
+            None
+        }
+    }
+
+    /// Fixed vectored reads and writes (`READV_FIXED`/`WRITEV_FIXED`)
+    /// io_uring has issued, if it is the primary.
+    #[cfg(all(test, target_os = "linux", not(miri)))]
+    const fn fixed_vectored_transfers(&self) -> Option<u32> {
+        if let Primary::Uring(driver) = &self.primary {
+            Some(driver.fixed_vectored_transfers.get())
         } else {
             None
         }
@@ -2783,7 +7719,7 @@ mod outcome_tests {
 
     fn event(result: Result<u32, Error>, moved: Moved) -> Event {
         let cookie = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(1), 0);
-        Event { cookie, result, moved }
+        Event { cookie, result, moved, more: false, buf_id: None }
     }
 
     #[test]
@@ -2855,7 +7791,10 @@ mod outcome_tests {
     fn only_connect_cancels_uncertainly() {
         use crate::buf::Heap;
         assert_eq!(Held::<Heap, Running>::Connect.quiet_cancel(), CancelEffect::Uncertain);
-        assert_eq!(Held::<Heap, Running>::Accept.quiet_cancel(), CancelEffect::NoEffect);
+        assert_eq!(
+            Held::<Heap, Running>::Accept { setup: None }.quiet_cancel(),
+            CancelEffect::NoEffect
+        );
         let got = outcome(
             event(Err(CANCELED), Moved::Nothing),
             FailureEffect::NoEffect,
@@ -2933,13 +7872,94 @@ mod outcome_tests {
         assert_eq!(Held::<Heap, Running>::FsSync.quiet_failure(), FailureEffect::Uncertain);
         assert_eq!(Held::<Heap, Running>::Timeout.quiet_failure(), FailureEffect::NoEffect);
     }
+
+    #[test]
+    fn graph_nodes_end_as_ruling_0142_says() {
+        let done = TerminalOutcome::Completed;
+        let canceled = TerminalOutcome::Canceled(CancelEffect::NoEffect);
+        let failed = TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::NoEffect };
+        assert_eq!(Expect::Success.ending(done(0)), Ending::Succeeded);
+        assert_eq!(Expect::Bytes(4).ending(done(4)), Ending::Succeeded);
+        assert_eq!(Expect::Bytes(4).ending(done(5)), Ending::Succeeded);
+        // Short.
+        assert_eq!(Expect::Bytes(4).ending(done(3)), Ending::Failed);
+        // An expiring timeout.
+        assert_eq!(Expect::Never.ending(done(0)), Ending::Failed);
+        for expect in [Expect::Success, Expect::Bytes(0), Expect::Never] {
+            assert_eq!(expect.ending(canceled), Ending::Failed);
+            assert_eq!(expect.ending(failed), Ending::Failed);
+        }
+    }
+
+    #[test]
+    fn unstarted_nodes_have_no_effect() {
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::Write, u24::new(1), 0);
+        assert_eq!(
+            unstarted_outcome(Event::canceled(cookie)),
+            TerminalOutcome::Canceled(CancelEffect::NoEffect)
+        );
+        // Refused when it was to start, even by an error that otherwise
+        // leaves the effect uncertain.
+        let fault = Error::new(ErrorKind::BadAddress);
+        assert_eq!(
+            unstarted_outcome(Event::new(cookie, Err(fault))),
+            TerminalOutcome::Failed { error: fault, effect: FailureEffect::NoEffect }
+        );
+        let mut buf = IoBuf::new(Heap::new(4));
+        buf.fill_from(b"styx");
+        let read = SyscallOp::Read {
+            target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
+            buf,
+            offset: None,
+        };
+        let Done::Read(buf) = unstarted(PlannedOp::Direct(GraphOp::Syscall(read))) else {
+            panic!("a read");
+        };
+        assert!(buf.as_slice().is_empty(), "nothing read");
+        let mut buf = IoBuf::new(Heap::new(4));
+        buf.fill_from(b"obol");
+        let write = SyscallOp::Write {
+            target: TargetDescriptor::Registered(ResourceId::new(0, 0)),
+            buf,
+            offset: None,
+        };
+        let Done::Write(buf) = unstarted(PlannedOp::Direct(GraphOp::Syscall(write))) else {
+            panic!("a write");
+        };
+        assert_eq!(buf.as_slice(), b"obol", "handed back as given");
+        let handoff = PlannedOp::Direct(GraphOp::<Heap>::ReadSeekable {
+            file: Registered::new(ResourceId::new(0, 0)),
+            offset: 0,
+            len: 4,
+        });
+        assert!(matches!(unstarted(handoff), Done::Handoff));
+        let fused_cfr = PlannedOp::<Heap>::FusedCopyFileRange {
+            from: Registered::new(ResourceId::new(0, 0)),
+            from_offset: 0,
+            to: Registered::new(ResourceId::new(1, 0)),
+            to_offset: 0,
+            len: 4,
+            partner: cookie,
+        };
+        assert!(matches!(unstarted(fused_cfr), Done::Handoff));
+        let fused_splice = PlannedOp::<Heap>::FusedSplice {
+            from: ResourceId::new(0, 0),
+            from_offset: None,
+            to: ResourceId::new(1, 0),
+            to_offset: Some(0),
+            len: 4,
+            partner: cookie,
+        };
+        assert!(matches!(unstarted(fused_splice), Done::Handoff));
+    }
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
 #[expect(
     clippy::expect_used,
     clippy::excessive_nesting,
-    reason = "test helpers fail by panicking, and each test body runs inside per-backend closures"
+    clippy::result_large_err,
+    reason = "test helpers fail by panicking, test bodies run in per-backend closures, and OpGraph::build closures propagate Rejected intact without allocating"
 )]
 mod tests {
     use core::time::Duration;
@@ -3217,6 +8237,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
+                    K::ReadDirect,
+                    K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -3227,6 +8253,7 @@ mod tests {
                     K::MkdirAt,
                     K::Socket,
                     K::Accept,
+                    K::AcceptMultishot,
                     K::Connect,
                     K::Send,
                     K::Recv,
@@ -3255,6 +8282,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
+                    K::ReadDirect,
+                    K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -3265,6 +8298,7 @@ mod tests {
                     K::MkdirAt,
                     K::Socket,
                     K::Accept,
+                    K::AcceptMultishot,
                     K::Connect,
                     K::Send,
                     K::Recv,
@@ -3286,6 +8320,12 @@ mod tests {
                 &[
                     K::Read,
                     K::Write,
+                    K::Readv,
+                    K::Writev,
+                    K::ReadDirect,
+                    K::WriteDirect,
+                    K::ReadvDirect,
+                    K::WritevDirect,
                     K::FsSync,
                     K::Fallocate,
                     K::OpenAt,
@@ -4054,9 +9094,9 @@ mod tests {
         });
     }
 
-    /// Each cell lowers to the operation decision 39 names, by the
-    /// endpoints' kinds and what carries a stream's bytes; a cell with no
-    /// single operation is refused.
+    /// Each cell lowers to the operation decision 39 names (either one direct
+    /// request or a two-step bounce plan), by the endpoints' kinds, what
+    /// carries a stream's bytes, and active kernel copy/splice support.
     #[test]
     fn transfer_lowers_by_kind_and_medium() {
         use crate::resource::{Seekable, Sequential};
@@ -4075,40 +9115,51 @@ mod tests {
 
             let buffer = || Endpoint::<Heap>::Buffer(IoBuf::new(Heap::new(8)));
             let at = |file, offset| Endpoint::<Heap>::Seekable { file, offset };
-            let lower = |from: &Endpoint<'_, Heap>, to: &Endpoint<'_, Heap>| {
-                super::transfer(&engine.files, from, to, 5).map(|request| request.kind())
+            let lower = |from: &Endpoint<'_, Heap>,
+                         to: &Endpoint<'_, Heap>,
+                         has_copy: bool,
+                         has_splice: bool| {
+                transfer_route(&engine.files, from, to, 5, has_copy, has_splice).map(|route| {
+                    match route {
+                        TransferRoute::Direct(req) => Ok(req.kind()),
+                        TransferRoute::Bounce(plan) => Err(plan.source),
+                    }
+                })
             };
             let stream = Endpoint::<Heap>::Sequential;
             let cells = [
-                (buffer(), at(file, 3), Ok(K::Write)),
-                (buffer(), stream(socket), Ok(K::Send)),
-                (buffer(), stream(pipe_in), Ok(K::Write)),
-                (buffer(), stream(device), Ok(K::Write)),
-                (at(file, 0), buffer(), Ok(K::Read)),
-                (stream(socket), buffer(), Ok(K::Recv)),
-                (stream(pipe_out), buffer(), Ok(K::Read)),
-                (at(file, 0), at(other, 0), Ok(K::CopyFileRange)),
-                (at(file, 0), stream(pipe_in), Ok(K::Splice)),
-                (stream(pipe_out), at(file, 0), Ok(K::Splice)),
-                (stream(pipe_out), stream(socket), Ok(K::Splice)),
-                (stream(socket), stream(pipe_in), Ok(K::Splice)),
-                (stream(pipe_out), stream(pipe_in), Ok(K::Splice)),
-                (buffer(), buffer(), Err(ErrorKind::Unsupported)),
-                (at(file, 0), stream(socket), Err(ErrorKind::Unsupported)),
-                (stream(socket), at(file, 0), Err(ErrorKind::Unsupported)),
-                (stream(socket), stream(peer), Err(ErrorKind::Unsupported)),
-                (stream(pipe_out), stream(device), Err(ErrorKind::Unsupported)),
-                (stream(device), stream(pipe_in), Err(ErrorKind::Unsupported)),
-                (at(file, 1 << 63_u32), buffer(), Err(ErrorKind::InvalidInput)),
+                (buffer(), at(file, 3), true, true, Ok(Ok(K::Write))),
+                (buffer(), stream(socket), true, true, Ok(Ok(K::Send))),
+                (buffer(), stream(pipe_in), true, true, Ok(Ok(K::Write))),
+                (buffer(), stream(device), true, true, Ok(Ok(K::Write))),
+                (at(file, 0), buffer(), true, true, Ok(Ok(K::Read))),
+                (stream(socket), buffer(), true, true, Ok(Ok(K::Recv))),
+                (stream(pipe_out), buffer(), true, true, Ok(Ok(K::Read))),
+                (at(file, 0), at(other, 0), true, true, Ok(Ok(K::CopyFileRange))),
+                (at(file, 0), at(other, 0), false, true, Ok(Err(BounceSource::Seekable))),
+                (at(file, 0), stream(pipe_in), true, true, Ok(Ok(K::Splice))),
+                (at(file, 0), stream(pipe_in), true, false, Ok(Err(BounceSource::Seekable))),
+                (stream(pipe_out), at(file, 0), true, true, Ok(Ok(K::Splice))),
+                (stream(pipe_out), at(file, 0), true, false, Ok(Err(BounceSource::Sequential))),
+                (stream(pipe_out), stream(socket), true, true, Ok(Ok(K::Splice))),
+                (stream(socket), stream(pipe_in), true, true, Ok(Ok(K::Splice))),
+                (stream(pipe_out), stream(pipe_in), true, true, Ok(Ok(K::Splice))),
+                (at(file, 0), stream(socket), true, true, Ok(Err(BounceSource::Seekable))),
+                (stream(socket), at(file, 0), true, true, Ok(Err(BounceSource::Sequential))),
+                (stream(socket), stream(peer), true, true, Ok(Err(BounceSource::Sequential))),
+                (stream(pipe_out), stream(device), true, true, Ok(Err(BounceSource::Sequential))),
+                (stream(device), stream(pipe_in), true, true, Ok(Err(BounceSource::Sequential))),
+                (buffer(), buffer(), true, true, Err(ErrorKind::Unsupported)),
+                (at(file, 1 << 63_u32), buffer(), true, true, Err(ErrorKind::InvalidInput)),
             ];
-            for (from, to, expected) in cells {
-                let lowered = lower(&from, &to).map_err(|error| error.kind());
+            for (from, to, has_copy, has_splice, expected) in cells {
+                let lowered = lower(&from, &to, has_copy, has_splice).map_err(|error| error.kind());
                 assert_eq!(lowered, expected, "{from:?} -> {to:?}");
             }
             // `len` bounds a buffer end.
             let full = Endpoint::Buffer(filled(b"charon!!"));
-            let Ok(Request::Write { buf, .. }) =
-                super::transfer(&engine.files, &full, &at(file, 0), 5)
+            let Ok(TransferRoute::Direct(Request::Write { buf, .. })) =
+                transfer_route(&engine.files, &full, &at(file, 0), 5, true, true)
             else {
                 panic!("a write")
             };
@@ -4116,8 +9167,9 @@ mod tests {
         });
     }
 
-    /// Where a pipe is one end, the transfer is a splice: io_uring runs
-    /// it; the other primaries have no splice and refuse it, intact.
+    /// Where a pipe is one end, io_uring splices without taking a bounce
+    /// buffer; epoll lowers the cell through a bounce buffer; pool-only
+    /// still refuses pipes.
     #[test]
     fn transfer_splices_where_a_pipe_is_an_end() {
         use crate::resource::{Seekable, Sequential};
@@ -4137,8 +9189,8 @@ mod tests {
                 to: Endpoint::Sequential(pipe_in),
                 len: 16,
             };
-            if !engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
-                let rejected = engine.submit(op).expect_err("no splice");
+            if engine.active_backends() == POOL {
+                let rejected = engine.submit(op).expect_err("no splice or pipe route on pool");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
                 assert!(matches!(
                     rejected.op,
@@ -4146,7 +9198,11 @@ mod tests {
                 ));
                 return;
             }
-            let _ticket = engine.submit(op).expect("splice");
+            let total = engine.handoff_buffers_total();
+            let _ticket = engine.submit(op).expect("transfer");
+            if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
+                assert_eq!(engine.handoff_buffers_available(), total, "splice takes no buffer");
+            }
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(3));
             assert!(matches!(done.done, Done::Transfer(None)));
@@ -4157,6 +9213,7 @@ mod tests {
             let done = transfer(engine, Endpoint::Sequential(pipe_out), to, 16);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
             assert_eq!(file_contents(&kept, 8), b"styxobol");
+            assert_eq!(engine.handoff_buffers_available(), total);
         });
     }
 
@@ -4632,7 +9689,7 @@ mod tests {
     // SAFETY: address, capacity and access are the inner slice's, which
     // upholds the contract; `page_size` is not part of it.
     unsafe impl KernelSource for ClaimsHuge<'_> {
-        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+        fn as_ptr(&self) -> NonNull<u8> {
             self.0.as_ptr()
         }
 
@@ -4686,7 +9743,7 @@ mod tests {
     /// A fresh anonymous mapping of `len` bytes, never touched.
     #[derive(Debug)]
     struct Mapping {
-        base: core::ptr::NonNull<u8>,
+        base: NonNull<u8>,
         len: usize,
     }
 
@@ -4708,7 +9765,7 @@ mod tests {
     // zeroed for `len` bytes, used only through this value, and stays put
     // until `drop` unmaps it.
     unsafe impl KernelSource for Mapping {
-        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+        fn as_ptr(&self) -> NonNull<u8> {
             self.base
         }
     }
@@ -4728,7 +9785,7 @@ mod tests {
     /// or truncate away, so only a [`KernelSource`].
     #[derive(Debug)]
     struct FileWindow {
-        base: core::ptr::NonNull<u8>,
+        base: NonNull<u8>,
         len: usize,
     }
 
@@ -4742,7 +9799,7 @@ mod tests {
                 rustix::mm::mmap(core::ptr::null_mut(), len, access, MapFlags::SHARED, file, 0)
             }
             .expect("map");
-            Self { base: core::ptr::NonNull::new(base.cast()).expect("mapped"), len }
+            Self { base: NonNull::new(base.cast()).expect("mapped"), len }
         }
     }
 
@@ -4760,7 +9817,7 @@ mod tests {
     // SAFETY: the window holds the mapping while the view borrows it, and
     // no Rust reference into the mapping is formed.
     unsafe impl KernelSource for View<'_> {
-        fn as_ptr(&self) -> core::ptr::NonNull<u8> {
+        fn as_ptr(&self) -> NonNull<u8> {
             self.0.base
         }
     }
@@ -6714,8 +11771,9 @@ mod tests {
                 let id = engine.register(listener).expect("register");
                 assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
                 if engine.supports(SyscallOpKind::Accept) {
-                    let _ticket =
-                        engine.submit(SyscallOp::Accept { target: id.into() }).expect("submit");
+                    let _ticket = engine
+                        .submit(SyscallOp::Accept { target: id.into(), setup: None })
+                        .expect("submit");
                     let _client = TcpStream::connect(address).expect("connect");
                     assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
                 }
@@ -6843,7 +11901,7 @@ mod tests {
                 let id = engine.register(OwnedFd::from(listener)).expect("register");
                 assert_eq!(nonblocking(&kept), readiness, "{backends:?}");
                 let ticket = engine
-                    .submit(SyscallOp::Accept { target: kept.as_fd().into() })
+                    .submit(SyscallOp::Accept { target: kept.as_fd().into(), setup: None })
                     .expect("submit");
                 drop(engine.unregister(id).expect("unregister"));
                 assert_eq!(nonblocking(&kept), readiness, "the accept still needs it");
@@ -6950,7 +12008,10 @@ mod tests {
                     Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                     Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
                     other @ (Done::Read(_)
+                    | Done::ReadDirect(_)
+                    | Done::WriteDirect(_)
                     | Done::Transfer(_)
+                    | Done::Handoff
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
                     | Done::MemAdvise(_)
@@ -6978,7 +12039,11 @@ mod tests {
                     | Done::Timeout
                     | Done::LinkTimeout
                     | Done::SignalWait { .. }
-                    | Done::ResolveDns { .. }) => panic!("unexpected {other:?}"),
+                    | Done::ResolveDns { .. }
+                    | Done::Readv(_)
+                    | Done::Writev(_)
+                    | Done::ReadvDirect(_)
+                    | Done::WritevDirect(_)) => panic!("unexpected {other:?}"),
                 }
             }
             assert_eq!(received.as_deref(), Some(&b"styx"[..]));
@@ -7044,7 +12109,10 @@ mod tests {
         let fd = match completion.done {
             Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
             Done::Read(_)
+            | Done::ReadDirect(_)
+            | Done::WriteDirect(_)
             | Done::Transfer(_)
+            | Done::Handoff
             | Done::MemAdvise(_)
             | Done::VmCommit
             | Done::VmDecommit
@@ -7071,7 +12139,11 @@ mod tests {
             | Done::Timeout
             | Done::LinkTimeout
             | Done::SignalWait { .. }
-            | Done::ResolveDns { .. } => None,
+            | Done::ResolveDns { .. }
+            | Done::Readv(_)
+            | Done::Writev(_)
+            | Done::ReadvDirect(_)
+            | Done::WritevDirect(_) => None,
         };
         let fd = fd.expect("a created descriptor");
         assert_socket_flags(&fd);
@@ -7310,7 +12382,7 @@ mod tests {
             let (listener, address) = listener();
             let client = new_socket(engine);
             let accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             let _connect = engine
                 .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
@@ -7386,8 +12458,9 @@ mod tests {
             let client = engine.register(client).expect("register client");
             let _connect =
                 engine.queue(SyscallOp::Connect { target: client.into(), address }).expect("queue");
-            let accept =
-                engine.submit(SyscallOp::Accept { target: listening.into() }).expect("accept");
+            let accept = engine
+                .submit(SyscallOp::Accept { target: listening.into(), setup: None })
+                .expect("accept");
             let mut server = None;
             while let Some(done) = engine.wait().expect("wait") {
                 if done.cookie == accept.cookie() {
@@ -7427,7 +12500,7 @@ mod tests {
         each(&POLLERS, |engine| {
             let (listener, address) = listener();
             let ticket = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             let _canceling = engine.cancel(ticket);
             let done = only(engine);
@@ -7436,7 +12509,7 @@ mod tests {
 
             let _client = std::net::TcpStream::connect(address).expect("connect");
             let _accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             drop(created(only(engine)));
         });
@@ -7450,7 +12523,7 @@ mod tests {
         listener.set_nonblocking(false).expect("blocking");
         each(&[EPOLL], |engine| {
             let rejected = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect_err("blocking listener");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
             assert!(matches!(rejected.op, SyscallOp::Accept { .. }), "comes back intact");
@@ -7458,7 +12531,7 @@ mod tests {
         each(&[URING], |engine| {
             let _client = std::net::TcpStream::connect(address).expect("connect");
             let _accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into() })
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect("accept");
             drop(created(only(engine)));
         });
@@ -7481,7 +12554,7 @@ mod tests {
             assert_eq!(rest, b"");
             // Waiting for a connection could block a worker forever.
             let rejected = engine
-                .submit(SyscallOp::Accept { target: left.as_fd().into() })
+                .submit(SyscallOp::Accept { target: left.as_fd().into(), setup: None })
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         });
@@ -7523,7 +12596,9 @@ mod tests {
             if !accepts {
                 return;
             }
-            let _accept = engine.submit(SyscallOp::Accept { target: id.into() }).expect("accept");
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: id.into(), setup: None })
+                .expect("accept");
             let server = created(only(engine));
             let peer = rustix::net::getpeername(&server).expect("peer").expect("named");
             let peer = core::net::SocketAddr::try_from(peer).expect("an IP address");
@@ -7962,7 +13037,10 @@ mod tests {
                                 );
                                 if engine.supports(SyscallOpKind::Accept) {
                                     let _ticket = engine
-                                        .submit(SyscallOp::Accept { target: id.into() })
+                                        .submit(SyscallOp::Accept {
+                                            target: id.into(),
+                                            setup: None,
+                                        })
                                         .expect("submit");
                                     let _client = TcpStream::connect(address).expect("connect");
                                     assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
@@ -8407,7 +13485,13 @@ mod tests {
         access: FileAccess,
         disposition: Disposition,
     ) -> SyscallOp<'e, 'static, Heap> {
-        SyscallOp::OpenAt { dir: None, path: path(name), access, disposition }
+        SyscallOp::OpenAt {
+            dir: None,
+            path: path(name),
+            access,
+            disposition,
+            setup: crate::options::OpenSetup::cached(),
+        }
     }
 
     #[test]
@@ -8420,6 +13504,7 @@ mod tests {
                 path: path("obol"),
                 access,
                 disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::cached(),
             };
             let _ticket = engine.submit(create(FileAccess::ReadWrite)).expect("submit");
             let file = created(only(engine));
@@ -8929,6 +14014,3577 @@ mod tests {
                 while engine.wait().expect("wait").is_some() {}
                 testing::take_realtime();
             });
+        }
+    }
+
+    /// Waits for every completion and returns them in ticket order.
+    fn graph_done<'e, S: KernelSource>(
+        engine: &mut Engine<'e, S>,
+        tickets: &[Ticket<'e, Running>],
+    ) -> Vec<Completion<S>> {
+        let mut done: Vec<Option<Completion<S>>> = tickets.iter().map(|_| None).collect();
+        while let Some(completion) = engine.wait().expect("wait") {
+            let at = tickets
+                .iter()
+                .position(|ticket| ticket.cookie() == completion.cookie)
+                .and_then(|at| done.get_mut(at))
+                .expect("a ticket of the graph");
+            assert!(at.is_none(), "one completion per node");
+            *at = Some(completion);
+        }
+        done.into_iter().map(|completion| completion.expect("every node completes")).collect()
+    }
+
+    fn outcomes_of<S: KernelSource>(done: &[Completion<S>]) -> Vec<TerminalOutcome> {
+        done.iter().map(|completion| completion.outcome).collect()
+    }
+
+    const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
+
+    /// `file`, opened again read-only: writes to it fail.
+    fn reopened_read_only(file: &OwnedFd) -> OwnedFd {
+        use std::os::fd::AsRawFd as _;
+        File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).expect("reopen").into()
+    }
+
+    #[test]
+    fn graphs_run_in_order() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let write = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(0),
+                    },
+                    &[write],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            assert_eq!(engine.in_flight(), 2, "the read waits in its slot");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(4); 2]);
+            let Done::Read(buf) = &done[1].done else { panic!("a read") };
+            // Started before the write completed, the read would see nothing.
+            assert_eq!(buf.as_slice(), b"styx");
+            assert!(engine.graphs.is_empty(), "the graph is forgotten");
+        });
+    }
+
+    #[test]
+    fn a_join_waits_for_every_predecessor() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let first = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                let second = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"lete"), offset: Some(4) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: Some(0),
+                    },
+                    &[first, second],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            let Done::Read(buf) = &done[2].done else { panic!("a read") };
+            assert_eq!(buf.as_slice(), b"styxlete");
+        });
+    }
+
+    #[test]
+    fn a_failure_cancels_every_descendant() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let sealed = engine.register(reopened_read_only(&file)).expect("register");
+            let graph = OpGraph::build(|g| {
+                let fails = g.add(
+                    SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                let child = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[fails],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[child],
+                )?;
+                // Waits on nothing that failed.
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"c"), offset: Some(2) },
+                    &[],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            let outcomes = outcomes_of(&done);
+            assert!(matches!(outcomes[0], TerminalOutcome::Failed { .. }), "{outcomes:?}");
+            assert_eq!(outcomes[1..], [SKIPPED, SKIPPED, TerminalOutcome::Completed(1)]);
+            // A skipped write hands its buffer back as it was.
+            let Done::Write(buf) = &done[1].done else { panic!("a write") };
+            assert_eq!(buf.as_slice(), b"a");
+            assert_eq!(file_contents(&file, 4), b"\0\0c", "only the independent write ran");
+        });
+    }
+
+    #[test]
+    fn a_short_read_ends_its_dependents() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            rustix::io::pwrite(&file, b"ab", 0).expect("pwrite");
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let read = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(0),
+                    },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[read],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(2), SKIPPED]);
+            assert_eq!(file_contents(&file, 4), b"ab");
+        });
+    }
+
+    #[test]
+    fn an_expired_timeout_ends_its_dependents() {
+        each(&POLLERS, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let descriptor: OwnedFd = memfd();
+            let graph = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_millis(1) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"obol"), offset: Some(0) },
+                    &[wait],
+                )?;
+                g.add(SyscallOp::Close { descriptor }, &[wait])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let mut done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(0), SKIPPED, SKIPPED]);
+            assert!(file_contents(&file, 4).is_empty(), "the write never ran");
+            // A close that never ran hands its descriptor back, open.
+            let Done::Close(Some(back)) = done.remove(2).done else { panic!("not closed") };
+            rustix::fs::fstat(&back).expect("still open");
+        });
+    }
+
+    #[test]
+    fn cancelling_a_waiting_node_ends_it_and_its_descendants() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let write = |byte: &[u8], at| SyscallOp::Write {
+                target: id.into(),
+                buf: filled(byte),
+                offset: Some(at),
+            };
+            let graph = OpGraph::build(|g| {
+                let root_a = g.add(write(b"a", 0), &[])?;
+                let root_b = g.add(write(b"d", 3), &[])?;
+                let middle = g.add(write(b"b", 1), &[root_a, root_b])?;
+                g.add(write(b"c", 2), &[middle])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            // `middle` waits on a join, so it stays pending before any reap.
+            let middle = tickets.remove(2);
+            let middle = engine.cancel(middle).cookie();
+            let mut outcomes = Vec::new();
+            while let Some(done) = engine.wait().expect("wait") {
+                outcomes.push((done.cookie, done.outcome));
+            }
+            assert_eq!(outcomes.len(), 4);
+            for (cookie, outcome) in outcomes {
+                let expected = if cookie == tickets[0].cookie() || cookie == tickets[1].cookie() {
+                    TerminalOutcome::Completed(1)
+                } else {
+                    assert!(cookie == middle || cookie == tickets[2].cookie());
+                    SKIPPED
+                };
+                assert_eq!(outcome, expected);
+            }
+            assert_eq!(file_contents(&file, 4), b"a\0\0d");
+        });
+    }
+
+    #[test]
+    fn cancelling_a_running_node_ends_its_descendants() {
+        each(&POLLERS, |engine| {
+            let graph = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[wait])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            let root_cookie = tickets[0].cookie();
+            let dep_cookie = tickets[1].cookie();
+            let started = Instant::now();
+            let _canceling = engine.cancel(tickets.remove(0));
+            if engine.linked_chains().is_none() {
+                let first = only(engine);
+                // The dependent ends at once, before the backend reports.
+                assert_eq!((first.cookie, first.outcome), (dep_cookie, SKIPPED));
+                let root = only(engine);
+                assert_eq!(root.cookie, root_cookie);
+                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            } else {
+                let first = only(engine);
+                let second = only(engine);
+                let (root, dep) =
+                    if first.cookie == root_cookie { (first, second) } else { (second, first) };
+                assert_eq!((root.cookie, dep.cookie), (root_cookie, dep_cookie));
+                assert_eq!(dep.outcome, SKIPPED);
+                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+            }
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(engine.wait().expect("wait").is_none());
+        });
+    }
+
+    #[test]
+    fn changes_of_granules_meet_the_state_their_predecessors_left() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let commit = g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[])?;
+                    // Checked now, before the commit, it would be refused.
+                    g.add(SyscallOp::VmDecommit { range: granules(id, 0, 1) }, &[commit])?;
+                    Ok::<_, Rejected<'_, '_, VmSlice<'_>>>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("graph");
+                let done = graph_done(engine, &tickets);
+                assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(0); 2], "{backends:?}");
+                assert!(!reservation.is_committed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_change_refused_at_start_ends_its_dependents() {
+        for &backends in &ALL {
+            let reservation = reservation();
+            Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register_reservation(&reservation).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let commit = g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[])?;
+                    // Refused when it starts: the granule is committed.
+                    let again =
+                        g.add(SyscallOp::VmCommit { range: granules(id, 0, 1) }, &[commit])?;
+                    g.add(SyscallOp::VmDecommit { range: granules(id, 0, 1) }, &[again])?;
+                    Ok::<_, Rejected<'_, '_, VmSlice<'_>>>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("graph");
+                let done = graph_done(engine, &tickets);
+                let outcomes = outcomes_of(&done);
+                assert_eq!(outcomes[0], TerminalOutcome::Completed(0), "{backends:?}");
+                let TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect } =
+                    outcomes[1]
+                else {
+                    panic!("refused without effect: {outcomes:?}")
+                };
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(outcomes[2], SKIPPED);
+                assert!(reservation.is_committed(0), "the decommit never ran");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_graph_no_backend_runs_comes_back_intact() {
+        Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let write = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                // The pool has no timers.
+                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[write])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let refused = engine.submit_graph(graph).expect_err("no timers");
+            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+            let [
+                GraphOp::Syscall(SyscallOp::Write { buf, .. }),
+                GraphOp::Syscall(SyscallOp::Timeout { .. }),
+            ] = refused.graph.ops()
+            else {
+                panic!("the graph as built")
+            };
+            assert_eq!(buf.as_slice(), b"x");
+            assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
+            assert!(file_contents(&file, 1).is_empty(), "nothing ran");
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn cancelling_a_running_write_ends_its_dependent() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let graph = OpGraph::build(|g| {
+                let root = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(2) },
+                    &[root],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let mut tickets = engine.submit_graph(graph).expect("graph");
+            let root = engine.cancel(tickets.remove(0)).cookie();
+            let mut root_outcome = None;
+            let mut dependent = None;
+            while let Some(done) = engine.wait().expect("wait") {
+                let at = if done.cookie == root { &mut root_outcome } else { &mut dependent };
+                assert!(at.replace(done.outcome).is_none(), "one completion per node");
+            }
+            let root_outcome = root_outcome.expect("root");
+            assert!(
+                matches!(
+                    root_outcome,
+                    TerminalOutcome::Completed(1) | TerminalOutcome::Canceled(_)
+                ),
+                "{root_outcome:?}"
+            );
+            let contents = file_contents(&file, 4);
+            if engine.linked_chains().is_some()
+                && matches!(root_outcome, TerminalOutcome::Completed(1))
+            {
+                assert!(
+                    matches!(dependent, Some(SKIPPED | TerminalOutcome::Completed(1))),
+                    "{dependent:?}"
+                );
+                if dependent == Some(SKIPPED) {
+                    assert_eq!(contents.get(2), None, "cancelled dependent wrote nothing");
+                } else {
+                    assert_eq!(contents.get(2).copied(), Some(b'b'));
+                }
+            } else {
+                assert_eq!(dependent, Some(SKIPPED));
+                assert_eq!(contents.get(2), None, "the dependent never ran");
+            }
+            assert!(engine.graphs.is_empty());
+        });
+    }
+
+    /// Fails node A, whose dependent B the engine ends at once (unless linked
+    /// on io_uring, where B ends with its own CQE), and reaps only A.
+    fn reap_only_the_failure<'e>(
+        engine: &mut Engine<'e, Heap>,
+        file: &OwnedFd,
+    ) -> Ticket<'e, Running> {
+        let id = engine.register(file.try_clone().expect("dup")).expect("register");
+        let sealed = engine.register(reopened_read_only(file)).expect("register");
+        let graph = OpGraph::build(|g| {
+            let fails = g.add(
+                SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                &[],
+            )?;
+            g.add(
+                SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                &[fails],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("graph");
+        let mut tickets = engine.submit_graph(graph).expect("graph").into_iter();
+        let failing = tickets.next().expect("the failing node");
+        let dependent = tickets.next().expect("its dependent");
+        let first = only(engine);
+        assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
+        assert!(matches!(first.outcome, TerminalOutcome::Failed { .. }), "{:?}", first.outcome);
+        if engine.linked_chains().is_none() {
+            assert!(engine.graphs.is_empty(), "every node ended");
+        }
+        dependent
+    }
+
+    #[test]
+    fn a_dependent_ended_but_not_reaped_completes_once() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let dependent = reap_only_the_failure(engine, &file);
+            let cookie = engine.cancel(dependent).cookie();
+            let done = only(engine);
+            assert_eq!((done.cookie, done.outcome), (cookie, SKIPPED));
+            assert!(engine.wait().expect("wait").is_none(), "exactly one completion");
+            assert!(engine.graphs.is_empty(), "every node ended");
+        });
+        for backends in ALL {
+            let file = memfd();
+            // Leaving the scope ends the dependent once.
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                drop(reap_only_the_failure(engine, &file));
+            })
+            .expect("engine");
+            assert!(file_contents(&file, 1).is_empty(), "{backends:?}");
+        }
+    }
+
+    #[test]
+    fn rejected_graphs_come_back_intact() {
+        let sizes = [9, 1];
+        for backends in ALL {
+            let config = config(backends).with_graphs(1);
+            Engine::<Heap>::scope(&PCB, &config, |engine| {
+                let file = memfd();
+                let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                let writes = |n| {
+                    OpGraph::build(|g| {
+                        for at in 0..n {
+                            let op = SyscallOp::Write {
+                                target: id.into(),
+                                buf: filled(b"x"),
+                                offset: Some(at),
+                            };
+                            g.add(op, &[])?;
+                        }
+                        Ok::<_, Rejected<'_, '_, Heap>>(())
+                    })
+                    .expect("graph")
+                };
+                // Nine nodes, eight slots.
+                let refused = engine.submit_graph(writes(sizes[0])).expect_err("too many");
+                assert_eq!(refused.error.kind(), ErrorKind::Busy);
+                assert_eq!(refused.graph.len(), 9);
+                assert_eq!(engine.in_flight(), 0);
+                // One graph at a time.
+                let tickets = engine.submit_graph(writes(sizes[1])).expect("room");
+                let refused = engine.submit_graph(writes(sizes[1])).expect_err("one graph");
+                assert_eq!(refused.error.kind(), ErrorKind::Busy);
+                assert_eq!(engine.in_flight(), 1);
+                drop(graph_done(engine, &tickets));
+                // A stale registration.
+                let stale = engine.register(memfd()).expect("register");
+                drop(engine.unregister(stale).expect("unregister"));
+                let graph = OpGraph::build(|g| {
+                    let op = SyscallOp::Write {
+                        target: stale.into(),
+                        buf: filled(b"x"),
+                        offset: Some(0),
+                    };
+                    g.add(op, &[])?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("graph");
+                let refused = engine.submit_graph(graph).expect_err("stale");
+                assert_eq!(refused.error.kind(), ErrorKind::BadDescriptor);
+                let [GraphOp::Syscall(SyscallOp::Write { buf, .. })] = refused.graph.ops() else {
+                    panic!("one write")
+                };
+                assert_eq!(buf.as_slice(), b"x");
+                assert!(
+                    engine
+                        .submit_graph(OpGraph::build(|_| Ok::<_, ()>(())).expect("empty"))
+                        .expect("empty")
+                        .is_empty()
+                );
+                assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_waiting_node_keeps_its_registration() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let other = engine.register(memfd()).expect("register");
+            let graph = OpGraph::build(|g| {
+                let root = g.add(
+                    SyscallOp::Write { target: other.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                    &[root],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            assert_eq!(engine.unregister(id).expect_err("waited on").kind(), ErrorKind::Busy);
+            drop(graph_done(engine, &tickets));
+            drop(engine.unregister(id).expect("let go"));
+        });
+    }
+
+    #[test]
+    fn teardown_ends_waiting_nodes() {
+        for backends in ALL {
+            let file = memfd();
+            let started = Instant::now();
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                let graph = OpGraph::build(|g| {
+                    let mut last = g.add(
+                        SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                        &[],
+                    )?;
+                    for at in 1..4 {
+                        let op = SyscallOp::Write {
+                            target: id.into(),
+                            buf: filled(b"b"),
+                            offset: Some(at),
+                        };
+                        last = g.add(op, &[last])?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("graph");
+                let _tickets = engine.submit_graph(graph).expect("graph");
+            })
+            .expect("engine");
+            assert!(started.elapsed() < Duration::from_secs(10), "{backends:?}");
+            let outcome = std::panic::catch_unwind(|| {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                    let id = engine.register(file.try_clone().expect("dup")).expect("register");
+                    let write = |at| SyscallOp::Write {
+                        target: id.into(),
+                        buf: filled(b"c"),
+                        offset: Some(at),
+                    };
+                    let graph = OpGraph::build(|g| {
+                        let first = g.add(write(0), &[])?;
+                        g.add(write(1), &[first])?;
+                        Ok::<_, Rejected<'_, '_, Heap>>(())
+                    })
+                    .expect("graph");
+                    let _tickets = engine.submit_graph(graph).ok();
+                    panic!("inside the scope");
+                })
+            });
+            assert!(outcome.is_err(), "{backends:?}");
+        }
+    }
+
+    fn fill_nonblocking(fd: impl AsFd) {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        let saved = fcntl_getfl(&fd).expect("getfl");
+        fcntl_setfl(&fd, saved | OFlags::NONBLOCK).expect("nonblock");
+        while rustix::io::write(&fd, &[0_u8; 4096]).is_ok() {}
+        fcntl_setfl(&fd, saved).expect("restore flags");
+    }
+
+    fn drive_until_reap_idle<S: KernelSource>(engine: &mut Engine<'_, S>, settle: Duration) {
+        for _ in 0..8 {
+            assert!(engine.reap().is_none(), "expected operation to still be running");
+            thread::sleep(settle);
+        }
+        assert!(engine.reap().is_none(), "expected Step 2 to still be blocked");
+    }
+
+    #[test]
+    fn transfer_bounces_between_file_and_socket() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let file = memfd();
+            put(&file, b"acheron");
+            let file_kept = file.try_clone().expect("dup");
+            let file = engine.register_as::<Seekable>(file).expect("file");
+            let (sock, peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("socket");
+            let total = engine.handoff_buffers_total();
+
+            let done = transfer(
+                engine,
+                Endpoint::Seekable { file, offset: 2 },
+                Endpoint::Sequential(sock),
+                5,
+            );
+            assert_eq!(done.outcome, TerminalOutcome::Completed(5));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(take(&peer), b"heron");
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            put(&peer, b"styx");
+            let done = transfer(
+                engine,
+                Endpoint::Sequential(sock),
+                Endpoint::Seekable { file, offset: 0 },
+                4,
+            );
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(file_contents(&file_kept, 7), b"styxron");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn transfer_bounces_between_sockets() {
+        use crate::resource::Sequential;
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let (src, src_peer) = UnixStream::pair().expect("pair");
+            let (dst, dst_peer) = UnixStream::pair().expect("pair");
+            let src = engine.register_as::<Sequential>(OwnedFd::from(src)).expect("src");
+            let dst = engine.register_as::<Sequential>(OwnedFd::from(dst)).expect("dst");
+            let total = engine.handoff_buffers_total();
+
+            put(&src_peer, b"charon");
+            let done = transfer(engine, Endpoint::Sequential(src), Endpoint::Sequential(dst), 16);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(6));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(take(&dst_peer), b"charon");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn transfer_bounces_between_files_without_copy_file_range() {
+        use crate::resource::Seekable;
+        let cfg = config(URING).with_workers(0);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            assert_eq!(engine.active_backends(), BackendMask::LINUX_IO_URING);
+            let src = memfd();
+            put(&src, b"ferry");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let total = engine.handoff_buffers_total();
+
+            let done = transfer(
+                engine,
+                Endpoint::Seekable { file: src, offset: 1 },
+                Endpoint::Seekable { file: dst, offset: 2 },
+                4,
+            );
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+            assert!(matches!(done.done, Done::Transfer(None)));
+            assert_eq!(file_contents(&dst_kept, 6), b"\0\0erry");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn transfer_bounce_respects_budget_and_buffer_size() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        let bad = config(EPOLL).with_handoff_buffers(1).with_handoff_buffer_size(0);
+        let invalid = Engine::<Heap>::scope(&PCB, &bad, |_| ()).expect_err("zero buf size");
+        assert_eq!(invalid.kind(), ErrorKind::InvalidInput);
+
+        for backends in POLLERS {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+                let file = engine.register_as::<Seekable>(memfd()).expect("file");
+                let (sock, _peer) = UnixStream::pair().expect("pair");
+                let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+                let op = SyscallOp::Transfer {
+                    from: Endpoint::Seekable { file, offset: 0 },
+                    to: Endpoint::Sequential(sock),
+                    len: 4,
+                };
+                let rejected = engine.submit(op).expect_err("zero handoff budget");
+                assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+                assert!(matches!(rejected.op, SyscallOp::Transfer { len: 4, .. }));
+                assert_eq!(engine.in_flight(), 0);
+            })
+            .expect("engine");
+
+            let cfg = config(backends).with_handoff_buffers(1).with_handoff_buffer_size(4);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                assert_eq!(engine.handoff_buffer_size(), 4);
+                let file = memfd();
+                put(&file, b"abcdefgh");
+                let file = engine.register_as::<Seekable>(file).expect("file");
+                let (a, a_peer) = UnixStream::pair().expect("pair");
+                let (b, b_peer) = UnixStream::pair().expect("pair");
+                let a = engine.register_as::<Sequential>(OwnedFd::from(a)).expect("a");
+                let b = engine.register_as::<Sequential>(OwnedFd::from(b)).expect("b");
+
+                let done = transfer(
+                    engine,
+                    Endpoint::Seekable { file, offset: 0 },
+                    Endpoint::Sequential(a),
+                    8,
+                );
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                assert_eq!(take(&a_peer), b"abcd");
+                assert_eq!(engine.handoff_buffers_available(), 1);
+
+                // Exhaust the single buffer with an idle socket bounce, then recover.
+                let _first = engine
+                    .submit(SyscallOp::Transfer {
+                        from: Endpoint::Sequential(a),
+                        to: Endpoint::Sequential(b),
+                        len: 4,
+                    })
+                    .expect("takes last buffer");
+                assert_eq!(engine.handoff_buffers_available(), 0);
+                let second = engine
+                    .submit(SyscallOp::Transfer {
+                        from: Endpoint::Sequential(b),
+                        to: Endpoint::Sequential(a),
+                        len: 4,
+                    })
+                    .expect_err("budget exhausted");
+                assert_eq!(second.error.kind(), ErrorKind::Busy);
+                put(&a_peer, b"xy");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+                assert_eq!(take(&b_peer), b"xy");
+                assert_eq!(engine.handoff_buffers_available(), 1);
+
+                put(&b_peer, b"z");
+                let recovered =
+                    transfer(engine, Endpoint::Sequential(b), Endpoint::Sequential(a), 4);
+                assert_eq!(recovered.outcome, TerminalOutcome::Completed(1));
+                assert_eq!(take(&a_peer), b"z");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn transfer_bounce_partial_loss_on_sequential_source() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let total = engine.handoff_buffers_total();
+            let ro_backing = memfd();
+            let ro_fd = reopened_read_only(&ro_backing);
+            let ro_sink = engine.register_as::<Seekable>(ro_fd).expect("ro");
+            let (sock, sock_peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+
+            // Sequential -> read-only Seekable fails in Step 2 with PartialLoss.
+            put(&sock_peer, b"lostbytes");
+            let done = transfer(
+                engine,
+                Endpoint::Sequential(sock),
+                Endpoint::Seekable { file: ro_sink, offset: 0 },
+                9,
+            );
+            assert!(
+                matches!(
+                    done.outcome,
+                    TerminalOutcome::Failed {
+                        effect: FailureEffect::PartialLoss { transferred: 0, lost },
+                        ..
+                    } if lost.get() == 9
+                ),
+                "unexpected outcome: {:?}",
+                done.outcome
+            );
+            assert_eq!(done.outcome.lost(), 9);
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            // Sequential -> closed socket fails with PartialLoss; Seekable -> closed has NoEffect.
+            let (closed_sock, closed_peer) = UnixStream::pair().expect("pair");
+            drop(closed_peer);
+            let closed_sock =
+                engine.register_as::<Sequential>(OwnedFd::from(closed_sock)).expect("closed");
+            put(&sock_peer, b"gone");
+            let seq_fail =
+                transfer(engine, Endpoint::Sequential(sock), Endpoint::Sequential(closed_sock), 4);
+            assert!(
+                matches!(
+                    seq_fail.outcome,
+                    TerminalOutcome::Failed {
+                        effect: FailureEffect::PartialLoss { transferred: 0, lost },
+                        ..
+                    } if lost.get() == 4
+                ),
+                "unexpected seq->closed outcome: {:?}",
+                seq_fail.outcome
+            );
+
+            let file = memfd();
+            put(&file, b"kept");
+            let file = engine.register_as::<Seekable>(file).expect("file");
+            let file_fail = transfer(
+                engine,
+                Endpoint::Seekable { file, offset: 0 },
+                Endpoint::Sequential(closed_sock),
+                4,
+            );
+            assert!(matches!(
+                file_fail.outcome,
+                TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+            ));
+            assert_eq!(file_fail.outcome.lost(), 0);
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn transfer_bounce_holds_both_ends_and_cancels_step2_with_partial_loss() {
+        use crate::resource::Sequential;
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let total = engine.handoff_buffers_total();
+            let (src, src_peer) = UnixStream::pair().expect("pair");
+            let (dst, dst_peer) = UnixStream::pair().expect("pair");
+            fill_nonblocking(&dst);
+            let src = engine.register_as::<Sequential>(OwnedFd::from(src)).expect("src");
+            let dst = engine.register_as::<Sequential>(OwnedFd::from(dst)).expect("dst");
+
+            // While Step 1 waits on `src`, both ends stay Busy for unregister and detach.
+            let running = engine
+                .submit(SyscallOp::Transfer {
+                    from: Endpoint::Sequential(src),
+                    to: Endpoint::Sequential(dst),
+                    len: 4,
+                })
+                .expect("submit bounce");
+            assert_eq!(engine.unregister(src).expect_err("from held").kind(), ErrorKind::Busy);
+            assert_eq!(engine.unregister(dst).expect_err("to held").kind(), ErrorKind::Busy);
+            assert_eq!(engine.detach(&PCB, src).expect_err("from held").kind(), ErrorKind::Busy);
+            assert_eq!(engine.detach(&PCB, dst).expect_err("to held").kind(), ErrorKind::Busy);
+
+            // Feed 4 bytes so Step 1 completes and Step 2 blocks on the full `dst` socket.
+            put(&src_peer, b"abcd");
+            drive_until_reap_idle(engine, Duration::from_millis(5));
+            let _canceling = engine.cancel(running);
+            let done = only(engine);
+            assert!(
+                matches!(
+                    done.outcome,
+                    TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred: 0, lost })
+                        if lost.get() == 4
+                ),
+                "expected Step 2 PartialLoss cancel, got {:?}",
+                done.outcome
+            );
+            assert_eq!(done.outcome.lost(), 4);
+            assert_eq!(engine.handoff_buffers_available(), total);
+            drop(dst_peer);
+        });
+    }
+
+    #[test]
+    fn transfer_bounce_via_queue_and_graph() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let total = engine.handoff_buffers_total();
+            let file = memfd();
+            put(&file, b"queued");
+            let file = engine.register_as::<Seekable>(file).expect("file");
+            let (sock, peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+
+            let ticket = engine
+                .queue(SyscallOp::Transfer {
+                    from: Endpoint::Seekable { file, offset: 0 },
+                    to: Endpoint::Sequential(sock),
+                    len: 6,
+                })
+                .expect("queue");
+            assert_eq!(engine.in_flight(), 1);
+            assert_eq!(engine.handoff_buffers_available(), total.saturating_sub(1));
+            engine.flush().expect("flush");
+            let done = only(engine);
+            assert_eq!(
+                (done.cookie, done.outcome),
+                (ticket.cookie(), TerminalOutcome::Completed(6))
+            );
+            assert_eq!(take(&peer), b"queued");
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            // Bounce inside an OpGraph: completing normally and skipped on predecessor failure.
+            let ok_graph = OpGraph::build(|g| {
+                let w = g.add(
+                    SyscallOp::Write {
+                        target: file.into(),
+                        buf: filled(b"graph"),
+                        offset: Some(0),
+                    },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Transfer {
+                        from: Endpoint::Seekable { file, offset: 0 },
+                        to: Endpoint::Sequential(sock),
+                        len: 5,
+                    },
+                    &[w],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("ok graph");
+            let tickets = engine.submit_graph(ok_graph).expect("submit ok");
+            let completions = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&completions),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            assert_eq!(take(&peer), b"graph");
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            let ro_sink = memfd();
+            let ro_id = engine.register(reopened_read_only(&ro_sink)).expect("ro");
+            let skipped_graph = OpGraph::build(|g| {
+                let fail = g.add(
+                    SyscallOp::Write { target: ro_id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::Transfer {
+                        from: Endpoint::Seekable { file, offset: 0 },
+                        to: Endpoint::Sequential(sock),
+                        len: 5,
+                    },
+                    &[fail],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("skip graph");
+            let tickets = engine.submit_graph(skipped_graph).expect("submit skip");
+            let completions = graph_done(engine, &tickets);
+            assert!(matches!(
+                completions.as_slice(),
+                [
+                    Completion { outcome: TerminalOutcome::Failed { .. }, .. },
+                    Completion { outcome: SKIPPED, done: Done::Transfer(None), .. }
+                ]
+            ));
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_file_to_file() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let src = memfd();
+            put(&src, b"acheron-lethe");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let total = engine.handoff_buffers_total();
+
+            let graph = OpGraph::build(|g| {
+                let buf = g.read_seekable(src, 3, 5, &[])?;
+                g.write_seekable(dst, 2, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            assert_eq!(tickets.len(), 2);
+            let done = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
+            assert_eq!(file_contents(&dst_kept, 7), b"\0\0eron-");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_file_and_socket() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let file = memfd();
+            put(&file, b"charon");
+            let file_kept = file.try_clone().expect("dup");
+            let file = engine.register_as::<Seekable>(file).expect("file");
+            let (sock, peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let total = engine.handoff_buffers_total();
+
+            let out_graph = OpGraph::build(|g| {
+                let buf = g.read_seekable(file, 0, 6, &[])?;
+                g.send_sequential(sock, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("out graph");
+            let tickets = engine.submit_graph(out_graph).expect("submit out");
+            assert_eq!(
+                outcomes_of(&graph_done(engine, &tickets)),
+                vec![TerminalOutcome::Completed(6), TerminalOutcome::Completed(6)]
+            );
+            assert_eq!(take(&peer), b"charon");
+
+            put(&peer, b"ferry");
+            let in_graph = OpGraph::build(|g| {
+                let buf = g.recv_sequential(sock, 5, &[])?;
+                g.write_seekable(file, 6, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("in graph");
+            let tickets = engine.submit_graph(in_graph).expect("submit in");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
+            assert_eq!(file_contents(&file_kept, 11), b"charonferry");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_short_sequential_recv_forwards_actual_bytes() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let total = engine.handoff_buffers_total();
+
+            // Socket shorter than `len` forwards only what was received.
+            let dst_sock = memfd();
+            let dst_sock_kept = dst_sock.try_clone().expect("dup");
+            let dst_sock = engine.register_as::<Seekable>(dst_sock).expect("dst_sock");
+            let (sock, peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            put(&peer, b"styx");
+            let sock_graph = OpGraph::build(|g| {
+                let buf = g.recv_sequential(sock, 16, &[])?;
+                g.write_seekable(dst_sock, 0, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("sock graph");
+            let sock_tickets = engine.submit_graph(sock_graph).expect("submit");
+            let done = graph_done(engine, &sock_tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+            );
+            assert_eq!(file_contents(&dst_sock_kept, 16), b"styx");
+
+            // Pipe shorter than `len` uses `Expect::Success` so consumer still writes exact bytes.
+            let dst_pipe = memfd();
+            let dst_pipe_kept = dst_pipe.try_clone().expect("dup");
+            let dst_pipe = engine.register_as::<Seekable>(dst_pipe).expect("dst_pipe");
+            let (pipe_r, pipe_w) = std::io::pipe().expect("pipe");
+            let pipe_r = engine.register_as::<Sequential>(OwnedFd::from(pipe_r)).expect("pipe_r");
+            put(&pipe_w, b"obol");
+            let pipe_graph = OpGraph::build(|g| {
+                let buf = g.recv_sequential(pipe_r, 16, &[])?;
+                g.write_seekable(dst_pipe, 0, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("pipe graph");
+            let pipe_tickets = engine.submit_graph(pipe_graph).expect("submit");
+            let done = graph_done(engine, &pipe_tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+            );
+            assert_eq!(file_contents(&dst_pipe_kept, 16), b"obol");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_short_file_read_cancels_consumer() {
+        use crate::resource::Seekable;
+        each(&ALL, |engine| {
+            let src = memfd();
+            put(&src, b"abc");
+            let dst1 = memfd();
+            let dst1_kept = dst1.try_clone().expect("dup");
+            let dst2 = memfd();
+            let dst2_kept = dst2.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst1 = engine.register_as::<Seekable>(dst1).expect("dst1");
+            let dst2 = engine.register_as::<Seekable>(dst2).expect("dst2");
+            let total = engine.handoff_buffers_total();
+
+            // Two consumers keep `read_seekable` unfused so short-read cancellation runs.
+            let graph = OpGraph::build(|g| {
+                let buf = g.read_seekable(src, 0, 8, &[])?;
+                g.write_seekable(dst1, 0, buf, &[])?;
+                g.write_seekable(dst2, 0, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(outcomes_of(&done), vec![TerminalOutcome::Completed(3), SKIPPED, SKIPPED]);
+            assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
+            assert_eq!(file_contents(&dst1_kept, 8), b"");
+            assert_eq!(file_contents(&dst2_kept, 8), b"");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_fan_out_shares_buffer_until_all_consumers_end() {
+        use crate::resource::{Seekable, Sequential};
+        each(&ALL, |engine| {
+            let src = memfd();
+            put(&src, b"fanout");
+            let dst1 = memfd();
+            let dst1_kept = dst1.try_clone().expect("dup");
+            let dst2 = memfd();
+            let dst2_kept = dst2.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst1 = engine.register_as::<Seekable>(dst1).expect("dst1");
+            let dst2 = engine.register_as::<Seekable>(dst2).expect("dst2");
+            let total = engine.handoff_buffers_total();
+
+            let graph = OpGraph::build(|g| {
+                let buf = g.read_seekable(src, 0, 6, &[])?;
+                g.write_seekable(dst1, 0, buf, &[])?;
+                g.write_seekable(dst2, 1, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let done = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![
+                    TerminalOutcome::Completed(6),
+                    TerminalOutcome::Completed(6),
+                    TerminalOutcome::Completed(6),
+                ]
+            );
+            assert_eq!(file_contents(&dst1_kept, 6), b"fanout");
+            assert_eq!(file_contents(&dst2_kept, 7), b"\0fanout");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+
+        each(&POLLERS, |engine| {
+            let src = memfd();
+            put(&src, b"hold");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let (pipe_r, pipe_w) = std::io::pipe().expect("pipe");
+            fill_nonblocking(&pipe_w);
+            let pipe_w = engine.register_as::<Sequential>(OwnedFd::from(pipe_w)).expect("pipe_w");
+            let total = engine.handoff_buffers_total();
+
+            let graph = OpGraph::build(|g| {
+                let buf = g.read_seekable(src, 0, 4, &[])?;
+                g.write_seekable(dst, 0, buf, &[])?;
+                g.send_sequential(pipe_w, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let [t_read, t_write, t_pipe] = tickets.as_slice() else { panic!("three tickets") };
+
+            // Producer and consumer 1 end, while consumer 2 still blocks on `pipe_w`.
+            let c0 = only(engine);
+            let c1 = only(engine);
+            let ended_cookies = [c0.cookie, c1.cookie];
+            assert!(ended_cookies.contains(&t_read.cookie()));
+            assert!(ended_cookies.contains(&t_write.cookie()));
+            assert_eq!(file_contents(&dst_kept, 4), b"hold");
+            assert_eq!(
+                engine.handoff_buffers_available(),
+                total.saturating_sub(1),
+                "buffer stays leased until second consumer finishes"
+            );
+
+            let mut drain = vec![0_u8; 1 << 20_u32];
+            assert!(rustix::io::read(&pipe_r, &mut drain).expect("drain") > 0);
+            let c2 = only(engine);
+            assert_eq!(c2.cookie, t_pipe.cookie());
+            assert_eq!(c2.outcome, TerminalOutcome::Completed(4));
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_stream_order_preserves_order() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let src = memfd();
+            put(&src, b"alpha-beta");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let (tx, rx) = UnixStream::pair().expect("pair");
+            let tx = engine.register_as::<Sequential>(OwnedFd::from(tx)).expect("tx");
+            let rx = engine.register_as::<Sequential>(OwnedFd::from(rx)).expect("rx");
+            let total = engine.handoff_buffers_total();
+
+            let send_graph = OpGraph::build(|g| {
+                let r1 = g.read_seekable(src, 0, 6, &[])?;
+                let r2 = g.read_seekable(src, 6, 4, &[])?;
+                let s1 = g.send_sequential(tx, r1, &[])?;
+                g.send_sequential_after_stream(tx, r2, s1, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("send graph");
+            let send_tickets = engine.submit_graph(send_graph).expect("submit send");
+            let done = graph_done(engine, &send_tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![
+                    TerminalOutcome::Completed(6),
+                    TerminalOutcome::Completed(4),
+                    TerminalOutcome::Completed(6),
+                    TerminalOutcome::Completed(4),
+                ]
+            );
+
+            // Recv two ordered chunks in exact stream order into non-overlapping file ranges.
+            let recv_graph = OpGraph::build(|g| {
+                let r1 = g.recv_sequential(rx, 6, &[])?;
+                let r2 = g.recv_sequential_after_stream(rx, 4, r1.as_dep(), &[])?;
+                g.write_seekable(dst, 0, r1, &[])?;
+                g.write_seekable(dst, 6, r2, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("recv graph");
+            let recv_tickets = engine.submit_graph(recv_graph).expect("submit recv");
+            let done = graph_done(engine, &recv_tickets);
+            assert!(done.iter().all(|c| matches!(c.outcome, TerminalOutcome::Completed(_))));
+            assert_eq!(file_contents(&dst_kept, 10), b"alpha-beta");
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+    }
+
+    #[test]
+    fn graph_handoff_budget_and_size_refusals_return_graph_intact() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        Engine::<Heap>::scope(&PCB, &config(EPOLL).with_handoff_buffers(0), |engine| {
+            let src = engine.register_as::<Seekable>(memfd()).expect("src");
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let graph = OpGraph::build(|g| {
+                let r = g.read_seekable(src, 0, 4, &[])?;
+                g.send_sequential(sock, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let refused = engine.submit_graph(graph).expect_err("zero handoff buffers");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert!(matches!(
+                refused.graph.into_ops().as_slice(),
+                [GraphOp::ReadSeekable { len: 4, .. }, GraphOp::SendSequential { source: 0, .. }]
+            ));
+        })
+        .expect("engine");
+
+        Engine::<Heap>::scope(&PCB, &config(POOL).with_handoff_buffers(0), |engine| {
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+            let graph = OpGraph::build(|g| {
+                let r = g.recv_sequential(sock, 4, &[])?;
+                g.write_seekable(dst, 0, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let refused = engine.submit_graph(graph).expect_err("Unsupported before Busy");
+            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+            assert!(matches!(
+                refused.graph.into_ops().as_slice(),
+                [GraphOp::RecvSequential { len: 4, .. }, GraphOp::WriteSeekable { .. }]
+            ));
+        })
+        .expect("engine");
+
+        let cfg = config(EPOLL).with_handoff_buffers(1).with_handoff_buffer_size(8);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let src = engine.register_as::<Seekable>(memfd()).expect("src");
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let too_big = OpGraph::build(|g| {
+                let r = g.read_seekable(src, 0, 9, &[])?;
+                g.send_sequential(sock, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("too_big");
+            let refused = engine.submit_graph(too_big).expect_err("exceeds handoff_buffer_size");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(engine.handoff_buffers_available(), 1);
+
+            let two_buffers = OpGraph::build(|g| {
+                let r1 = g.read_seekable(src, 0, 4, &[])?;
+                let r2 = g.read_seekable(src, 4, 4, &[r1.as_dep()])?;
+                g.send_sequential(sock, r1, &[])?;
+                g.send_sequential(sock, r2, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("two_buffers");
+            let refused = engine.submit_graph(two_buffers).expect_err("needs 2, only 1");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert_eq!(refused.graph.len(), 4);
+            assert_eq!(engine.handoff_buffers_available(), 1);
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn graph_handoff_cancel_and_teardown_release_buffers() {
+        use crate::resource::{Seekable, Sequential};
+        use std::os::unix::net::UnixStream;
+        each(&POLLERS, |engine| {
+            let total = engine.handoff_buffers_total();
+            let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+            let (sock, _peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+
+            // Cancel running producer: producer cancels, pending consumer becomes SKIPPED.
+            let g1 = OpGraph::build(|g| {
+                let r = g.recv_sequential(sock, 4, &[])?;
+                g.write_seekable(dst, 0, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g1");
+            let t1 = engine.submit_graph(g1).expect("submit g1");
+            let p1 = t1.into_iter().next().expect("p1");
+            let _canceling = engine.cancel(p1);
+            let done = engine.wait().expect("w0").expect("c");
+            assert!(matches!(done.outcome, TerminalOutcome::Canceled(_)));
+            let done2 = engine.wait().expect("w1").expect("c");
+            assert_eq!(done2.outcome, SKIPPED);
+            assert!(engine.wait().expect("idle").is_none());
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            // Cancel pending producer gated behind another operation.
+            let g2 = OpGraph::build(|g| {
+                let gate = g
+                    .add(
+                        SyscallOp::Recv { target: sock.into(), buf: IoBuf::new(Heap::new(1)) },
+                        &[],
+                    )
+                    .map_err(|rejected| rejected.error)?;
+                let r = g.read_seekable(dst, 0, 4, &[gate])?;
+                g.write_seekable(dst, 0, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g2");
+            let mut t2 = engine.submit_graph(g2).expect("submit g2").into_iter();
+            let gate = t2.next().expect("gate");
+            let producer = t2.next().expect("producer");
+            let _consumer = t2.next().expect("consumer");
+            let _c_prod = engine.cancel(producer);
+            let _c_gate = engine.cancel(gate);
+            while engine.wait().expect("wait").is_some() {}
+            assert_eq!(engine.handoff_buffers_available(), total);
+
+            // Cancel running consumer blocked on a full socket.
+            let src = memfd();
+            put(&src, b"wait");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let (full_sock, _full_peer) = UnixStream::pair().expect("pair");
+            fill_nonblocking(&full_sock);
+            let full_sock =
+                engine.register_as::<Sequential>(OwnedFd::from(full_sock)).expect("full");
+            let g3 = OpGraph::build(|g| {
+                let r = g.read_seekable(src, 0, 4, &[])?;
+                g.send_sequential(full_sock, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g3");
+            let mut t3 = engine.submit_graph(g3).expect("submit g3").into_iter();
+            let _p3 = t3.next().expect("p3");
+            let c3 = t3.next().expect("c3");
+            let c_p3 = only(engine);
+            assert_eq!(c_p3.outcome, TerminalOutcome::Completed(4));
+            drive_until_reap_idle(engine, Duration::from_millis(5));
+            let _canceling_c3 = engine.cancel(c3);
+            let done_c3 = only(engine);
+            assert!(matches!(done_c3.outcome, TerminalOutcome::Canceled(_)));
+            assert_eq!(engine.handoff_buffers_available(), total);
+        });
+
+        for backends in POLLERS {
+            let (sock_norm, _p1) = UnixStream::pair().expect("pair");
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                let sock =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_norm)).expect("sock");
+                let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+                let graph = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock, 4, &[])?;
+                    g.write_seekable(dst, 0, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("graph");
+                let _t = engine.submit_graph(graph).expect("submit");
+            })
+            .expect("clean teardown");
+
+            let (sock_panic, _p2) = UnixStream::pair().expect("pair");
+            let unwound = std::panic::catch_unwind(|| {
+                Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                    let sock =
+                        engine.register_as::<Sequential>(OwnedFd::from(sock_panic)).expect("sock");
+                    let dst = engine.register_as::<Seekable>(memfd()).expect("dst");
+                    let graph = OpGraph::build(|g| {
+                        let r = g.recv_sequential(sock, 4, &[])?;
+                        g.write_seekable(dst, 0, r, &[])?;
+                        Ok::<_, Error>(())
+                    })
+                    .expect("graph");
+                    let _t = engine.submit_graph(graph).ok();
+                    panic!("inside scope with handoff graph");
+                })
+            });
+            assert!(unwound.is_err(), "{backends:?}");
+        }
+    }
+
+    #[test]
+    fn graph_fuses_file_to_file_into_copy_file_range_without_handoff_buffers() {
+        use crate::resource::Seekable;
+        for &backends in &ALL {
+            let cfg = config(backends).with_handoff_buffers(0).with_handoff_buffer_size(4);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                assert!(engine.plan_caps().has_copy_file_range);
+                assert!(!engine.plan_caps().cpu_bound);
+                let src = memfd();
+                put(&src, b"xxsixteen-byte-msg");
+                let dst = memfd();
+                let dst_kept = dst.try_clone().expect("dup");
+                let src = engine.register_as::<Seekable>(src).expect("src");
+                let dst = engine.register_as::<Seekable>(dst).expect("dst");
+
+                // Length 16 exceeds `handoff_buffer_size(4)` and uses 0 buffers via fusion.
+                let graph = OpGraph::build(|g| {
+                    let buf = g.read_seekable(src, 2, 16, &[])?;
+                    g.write_seekable(dst, 3, buf, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("graph");
+                let tickets = engine.submit_graph(graph).expect("submit fused copy_file_range");
+                let done = graph_done(engine, &tickets);
+                assert_eq!(
+                    outcomes_of(&done),
+                    vec![TerminalOutcome::Completed(16), TerminalOutcome::Completed(16)]
+                );
+                assert!(done.iter().all(|c| matches!(c.done, Done::Handoff)));
+                assert_eq!(file_contents(&dst_kept, 20), b"\0\0\0sixteen-byte-msg");
+                assert!(engine.graphs.is_empty());
+
+                // Short EOF reports actual copied bytes for both partner and carrier.
+                let short_src = memfd();
+                put(&short_src, b"abc");
+                let short_dst = memfd();
+                let short_dst_kept = short_dst.try_clone().expect("dup");
+                let short_src = engine.register_as::<Seekable>(short_src).expect("short_src");
+                let short_dst = engine.register_as::<Seekable>(short_dst).expect("short_dst");
+                let short_graph = OpGraph::build(|g| {
+                    let buf = g.read_seekable(short_src, 0, 8, &[])?;
+                    g.write_seekable(short_dst, 0, buf, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("short");
+                let short_tickets = engine.submit_graph(short_graph).expect("submit short");
+                let short_done = graph_done(engine, &short_tickets);
+                assert_eq!(
+                    outcomes_of(&short_done),
+                    vec![TerminalOutcome::Completed(3), TerminalOutcome::Completed(3)]
+                );
+                assert_eq!(file_contents(&short_dst_kept, 8), b"abc");
+
+                if backends != POOL {
+                    // Cancelling the fused producer ticket forwards to the waiting carrier.
+                    let cancel_graph = OpGraph::build(|g| {
+                        let gate = g
+                            .add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])
+                            .map_err(|r| r.error)?;
+                        let r = g.read_seekable(src, 0, 4, &[gate])?;
+                        g.write_seekable(short_dst, 4, r, &[])?;
+                        Ok::<_, Error>(())
+                    })
+                    .expect("cancel_graph");
+                    let mut t = engine.submit_graph(cancel_graph).expect("submit").into_iter();
+                    let gate = t.next().expect("gate");
+                    let producer = t.next().expect("producer");
+                    let consumer = t.next().expect("consumer");
+                    let p_c = engine.cancel(producer).cookie();
+                    let c_done = engine.wait().expect("w1").expect("c1");
+                    let p_done = engine.wait().expect("w2").expect("c2");
+                    let pair = [(c_done.cookie, c_done.outcome), (p_done.cookie, p_done.outcome)];
+                    assert!(pair.contains(&(consumer.cookie(), SKIPPED)));
+                    assert!(pair.contains(&(p_c, SKIPPED)));
+                    let _cg = engine.cancel(gate);
+                    let g_done = only(engine);
+                    assert!(matches!(g_done.outcome, TerminalOutcome::Canceled(_)));
+                    assert!(engine.graphs.is_empty());
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    fn assert_fused_pipe_pair(backends: BackendMask) {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+            let (in_read, mut in_write) = std::io::pipe().expect("pipe3a");
+            let (mut out_read, out_write) = std::io::pipe().expect("pipe3b");
+            in_write.write_all(b"pipes").expect("write pipe3a");
+            let in_read =
+                engine.register_as::<Sequential>(OwnedFd::from(in_read)).expect("in_read");
+            let out_write =
+                engine.register_as::<Sequential>(OwnedFd::from(out_write)).expect("out_write");
+            let g3 = OpGraph::build(|g| {
+                let r = g.recv_sequential(in_read, 5, &[])?;
+                g.send_sequential(out_write, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g3");
+            let t3 = engine.submit_graph(g3).expect("submit g3");
+            let done3 = graph_done(engine, &t3);
+            assert_eq!(
+                outcomes_of(&done3),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            let mut got3 = [0_u8; 5];
+            out_read.read_exact(&mut got3).expect("read pipe3b");
+            assert_eq!(&got3, b"pipes");
+
+            let (read4, mut write4) = std::io::pipe().expect("pipe4");
+            write4.write_all(b"sockp").expect("write pipe4");
+            let read4 = engine.register_as::<Sequential>(OwnedFd::from(read4)).expect("read4");
+            let (sock, mut peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+            let g4 = OpGraph::build(|g| {
+                let r = g.recv_sequential(read4, 5, &[])?;
+                g.send_sequential(sock, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g4");
+            let t4 = engine.submit_graph(g4).expect("submit g4");
+            let done4 = graph_done(engine, &t4);
+            assert_eq!(
+                outcomes_of(&done4),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            let mut got4 = [0_u8; 5];
+            peer.read_exact(&mut got4).expect("read peer");
+            assert_eq!(&got4, b"sockp");
+            assert!(engine.graphs.is_empty());
+
+            // Pipe -> Seekable.
+            let (read2, mut write2) = std::io::pipe().expect("pipe2");
+            write2.write_all(b"world").expect("write2");
+            let read2 = engine.register_as::<Sequential>(OwnedFd::from(read2)).expect("read2");
+            let dst = memfd();
+            let dst_kept = dst.try_clone().expect("dup");
+            let dst = engine.register_as::<Seekable>(dst).expect("dst");
+            let g2 = OpGraph::build(|g| {
+                let r = g.recv_sequential(read2, 5, &[])?;
+                g.write_seekable(dst, 0, r, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("g2");
+            let t2 = engine.submit_graph(g2).expect("submit g2");
+            let done2 = graph_done(engine, &t2);
+            assert_eq!(
+                outcomes_of(&done2),
+                vec![TerminalOutcome::Completed(5), TerminalOutcome::Completed(5)]
+            );
+            assert_eq!(file_contents(&dst_kept, 8), b"world");
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn graph_fuses_pipe_transfers_into_splice_without_handoff_buffers() {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::Read as _;
+        Engine::<Heap>::scope(&PCB, &config(URING).with_handoff_buffers(0), |engine| {
+            assert!(engine.plan_caps().has_splice);
+            let initial_links = engine.linked_chains().unwrap_or(0);
+
+            // Seekable -> pipe -> FsSync.
+            let src = memfd();
+            put(&src, b"hello");
+            let src = engine.register_as::<Seekable>(src).expect("src");
+            let (mut read1, write1) = std::io::pipe().expect("pipe1");
+            let write1 = engine.register_as::<Sequential>(OwnedFd::from(write1)).expect("write1");
+            let g1 = OpGraph::build(|g| {
+                let r = g.read_seekable(src, 0, 5, &[])?;
+                let s = g.send_sequential(write1, r, &[])?;
+                g.add(SyscallOp::FsSync { target: src.into(), data_only: false }, &[s])
+                    .map_err(|rej| rej.error)?;
+                Ok::<_, Error>(())
+            })
+            .expect("g1");
+            let t1 = engine.submit_graph(g1).expect("submit g1");
+            let done1 = graph_done(engine, &t1);
+            assert_eq!(
+                outcomes_of(&done1),
+                vec![
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(0),
+                ]
+            );
+            let mut got1 = [0_u8; 5];
+            read1.read_exact(&mut got1).expect("read1");
+            assert_eq!(&got1, b"hello");
+            assert_eq!(engine.linked_chains(), Some(initial_links.saturating_add(1)));
+        })
+        .expect("uring splice");
+        assert_fused_pipe_pair(URING);
+
+        for backends in [EPOLL, POOL] {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+                assert!(!engine.plan_caps().has_splice);
+                let src = engine.register_as::<Seekable>(memfd()).expect("src");
+                let (_r, write) = std::io::pipe().expect("pipe");
+                let write = engine.register_as::<Sequential>(OwnedFd::from(write)).expect("write");
+                let fallback = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.send_sequential(write, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("fallback");
+                let expected_err =
+                    if backends == EPOLL { ErrorKind::Busy } else { ErrorKind::Unsupported };
+                assert_eq!(
+                    engine.submit_graph(fallback).expect_err("unfused fallback").error.kind(),
+                    expected_err
+                );
+            })
+            .expect("fallback caps");
+        }
+    }
+
+    #[test]
+    fn graph_does_not_fuse_non_pipe_sequential_or_fanout() {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        for &backends in &POLLERS {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(0), |engine| {
+                let src = engine.register_as::<Seekable>(memfd()).expect("src");
+                let dst1 = engine.register_as::<Seekable>(memfd()).expect("dst1");
+                let dst2 = engine.register_as::<Seekable>(memfd()).expect("dst2");
+                let (sock_a, _peer_a) = UnixStream::pair().expect("pair_a");
+                let sock_a =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_a)).expect("sock_a");
+                let (sock_b, _peer_b) = UnixStream::pair().expect("pair_b");
+                let sock_b =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_b)).expect("sock_b");
+
+                let file_to_sock = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.send_sequential(sock_a, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("file_to_sock");
+                assert_eq!(
+                    engine.submit_graph(file_to_sock).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let sock_to_file = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.write_seekable(dst1, 0, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_file");
+                assert_eq!(
+                    engine.submit_graph(sock_to_file).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let sock_to_sock = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.send_sequential(sock_b, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_sock");
+                assert_eq!(
+                    engine.submit_graph(sock_to_sock).expect_err("no fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+
+                let fanout = OpGraph::build(|g| {
+                    let r = g.read_seekable(src, 0, 4, &[])?;
+                    g.write_seekable(dst1, 0, r, &[])?;
+                    g.write_seekable(dst2, 0, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("fanout");
+                assert_eq!(
+                    engine.submit_graph(fanout).expect_err("fanout does not fuse").error.kind(),
+                    ErrorKind::Busy
+                );
+            })
+            .expect("engine 0 bufs");
+
+            Engine::<Heap>::scope(&PCB, &config(backends).with_handoff_buffers(2), |engine| {
+                let total = engine.handoff_buffers_total();
+                let (sock_a, mut peer_a) = UnixStream::pair().expect("pair_a");
+                let sock_a =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_a)).expect("sock_a");
+                let (sock_b, mut peer_b) = UnixStream::pair().expect("pair_b");
+                let sock_b =
+                    engine.register_as::<Sequential>(OwnedFd::from(sock_b)).expect("sock_b");
+                peer_a.write_all(b"ping").expect("write peer_a");
+                let sock_to_sock = OpGraph::build(|g| {
+                    let r = g.recv_sequential(sock_a, 4, &[])?;
+                    g.send_sequential(sock_b, r, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("sock_to_sock");
+                let t = engine.submit_graph(sock_to_sock).expect("submit");
+                let done = graph_done(engine, &t);
+                assert_eq!(
+                    outcomes_of(&done),
+                    vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+                );
+                let mut got = [0_u8; 4];
+                peer_b.read_exact(&mut got).expect("read peer_b");
+                assert_eq!(&got, b"ping");
+                assert_eq!(engine.handoff_buffers_available(), total);
+            })
+            .expect("engine with bufs");
+        }
+    }
+
+    fn assert_linked_handoffs(engine: &mut Engine<'_, Heap>, baseline_links: u64) {
+        use crate::resource::{Seekable, Sequential};
+        use std::io::{ErrorKind as IoErrorKind, Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        let full_src = memfd();
+        put(&full_src, b"link");
+        let full_src = engine.register_as::<Seekable>(full_src).expect("full_src");
+        let (sock, mut peer) = UnixStream::pair().expect("pair");
+        peer.set_nonblocking(true).expect("nonblock");
+        let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+        let g_full = OpGraph::build(|g| {
+            let r = g.read_seekable(full_src, 0, 4, &[])?;
+            g.send_sequential(sock, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_full");
+        let t_full = engine.submit_graph(g_full).expect("submit g_full");
+        assert_eq!(engine.linked_chains(), Some(baseline_links.saturating_add(1)));
+        let done_full = graph_done(engine, &t_full);
+        assert_eq!(
+            outcomes_of(&done_full),
+            vec![TerminalOutcome::Completed(4), TerminalOutcome::Completed(4)]
+        );
+        let mut got = [0_u8; 4];
+        peer.read_exact(&mut got).expect("read peer");
+        assert_eq!(&got, b"link");
+
+        // Short file ReadSeekable -> SendSequential(socket): kernel breaks link and cancels send.
+        let short_src = memfd();
+        put(&short_src, b"abc");
+        let short_src = engine.register_as::<Seekable>(short_src).expect("short_src");
+        let g_short = OpGraph::build(|g| {
+            let r = g.read_seekable(short_src, 0, 8, &[])?;
+            g.send_sequential(sock, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_short");
+        let t_short = engine.submit_graph(g_short).expect("submit g_short");
+        assert_eq!(engine.linked_chains(), Some(baseline_links.saturating_add(2)));
+        let done_short = graph_done(engine, &t_short);
+        assert_eq!(outcomes_of(&done_short), vec![TerminalOutcome::Completed(3), SKIPPED]);
+        let mut probe = [0_u8; 1];
+        assert_eq!(peer.read(&mut probe).expect_err("empty").kind(), IoErrorKind::WouldBlock);
+        assert_eq!(engine.handoff_buffers_available(), engine.handoff_buffers_total());
+
+        // RecvSequential(socket) never links forward.
+        peer.write_all(b"hi").expect("write hi");
+        let dst = memfd();
+        let dst_kept = dst.try_clone().expect("dup");
+        let dst = engine.register_as::<Seekable>(dst).expect("dst");
+        let g_recv = OpGraph::build(|g| {
+            let r = g.recv_sequential(sock, 2, &[])?;
+            g.write_seekable(dst, 0, r, &[])?;
+            Ok::<_, Error>(())
+        })
+        .expect("g_recv");
+        let t_recv = engine.submit_graph(g_recv).expect("submit g_recv");
+        assert_eq!(
+            engine.linked_chains(),
+            Some(baseline_links.saturating_add(2)),
+            "recv never starts a link"
+        );
+        let done_recv = graph_done(engine, &t_recv);
+        assert_eq!(
+            outcomes_of(&done_recv),
+            vec![TerminalOutcome::Completed(2), TerminalOutcome::Completed(2)]
+        );
+        assert_eq!(file_contents(&dst_kept, 4), b"hi");
+    }
+
+    #[test]
+    fn graph_lowers_linear_chains_to_io_uring_links() {
+        each(&[URING], |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let g1 = OpGraph::build(|g| {
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                let w2 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[w1],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(2)),
+                        offset: Some(0),
+                    },
+                    &[w2],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g1");
+            let t1 = engine.submit_graph(g1).expect("submit g1");
+            assert_eq!(engine.linked_chains(), Some(1));
+            let mut done1 = graph_done(engine, &t1);
+            assert_eq!(
+                outcomes_of(&done1),
+                vec![
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(2),
+                ]
+            );
+            let Done::Read(rbuf) = done1.remove(2).done else { panic!("read") };
+            assert_eq!(rbuf.as_slice(), b"ab");
+
+            assert_linked_handoffs(engine, 1);
+
+            // Blocking linked chain cancel.
+            let g_block = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"Z"), offset: Some(3) },
+                    &[wait],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g_block");
+            let mut t_block = engine.submit_graph(g_block).expect("submit g_block").into_iter();
+            assert_eq!(engine.linked_chains(), Some(4));
+            let w_ticket = t_block.next().expect("wait");
+            let _c_ticket = engine.cancel(w_ticket);
+            let b0 = only(engine);
+            let b1 = only(engine);
+            assert!([b0.outcome, b1.outcome].contains(&SKIPPED));
+            assert!(
+                [b0.outcome, b1.outcome].iter().any(|o| matches!(o, TerminalOutcome::Canceled(_)))
+            );
+            assert_eq!(file_contents(&file, 4).get(3), None);
+            assert!(engine.graphs.is_empty());
+        });
+    }
+
+    #[test]
+    fn graph_links_chunk_and_keep_inline_and_teardown() {
+        // Long linear chain exceeding `sq_entries` (8) chunks across 2 links (`[0..8]`, `[8..10]`).
+        let small_sq =
+            Config::default().with_capacity(16).with_ring_entries(8).with_backends(URING);
+        Engine::<Heap>::scope(&PCB, &small_sq, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let long = OpGraph::build(|g| {
+                let mut prev = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"0"), offset: Some(0) },
+                    &[],
+                )?;
+                for i in 1_u8..=9 {
+                    let ch = [b'0'.saturating_add(i)];
+                    prev = g.add(
+                        SyscallOp::Write {
+                            target: id.into(),
+                            buf: filled(&ch),
+                            offset: Some(u64::from(i) * 2),
+                        },
+                        &[prev],
+                    )?;
+                }
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("long");
+            let tickets = engine.submit_graph(long).expect("submit long");
+            let done = graph_done(engine, &tickets);
+            assert!(done.iter().all(|c| c.outcome == TerminalOutcome::Completed(1)));
+            assert_eq!(engine.linked_chains(), Some(2), "chains chunk at sq_entries");
+            assert_eq!(file_contents(&file, 20), b"0\x001\x002\x003\x004\x005\x006\x007\x008\x009");
+        })
+        .expect("small_sq");
+
+        // `WITH_INLINE` preserves `Inline` priority instead of merging inline ops into links.
+        let with_inline = config(URING.union(BackendMask::INLINE));
+        Engine::<Heap>::scope(&PCB, &with_inline, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let dev_null = registered_device(engine, "/dev/null").id();
+            let g_inline = OpGraph::build(|g| {
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                    &[],
+                )?;
+                let inline_op = g.add(
+                    SyscallOp::Write { target: dev_null.into(), buf: filled(b"i"), offset: None },
+                    &[w1],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                    &[inline_op],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("g_inline");
+            let tickets = engine.submit_graph(g_inline).expect("submit g_inline");
+            assert_eq!(
+                engine.linked_chains(),
+                Some(0),
+                "inline device write must not be pulled into a link"
+            );
+            let done = graph_done(engine, &tickets);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                    TerminalOutcome::Completed(1),
+                ]
+            );
+            assert_eq!(file_contents(&file, 4), b"ab");
+        })
+        .expect("with_inline");
+    }
+
+    #[test]
+    fn graph_linked_chain_teardown_drains_and_writes_nothing() {
+        let clean_file = memfd();
+        Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+            let id = engine.register(clean_file.try_clone().expect("dup")).expect("register");
+            let g = OpGraph::build(|g| {
+                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[wait],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("clean");
+            let _t = engine.submit_graph(g).expect("submit");
+        })
+        .expect("clean scope");
+        assert_eq!(file_contents(&clean_file, 1), b"");
+
+        let panic_file = memfd();
+        let panic_file_kept = panic_file.try_clone().expect("dup");
+        let unwound = std::panic::catch_unwind(|| {
+            Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+                let id = engine.register(panic_file).expect("register");
+                let g = OpGraph::build(|g| {
+                    let wait =
+                        g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
+                    g.add(
+                        SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+                        &[wait],
+                    )?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("panic");
+                let _t = engine.submit_graph(g).ok();
+                panic!("unwind with linked chain");
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(file_contents(&panic_file_kept, 1), b"");
+    }
+
+    struct DirectScratch {
+        path: std::path::PathBuf,
+        dir: OwnedFd,
+    }
+
+    impl DirectScratch {
+        fn new(name: &str) -> Self {
+            static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::path::PathBuf::from("/var/tmp")
+                .join(format!("charon-direct-{name}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create /var/tmp direct scratch dir");
+            let dir = File::open(&path).expect("open /var/tmp direct scratch dir").into();
+            Self { path, dir }
+        }
+    }
+
+    impl Drop for DirectScratch {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
+        let mask = align.saturating_sub(1);
+        for extra in 0..16_usize {
+            let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
+            if (candidate.raw_parts().0.addr().get() & mask) != 0 {
+                return candidate;
+            }
+        }
+        // Fallback guaranteed unaligned against any >= 2 alignment via tiny heap.
+        IoBuf::new(Heap::new(0))
+    }
+
+    #[test]
+    fn direct_io_open_write_read_on_all_primaries() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("rw");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("obol-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit OpenAt(Direct)");
+            let fd = created(only(engine));
+
+            let file_id = engine.register_as::<Seekable>(fd).expect("register Seekable").id();
+            let align = engine
+                .direct_align(file_id)
+                .expect("direct_align lookup")
+                .expect("descriptor opened with OpenSetup::direct must report DirectAlign");
+            assert!(align.mem_align().is_power_of_two());
+            assert!(align.offset_align().is_power_of_two());
+            assert!(align.len_align().is_power_of_two());
+
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let offset = u64::try_from(align.offset_align().get()).expect("usize fits u64");
+
+            let mut wbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let pattern: Vec<u8> =
+                (0..chunk).map(|i| u8::try_from(i % 251).expect("mod fits u8")).collect();
+            wbuf.fill_from(&pattern);
+
+            let _wt = engine
+                .submit(SyscallOp::WriteDirect { target: file_id.into(), buf: wbuf, offset })
+                .expect("submit WriteDirect");
+            let wdone = only(engine);
+            let expected_u32 = u32::try_from(chunk).expect("chunk fits u32");
+            assert_eq!(wdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::WriteDirect(wbuf) = wdone.done else { panic!("expected Done::WriteDirect") };
+            assert_eq!(wbuf.as_slice(), pattern);
+
+            let rbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let _rt = engine
+                .submit(SyscallOp::ReadDirect { target: file_id.into(), buf: rbuf, offset })
+                .expect("submit ReadDirect");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::ReadDirect(rbuf) = rdone.done else { panic!("expected Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), pattern);
+
+            // Aligned zero-length ReadDirect and WriteDirect succeed cleanly as 0 bytes.
+            let empty_aligned =
+                IoBuf::new(Heap::aligned(0, align.mem_align().get()).expect("empty aligned heap"));
+            let _et = engine
+                .submit(SyscallOp::WriteDirect {
+                    target: file_id.into(),
+                    buf: empty_aligned,
+                    offset: 0,
+                })
+                .expect("submit empty aligned WriteDirect");
+            let zero_write = only(engine);
+            assert_eq!(zero_write.outcome, TerminalOutcome::Completed(0));
+            let Done::WriteDirect(empty_aligned) = zero_write.done else {
+                panic!("Done::WriteDirect")
+            };
+
+            let _ert = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: file_id.into(),
+                    buf: empty_aligned.reset(),
+                    offset: 0,
+                })
+                .expect("submit empty aligned ReadDirect");
+            let zero_read = only(engine);
+            assert_eq!(zero_read.outcome, TerminalOutcome::Completed(0));
+            let Done::ReadDirect(empty_aligned) = zero_read.done else {
+                panic!("Done::ReadDirect")
+            };
+            assert_eq!(empty_aligned.as_slice(), []);
+
+            // Borrowed direct descriptor also works when probed at submit time.
+            let owned = engine.unregister(file_id).expect("unregister");
+            assert_eq!(
+                engine.direct_align(file_id).expect_err("stale id"),
+                Error::new(ErrorKind::BadDescriptor)
+            );
+            let rbuf2 =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let _bt = engine
+                .submit(SyscallOp::ReadDirect { target: owned.as_fd().into(), buf: rbuf2, offset })
+                .expect("submit ReadDirect on borrowed O_DIRECT fd");
+            let bdone = only(engine);
+            assert_eq!(bdone.outcome, TerminalOutcome::Completed(expected_u32));
+            let Done::ReadDirect(rbuf2) = bdone.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf2.as_slice(), pattern);
+        });
+    }
+
+    #[test]
+    fn direct_io_open_handles_fs_support_and_failures_cleanly() {
+        each(&ALL, |engine| {
+            // 1. `/tmp` (tmpfs): older Linux returns EINVAL (`InvalidInput`) for
+            // `O_DIRECT`; newer Linux supports `O_DIRECT` on tmpfs. Either way
+            // the engine returns the path intact and enforces the mode.
+            let tmp = Scratch::new("tmpfs-direct");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(tmp.dir.as_fd().into()),
+                    path: path("tmpfs-nope"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let done = only(engine);
+            match (done.outcome, done.done) {
+                (
+                    TerminalOutcome::Failed { error, .. },
+                    Done::OpenAt { file: None, path: back },
+                ) => {
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                    assert_eq!(back.as_c_str(), c"tmpfs-nope");
+                }
+                (TerminalOutcome::Completed(0), Done::OpenAt { file: Some(fd), path: back }) => {
+                    assert_eq!(back.as_c_str(), c"tmpfs-nope");
+                    let reg = engine.register_as::<Seekable>(fd).expect("register");
+                    assert!(engine.direct_align(reg).expect("direct_align").is_some());
+                }
+                (outcome, other) => panic!("unexpected tmpfs direct result: {outcome:?} {other:?}"),
+            }
+
+            // 2. Missing path with `OpenSetup::direct()` returns `NotFound`
+            // and hands `path` back intact.
+            let direct_dir = DirectScratch::new("missing");
+            let _missing = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(direct_dir.dir.as_fd().into()),
+                    path: path("does-not-exist"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::OpenExisting,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit missing");
+            let done = only(engine);
+            assert_failed(done.outcome, ErrorKind::NotFound);
+            let Done::OpenAt { file: None, path: back } = done.done else {
+                panic!("expected Done::OpenAt {{ file: None, .. }}");
+            };
+            assert_eq!(back.as_c_str(), c"does-not-exist");
+        });
+    }
+
+    #[test]
+    fn direct_io_slab_fixed_buffers_on_io_uring() {
+        let slab = slab();
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+            assert_eq!(engine.register_slab(&slab).expect("register_slab"), Pinning::Pinned);
+            let scratch = DirectScratch::new("slab");
+            let _ticket = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("slab-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit OpenAt(Direct)");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else {
+                panic!("expected opened fd");
+            };
+            let id = engine.register_as::<Seekable>(fd).expect("register Seekable").id();
+            let align = engine.direct_align(id).expect("direct_align").expect("direct mode");
+
+            let mut wbuf = IoBuf::new(slab.take().expect("granule"));
+            assert!(wbuf.capacity() >= align.len_align().get());
+            let fill = vec![0xa5_u8; wbuf.capacity()];
+            wbuf.fill_from(&fill);
+
+            let expected_len = u32::try_from(fill.len()).expect("granule fits u32");
+            let _wt = engine
+                .submit(SyscallOp::WriteDirect { target: id.into(), buf: wbuf, offset: 0 })
+                .expect("submit fixed WriteDirect");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(expected_len));
+
+            let rbuf = IoBuf::new(slab.take().expect("second granule"));
+            let _rt = engine
+                .submit(SyscallOp::ReadDirect { target: id.into(), buf: rbuf, offset: 0 })
+                .expect("submit fixed ReadDirect");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_len));
+            assert_eq!(
+                engine.fixed_transfers(),
+                Some(2),
+                "both direct transfers used fixed buffers"
+            );
+            let Done::ReadDirect(rbuf) = rdone.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), fill);
+        })
+        .expect("engine");
+    }
+
+    #[expect(clippy::panic, reason = "test helper fails if rejected operation variant changes")]
+    fn assert_direct_invalid_ops<'e>(
+        engine: &mut Engine<'e, Heap>,
+        direct_id: Registered<'e, Seekable>,
+        cached_id: Registered<'e, Seekable>,
+        align: crate::direct::DirectAlign,
+    ) {
+        let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+        let aligned_heap = Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap");
+
+        // 1. ReadDirect on a cached descriptor is rejected.
+        let rej = engine
+            .submit(SyscallOp::ReadDirect {
+                target: cached_id.into(),
+                buf: IoBuf::new(aligned_heap),
+                offset: 0,
+            })
+            .expect_err("ReadDirect on cached fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::ReadDirect { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        // 2. Cached Read / Write on a direct descriptor are rejected.
+        let rej = engine
+            .submit(SyscallOp::Read {
+                target: direct_id.into(),
+                buf: returned_buf,
+                offset: Some(0),
+            })
+            .expect_err("cached Read on direct fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Read { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        let mut wbuf = returned_buf;
+        wbuf.fill_from(&vec![0x11_u8; chunk]);
+        let rej = engine
+            .submit(SyscallOp::Write { target: direct_id.into(), buf: wbuf, offset: Some(0) })
+            .expect_err("cached Write on direct fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Write { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+        // 3. Unaligned file offset is rejected without starting I/O.
+        let rej = engine
+            .submit(SyscallOp::WriteDirect {
+                target: direct_id.into(),
+                buf: returned_buf,
+                offset: 1,
+            })
+            .expect_err("unaligned offset must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+
+        // 4. Unaligned length and unaligned buffer pointer are rejected.
+        if align.len_align().get() > 1 {
+            let bad_len_buf = IoBuf::new(
+                Heap::aligned(chunk.saturating_sub(1), align.mem_align().get())
+                    .expect("aligned heap"),
+            );
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: direct_id.into(),
+                    buf: bad_len_buf,
+                    offset: 0,
+                })
+                .expect_err("unaligned capacity must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        }
+        if align.mem_align().get() > 1 {
+            let unaligned = alloc_unaligned_heap(chunk, align.mem_align().get());
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: direct_id.into(),
+                    buf: unaligned,
+                    offset: 0,
+                })
+                .expect_err("unaligned pointer must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(engine.in_flight(), 0);
+    }
+
+    #[test]
+    fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("reject");
+            let _t1 = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let direct_file = created(only(engine));
+            let direct_id = engine.register_as::<Seekable>(direct_file).expect("register direct");
+
+            let _t2 = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("cached"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::cached(),
+                })
+                .expect("submit");
+            let cached_file = created(only(engine));
+            let cached_id = engine.register_as::<Seekable>(cached_file).expect("register cached");
+
+            let align = engine.direct_align(direct_id).expect("ok").expect("direct");
+            assert_eq!(engine.direct_align(cached_id).expect("ok"), None);
+            assert_direct_invalid_ops(engine, direct_id, cached_id, align);
+
+            // Borrowed cached fd is also rejected on ReadDirect.
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let cached_owned = engine.unregister(cached_id).expect("unregister");
+            let aligned_buf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+            let rej = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: cached_owned.as_fd().into(),
+                    buf: aligned_buf,
+                    offset: 0,
+                })
+                .expect_err("ReadDirect on borrowed cached fd must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn direct_io_detach_and_adopt_preserves_direct_align() {
+        let scratch = DirectScratch::new("parcel");
+        let (parcel, expected_align, chunk) = Engine::<Heap>::scope(&PCB, &config(URING), |e1| {
+            let _t = e1
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("parcel-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let fd = created(only(e1));
+            let reg = e1.register_as::<Seekable>(fd).expect("register");
+            let align = e1.direct_align(reg).expect("ok").expect("direct");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mut wbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned"));
+            let payload = vec![0x3c_u8; chunk];
+            wbuf.fill_from(&payload);
+            let _w = e1
+                .submit(SyscallOp::WriteDirect { target: reg.into(), buf: wbuf, offset: 0 })
+                .expect("write");
+            assert_eq!(
+                only(e1).outcome,
+                TerminalOutcome::Completed(u32::try_from(chunk).expect("u32"))
+            );
+            let parcel = e1.detach(&PCB, reg).expect("detach");
+            (parcel, align, chunk)
+        })
+        .expect("e1");
+
+        Engine::<Heap>::scope(&PCB, &config(POOL), |e2| {
+            let reg2 = e2.adopt(parcel).expect("adopt");
+            assert_eq!(e2.direct_align(reg2), Ok(Some(expected_align)));
+            let rbuf = IoBuf::new(
+                Heap::aligned(chunk, expected_align.mem_align().get()).expect("aligned"),
+            );
+            let _r = e2
+                .submit(SyscallOp::ReadDirect { target: reg2.into(), buf: rbuf, offset: 0 })
+                .expect("read");
+            let done = only(e2);
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(u32::try_from(chunk).expect("u32"))
+            );
+            let Done::ReadDirect(rbuf) = done.done else { panic!("Done::ReadDirect") };
+            assert_eq!(rbuf.as_slice(), vec![0x3c_u8; chunk]);
+        })
+        .expect("e2");
+    }
+
+    fn vectored_vec<S: KernelSource>(
+        items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
+    ) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
+        items.into_iter().collect()
+    }
+
+    #[test]
+    fn vectored_readv_writev_across_all_backends() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+            let wbufs = vectored_vec([filled(b"alpha-"), filled(b"beta-"), filled(b"gamma")]);
+            let ticket = engine
+                .submit(SyscallOp::Writev { target, bufs: wbufs, offset: Some(0) })
+                .expect("writev");
+            let wdone = only(engine);
+            assert_eq!(wdone.cookie, ticket.cookie());
+            assert_eq!(wdone.outcome, TerminalOutcome::Completed(16));
+            let Done::Writev(returned_w) = wdone.done else { panic!("not writev") };
+            assert_eq!(returned_w.len(), 3);
+            assert_eq!(file_contents(&file, 16), b"alpha-beta-gamma");
+
+            let rbufs = vectored_vec([
+                IoBuf::new(Heap::new(4)),
+                IoBuf::new(Heap::new(1)),
+                IoBuf::new(Heap::new(16)),
+            ]);
+            let _rticket = engine
+                .submit(SyscallOp::Readv { target, bufs: rbufs, offset: Some(6) })
+                .expect("readv");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(10));
+            let Done::Readv(returned_r) = rdone.done else { panic!("not readv") };
+            assert_eq!(returned_r[0].as_slice(), b"beta");
+            assert_eq!(returned_r[1].as_slice(), b"-");
+            assert_eq!(returned_r[2].as_slice(), b"gamma");
+        });
+
+        // Streaming pipes with offset: None and EOF zero-trailing segments.
+        each(&POLLERS, |engine| {
+            let (reader, writer) = std::io::pipe().expect("pipe");
+            let wbufs = vectored_vec([filled(b"hi-"), filled(b"pipe")]);
+            let _wt = engine
+                .submit(SyscallOp::Writev {
+                    target: writer.as_fd().into(),
+                    bufs: wbufs,
+                    offset: None,
+                })
+                .expect("pipe writev");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
+            drop(writer);
+
+            let rbufs = vectored_vec([
+                IoBuf::new(Heap::new(3)),
+                IoBuf::new(Heap::new(10)),
+                IoBuf::new(Heap::new(4)),
+            ]);
+            let _rt = engine
+                .submit(SyscallOp::Readv {
+                    target: reader.as_fd().into(),
+                    bufs: rbufs,
+                    offset: None,
+                })
+                .expect("pipe readv");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(7));
+            let Done::Readv(returned) = rdone.done else { panic!("not readv") };
+            assert_eq!(returned[0].as_slice(), b"hi-");
+            assert_eq!(returned[1].as_slice(), b"pipe");
+            assert_eq!(returned[2].as_slice(), []);
+        });
+    }
+
+    #[test]
+    fn vectored_validation_rejects_and_returns_buffers() {
+        struct FakeSource {
+            cap: usize,
+            prot: Protection,
+        }
+        // SAFETY: tests use this only for validation before submission; the
+        // engine rejects it in `describe` and never sends its pointer to a driver.
+        unsafe impl KernelSource for FakeSource {
+            fn as_ptr(&self) -> NonNull<u8> {
+                NonNull::dangling()
+            }
+            fn protection(&self) -> Protection {
+                self.prot
+            }
+        }
+        // SAFETY: tests inspect capacity only.
+        unsafe impl OpaqueSource for FakeSource {
+            fn capacity(&self) -> usize {
+                self.cap
+            }
+        }
+
+        each(&[URING], |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+
+            // Empty `bufs` rejected.
+            let empty_r = engine
+                .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
+                .expect_err("empty readv");
+            assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
+            let empty_w = engine
+                .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
+                .expect_err("empty writev");
+            assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
+
+            // Zero-capacity segment in Readv rejected, both buffers returned.
+            let r_zero = vectored_vec([IoBuf::new(Heap::new(4)), IoBuf::new(Heap::new(0))]);
+            let rej_r = engine
+                .submit(SyscallOp::Readv { target, bufs: r_zero, offset: Some(0) })
+                .expect_err("zero seg readv");
+            assert_eq!(rej_r.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::Readv { bufs, .. } = rej_r.op else { panic!("readv") };
+            assert_eq!(bufs.len(), 2);
+
+            // Zero-length filled buffer in Writev rejected, both returned.
+            let w_zero = vectored_vec([filled(b"ok"), IoBuf::new(Heap::new(4))]);
+            let rej_w = engine
+                .submit(SyscallOp::Writev { target, bufs: w_zero, offset: Some(0) })
+                .expect_err("zero seg writev");
+            assert_eq!(rej_w.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::Writev { bufs, .. } = rej_w.op else { panic!("writev") };
+            assert_eq!(bufs.len(), 2);
+        });
+
+        Engine::<FakeSource>::scope(&PCB, &config(URING), |engine| {
+            let file = memfd();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+            // Read-only buffer in Readv rejected.
+            let ro = IoBuf::new(FakeSource { cap: 8, prot: Protection::ReadOnly });
+            let rw = IoBuf::new(FakeSource { cap: 8, prot: Protection::ReadWrite });
+            let rej_ro = engine
+                .submit(SyscallOp::Readv { target, bufs: vectored_vec([rw, ro]), offset: Some(0) })
+                .expect_err("read-only readv");
+            assert_eq!(rej_ro.error.kind(), ErrorKind::InvalidInput);
+
+            // Total byte sum exceeding `u32::MAX` rejected.
+            let big1 =
+                IoBuf::new(FakeSource { cap: usize_from(u32::MAX), prot: Protection::ReadWrite });
+            let big2 = IoBuf::new(FakeSource { cap: 1, prot: Protection::ReadWrite });
+            let rej_sum = engine
+                .submit(SyscallOp::Readv {
+                    target,
+                    bufs: vectored_vec([big1, big2]),
+                    offset: Some(0),
+                })
+                .expect_err("sum overflow");
+            assert_eq!(rej_sum.error.kind(), ErrorKind::InvalidInput);
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn vectored_multi_slab_fixed_and_fallback() {
+        use crate::slab::{GranuleOrder, PageSize};
+        type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
+
+        let order = GranuleOrder::new(3).expect("8-byte granules");
+        for &backends in &ALL {
+            let slab1 = Slab::new(order, 6, PageSize::Base).expect("slab1");
+            let slab2 = Slab::new(order, 4, PageSize::Base).expect("slab2");
+            Engine::<BufSet<'_>>::scope(&PCB, &config(backends), |engine| {
+                engine.register_slab(&slab1).expect("pin slab1");
+                engine.register_slab(&slab2).expect("pin slab2");
+                let file = memfd();
+                let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+                let uring = matches!(backends, b if b == URING);
+
+                // Single-slab segments trigger READV_FIXED / WRITEV_FIXED on io_uring.
+                let mut s1_a = IoBuf::new(slab1.take().expect("s1_a"));
+                s1_a.fill_from(b"slab1-a|");
+                let mut s1_b = IoBuf::new(slab1.take().expect("s1_b"));
+                s1_b.fill_from(b"slab1-b!");
+                let _tw = engine
+                    .submit(SyscallOp::Writev {
+                        target,
+                        bufs: vectored_vec([s1_a.widen(), s1_b.widen()]),
+                        offset: Some(0),
+                    })
+                    .expect("single-slab writev");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+                let r1_a = IoBuf::new(slab1.take().expect("r1_a")).widen::<BufSet<'_>, _>();
+                let r1_b = IoBuf::new(slab1.take().expect("r1_b")).widen::<BufSet<'_>, _>();
+                let _tr = engine
+                    .submit(SyscallOp::Readv {
+                        target,
+                        bufs: vectored_vec([r1_a, r1_b]),
+                        offset: Some(0),
+                    })
+                    .expect("single-slab readv");
+                let rdone = only(engine);
+                assert_eq!(rdone.outcome, TerminalOutcome::Completed(16));
+                let Done::Readv(ret) = rdone.done else { panic!("not readv") };
+                assert_eq!(ret[0].as_slice(), b"slab1-a|");
+                assert_eq!(ret[1].as_slice(), b"slab1-b!");
+                drop(ret);
+                if uring {
+                    assert_eq!(engine.fixed_vectored_transfers(), Some(2));
+                }
+
+                // Multi-slab (`slab1` + `slab2`) and mixed (`SlabSlice` + `Heap`) fall back to plain READV/WRITEV.
+                let mut m_a = IoBuf::new(slab1.take().expect("m_a"));
+                m_a.fill_from(b"multi-1:");
+                let mut m_b = IoBuf::new(slab2.take().expect("m_b"));
+                m_b.fill_from(b"multi-2!");
+                let _mw = engine
+                    .submit(SyscallOp::Writev {
+                        target,
+                        bufs: vectored_vec([m_a.widen(), m_b.widen()]),
+                        offset: Some(16),
+                    })
+                    .expect("multi-slab writev");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+                let mix_a = IoBuf::new(slab2.take().expect("mix_a")).widen::<BufSet<'_>, _>();
+                let mix_b = IoBuf::new(Heap::new(8)).widen::<BufSet<'_>, _>();
+                let _mr = engine
+                    .submit(SyscallOp::Readv {
+                        target,
+                        bufs: vectored_vec([mix_a, mix_b]),
+                        offset: Some(16),
+                    })
+                    .expect("mixed readv");
+                let mix_done = only(engine);
+                assert_eq!(mix_done.outcome, TerminalOutcome::Completed(16));
+                let Done::Readv(mut mret) = mix_done.done else { panic!("not readv") };
+                assert_eq!(mret.pop().expect("tail").as_slice(), b"multi-2!");
+                assert_eq!(mret.pop().expect("head").as_slice(), b"multi-1:");
+                if uring {
+                    assert_eq!(
+                        engine.fixed_vectored_transfers(),
+                        Some(2),
+                        "multi-slab and mixed must fall back to plain READV/WRITEV"
+                    );
+                }
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Fusion keeps Windows' page-list rule when a page size is given:
+    /// members must be whole pages at a page boundary and a run at most
+    /// `MAX_SCATTER_PAGES` pages; without one (every other target) only
+    /// contiguity and `MAX_IOV` limit it.
+    #[test]
+    fn vectored_fusion_keeps_the_page_list_rule() {
+        use crate::graph::NodeId;
+        use crate::sys::MAX_SCATTER_PAGES;
+
+        const PAGE: usize = 4096;
+        fn reads(id: ResourceId<'_>, bufs: [IoBuf<Heap, Unsubmitted>; 3]) -> OpGraph<'_, Heap> {
+            OpGraph::build(|g| {
+                let mut prev: Option<NodeId> = None;
+                let mut offset = 0_u64;
+                for buf in bufs {
+                    let len = u64::try_from(buf.raw_parts().1).expect("len");
+                    let deps: &[NodeId] = match &prev {
+                        Some(node) => core::slice::from_ref(node),
+                        None => &[],
+                    };
+                    let node = g.add(
+                        SyscallOp::Read { target: id.into(), buf, offset: Some(offset) },
+                        deps,
+                    )?;
+                    prev = Some(node);
+                    offset += len;
+                }
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph")
+        }
+        let aligned = |len| IoBuf::new(Heap::aligned(len, PAGE).expect("aligned"));
+        let both = steps::bit(1) | steps::bit(2);
+
+        each(&[EPOLL], |engine| {
+            let id = ResourceId::from(engine.register(memfd()).expect("register"));
+            // Whole aligned pages fuse with or without the rule.
+            let g = reads(id, [aligned(PAGE), aligned(2 * PAGE), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), both);
+
+            // A partial page fuses only without the rule (negative control).
+            let g = reads(id, [aligned(PAGE), aligned(512), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), 0);
+
+            // 64 + 64 pages reach the limit; a third member starts anew.
+            let half = MAX_SCATTER_PAGES / 2 * PAGE;
+            let g = reads(id, [aligned(half), aligned(half), aligned(PAGE)]);
+            assert_eq!(graph_vectored_mask(&g, None), both);
+            assert_eq!(graph_vectored_mask(&g, Some(PAGE)), steps::bit(1));
+        });
+    }
+
+    #[test]
+    fn opgraph_merges_linear_contiguous_chains_and_splits_short_outcomes() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+
+            // 1. Contiguous Write -> Write -> Write merges and writes full data.
+            let wg = OpGraph::build(|g| {
+                let w0 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"char"), offset: Some(0) },
+                    &[],
+                )?;
+                let w1 = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"on-"), offset: Some(4) },
+                    &[w0],
+                )?;
+                g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"vec"), offset: Some(7) },
+                    &[w1],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("wg");
+            let wt = engine.submit_graph(wg).expect("submit wg");
+            let wdone = graph_done(engine, &wt);
+            assert_eq!(
+                outcomes_of(&wdone),
+                vec![
+                    TerminalOutcome::Completed(4),
+                    TerminalOutcome::Completed(3),
+                    TerminalOutcome::Completed(3),
+                ]
+            );
+            assert_eq!(file_contents(&file, 10), b"charon-vec");
+
+            // 2. Contiguous Read -> Read -> Read with short EOF distributes bytes sequentially.
+            let rg = OpGraph::build(|g| {
+                let r0 = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(5)),
+                        offset: Some(0),
+                    },
+                    &[],
+                )?;
+                let r1 = g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(8)),
+                        offset: Some(5),
+                    },
+                    &[r0],
+                )?;
+                g.add(
+                    SyscallOp::Read {
+                        target: id.into(),
+                        buf: IoBuf::new(Heap::new(4)),
+                        offset: Some(13),
+                    },
+                    &[r1],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("rg");
+            let rt = engine.submit_graph(rg).expect("submit rg");
+            let mut rdone = graph_done(engine, &rt);
+            assert_eq!(
+                outcomes_of(&rdone),
+                vec![
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(5),
+                    TerminalOutcome::Completed(0),
+                ]
+            );
+            let Done::Read(b2) = rdone.remove(2).done else { panic!("r2") };
+            let Done::Read(b1) = rdone.remove(1).done else { panic!("r1") };
+            let Done::Read(b0) = rdone.remove(0).done else { panic!("r0") };
+            assert_eq!(b0.as_slice(), b"charo");
+            assert_eq!(b1.as_slice(), b"n-vec");
+            assert_eq!(b2.as_slice(), []);
+        });
+    }
+
+    #[test]
+    fn opgraph_merges_long_chains_and_cancel_returns_buffers() {
+        for &backends in &ALL {
+            let cfg = Config::default().with_capacity(32).with_backends(backends);
+            Engine::scope(&PCB, &cfg, |engine| {
+                // 3. Long contiguous chain > MAX_IOV (18 nodes) chunks cleanly (16 + 2).
+                let file2 = memfd();
+                let id2 = engine.register(file2.try_clone().expect("dup")).expect("register");
+                let long_w = OpGraph::build(|g| {
+                    let mut prev = g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"aa"),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    for idx in 1_u64..18 {
+                        let ch = [b'a'.saturating_add(u8::try_from(idx % 26).unwrap_or(0)); 2];
+                        prev = g.add(
+                            SyscallOp::Write {
+                                target: id2.into(),
+                                buf: filled(&ch),
+                                offset: Some(idx * 2),
+                            },
+                            &[prev],
+                        )?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("long_w");
+                let lwt = engine.submit_graph(long_w).expect("submit long_w");
+                let lwdone = graph_done(engine, &lwt);
+                assert!(lwdone.iter().all(|c| c.outcome == TerminalOutcome::Completed(2)));
+
+                let long_r = OpGraph::build(|g| {
+                    let mut prev = g.add(
+                        SyscallOp::Read {
+                            target: id2.into(),
+                            buf: IoBuf::new(Heap::new(2)),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    for idx in 1_u64..18 {
+                        prev = g.add(
+                            SyscallOp::Read {
+                                target: id2.into(),
+                                buf: IoBuf::new(Heap::new(2)),
+                                offset: Some(idx * 2),
+                            },
+                            &[prev],
+                        )?;
+                    }
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("long_r");
+                let lrt = engine.submit_graph(long_r).expect("submit long_r");
+                let reads_done = graph_done(engine, &lrt);
+                assert!(reads_done.iter().all(|c| c.outcome == TerminalOutcome::Completed(2)));
+                for (idx, item) in reads_done.into_iter().enumerate() {
+                    let Done::Read(buf) = item.done else { panic!("read") };
+                    let ch = b'a'.saturating_add(u8::try_from(idx % 26).unwrap_or(0));
+                    assert_eq!(buf.as_slice(), &[ch, ch]);
+                }
+
+                // 4. Cancel on a merged vectored partner returns every buffer cleanly.
+                let cancel_g = OpGraph::build(|g| {
+                    let w0 = g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"xy"),
+                            offset: Some(0),
+                        },
+                        &[],
+                    )?;
+                    g.add(
+                        SyscallOp::Write {
+                            target: id2.into(),
+                            buf: filled(b"zw"),
+                            offset: Some(2),
+                        },
+                        &[w0],
+                    )?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("cancel_g");
+                let mut ct = engine.submit_graph(cancel_g).expect("submit cancel_g");
+                let _c = engine.cancel(ct.remove(0));
+                let c1 = only(engine);
+                let c2 = only(engine);
+                assert!(matches!(c1.done, Done::Write(_)));
+                assert!(matches!(c2.done, Done::Write(_)));
+                assert!(engine.graphs.is_empty());
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn opgraph_non_contiguous_offsets_stay_separate() {
+        // 5. Non-contiguous offsets stay separate on io_uring (2 scalar fixed ops, 0 vectored).
+        let slab_nc = slab();
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(URING), |engine| {
+            engine.register_slab(&slab_nc).expect("pin");
+            let file = memfd();
+            let id = engine.register(file).expect("register");
+            let mut b0 = IoBuf::new(slab_nc.take().expect("b0"));
+            b0.fill_from(b"aa");
+            let mut b1 = IoBuf::new(slab_nc.take().expect("b1"));
+            b1.fill_from(b"bb");
+            let g = OpGraph::build(|g| {
+                let w0 =
+                    g.add(SyscallOp::Write { target: id.into(), buf: b0, offset: Some(0) }, &[])?;
+                g.add(SyscallOp::Write { target: id.into(), buf: b1, offset: Some(4) }, &[w0])?;
+                Ok::<_, Rejected<'_, '_, SlabSlice<'_>>>(())
+            })
+            .expect("non-contiguous");
+            let t = engine.submit_graph(g).expect("submit");
+            let done = graph_done(engine, &t);
+            assert_eq!(
+                outcomes_of(&done),
+                vec![TerminalOutcome::Completed(2), TerminalOutcome::Completed(2)]
+            );
+            assert_eq!(engine.fixed_transfers(), Some(2));
+            assert_eq!(engine.fixed_vectored_transfers(), Some(0));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn direct_vectored_io_on_btrfs() {
+        each(&ALL, |engine| {
+            let scratch = DirectScratch::new("vectored-direct");
+            let _open = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("vd-heap"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("open direct");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else {
+                panic!("expected fd");
+            };
+            let id = engine.register_as::<Seekable>(fd).expect("register").id();
+            let align = engine.direct_align(id).expect("direct_align").expect("direct");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mem = align.mem_align().get();
+
+            let mut w0 = IoBuf::new(Heap::aligned(chunk, mem).expect("w0"));
+            w0.fill_from(&vec![0x41_u8; chunk]);
+            let mut w1 = IoBuf::new(Heap::aligned(chunk, mem).expect("w1"));
+            w1.fill_from(&vec![0x52_u8; chunk]);
+            let wbufs = vectored_vec([w0, w1]);
+            let _wt = engine
+                .submit(SyscallOp::WritevDirect { target: id.into(), bufs: wbufs, offset: 0 })
+                .expect("writev direct");
+            let expected_total = u32::try_from(chunk * 2).expect("total u32");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(expected_total));
+
+            let r0 = Heap::aligned(chunk, mem).expect("r0");
+            let r1 = Heap::aligned(chunk, mem).expect("r1");
+            let rbufs = vectored_vec([IoBuf::new(r0), IoBuf::new(r1)]);
+            let _rt = engine
+                .submit(SyscallOp::ReadvDirect { target: id.into(), bufs: rbufs, offset: 0 })
+                .expect("readv direct");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_total));
+            let Done::ReadvDirect(rbufs) = rdone.done else { panic!("Done::ReadvDirect") };
+            assert!(rbufs[0].as_slice().iter().all(|&b| b == 0x41));
+            assert!(rbufs[1].as_slice().iter().all(|&b| b == 0x52));
+
+            let bad = alloc_unaligned_heap(chunk, mem);
+            let ok_seg = IoBuf::new(Heap::aligned(chunk, mem).expect("ok_seg"));
+            let rej = engine
+                .submit(SyscallOp::ReadvDirect {
+                    target: id.into(),
+                    bufs: vectored_vec([ok_seg, bad]),
+                    offset: 0,
+                })
+                .expect_err("unaligned segment must fail");
+            assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::ReadvDirect { bufs: back, .. } = rej.op else { panic!("op") };
+            assert_eq!(back.len(), 2);
+
+            let cached = memfd();
+            let cid = engine.register(cached).expect("register cached");
+            let c_rej = engine
+                .submit(SyscallOp::ReadvDirect { target: cid.into(), bufs: back, offset: 0 })
+                .expect_err("ReadvDirect on cached fd must fail");
+            assert_eq!(c_rej.error.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn direct_vectored_fixed_and_graph_merge_on_btrfs() {
+        use crate::slab::{GranuleOrder, PageSize};
+        type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
+
+        let order = GranuleOrder::new(12).expect("4 KiB granules");
+        let slab1 = Slab::new(order, 4, PageSize::Base).expect("slab1");
+        let slab2 = Slab::new(order, 2, PageSize::Base).expect("slab2");
+        Engine::<BufSet<'_>>::scope(&PCB, &config(URING), |engine| {
+            engine.register_slab(&slab1).expect("pin slab1");
+            engine.register_slab(&slab2).expect("pin slab2");
+            let scratch = DirectScratch::new("vd-slab");
+            let _open = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("vd-slab-file"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("open direct");
+            let Done::OpenAt { file: Some(fd), .. } = only(engine).done else { panic!("fd") };
+            let id = engine.register_as::<Seekable>(fd).expect("register").id();
+
+            let mut s0 = IoBuf::new(slab1.take().expect("s0"));
+            s0.fill_from(&vec![0x11_u8; 4096]);
+            let mut s1 = IoBuf::new(slab1.take().expect("s1"));
+            s1.fill_from(&vec![0x22_u8; 4096]);
+            let graph = OpGraph::build(|g| {
+                let w0 = g.add(
+                    SyscallOp::WriteDirect { target: id.into(), buf: s0.widen(), offset: 0 },
+                    &[],
+                )?;
+                g.add(
+                    SyscallOp::WriteDirect { target: id.into(), buf: s1.widen(), offset: 4096 },
+                    &[w0],
+                )?;
+                Ok::<_, Rejected<'_, '_, BufSet<'_>>>(())
+            })
+            .expect("direct write graph");
+            let wt = engine.submit_graph(graph).expect("submit direct graph");
+            let wdone = graph_done(engine, &wt);
+            assert_eq!(
+                outcomes_of(&wdone),
+                vec![TerminalOutcome::Completed(4096), TerminalOutcome::Completed(4096)]
+            );
+            let before_mixed = engine.fixed_vectored_transfers().unwrap_or(0);
+
+            let m0 = IoBuf::new(slab1.take().expect("m0")).widen::<BufSet<'_>, _>();
+            let m1 = IoBuf::new(slab2.take().expect("m1")).widen::<BufSet<'_>, _>();
+            let _mt = engine
+                .submit(SyscallOp::ReadvDirect {
+                    target: id.into(),
+                    bufs: vectored_vec([m0, m1]),
+                    offset: 0,
+                })
+                .expect("multi-slab ReadvDirect");
+            let mdone = only(engine);
+            assert_eq!(mdone.outcome, TerminalOutcome::Completed(8192));
+            assert_eq!(engine.fixed_vectored_transfers(), Some(before_mixed));
+            let Done::ReadvDirect(mbufs) = mdone.done else { panic!("ReadvDirect") };
+            assert!(mbufs[0].as_slice().iter().all(|&b| b == 0x11));
+            assert!(mbufs[1].as_slice().iter().all(|&b| b == 0x22));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn supported_kinds_include_recv_multishot_when_stream_buffers_configured() {
+        for backends in [URING, EPOLL] {
+            let cfg = config(backends).with_stream_buffers(8);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                assert!(engine.supports(SyscallOpKind::AcceptMultishot));
+                assert!(engine.supports(SyscallOpKind::RecvMultishot));
+            })
+            .expect("engine");
+        }
+        let pool_cfg = config(POOL).with_stream_buffers(8);
+        Engine::<Heap>::scope(&PCB, &pool_cfg, |engine| {
+            assert!(!engine.supports(SyscallOpKind::AcceptMultishot));
+            assert!(!engine.supports(SyscallOpKind::RecvMultishot));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() {
+        use rustix::net::sockopt;
+
+        use crate::options::AcceptFlags;
+
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+
+        each(&POLLERS, |engine| {
+            let (listener, address) = listener();
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: Some(&setup) })
+                .expect("accept with setup");
+            let _client = std::net::TcpStream::connect(address).expect("connect");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let accepted = created(done);
+            assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+
+            // Applying `TCP_NODELAY` on a Unix domain socket fails `apply_accept`,
+            // drops the accepted fd, and turns the completion into `Failed`.
+            let scratch = DirectScratch::new("accept-unix-err");
+            let sock_path = scratch.path.join("listener.sock");
+            let unix_listener =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix");
+            unix_listener.set_nonblocking(true).expect("nonblocking");
+            let _bad_accept = engine
+                .submit(SyscallOp::Accept {
+                    target: unix_listener.as_fd().into(),
+                    setup: Some(&setup),
+                })
+                .expect("submit unix accept");
+            let _unix_client =
+                std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
+            let bad_done = only(engine);
+            assert!(matches!(
+                bad_done.outcome,
+                TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+            ));
+            assert!(matches!(bad_done.done, Done::Accept(None)));
+        });
+    }
+
+    #[test]
+    fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
+        use rustix::net::sockopt;
+
+        use crate::options::AcceptFlags;
+
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::AcceptMultishot);
+                }
+                let (listener, address) = listener();
+                let id = engine.register(listener).expect("register listener");
+                let ticket =
+                    engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
+                assert_eq!(ticket.kind(), StreamKind::Accept);
+                // `wait()` returns `Idle` because no single-shot ops are in flight.
+                assert!(engine.wait().expect("wait single-shot").is_none());
+
+                let mut clients = Vec::new();
+                for _ in 0..3 {
+                    let client = std::net::TcpStream::connect(address).expect("connect");
+                    clients.push(client);
+                    let ev = engine.wait_stream_event().expect("wait stream").expect("event");
+                    assert_eq!(ev.id, ticket.id());
+                    assert!(ev.more);
+                    assert!(!ev.is_terminal());
+                    let StreamItem::Accept(accepted) = ev.item else {
+                        panic!("expected StreamItem::Accept");
+                    };
+                    assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+                }
+
+                // Cancelling ends the stream with a terminal event and frees the registration.
+                let _canceling = engine.cancel_stream(ticket);
+                {
+                    let end =
+                        engine.wait_stream_event().expect("wait cancel").expect("terminal event");
+                    assert!(end.is_terminal());
+                    assert!(!end.more);
+                    assert!(matches!(end.item, StreamItem::Ended));
+                    assert!(matches!(end.terminal, Some(TerminalOutcome::Canceled(_))));
+                }
+                drop(engine.unregister(id).expect("unregister after stream ended"));
+            })
+            .expect("engine");
+        }
+
+        each(&[POOL], |engine| {
+            let (listener, _) = listener();
+            let err = engine
+                .submit_accept_stream(listener.as_fd().into(), None)
+                .expect_err("pool cannot accept");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        });
+    }
+
+    /// A fallback accept stream whose next accept cannot start delivers the
+    /// connection it accepted, then ends failed with that start's error
+    /// rather than as if it had completed.
+    #[test]
+    fn accept_stream_reports_a_failed_restart() {
+        let cfg = config(URING).with_stream_buffers(4);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            engine.decline_on_uring(SyscallOpKind::AcceptMultishot);
+            let (listener, addr) = listener();
+            let ticket =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept stream");
+            // The single-shot accept is in flight; the next one will be refused.
+            engine.decline_on_uring(SyscallOpKind::Accept);
+            let _client = std::net::TcpStream::connect(addr).expect("connect");
+            {
+                let ev = engine.wait_stream_event().expect("wait").expect("accepted");
+                assert_eq!(ev.id, ticket.id());
+                assert!(ev.more, "the accepted connection is not the end");
+                assert!(matches!(ev.item, StreamItem::Accept(_)));
+            }
+            let end = engine.wait_stream_event().expect("wait").expect("end");
+            assert!(end.is_terminal());
+            assert!(matches!(end.item, StreamItem::Ended));
+            assert!(matches!(
+                end.terminal,
+                Some(TerminalOutcome::Failed { error, .. }) if error.kind() == ErrorKind::Unsupported
+            ));
+        })
+        .expect("engine");
+    }
+
+    #[test]
+    fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
+        use std::io::Write as _;
+
+        // Stream buffers must be configured for `submit_recv_stream`.
+        each(&[URING], |engine| {
+            let (left, _right) = tcp_pair();
+            let err = engine
+                .submit_recv_stream(left.as_fd().into())
+                .expect_err("zero stream buffers rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        });
+        Engine::<Heap>::scope(&PCB, &config(POOL).with_stream_buffers(4), |engine| {
+            let (left, _right) = tcp_pair();
+            let err = engine.submit_recv_stream(left.as_fd().into()).expect_err("pool cannot recv");
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        })
+        .expect("engine");
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let rx_id = engine.register(rx).expect("register rx");
+                let ticket = engine.submit_recv_stream(rx_id.into()).expect("recv stream");
+                assert_eq!(ticket.kind(), StreamKind::Recv);
+
+                // Send 10 distinct chunks through a 4-buffer ring/pool to verify wrap/recycle.
+                let mut total = 0_usize;
+                let mut chunks = 0_usize;
+                for seq in 0_u8..10 {
+                    let payload = [b'a' + seq; 17];
+                    tx.write_all(&payload).expect("write");
+                    while total < usize::from(seq + 1) * payload.len() {
+                        let ev = engine.wait_stream_event().expect("wait recv").expect("event");
+                        assert_eq!(ev.id, ticket.id());
+                        assert!(ev.more);
+                        let StreamItem::Recv(sbuf) = ev.item else {
+                            panic!("expected StreamItem::Recv, got {:?}", ev.item);
+                        };
+                        assert!(!sbuf.is_empty());
+                        total += sbuf.len();
+                        chunks += 1;
+                    }
+                }
+                assert_eq!(total, 170);
+                assert!(chunks >= 10);
+
+                // Closing the writer delivers EOF termination.
+                drop(tx);
+                loop {
+                    let ev = engine.wait_stream_event().expect("wait eof").expect("eof event");
+                    if ev.is_terminal() {
+                        assert!(matches!(ev.item, StreamItem::Ended));
+                        assert_eq!(ev.terminal, Some(TerminalOutcome::Completed(0)));
+                        break;
+                    }
+                }
+                drop(engine.unregister(rx_id).expect("unregister after eof"));
+
+                // Also test cancelling an active recv stream.
+                let (_tx2, rx2) = tcp_pair();
+                let ticket2 = engine.submit_recv_stream(rx2.as_fd().into()).expect("recv stream 2");
+                let _canceling = engine.cancel_stream(ticket2);
+                let end2 = engine.wait_stream_event().expect("wait cancel").expect("end event");
+                assert!(end2.is_terminal());
+                assert!(matches!(end2.item, StreamItem::Ended));
+                assert!(matches!(end2.terminal, Some(TerminalOutcome::Canceled(_))));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn recv_stream_single_buffer_pool_rearms_after_drop() {
+        use std::io::Write as _;
+
+        // Force software `StreamBufPool` fallback with capacity 1 on EPOLL and URING.
+        for backends in [EPOLL, URING] {
+            let cfg = config(backends).with_stream_buffers(1).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if backends == URING {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+
+                tx.write_all(b"first").expect("write 1");
+                {
+                    let ev1 = engine.wait_stream_event().expect("wait 1").expect("ev 1");
+                    assert!(ev1.more);
+                    let StreamItem::Recv(buf1) = ev1.item else {
+                        panic!("expected Recv");
+                    };
+                    assert_eq!(buf1.as_slice(), b"first");
+                }
+
+                tx.write_all(b"second").expect("write 2");
+                {
+                    let ev2 = engine.wait_stream_event().expect("wait 2").expect("ev 2");
+                    assert!(ev2.more);
+                    let StreamItem::Recv(buf2) = ev2.item else {
+                        panic!("expected Recv");
+                    };
+                    assert_eq!(buf2.as_slice(), b"second");
+                }
+                drop(tx);
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Received bytes no caller collected go back to the stream pool at
+    /// teardown, so the pool's slab is freed rather than kept for good.
+    #[test]
+    fn teardown_returns_undelivered_stream_buffers_to_the_pool() {
+        use std::io::Write as _;
+
+        for (backends, force_decline) in [(URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                // A first item, collected, re-arms the receive...
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.write_all(b"first").expect("write first");
+                assert_eq!(next_recv(engine), (true, Some(b"first".to_vec()), None));
+                // ...which completes with bytes nobody collects.
+                tx.write_all(b"unread").expect("write unread");
+                thread::sleep(Duration::from_millis(50));
+                // Collect the completion into the stream queue (epoll reads
+                // on readiness here), so the cancel in `drain` finds it done.
+                assert!(engine.reap().is_none(), "no single-shot work");
+                engine.drain().expect("drain");
+                assert_eq!(engine.stream_pool_available(), Some(4), "every buffer returned");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// Waits for the next event of a receive stream and returns what it
+    /// carried: `Some(bytes)` for a received item, `None` for `Ended`.
+    fn next_recv(
+        engine: &mut Engine<'_, Heap>,
+    ) -> (bool, Option<Vec<u8>>, Option<TerminalOutcome>) {
+        let ev = engine.wait_stream_event().expect("wait").expect("event");
+        assert!(!matches!(ev.item, StreamItem::Accept(_)), "accept item on a receive stream");
+        let bytes = match ev.item {
+            StreamItem::Recv(buf) => {
+                assert_eq!(
+                    buf.is_empty(),
+                    buf.buf_id().is_none(),
+                    "only an empty item holds no buffer"
+                );
+                Some(buf.as_slice().to_vec())
+            }
+            StreamItem::Ended | StreamItem::Accept(_) => None,
+        };
+        (ev.more, bytes, ev.terminal)
+    }
+
+    /// An empty datagram is an item, not the end: the stream delivers it
+    /// and the message after it, several times over (the native multishot,
+    /// which the kernel ends at zero bytes, is started again each time).
+    #[test]
+    fn recv_stream_delivers_empty_datagrams_and_goes_on() {
+        use std::os::unix::net::UnixDatagram;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = UnixDatagram::pair().expect("pair");
+                let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                for _ in 0..3 {
+                    tx.send(b"").expect("send empty");
+                    tx.send(b"next").expect("send next");
+                    assert_eq!(next_recv(engine), (true, Some(Vec::new()), None));
+                    assert_eq!(next_recv(engine), (true, Some(b"next".to_vec()), None));
+                }
+                let _canceling = engine.cancel_stream(ticket);
+                let (more, item, terminal) = next_recv(engine);
+                assert!(!more);
+                assert_eq!(item, None);
+                assert!(matches!(terminal, Some(TerminalOutcome::Canceled(_))));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// The native multishot started again after an empty datagram falls
+    /// back to single-shot receives when `io_uring` declines it.
+    #[test]
+    fn recv_stream_restart_after_empty_datagram_falls_back() {
+        use std::os::unix::net::UnixDatagram;
+
+        let cfg = config(URING).with_stream_buffers(4).with_stream_buffer_size(64);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let (tx, rx) = UnixDatagram::pair().expect("pair");
+            let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+            engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+            tx.send(b"").expect("send empty");
+            tx.send(b"next").expect("send next");
+            assert_eq!(next_recv(engine), (true, Some(Vec::new()), None));
+            assert_eq!(next_recv(engine), (true, Some(b"next".to_vec()), None));
+        })
+        .expect("engine");
+    }
+
+    /// A cancel racing an empty datagram ends the stream exactly once,
+    /// either cancelled or with the empty item as its last.
+    #[test]
+    fn recv_stream_cancel_racing_an_empty_datagram_ends_once() {
+        use std::os::unix::net::UnixDatagram;
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = UnixDatagram::pair().expect("pair");
+                let ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.send(b"").expect("send empty");
+                let _canceling = engine.cancel_stream(ticket);
+                loop {
+                    let (more, item, terminal) = next_recv(engine);
+                    if more {
+                        assert_eq!(item, Some(Vec::new()));
+                        continue;
+                    }
+                    assert!(matches!(
+                        (item, terminal),
+                        (None, Some(TerminalOutcome::Canceled(_)))
+                            | (Some(_), Some(TerminalOutcome::Completed(0)))
+                    ));
+                    break;
+                }
+                assert!(engine.wait_stream_event().expect("wait").is_none(), "ended once");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// `SOCK_SEQPACKET` keeps zero bytes as the end: its closed peer reads
+    /// exactly like an empty record, and only the end can be assumed
+    /// without looping forever (negative control for the datagram rule).
+    #[test]
+    fn recv_stream_seqpacket_ends_at_zero_bytes() {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+        for (backends, force_decline) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if force_decline {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = socketpair(
+                    AddressFamily::UNIX,
+                    SocketType::SEQPACKET,
+                    SocketFlags::CLOEXEC,
+                    None,
+                )
+                .expect("seqpacket");
+                let _ticket = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                rustix::net::send(&tx, b"rec", rustix::net::SendFlags::empty()).expect("send");
+                assert_eq!(next_recv(engine), (true, Some(b"rec".to_vec()), None));
+                drop(tx);
+                assert_eq!(next_recv(engine), (false, None, Some(TerminalOutcome::Completed(0))));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn stream_cq_headroom_enforces_reserve_and_teardown_drains_active_streams() {
+        // Reserve 30 of 32 CQ entries (ring_entries = 8 -> cq_entries = 32 -> reserve = 30
+        // leaves room for only 0 single-shot ops once 1 stream is active).
+        let cfg = Config::default()
+            .with_capacity(8)
+            .with_ring_entries(8)
+            .with_backends(URING)
+            .with_stream_buffers(4)
+            .with_stream_buffer_size(64)
+            .with_stream_cq_reserve(30);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let (listener, _) = listener();
+            let _accept_stream =
+                engine.submit_accept_stream(listener.as_fd().into(), None).expect("first stream");
+            let (_tx, rx) = tcp_pair();
+            let stream_full =
+                engine.submit_recv_stream(rx.as_fd().into()).expect_err("second stream exceeds CQ");
+            assert_eq!(stream_full.kind(), ErrorKind::Busy);
+
+            let single_full = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect_err("single-shot blocked by stream CQ reserve");
+            assert_eq!(single_full.error.kind(), ErrorKind::Busy);
+            // Exit scope with active uncancelled accept stream to verify `Engine::drain`.
+        })
+        .expect("engine drains active accept stream on drop");
+
+        // Also verify teardown drains an uncancelled active recv stream on EPOLL and URING.
+        for backends in [URING, EPOLL] {
+            let cfg2 = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
+            Engine::<Heap>::scope(&PCB, &cfg2, |engine| {
+                let (listener, _) = listener();
+                let (_tx, rx) = tcp_pair();
+                let _a =
+                    engine.submit_accept_stream(listener.as_fd().into(), None).expect("accept");
+                let _r = engine.submit_recv_stream(rx.as_fd().into()).expect("recv");
+            })
+            .expect("teardown drains active streams cleanly");
         }
     }
 }

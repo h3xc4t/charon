@@ -25,13 +25,14 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 use core::time::Duration;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::io_uring::{
-    IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags, IoringFeatureFlags, IoringFsyncFlags,
-    IoringOp, IoringOpFlags, IoringRegisterOp, IoringRsrcFlags, IoringSetupFlags, IoringSqFlags,
-    IoringSqeFlags, io_uring_cqe, io_uring_enter, io_uring_enter_arg, io_uring_files_update,
+    IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
+    IoringFeatureFlags, IoringFsyncFlags, IoringOp, IoringOpFlags, IoringRecvFlags,
+    IoringRegisterOp, IoringRsrcFlags, IoringSetupFlags, IoringSqFlags, IoringSqeFlags,
+    io_uring_cqe, io_uring_enter, io_uring_enter_arg, io_uring_files_update,
     io_uring_getevents_arg, io_uring_params, io_uring_ptr, io_uring_register,
     io_uring_rsrc_register, io_uring_rsrc_update2, io_uring_setup, io_uring_sqe,
     io_uring_user_data, iovec,
@@ -39,6 +40,7 @@ use rustix::io_uring::{
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
+use super::pbuf::{self, KernelPbufRing};
 use super::{
     Attachment, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, RawPath, Request, Start,
     Target, Wait,
@@ -48,8 +50,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::Error;
 use crate::num::usize_from;
-use crate::op::SyscallOpKind;
-use crate::op::UnlinkKind;
+use crate::op::{MAX_IOV, SyscallOpKind, UnlinkKind};
 use crate::slab::Pinning;
 use crate::slots::BySlot;
 
@@ -83,8 +84,26 @@ struct SignalRead {
 /// An entry, and the directories it names.
 struct Prepared {
     sqe: io_uring_sqe,
+    /// Raw SQE opcode byte for Linux 6.15+ opcodes absent from `IoringOp`
+    /// (`OP_READV_FIXED`, `OP_WRITEV_FIXED`), written directly to mmap'd ring
+    /// memory without forming an invalid `IoringOp` enum value.
+    raw_opcode: Option<u8>,
     dirs: Dirs,
+    #[cfg(test)]
+    fixed_vectored: bool,
 }
+
+/// `IORING_OP_READV_FIXED` (Linux 6.15); `rustix::io_uring::IoringOp` omits
+/// opcodes above 57 (`Listen`).
+const OP_READV_FIXED: u8 = 60;
+/// `IORING_OP_WRITEV_FIXED` (Linux 6.15).
+const OP_WRITEV_FIXED: u8 = 61;
+
+/// Buffer group identifier used for the driver's single multishot provided
+/// buffer ring.
+const STREAM_BGID: u16 = 0;
+
+const _: () = assert!(core::mem::offset_of!(io_uring_sqe, opcode) == 0);
 
 impl core::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -446,20 +465,31 @@ impl Ring {
     /// entry ([`submit_pending`](Self::submit_pending), `push`, or a poll)
     /// hands it over.
     ///
+    /// Like `stage`, overwriting byte 0 (`opcode`) in the shared ring slot
+    /// when `raw_opcode` is `Some` so newer kernel opcodes never inhabit
+    /// `IoringOp` in Rust.
+    ///
     /// # Safety
     ///
     /// Memory the SQE points at must stay valid until the operation's CQE
     /// has been popped.
-    unsafe fn stage(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
+    unsafe fn stage_raw(&mut self, sqe: io_uring_sqe, raw_opcode: Option<u8>) -> Result<(), Errno> {
         if !self.make_room(1) {
             return Err(Errno::BUSY);
         }
         let start = self.sq_tail().load(Ordering::Relaxed);
         let index = start & self.sq_mask;
         let slot = usize_from(index);
+        let entry = self.sqes.wrapping_add(slot);
         // SAFETY: `index` is below the entry count of the SQE array, and the
         // kernel does not read the slot before the tail moves past it.
-        unsafe { self.sqes.wrapping_add(slot).write(sqe) };
+        unsafe { entry.write(sqe) };
+        if let Some(opcode) = raw_opcode {
+            // SAFETY: `offset_of!(io_uring_sqe, opcode) == 0` is verified at
+            // compile time, and the mmap slot is written before `sq_tail`
+            // publishes it; Rust never reads back `sqe.opcode` afterwards.
+            unsafe { entry.cast::<u8>().write(opcode) };
+        }
         // SAFETY: as above, for the index array.
         unsafe { self.sq_array.wrapping_add(slot).write(index) };
         // Release publishes the entry to the kernel.
@@ -507,9 +537,19 @@ impl Ring {
     /// Memory the SQE points at must stay valid until the operation's CQE
     /// has been popped (or, on `Err`, until this call returns).
     unsafe fn push(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
+        // SAFETY: forwarded from the caller; no raw opcode override.
+        unsafe { self.push_raw(sqe, None) }
+    }
+
+    /// Like `push`, supporting a raw byte `opcode` override.
+    ///
+    /// # Safety
+    ///
+    /// Same as `push`.
+    unsafe fn push_raw(&mut self, sqe: io_uring_sqe, raw_opcode: Option<u8>) -> Result<(), Errno> {
         let start = self.sq_tail().load(Ordering::Relaxed);
         // SAFETY: forwarded from the caller.
-        unsafe { self.stage(sqe) }?;
+        unsafe { self.stage_raw(sqe, raw_opcode) }?;
         let entered = self.enter(self.pending(), 0);
         if !self.consumed(start, 1) {
             // Not consumed: take the entry back so it is never submitted
@@ -589,6 +629,9 @@ pub(crate) struct Driver<'env> {
     /// One connect address per engine slot, for the same reason: the
     /// kernel copies it when it prepares the entry.
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
+    /// One `iovec` array per engine slot for vectored I/O, kept alive for the
+    /// lifetime of staged/linked/in-flight SQEs.
+    iovecs: Box<[UnsafeCell<[iovec; MAX_IOV]>]>,
     /// Directories held for in-flight path operations, by engine slot.
     dirs: BySlot<Dirs>,
     /// Zero-copy sends whose result has arrived but whose release
@@ -606,9 +649,16 @@ pub(crate) struct Driver<'env> {
     /// Pinned memory ranges `[start, end)` by buffer index, if the kernel
     /// has a sparse buffer table and the fixed opcodes; `None` otherwise.
     fixed_buffers: Option<FixedBuffers>,
+    /// Provided buffer ring for `IORING_OP_RECV` multishot streams, if enabled
+    /// and supported by the kernel.
+    pbuf_ring: Option<KernelPbufRing>,
     /// Fixed reads and writes issued, to show the lowering happens.
     #[cfg(test)]
     pub(crate) fixed_transfers: core::cell::Cell<u32>,
+    /// Fixed vectored reads and writes (`READV_FIXED` / `WRITEV_FIXED`)
+    /// issued, to show the lowering happens only when eligible.
+    #[cfg(test)]
+    pub(crate) fixed_vectored_transfers: core::cell::Cell<u32>,
     /// Zero-copy send results held back for their release notification.
     #[cfg(test)]
     pub(crate) held_back: u32,
@@ -617,6 +667,9 @@ pub(crate) struct Driver<'env> {
     /// Signal waits submitted again after `EAGAIN`.
     #[cfg(test)]
     pub(crate) retried: u32,
+    /// Multi-entry `IOSQE_IO_LINK` chains accepted by `start_chain`.
+    #[cfg(test)]
+    pub(crate) linked_chains: u64,
 }
 
 impl<'env> Driver<'env> {
@@ -627,6 +680,8 @@ impl<'env> Driver<'env> {
         entries: u32,
         files: u32,
         buffers: u32,
+        stream_buffers: u16,
+        stream_buffer_size: usize,
         eventfd: BorrowedFd<'env>,
     ) -> Result<Self, Error> {
         let ring = Ring::new(entries.max(4))?;
@@ -644,20 +699,32 @@ impl<'env> Driver<'env> {
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+            iovecs: (0..capacity)
+                .map(|_| {
+                    UnsafeCell::new(
+                        [const { iovec { iov_base: ptr::null_mut(), iov_len: 0 } }; MAX_IOV],
+                    )
+                })
+                .collect(),
             dirs: BySlot::new(usize_from(capacity)),
             sent: BySlot::new(usize_from(capacity)),
             unreleased: 0,
             waits: BySlot::new(usize_from(capacity)),
             fixed_files,
             fixed_buffers: None,
+            pbuf_ring: None,
             #[cfg(test)]
             fixed_transfers: core::cell::Cell::new(0),
+            #[cfg(test)]
+            fixed_vectored_transfers: core::cell::Cell::new(0),
             #[cfg(test)]
             held_back: 0,
             #[cfg(test)]
             declined: None,
             #[cfg(test)]
             retried: 0,
+            #[cfg(test)]
+            linked_chains: 0,
         };
         if !driver.opcode_supported(IoringOp::PollAdd)
             || !driver.opcode_supported(IoringOp::AsyncCancel)
@@ -677,13 +744,39 @@ impl<'env> Driver<'env> {
                 ranges: Vec::with_capacity(usize_from(buffers)),
             });
         }
+        if stream_buffers > 0 && driver.opcode_supported(IoringOp::Recv) {
+            driver.pbuf_ring = KernelPbufRing::register(
+                driver.ring.fd.as_fd(),
+                STREAM_BGID,
+                stream_buffers,
+                stream_buffer_size,
+            )
+            .ok();
+        }
         driver.arm_wake();
         Ok(driver)
+    }
+
+    pub(crate) const fn cq_entries(&self) -> u32 {
+        self.ring.cq_entries
+    }
+
+    pub(crate) const fn pbuf_bgid(&self) -> Option<u16> {
+        if self.pbuf_ring.is_some() { Some(STREAM_BGID) } else { None }
+    }
+
+    pub(crate) const fn pbuf_ring(&self) -> Option<&KernelPbufRing> {
+        self.pbuf_ring.as_ref()
     }
 
     /// Operations that may be in flight at once (see [`capacity_for`]).
     pub(crate) const fn capacity(&self) -> u32 {
         capacity_for(self.ring.cq_entries)
+    }
+
+    /// Maximum entries a single linked chain may submit at once (`sq_entries`).
+    pub(crate) const fn max_chain_len(&self) -> usize {
+        usize_from(self.ring.sq_entries)
     }
 
     fn arm_wake(&mut self) {
@@ -730,6 +823,9 @@ impl<'env> Driver<'env> {
         }
         let mut sqe = io_uring_sqe::default();
         let mut dirs: Dirs = [None, None];
+        let mut raw_opcode = None;
+        #[cfg(test)]
+        let mut fixed_vectored = false;
         match *request {
             Request::Read { target, buf, offset } => {
                 sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Read, IoringOp::ReadFixed);
@@ -740,6 +836,60 @@ impl<'env> Driver<'env> {
                 sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Write, IoringOp::WriteFixed);
                 set_target(&mut sqe, target);
                 set_transfer(&mut sqe, buf.ptr, buf.len, offset);
+            }
+            Request::ReadDirect { target, buf, offset } => {
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Read, IoringOp::ReadFixed);
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(offset));
+            }
+            Request::WriteDirect { target, buf, offset } => {
+                sqe.opcode = self.lower(&mut sqe, buf, IoringOp::Write, IoringOp::WriteFixed);
+                set_target(&mut sqe, target);
+                set_transfer(&mut sqe, buf.ptr, buf.len, Some(offset));
+            }
+            Request::Readv { target, ref bufs, offset } => {
+                let (raw, is_fixed) =
+                    self.prepare_vectored(&mut sqe, cookie, target, bufs, offset, true)?;
+                raw_opcode = raw;
+                #[cfg(test)]
+                {
+                    fixed_vectored = is_fixed;
+                }
+                #[cfg(not(test))]
+                let _ = is_fixed;
+            }
+            Request::Writev { target, ref bufs, offset } => {
+                let (raw, is_fixed) =
+                    self.prepare_vectored(&mut sqe, cookie, target, bufs, offset, false)?;
+                raw_opcode = raw;
+                #[cfg(test)]
+                {
+                    fixed_vectored = is_fixed;
+                }
+                #[cfg(not(test))]
+                let _ = is_fixed;
+            }
+            Request::ReadvDirect { target, ref bufs, offset } => {
+                let (raw, is_fixed) =
+                    self.prepare_vectored(&mut sqe, cookie, target, bufs, Some(offset), true)?;
+                raw_opcode = raw;
+                #[cfg(test)]
+                {
+                    fixed_vectored = is_fixed;
+                }
+                #[cfg(not(test))]
+                let _ = is_fixed;
+            }
+            Request::WritevDirect { target, ref bufs, offset } => {
+                let (raw, is_fixed) =
+                    self.prepare_vectored(&mut sqe, cookie, target, bufs, Some(offset), false)?;
+                raw_opcode = raw;
+                #[cfg(test)]
+                {
+                    fixed_vectored = is_fixed;
+                }
+                #[cfg(not(test))]
+                let _ = is_fixed;
             }
             Request::Recv { target, buf } => {
                 sqe.opcode = IoringOp::Recv;
@@ -772,6 +922,19 @@ impl<'env> Driver<'env> {
                 set_target(&mut sqe, target);
                 // No peer address is asked for (`addr` and `addr2` stay 0).
                 sqe.op_flags.accept_flags = super::unix::socket_flags();
+            }
+            Request::AcceptMultishot { target } => {
+                sqe.opcode = IoringOp::Accept;
+                set_target(&mut sqe, target);
+                sqe.ioprio.accept_flags = IoringAcceptFlags::MULTISHOT;
+                sqe.op_flags.accept_flags = super::unix::socket_flags();
+            }
+            Request::RecvMultishot { target, bgid } => {
+                sqe.opcode = IoringOp::Recv;
+                set_target(&mut sqe, target);
+                sqe.flags |= IoringSqeFlags::BUFFER_SELECT;
+                sqe.ioprio.recv_flags = IoringRecvFlags::MULTISHOT;
+                sqe.buf.buf_group = bgid;
             }
             Request::Connect { target, address } => {
                 let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
@@ -846,7 +1009,84 @@ impl<'env> Driver<'env> {
             }
         }
         sqe.user_data = io_uring_user_data::from_u64(cookie.raw_value());
-        Ok(Prepared { sqe, dirs })
+        Ok(Prepared {
+            sqe,
+            raw_opcode,
+            dirs,
+            #[cfg(test)]
+            fixed_vectored,
+        })
+    }
+
+    fn prepare_vectored(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        bufs: &super::RawBufs,
+        offset: Option<u64>,
+        read: bool,
+    ) -> Result<(Option<u8>, bool), Start> {
+        let (addr, nr_vecs) = self.write_iovecs(cookie, bufs)?;
+        sqe.opcode = if read { IoringOp::Readv } else { IoringOp::Writev };
+        set_target(sqe, target);
+        set_transfer(sqe, addr, nr_vecs, offset);
+        let fixed_raw = if read { OP_READV_FIXED } else { OP_WRITEV_FIXED };
+        Ok(self.lower_vectored(sqe, bufs, fixed_raw))
+    }
+
+    fn write_iovecs(
+        &self,
+        cookie: CompletionCookie,
+        bufs: &super::RawBufs,
+    ) -> Result<(NonNull<u8>, u32), Start> {
+        let Some(slot) = self.iovecs.get(usize_from(cookie.slot().value())) else {
+            return Err(Start::Rejected(Errno::BUSY.into()));
+        };
+        let len = u32::try_from(bufs.count()).map_err(|_| Start::Rejected(Errno::INVAL.into()))?;
+        let mut array = [const { iovec { iov_base: ptr::null_mut(), iov_len: 0 } }; MAX_IOV];
+        for (dst, raw) in array.iter_mut().zip(bufs.iter()) {
+            dst.iov_base = raw.ptr.as_ptr().cast();
+            dst.iov_len = usize_from(raw.len);
+        }
+        // SAFETY: the slot is free when preparing (or rewritten identically on
+        // the commit pass of `start_chain`), and no reader sees it until after
+        // completion finishes and the slot is freed.
+        unsafe { slot.get().write(array) };
+        let Some(addr) = NonNull::new(slot.get().cast::<u8>()) else {
+            return Err(Start::Rejected(Errno::INVAL.into()));
+        };
+        Ok((addr, len))
+    }
+
+    fn lower_vectored(
+        &self,
+        sqe: &mut io_uring_sqe,
+        bufs: &super::RawBufs,
+        fixed_opcode: u8,
+    ) -> (Option<u8>, bool) {
+        if !self.opcodes.get(usize::from(fixed_opcode)).copied().unwrap_or(false) {
+            return (None, false);
+        }
+        let Some(fixed) = self.fixed_buffers.as_ref() else {
+            return (None, false);
+        };
+        let mut common = None;
+        for buf in bufs.iter() {
+            let Some(index) = fixed.containing(buf.ptr.as_ptr().addr(), buf.len) else {
+                return (None, false);
+            };
+            match common {
+                Some(prev) if prev != index => return (None, false),
+                Some(_) => {}
+                None => common = Some(index),
+            }
+        }
+        let Some(index) = common else {
+            return (None, false);
+        };
+        sqe.buf.buf_index = index;
+        (Some(fixed_opcode), true)
     }
 
     /// Fills a timeout's or a link timeout's entry, keeping its duration in
@@ -1018,11 +1258,11 @@ impl<'env> Driver<'env> {
     /// Like `start`, but leaves the entry in the ring for the next kernel
     /// entry.
     pub(crate) fn stage(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let Prepared { sqe, dirs } = match self.prepare(cookie, request) {
+        let prepared = match self.prepare(cookie, request) {
             Ok(prepared) => prepared,
             Err(start) => return start,
         };
-        if let Err(start) = self.keep(cookie, dirs) {
+        if let Err(start) = self.keep(cookie, prepared.dirs) {
             return start;
         }
         if let Err(start) = self.track(cookie, request) {
@@ -1031,8 +1271,15 @@ impl<'env> Driver<'env> {
         }
         // SAFETY: as in `start`; the engine only stages operations whose
         // targets outlive the staging (`'static` borrows or registered).
-        match unsafe { self.ring.stage(sqe) } {
-            Ok(()) => Start::Accepted,
+        match unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode) } {
+            Ok(()) => {
+                #[cfg(test)]
+                if prepared.fixed_vectored {
+                    let next = self.fixed_vectored_transfers.get().saturating_add(1);
+                    self.fixed_vectored_transfers.set(next);
+                }
+                Start::Accepted
+            }
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
@@ -1044,6 +1291,25 @@ impl<'env> Driver<'env> {
     /// Hands every staged entry to the kernel.
     pub(crate) fn flush(&self) -> Result<(), Error> {
         Ok(self.ring.submit_pending()?)
+    }
+
+    fn stage_chain_entry(
+        &mut self,
+        cookie: CompletionCookie,
+        request: &Request<'_>,
+        link: IoringSqeFlags,
+    ) -> Result<bool, Start> {
+        let mut prepared = self.prepare(cookie, request)?;
+        self.keep(cookie, prepared.dirs)?;
+        prepared.sqe.flags |= link;
+        #[cfg(test)]
+        let is_fixed = prepared.fixed_vectored;
+        #[cfg(not(test))]
+        let is_fixed = false;
+        // SAFETY: as in `stage`. Room was made above.
+        unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode) }
+            .map_err(|errno| Start::Rejected(errno.into()))?;
+        Ok(is_fixed)
     }
 
     /// Starts `chain` as one linked sequence (`IOSQE_IO_LINK`): each entry
@@ -1063,35 +1329,58 @@ impl<'env> Driver<'env> {
         }
         // Validate every entry before staging any, so a decline leaves the
         // ring untouched. Preparing twice only rewrites the operations' own
-        // timespec slots.
+        // timespec and iovec slots.
+        #[cfg(test)]
+        let fixed_before = self.fixed_transfers.get();
         for (cookie, request) in chain.clone() {
             if let Err(start) = self.prepare(cookie, request) {
+                #[cfg(test)]
+                self.fixed_transfers.set(fixed_before);
                 return start;
             }
         }
+        #[cfg(test)]
+        self.fixed_transfers.set(fixed_before);
         if !self.ring.make_room(count) {
             return Start::Rejected(Errno::BUSY.into());
         }
         let start = self.ring.sq_tail().load(Ordering::Relaxed);
         let last = chain.len().saturating_sub(1);
+        #[cfg(test)]
+        let mut vectored_fixed = 0_u32;
         for (position, (cookie, request)) in chain.clone().enumerate() {
             let link =
                 if position < last { IoringSqeFlags::IO_LINK } else { IoringSqeFlags::empty() };
-            let staged = self.prepare(cookie, request).and_then(|Prepared { mut sqe, dirs }| {
-                self.keep(cookie, dirs)?;
-                sqe.flags |= link;
-                // SAFETY: as in `stage`. Room was made above.
-                unsafe { self.ring.stage(sqe) }.map_err(|errno| Start::Rejected(errno.into()))
-            });
-            if staged.is_err() {
+            let staged = self.stage_chain_entry(cookie, request, link);
+            let Ok(is_fixed) = staged else {
+                #[cfg(test)]
+                self.fixed_transfers.set(fixed_before);
                 self.withdraw(start, chain);
                 return Start::Rejected(Errno::BUSY.into());
+            };
+            #[cfg(test)]
+            {
+                vectored_fixed = vectored_fixed.saturating_add(u32::from(is_fixed));
             }
+            #[cfg(not(test))]
+            let _ = is_fixed;
         }
         let entered = self.ring.enter(self.ring.pending(), 0);
         if !self.ring.consumed(start, count) {
+            #[cfg(test)]
+            self.fixed_transfers.set(fixed_before);
             self.withdraw(start, chain);
             return Start::Rejected(entered.err().unwrap_or(Errno::AGAIN).into());
+        }
+        #[cfg(test)]
+        {
+            if vectored_fixed > 0 {
+                let next = self.fixed_vectored_transfers.get().saturating_add(vectored_fixed);
+                self.fixed_vectored_transfers.set(next);
+            }
+            if count >= 2 {
+                self.linked_chains = self.linked_chains.saturating_add(1);
+            }
         }
         Start::Accepted
     }
@@ -1110,6 +1399,16 @@ impl<'env> Driver<'env> {
     }
 }
 
+impl Drop for Driver<'_> {
+    fn drop(&mut self) {
+        if let Some(ref mut pbuf_ring) = self.pbuf_ring {
+            // Best-effort unregister; on failure `KernelPbufRing::drop` leaks
+            // the mappings so the kernel cannot UAF them.
+            pbuf_ring.unregister(self.ring.fd.as_fd()).ok();
+        }
+    }
+}
+
 impl DriverTrait for Driver<'_> {
     fn backend(&self) -> Backend {
         Backend::LinuxIoUring
@@ -1122,25 +1421,35 @@ impl DriverTrait for Driver<'_> {
         if kind == SyscallOpKind::SendZeroCopy && !self.ring.ext_arg {
             return false;
         }
+        if kind == SyscallOpKind::RecvMultishot && self.pbuf_ring.is_none() {
+            return false;
+        }
         opcode(kind).is_some_and(|op| self.opcode_supported(op))
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        let Prepared { sqe, dirs } = match self.prepare(cookie, request) {
+        let prepared = match self.prepare(cookie, request) {
             Ok(prepared) => prepared,
             Err(start) => return start,
         };
-        if let Err(start) = self.keep(cookie, dirs) {
+        if let Err(start) = self.keep(cookie, prepared.dirs) {
             return start;
         }
         if let Err(start) = self.track(cookie, request) {
             self.dirs.remove(cookie);
             return start;
         }
-        // SAFETY: buffers, paths and the timespec the SQE points at belong
-        // to the operation's engine slot until its CQE is reported.
-        match unsafe { self.ring.push(sqe) } {
-            Ok(()) => Start::Accepted,
+        // SAFETY: buffers, paths, iovecs and the timespec the SQE points at
+        // belong to the operation's engine slot until its CQE is reported.
+        match unsafe { self.ring.push_raw(prepared.sqe, prepared.raw_opcode) } {
+            Ok(()) => {
+                #[cfg(test)]
+                if prepared.fixed_vectored {
+                    let next = self.fixed_vectored_transfers.get().saturating_add(1);
+                    self.fixed_vectored_transfers.set(next);
+                }
+                Start::Accepted
+            }
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
@@ -1238,6 +1547,17 @@ impl Driver<'_> {
         res: i32,
         flags: IoringCqeFlags,
     ) -> Option<Event> {
+        if matches!(
+            cookie.kind(),
+            Some(SyscallOpKind::AcceptMultishot | SyscallOpKind::RecvMultishot)
+        ) {
+            let more = flags.contains(IoringCqeFlags::MORE);
+            let buf_id = pbuf::cqe_buffer_id(flags);
+            if !more {
+                self.dirs.remove(cookie);
+            }
+            return Some(Event::stream(cookie, result_of(cookie, res), more, buf_id));
+        }
         if flags.contains(IoringCqeFlags::MORE) {
             // The slot holds nothing else while the send is in flight;
             // should it, the first result is kept and still nothing is
@@ -1342,11 +1662,19 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // Polled or retried from a worker after `EAGAIN`: armed at once.
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Close { .. }
         | Request::Timeout { .. } => true,
@@ -1369,7 +1697,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Listen { .. }
         | Request::LinkTimeout { .. }
         // Never linked: `submit_chain` refuses it, since `terminal` may
-        // submit it again.
+        // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. } => false,
     }
@@ -1381,14 +1709,16 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
     use SyscallOpKind as K;
     match kind {
         // A signal wait reads its signalfd.
-        K::Read | K::SignalWait => Some(IoringOp::Read),
-        K::Write => Some(IoringOp::Write),
+        K::Read | K::ReadDirect | K::SignalWait => Some(IoringOp::Read),
+        K::Write | K::WriteDirect => Some(IoringOp::Write),
+        K::Readv | K::ReadvDirect => Some(IoringOp::Readv),
+        K::Writev | K::WritevDirect => Some(IoringOp::Writev),
         K::FsSync => Some(IoringOp::Fsync),
-        K::Recv => Some(IoringOp::Recv),
+        K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
         K::SendZeroCopy => Some(IoringOp::SendZc),
         K::Socket => Some(IoringOp::Socket),
-        K::Accept => Some(IoringOp::Accept),
+        K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
         K::Shutdown => Some(IoringOp::Shutdown),
         K::OpenAt => Some(IoringOp::Openat),
@@ -1406,8 +1736,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
         K::ReadFixed
         | K::WriteFixed
-        | K::ReadDirect
-        | K::WriteDirect
+        | K::ReadvFixed
+        | K::WritevFixed
         | K::WatchVnode
         | K::RecvZeroCopy
         | K::MsgRing
@@ -1450,12 +1780,12 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
     let mut dirs: Dirs = [None, None];
     let [first, second] = &mut dirs;
     match *request {
-        Request::OpenAt { dir, path, access, disposition } => {
+        Request::OpenAt { dir, path, access, disposition, setup } => {
             sqe.opcode = IoringOp::Openat;
             sqe.fd = dirfd(hold(first, dir)?);
             set_path(sqe, path);
             sqe.len.len = super::unix::open_mode().bits();
-            sqe.op_flags.open_flags = super::unix::open_flags(access, disposition);
+            sqe.op_flags.open_flags = super::unix::open_flags(access, disposition, setup);
         }
         Request::Statx { dir, path, symlinks, out } => {
             sqe.opcode = IoringOp::Statx;
@@ -1493,11 +1823,19 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         }
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
@@ -1557,11 +1895,19 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         }
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }

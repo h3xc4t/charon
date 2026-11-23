@@ -591,6 +591,7 @@ mod linux {
                 path: path("acheron"),
                 access: FileAccess::Write,
                 disposition: Disposition::CreateNew,
+                setup: charon::options::OpenSetup::cached(),
             };
             let rejected = engine.submit(relative(held.as_fd().into()));
             let open = SyscallOp::OpenAt {
@@ -598,6 +599,7 @@ mod linux {
                 path: path(absolute),
                 access: FileAccess::Write,
                 disposition: Disposition::CreateNew,
+                setup: charon::options::OpenSetup::cached(),
             };
             let _ticket = engine.submit(open).expect("submit");
             let done = engine.wait().expect("wait").expect("in flight");

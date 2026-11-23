@@ -39,6 +39,7 @@ use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
+use crate::sys::RawBufs;
 #[cfg(target_os = "linux")]
 use crate::sys::RawMetadata;
 #[cfg(unix)]
@@ -87,6 +88,38 @@ enum Work {
     Write {
         descriptor: HeldDescriptor,
         buf: RawBuf,
+        offset: Option<u64>,
+    },
+    ReadDirect {
+        descriptor: HeldDescriptor,
+        buf: RawBuf,
+        offset: u64,
+    },
+    WriteDirect {
+        descriptor: HeldDescriptor,
+        buf: RawBuf,
+        offset: u64,
+    },
+    ReadvDirect {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    WritevDirect {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    #[cfg(unix)]
+    Readv {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    #[cfg(unix)]
+    Writev {
+        descriptor: HeldDescriptor,
+        bufs: RawBufs,
         offset: Option<u64>,
     },
     FsSync {
@@ -169,6 +202,7 @@ enum Work {
         path: RawPath,
         access: FileAccess,
         disposition: Disposition,
+        setup: crate::options::OpenSetup,
     },
     /// The engine owns the descriptor and closes nothing until the job's
     /// result. `close` waits at most for a bounded flush or linger.
@@ -236,22 +270,22 @@ impl Work {
 
     /// Runs the work on this worker's thread, reusing `local`.
     fn run(&self, local: &sys::os::Local) -> Result<u32, Error> {
-        let (descriptor, request) = match *self {
+        match *self {
             #[cfg(unix)]
-            Self::Socket { domain, kind } => return sys::os::create_socket(domain, kind),
+            Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
             #[cfg(unix)]
-            Self::OpenAt { ref dir, path, access, disposition } => {
+            Self::OpenAt { ref dir, path, access, disposition, setup } => {
                 // SAFETY: the engine keeps the path until this job's result
                 // has been reported.
                 let path = unsafe { path.as_c_str() };
-                return sys::os::open_at(borrow(dir.as_ref()), path, access, disposition);
+                sys::os::open_at(borrow(dir.as_ref()), path, access, disposition, setup)
             }
             #[cfg(unix)]
             Self::Close { descriptor } => {
                 // SAFETY: the engine owns the descriptor, keeps it open until
                 // this job's result, and uses it no more unless the job was
                 // withdrawn, in which case it never runs.
-                return unsafe { sys::os::close(descriptor) }.map(|()| 0);
+                unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
             #[cfg(target_os = "linux")]
             Self::Statx { ref dir, path, symlinks, out } => {
@@ -261,52 +295,46 @@ impl Work {
                 // SAFETY: the engine keeps the buffer, untouched, until this
                 // job's result has been reported.
                 unsafe { out.write(statx) };
-                return Ok(0);
+                Ok(0)
             }
             #[cfg(unix)]
             Self::MkdirAt { ref dir, path } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
-                return sys::os::mkdir_at(borrow(dir.as_ref()), path).map(|()| 0);
+                sys::os::mkdir_at(borrow(dir.as_ref()), path).map(|()| 0)
             }
             #[cfg(unix)]
             Self::UnlinkAt { ref dir, path, kind } => {
                 // SAFETY: as for `MkdirAt`.
                 let path = unsafe { path.as_c_str() };
-                return sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0);
+                sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0)
             }
             #[cfg(target_os = "linux")]
             Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
-                return sys::os::copy_file_range(
-                    from.borrow(),
-                    from_offset,
-                    to.borrow(),
-                    to_offset,
-                    len,
-                );
+                sys::os::copy_file_range(from.borrow(), from_offset, to.borrow(), to_offset, len)
             }
             #[cfg(target_os = "linux")]
             Self::MemAdvise { buf, advice } => {
                 // SAFETY: the operation is in flight, so the engine keeps
                 // the buffer alive and to itself; it spans whole pages
                 // (checked when the engine described it).
-                return unsafe { sys::os::madvise(buf, advice) };
+                unsafe { sys::os::madvise(buf, advice) }
             }
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
-            Self::VmCommit { range, commit } => return commit_granules(range, commit).0,
+            Self::VmCommit { range, commit } => commit_granules(range, commit).0,
             #[cfg(any(target_os = "linux", windows))]
-            Self::VmDecommit { range } => return decommit_granules(range).0,
+            Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; this drops it.
             #[cfg(target_os = "linux")]
             Self::MemMap { ref descriptor, offset, range, view } => {
-                return map(descriptor, offset, range, view).0;
+                map(descriptor, offset, range, view).0
             }
             #[cfg(target_os = "linux")]
             Self::MemUnmap { range } => {
                 // SAFETY: as for `VmCommit`; the granules map the file a
                 // `MemMap` mapped.
-                return unsafe { sys::os::unmap_file(range) };
+                unsafe { sys::os::unmap_file(range) }
             }
             #[cfg(unix)]
             Self::RenameAt { ref from_dir, from, ref to_dir, to } => {
@@ -315,7 +343,7 @@ impl Work {
                 // SAFETY: as for `MkdirAt`.
                 let to = unsafe { to.as_c_str() };
                 let (from_dir, to_dir) = (borrow(from_dir.as_ref()), borrow(to_dir.as_ref()));
-                return sys::os::rename_at(from_dir, from, to_dir, to).map(|()| 0);
+                sys::os::rename_at(from_dir, from, to_dir, to).map(|()| 0)
             }
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { host, port, family, out } => {
@@ -326,33 +354,92 @@ impl Work {
                 // SAFETY: the engine keeps the buffer, untouched, until this
                 // job's result has been reported.
                 unsafe { out.write(addrs) };
-                return Ok(found);
+                Ok(found)
             }
+            Self::Read { .. }
+            | Self::Write { .. }
+            | Self::ReadDirect { .. }
+            | Self::WriteDirect { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
+            | Self::FsSync { .. } => self.run_on_descriptor(local),
+            #[cfg(target_os = "linux")]
+            Self::Fallocate { .. } => self.run_on_descriptor(local),
+            #[cfg(unix)]
+            Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
+                self.run_on_descriptor(local)
+            }
+        }
+    }
+
+    fn run_on_descriptor(&self, local: &sys::os::Local) -> Result<u32, Error> {
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        let (descriptor, request) = match *self {
             Self::Read { ref descriptor, buf, offset } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Read { target, buf, offset })
+                (descriptor, Request::Read { target: target(descriptor), buf, offset })
             }
             Self::Write { ref descriptor, buf, offset } => {
+                (descriptor, Request::Write { target: target(descriptor), buf, offset })
+            }
+            #[cfg(unix)]
+            Self::Readv { ref descriptor, bufs, offset } => {
+                (descriptor, Request::Readv { target: target(descriptor), bufs, offset })
+            }
+            #[cfg(unix)]
+            Self::Writev { ref descriptor, bufs, offset } => {
+                (descriptor, Request::Writev { target: target(descriptor), bufs, offset })
+            }
+            Self::ReadDirect { ref descriptor, buf, offset } => {
                 let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Write { target, buf, offset })
+                (descriptor, Request::ReadDirect { target, buf, offset })
+            }
+            Self::WriteDirect { ref descriptor, buf, offset } => {
+                let target = Target { descriptor: descriptor.borrow(), registered: None };
+                (descriptor, Request::WriteDirect { target, buf, offset })
+            }
+            Self::ReadvDirect { ref descriptor, bufs, offset } => {
+                (descriptor, Request::ReadvDirect { target: target(descriptor), bufs, offset })
+            }
+            Self::WritevDirect { ref descriptor, bufs, offset } => {
+                (descriptor, Request::WritevDirect { target: target(descriptor), bufs, offset })
             }
             Self::FsSync { ref descriptor, data_only } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::FsSync { target, data_only })
+                (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
             #[cfg(target_os = "linux")]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Fallocate { target, offset, len, mode })
+                (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
-                let target = Target { descriptor: descriptor.borrow(), registered: None };
-                (descriptor, Request::Shutdown { target, how })
+                (descriptor, Request::Shutdown { target: target(descriptor), how })
             }
+            #[cfg(unix)]
+            Self::Socket { .. }
+            | Self::OpenAt { .. }
+            | Self::Close { .. }
+            | Self::MkdirAt { .. }
+            | Self::UnlinkAt { .. }
+            | Self::RenameAt { .. } => return Err(invalid()),
+            #[cfg(target_os = "linux")]
+            Self::Statx { .. }
+            | Self::CopyFileRange { .. }
+            | Self::MemAdvise { .. }
+            | Self::MemMap { .. }
+            | Self::MemUnmap { .. } => return Err(invalid()),
+            #[cfg(any(unix, windows))]
+            Self::VmCommit { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", windows))]
+            Self::VmDecommit { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::ResolveDns { .. } => return Err(invalid()),
         };
         sys::os::perform_blocking(&request, descriptor.borrow(), local)
     }
+}
+
+fn target(descriptor: &HeldDescriptor) -> Target<'_> {
+    Target { descriptor: descriptor.borrow(), registered: None }
 }
 
 #[cfg(unix)]
@@ -445,8 +532,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Shutdown { target, how } => {
             target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
         }
-        Request::OpenAt { dir, path, access, disposition } => {
-            persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition })
+        Request::OpenAt { dir, path, access, disposition, setup } => {
+            persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
         #[cfg(target_os = "linux")]
@@ -467,10 +554,18 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         }
         Request::Read { .. }
         | Request::Write { .. }
+        | Request::ReadDirect { .. }
+        | Request::WriteDirect { .. }
+        | Request::ReadvDirect { .. }
+        | Request::WritevDirect { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         // `Inline` runs them.
         | Request::Bind { .. }
@@ -701,10 +796,16 @@ fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
         let event = if !started {
             Event::canceled(cookie)
         } else if let Ok((result, moved)) = catch_unwind(AssertUnwindSafe(|| work.report(&local))) {
-            Event { cookie, result, moved }
+            Event { cookie, result, moved, more: false, buf_id: None }
         } else {
             // The work panicked part-way: nobody knows what it did.
-            Event { cookie, result: Err(Error::new(ErrorKind::Other)), moved: Moved::Unknown }
+            Event {
+                cookie,
+                result: Err(Error::new(ErrorKind::Other)),
+                moved: Moved::Unknown,
+                more: false,
+                buf_id: None,
+            }
         };
         // Close the duplicate before reporting, so the descriptor is
         // released by the time the caller sees the completion.
@@ -737,6 +838,16 @@ impl Driver for Pool<'_> {
             Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
                 (target, offset)
             }
+            Request::ReadDirect { target, offset, .. }
+            | Request::WriteDirect { target, offset, .. }
+            | Request::ReadvDirect { target, offset, .. }
+            | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
+            #[cfg(unix)]
+            Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
+                (target, offset)
+            }
+            #[cfg(not(unix))]
+            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             // No position involved.
             Request::FsSync { target, .. } => (target, Some(0)),
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
@@ -787,6 +898,8 @@ impl Driver for Pool<'_> {
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. } => {
                 return Start::Declined;
             }
@@ -806,6 +919,22 @@ impl Driver for Pool<'_> {
         let work = match *request {
             Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
             Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },
+            Request::ReadDirect { buf, offset, .. } => Work::ReadDirect { descriptor, buf, offset },
+            Request::WriteDirect { buf, offset, .. } => {
+                Work::WriteDirect { descriptor, buf, offset }
+            }
+            Request::ReadvDirect { bufs, offset, .. } => {
+                Work::ReadvDirect { descriptor, bufs, offset }
+            }
+            Request::WritevDirect { bufs, offset, .. } => {
+                Work::WritevDirect { descriptor, bufs, offset }
+            }
+            #[cfg(unix)]
+            Request::Readv { bufs, offset, .. } => Work::Readv { descriptor, bufs, offset },
+            #[cfg(unix)]
+            Request::Writev { bufs, offset, .. } => Work::Writev { descriptor, bufs, offset },
+            #[cfg(not(unix))]
+            Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
             #[cfg(target_os = "linux")]
             Request::Fallocate { offset, len, mode, .. } => {
@@ -830,6 +959,8 @@ impl Driver for Pool<'_> {
             | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

@@ -14,14 +14,16 @@ use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_TYPE_DISK, FlushFileBuffers, GetFileType, ReadFile, WriteFile,
+    FILE_SEGMENT_ELEMENT, FILE_TYPE_DISK, FlushFileBuffers, GetFileType, ReadFile, ReadFileScatter,
+    WriteFile, WriteFileGather,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::core::BOOL;
 
-use super::{RawBuf, RawRange, Request};
+use super::{RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
+use crate::num::usize_from;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
 
@@ -227,6 +229,21 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     Ok(if socket_type == SOCK_STREAM { ResourceKind::Sequential } else { ResourceKind::Datagram })
 }
 
+/// What a zero-byte receive on `handle` means, by `SO_TYPE`.
+///
+/// Anything that is not a message socket, including a handle that is
+/// not a socket or whose type cannot be read, reads zero bytes only at
+/// its end; that answer is the one that never loops.
+pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
+    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM};
+    match socket_option(handle, SO_TYPE) {
+        Ok(kind) if kind == SOCK_DGRAM || kind == SOCK_RAW || kind == SOCK_RDM => {
+            super::ZeroRead::EmptyMessage
+        }
+        Ok(_) | Err(_) => super::ZeroRead::EndOfStream,
+    }
+}
+
 /// `getsockopt(SOL_SOCKET, option)` for an integer option.
 fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> {
     use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, WSAGetLastError, getsockopt};
@@ -281,6 +298,88 @@ pub(crate) const fn sealed_for_reading(
 pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     // SAFETY: the handle is valid for the duration of the borrow.
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
+}
+
+/// Win32 `CreateFileW` flags and attributes corresponding to [`OpenSetup`].
+#[expect(dead_code, reason = "Windows OpenAt is planned; encodes FILE_FLAG_NO_BUFFERING")]
+pub(crate) const fn open_flags(setup: crate::options::OpenSetup) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+    match setup.cache {
+        crate::options::CacheMode::Cached => FILE_FLAG_OVERLAPPED,
+        crate::options::CacheMode::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+    }
+}
+
+/// Probes whether `handle` was opened with `FILE_FLAG_NO_BUFFERING`
+/// (`FILE_NO_INTERMEDIATE_BUFFERING`) and returns sector/device alignment
+/// from `FileStorageInfo` and `FileAlignmentInformation`.
+pub(crate) fn probe_direct(
+    handle: BorrowedHandle<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_ALIGNMENT_INFORMATION, FILE_MODE_INFORMATION, FILE_NO_INTERMEDIATE_BUFFERING,
+        FileAlignmentInformation, FileModeInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    if !is_disk(handle)? {
+        return Ok(None);
+    }
+    let raw = handle.as_raw_handle();
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut mode = FILE_MODE_INFORMATION::default();
+    // SAFETY: `status` and `mode` are writable for `NtQueryInformationFile`.
+    let nt = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut mode).cast(),
+            u32::try_from(size_of::<FILE_MODE_INFORMATION>()).unwrap_or(u32::MAX),
+            FileModeInformation,
+        )
+    };
+    if nt < 0 || (mode.Mode & FILE_NO_INTERMEDIATE_BUFFERING) == 0 {
+        return Ok(None);
+    }
+
+    let mut storage = FILE_STORAGE_INFO::default();
+    // SAFETY: `storage` is writable for `GetFileInformationByHandleEx`.
+    let has_storage = unsafe {
+        GetFileInformationByHandleEx(
+            raw,
+            FileStorageInfo,
+            (&raw mut storage).cast(),
+            u32::try_from(size_of::<FILE_STORAGE_INFO>()).unwrap_or(u32::MAX),
+        )
+    } != 0;
+    let sector = if has_storage && storage.LogicalBytesPerSector != 0 {
+        usize_from(storage.LogicalBytesPerSector)
+    } else {
+        page_size().max(512)
+    };
+
+    let mut align_status = IO_STATUS_BLOCK::default();
+    let mut align_info = FILE_ALIGNMENT_INFORMATION::default();
+    // SAFETY: `align_status` and `align_info` are writable for `NtQueryInformationFile`.
+    let align_nt = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut align_status,
+            (&raw mut align_info).cast(),
+            u32::try_from(size_of::<FILE_ALIGNMENT_INFORMATION>()).unwrap_or(u32::MAX),
+            FileAlignmentInformation,
+        )
+    };
+    let req_mem = if align_nt >= 0 {
+        usize_from(align_info.AlignmentRequirement).saturating_add(1)
+    } else {
+        sector
+    };
+    let mem_align = req_mem.max(sector);
+    crate::direct::DirectAlign::from_usize(mem_align, sector, sector).map(Some).map_err(Error::new)
 }
 
 /// Whether a handle was opened for synchronous I/O, or `None` if its mode
@@ -388,6 +487,18 @@ pub(crate) fn perform_blocking(
     match *request {
         Request::Read { buf, offset, .. } => transfer(raw, buf, offset, Direction::Read, local),
         Request::Write { buf, offset, .. } => transfer(raw, buf, offset, Direction::Write, local),
+        Request::ReadDirect { buf, offset, .. } => {
+            transfer(raw, buf, Some(offset), Direction::Read, local)
+        }
+        Request::WriteDirect { buf, offset, .. } => {
+            transfer(raw, buf, Some(offset), Direction::Write, local)
+        }
+        Request::ReadvDirect { ref bufs, offset, .. } => {
+            transferv(raw, bufs, offset, super::Direction::Read, local)
+        }
+        Request::WritevDirect { ref bufs, offset, .. } => {
+            transferv(raw, bufs, offset, super::Direction::Write, local)
+        }
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
@@ -396,6 +507,8 @@ pub(crate) fn perform_blocking(
         // The pool takes no sockets, paths, pipes or allocations here, and
         // timeouts never reach it.
         Request::Timeout { .. }
+        | Request::Readv { .. }
+        | Request::Writev { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
@@ -411,6 +524,8 @@ pub(crate) fn perform_blocking(
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
+        | Request::AcceptMultishot { .. }
+        | Request::RecvMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
@@ -540,6 +655,124 @@ fn transfer_at(
     // SAFETY: as above; waits until the transfer is complete.
     let ok = unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1) };
     match check(ok) {
+        Ok(()) => Ok(transferred),
+        Err(code) => eof_as_zero(code),
+    }
+}
+
+pub(crate) use super::MAX_SCATTER_PAGES;
+
+/// Fills `segments` with one [`FILE_SEGMENT_ELEMENT`] per OS memory page across
+/// `bufs`, followed by a null entry (`Alignment = 0`). Rejects non-page-aligned
+/// addresses, non-page-multiple segment sizes, empty lists, or lists past
+/// [`MAX_SCATTER_PAGES`] pages with [`ErrorKind::InvalidInput`]: the rule of
+/// [`super::scatter_extend`], which graph fusion keeps too.
+pub(crate) fn fill_scatter_segments(
+    bufs: &RawBufs,
+    segments: &mut [FILE_SEGMENT_ELEMENT; MAX_SCATTER_PAGES + 1],
+) -> Result<(), Error> {
+    let page = page_size();
+    if page == 0 {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let mut idx = 0_usize;
+    let mut pages = 0_usize;
+    for raw in bufs.iter() {
+        let len = usize_from(raw.len);
+        pages = super::scatter_extend(page, pages, raw.ptr.as_ptr().addr(), len)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let mut off = 0_usize;
+        while off < len {
+            let slot = segments
+                .get_mut(idx)
+                .filter(|_| idx < MAX_SCATTER_PAGES)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            *slot = FILE_SEGMENT_ELEMENT { Buffer: raw.ptr.as_ptr().wrapping_add(off).cast() };
+            idx = idx.saturating_add(1);
+            off = off.saturating_add(page);
+        }
+    }
+    if idx == 0 {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    let term = segments.get_mut(idx).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    *term = FILE_SEGMENT_ELEMENT { Alignment: 0 };
+    Ok(())
+}
+
+/// Issues `ReadFileScatter` or `WriteFileGather` against `handle` using an
+/// initialized `segments` list and `overlapped`.
+///
+/// # Safety
+///
+/// `handle` must be valid, `segments` must be null-terminated and point at
+/// caller-held buffers matching `total_bytes`, and both `segments` and
+/// `overlapped` must remain valid until the I/O finishes.
+pub(crate) unsafe fn issue_scatter_gather(
+    handle: HANDLE,
+    segments: *const FILE_SEGMENT_ELEMENT,
+    total_bytes: u32,
+    direction: super::Direction,
+    overlapped: *mut OVERLAPPED,
+) -> BOOL {
+    match direction {
+        // SAFETY: forwarded from caller.
+        super::Direction::Read => unsafe {
+            ReadFileScatter(handle, segments, total_bytes, ptr::null(), overlapped)
+        },
+        // SAFETY: forwarded from caller.
+        super::Direction::Write => unsafe {
+            WriteFileGather(handle, segments, total_bytes, ptr::null(), overlapped)
+        },
+    }
+}
+
+fn transferv(
+    handle: HANDLE,
+    bufs: &RawBufs,
+    offset: u64,
+    direction: super::Direction,
+    local: &Local,
+) -> Result<u32, Error> {
+    let Some(event) = local.event() else {
+        return Err(Error::new(ErrorKind::Other));
+    };
+    let mut segments = [FILE_SEGMENT_ELEMENT { Alignment: 0 }; MAX_SCATTER_PAGES + 1];
+    fill_scatter_segments(bufs, &mut segments)?;
+    let mut overlapped = OVERLAPPED::default();
+    let (low, high) = split_offset(offset);
+    overlapped.Anonymous.Anonymous.Offset = low;
+    overlapped.Anonymous.Anonymous.OffsetHigh = high;
+    overlapped.hEvent = event.as_raw_handle().map_addr(|address| address | 1);
+    // SAFETY: `segments`, `bufs`, and `overlapped` outlive the blocking wait.
+    let ok = unsafe {
+        issue_scatter_gather(
+            handle,
+            segments.as_ptr(),
+            bufs.total_bytes(),
+            direction,
+            &raw mut overlapped,
+        )
+    };
+    let mut transferred = 0_u32;
+    match check(ok) {
+        Ok(()) => {}
+        Err(ERROR_IO_PENDING) => {
+            // SAFETY: waits synchronously before `segments` and `overlapped` drop.
+            let done = unsafe {
+                GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1)
+            };
+            if let Err(code) = check(done) {
+                return eof_as_zero(code);
+            }
+            return Ok(transferred);
+        }
+        Err(code) => return eof_as_zero(code),
+    }
+    // SAFETY: completed synchronously; retrieve byte count from `overlapped`.
+    let done =
+        unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 0) };
+    match check(done) {
         Ok(()) => Ok(transferred),
         Err(code) => eof_as_zero(code),
     }

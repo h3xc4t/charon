@@ -43,6 +43,55 @@ impl Inline {
     pub(crate) fn new(capacity: usize) -> Self {
         Self { ready: VecDeque::with_capacity(capacity), local: sys::os::Local::new() }
     }
+
+    /// Whether `Inline::start` claims `request` rather than declining it to the
+    /// next backend (so linked graph lowering preserves `Inline` priority).
+    pub(crate) const fn handles(request: &Request<'_>) -> bool {
+        match *request {
+            Request::Timeout { duration } => duration.is_zero(),
+            Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => {
+                buf.len <= MAX_BYTES
+                    && matches!(target.registered, Some(registered) if registered.inline)
+            }
+            Request::Bind { .. }
+            | Request::Listen { .. }
+            | Request::Socket { setup: Some(_), .. } => {
+                cfg!(unix)
+            }
+            Request::LinkTimeout { .. }
+            | Request::ReadDirect { .. }
+            | Request::WriteDirect { .. }
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. }
+            | Request::SignalWait { .. }
+            | Request::ResolveDns { .. }
+            | Request::FsSync { .. }
+            | Request::Fallocate { .. }
+            | Request::Splice { .. }
+            | Request::Tee { .. }
+            | Request::CopyFileRange { .. }
+            | Request::MemAdvise { .. }
+            | Request::Vm { .. }
+            | Request::MemMap { .. }
+            | Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::SendZeroCopy { .. }
+            | Request::Socket { setup: None, .. }
+            | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
+            | Request::Connect { .. }
+            | Request::Shutdown { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
+            | Request::Statx { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. } => false,
+        }
+    }
 }
 
 impl Inline {
@@ -142,7 +191,13 @@ impl Driver for Inline {
             Request::Socket { setup: Some(_), .. } => return Start::Declined,
             // Sockets can always block.
             Request::Timeout { .. }
+            | Request::ReadDirect { .. }
+            | Request::WriteDirect { .. }
             | Request::LinkTimeout { .. }
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
             | Request::FsSync { .. }
@@ -159,6 +214,8 @@ impl Driver for Inline {
             // Without a setup, a backend that may run it later will do.
             | Request::Socket { setup: None, .. }
             | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }

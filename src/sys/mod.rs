@@ -50,6 +50,7 @@ pub(crate) mod lookup;
 pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, test, kani))]
 pub(crate) mod modes;
+pub(crate) mod pbuf;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -139,6 +140,20 @@ impl RawBuf {
         Self { ptr, len: u32::try_from(len).unwrap_or(u32::MAX) }
     }
 
+    /// Sub-slice starting `offset` bytes in for `len` bytes, or `None` if
+    /// `offset + len` exceeds `self.len`.
+    pub(crate) fn subrange(self, offset: u32, len: u32) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `offset + len <= self.len`, so `offset` stays within the
+        // allocation `self.ptr` points into (or one byte past the end when
+        // `len == 0` and `offset == self.len`).
+        let ptr = unsafe { self.ptr.byte_add(crate::num::usize_from(offset)) };
+        Some(Self { ptr, len })
+    }
+
     /// At most `limit` bytes from the front: the whole buffer for `None`.
     #[cfg(unix)]
     pub(crate) fn prefix(self, limit: Option<usize>) -> Self {
@@ -147,11 +162,47 @@ impl RawBuf {
     }
 }
 
+/// Fixed-capacity array of [`RawBuf`] segments for a vectored transfer.
+///
+/// Carried inline (`Copy`) so readiness attempts and pool jobs keep their
+/// segment descriptors without borrowing temporary slices. Reading segment
+/// metadata never constructs Rust byte slices into [`KernelSource`] memory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawBufs {
+    bufs: [RawBuf; crate::op::MAX_IOV],
+    len: u8,
+    total: u32,
+}
+
+impl RawBufs {
+    /// Builds a validated vectored buffer list. `len` must be in
+    /// `1..=MAX_IOV`, and `total` must equal the sum of the first `len`
+    /// segment lengths.
+    pub(crate) const fn new(bufs: [RawBuf; crate::op::MAX_IOV], len: u8, total: u32) -> Self {
+        Self { bufs, len, total }
+    }
+
+    /// The active segment count (`1..=MAX_IOV`).
+    pub(crate) const fn count(&self) -> usize {
+        crate::num::usize_from(crate::num::u32_from_u8(self.len))
+    }
+
+    /// Iterates over the active [`RawBuf`] segments.
+    pub(crate) fn iter(&self) -> core::iter::Take<core::slice::Iter<'_, RawBuf>> {
+        self.bufs.iter().take(self.count())
+    }
+
+    /// Total byte count across all active segments.
+    pub(crate) const fn total_bytes(&self) -> u32 {
+        self.total
+    }
+}
+
 /// Which way a transfer moves data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
-    expect(dead_code, reason = "only the readiness drivers name a direction")
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(dead_code, reason = "readiness and Win32 scatter/gather drivers name a direction")
 )]
 pub(crate) enum Direction {
     Read,
@@ -202,9 +253,15 @@ impl Transfer {
     not(any(target_os = "linux", kqueue)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
+)]
 pub(crate) enum Attempt {
     /// Move bytes.
     Transfer(Transfer, RawBuf),
+    /// Move bytes across multiple buffers (`readv`/`writev`).
+    Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -221,6 +278,7 @@ impl Attempt {
     pub(crate) const fn direction(self) -> Direction {
         match self {
             Self::Transfer(transfer, _) => transfer.direction(),
+            Self::Vectored { direction, .. } => direction,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
         }
@@ -242,6 +300,9 @@ pub(crate) struct RegisteredFile {
     /// What carries its bytes, found at registration: what a
     /// [`Transfer`](crate::op::SyscallOp::Transfer) lowers to.
     pub(crate) medium: Medium,
+    /// Direct I/O alignment constraints if the descriptor is in direct mode,
+    /// probed at registration.
+    pub(crate) direct: Option<crate::direct::DirectAlign>,
     /// How many operations in flight name it, counted once per operand:
     /// `Engine::detach` refuses while any does, on every primary
     /// (decision 46). Bounded by the slot table, two per slot.
@@ -406,6 +467,51 @@ impl HeldDescriptor {
     }
 }
 
+/// Most OS memory pages one Windows `ReadFileScatter` / `WriteFileGather`
+/// segment list covers (plus one null terminator entry).
+pub(crate) const MAX_SCATTER_PAGES: usize = 128;
+
+/// The pages a scatter/gather list covers once a member at `addr` of `len`
+/// bytes joins a list already covering `pages_so_far`, or `None` if the
+/// member is not whole pages at a page boundary or the list would pass
+/// [`MAX_SCATTER_PAGES`].
+///
+/// The one rule for Windows' page lists: `fill_scatter_segments` builds
+/// them by it and graph fusion only merges members that keep it, so a
+/// fused `ReadvDirect`/`WritevDirect` is never refused where its scalar
+/// members would run. Pure, so it is tested and proven on every target.
+pub(crate) const fn scatter_extend(
+    page: usize,
+    pages_so_far: usize,
+    addr: usize,
+    len: usize,
+) -> Option<usize> {
+    let (Some(0), Some(0), Some(pages)) =
+        (addr.checked_rem(page), len.checked_rem(page), len.checked_div(page))
+    else {
+        return None;
+    };
+    match pages_so_far.checked_add(pages) {
+        Some(total) if total <= MAX_SCATTER_PAGES => Some(total),
+        Some(_) | None => None,
+    }
+}
+
+/// What a receive that returns zero bytes means on a descriptor.
+///
+/// Asked once, when a receive stream starts ([`os::zero_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ZeroRead {
+    /// The peer is done: a byte stream at its end, a pipe, or a
+    /// `SOCK_SEQPACKET` socket, where an empty record and a closed peer
+    /// both read as zero bytes and only the second may be assumed
+    /// without looping forever.
+    EndOfStream,
+    /// An empty message (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_RDM`); more may
+    /// follow.
+    EmptyMessage,
+}
+
 /// An operation as a driver sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Request<'a> {
@@ -418,6 +524,36 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         buf: RawBuf,
         offset: Option<u64>,
+    },
+    ReadDirect {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: u64,
+    },
+    WriteDirect {
+        target: Target<'a>,
+        buf: RawBuf,
+        offset: u64,
+    },
+    Readv {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    Writev {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: Option<u64>,
+    },
+    ReadvDirect {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: u64,
+    },
+    WritevDirect {
+        target: Target<'a>,
+        bufs: RawBufs,
+        offset: u64,
     },
     Recv {
         target: Target<'a>,
@@ -443,6 +579,17 @@ pub(crate) enum Request<'a> {
     },
     Accept {
         target: Target<'a>,
+    },
+    AcceptMultishot {
+        target: Target<'a>,
+    },
+    RecvMultishot {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only io_uring uses bgid")
+        )]
+        bgid: u16,
     },
     Connect {
         target: Target<'a>,
@@ -488,6 +635,11 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "no Windows backend runs path operations yet")
         )]
         disposition: Disposition,
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "no Windows backend runs path operations yet")
+        )]
+        setup: crate::options::OpenSetup,
     },
     /// The descriptor's number: the engine owns the descriptor until the
     /// operation's terminal event.
@@ -595,10 +747,8 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "only Linux backends run it")
         )]
         to_offset: Option<u64>,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
+        /// Read by every engine: a graph node that moved less ends its
+        /// dependents (ruling 0142).
         len: u32,
     },
     Tee {
@@ -608,10 +758,7 @@ pub(crate) enum Request<'a> {
         )]
         from: Target<'a>,
         to: Target<'a>,
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
+        /// Read by every engine, as `Splice`'s.
         len: u32,
     },
     CopyFileRange {
@@ -728,6 +875,12 @@ impl<'a> Request<'a> {
             Self::Write { target, buf, offset } => {
                 (target, Attempt::Transfer(Transfer::Write { offset }, buf))
             }
+            Self::Readv { target, bufs, offset } => {
+                (target, Attempt::Vectored { direction: Direction::Read, bufs, offset })
+            }
+            Self::Writev { target, bufs, offset } => {
+                (target, Attempt::Vectored { direction: Direction::Write, bufs, offset })
+            }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
             Self::Accept { target } => (target, Attempt::Accept),
@@ -741,6 +894,10 @@ impl<'a> Request<'a> {
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
             Self::Socket { .. }
+            | Self::ReadDirect { .. }
+            | Self::WriteDirect { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
@@ -761,6 +918,8 @@ impl<'a> Request<'a> {
             | Self::MemMap { .. }
             | Self::Timeout { .. }
             | Self::LinkTimeout { .. }
+            | Self::AcceptMultishot { .. }
+            | Self::RecvMultishot { .. }
             | Self::ResolveDns { .. } => return None,
         };
         Some((target, attempt))
@@ -772,11 +931,19 @@ impl<'a> Request<'a> {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
+            Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
+            Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,
+            Self::RecvMultishot { .. } => SyscallOpKind::RecvMultishot,
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
@@ -842,23 +1009,42 @@ pub(crate) enum Moved {
     Unknown,
 }
 
-/// The terminal result of one operation.
+/// The result (terminal or intermediate multishot) of one operation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Event {
     pub(crate) cookie: CompletionCookie,
     pub(crate) result: Result<u32, Error>,
     /// Meaningful only when `result` is an error.
     pub(crate) moved: Moved,
+    /// Whether this event belongs to a live multishot stream that stays armed.
+    pub(crate) more: bool,
+    /// Selected buffer identifier from `IORING_CQE_F_BUFFER`, when present.
+    pub(crate) buf_id: Option<u16>,
 }
 
 impl Event {
     /// A result whose error, if any, moved nothing.
     pub(crate) const fn new(cookie: CompletionCookie, result: Result<u32, Error>) -> Self {
-        Self { cookie, result, moved: Moved::Nothing }
+        Self { cookie, result, moved: Moved::Nothing, more: false, buf_id: None }
     }
 
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
         Self::new(cookie, Err(Error::new(ErrorKind::Canceled)))
+    }
+
+    /// A multishot stream completion (`more` indicates whether `F_MORE` kept
+    /// the operation armed).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only io_uring emits native stream events")
+    )]
+    pub(crate) const fn stream(
+        cookie: CompletionCookie,
+        result: Result<u32, Error>,
+        more: bool,
+        buf_id: Option<u16>,
+    ) -> Self {
+        Self { cookie, result, moved: Moved::Nothing, more, buf_id }
     }
 }
 
@@ -949,7 +1135,7 @@ impl Notifier {
 /// The driver that owns the engine's wait.
 #[derive(Debug)]
 #[cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", windows),
     expect(
         clippy::large_enum_variant,
         reason = "one per engine, never stored in bulk; boxing would add an indirection to every poll"
@@ -1074,6 +1260,8 @@ impl<'env> Primary<'env> {
                 config.ring_entries,
                 config.registered_files,
                 config.registered_buffers,
+                config.stream_buffers,
+                config.stream_buffer_size,
                 eventfd,
             )
         {
@@ -1129,6 +1317,35 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => Some(driver.backend()), None => None)
     }
 
+    /// Buffer group ID of the registered `io_uring` provided buffer ring, if active.
+    pub(crate) const fn pbuf_bgid(&self) -> Option<u16> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.pbuf_bgid(),
+            _ => None,
+        }
+    }
+
+    /// Completion-queue entry count of the primary driver, if bounded (`io_uring`).
+    pub(crate) const fn cq_entries(&self) -> Option<u32> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => Some(driver.cq_entries()),
+            Self::_Phantom(_, p) => match *p {},
+            _ => None,
+        }
+    }
+
+    /// The `io_uring` provided buffer ring, when configured and supported.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn pbuf_ring(&self) -> Option<&pbuf::KernelPbufRing> {
+        match self {
+            Self::Uring(driver) => driver.pbuf_ring(),
+            Self::Epoll(_) | Self::None => None,
+            Self::_Phantom(_, p) => match *p {},
+        }
+    }
+
     pub(crate) fn supports(&self, kind: SyscallOpKind) -> bool {
         with_primary!(self, driver => driver.supports(kind), None => false)
     }
@@ -1174,6 +1391,15 @@ impl<'env> Primary<'env> {
             #[cfg(target_os = "linux")]
             Self::Uring(_) => true,
             _ => false,
+        }
+    }
+
+    /// Largest linked sequence this primary accepts at once (`0` if unlinked).
+    pub(crate) const fn max_chain_len(&self) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => driver.max_chain_len(),
+            _ => 0,
         }
     }
 
@@ -1350,6 +1576,89 @@ impl<'env> Primary<'env> {
             // A completion-port association is permanent; nothing else
             // holds anything.
             _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::NonNull;
+
+    use super::{MAX_SCATTER_PAGES, RawBuf, scatter_extend};
+
+    #[test]
+    fn scatter_extend_takes_whole_aligned_pages_up_to_the_limit() {
+        const PAGE: usize = 4096;
+        assert_eq!(scatter_extend(PAGE, 0, PAGE, 2 * PAGE), Some(2));
+        assert_eq!(scatter_extend(PAGE, 3, 0, PAGE), Some(4));
+        assert_eq!(
+            scatter_extend(PAGE, MAX_SCATTER_PAGES - 1, PAGE, PAGE),
+            Some(MAX_SCATTER_PAGES)
+        );
+        // Negative controls: a sector-aligned address, a partial page, the
+        // limit passed, a zero page size.
+        assert_eq!(scatter_extend(PAGE, 0, 512, PAGE), None);
+        assert_eq!(scatter_extend(PAGE, 0, PAGE, PAGE + 512), None);
+        assert_eq!(scatter_extend(PAGE, MAX_SCATTER_PAGES, PAGE, PAGE), None);
+        assert_eq!(scatter_extend(PAGE, usize::MAX, PAGE, PAGE), None);
+        assert_eq!(scatter_extend(0, 0, PAGE, PAGE), None);
+    }
+
+    #[test]
+    fn raw_buf_subrange_checks_bounds_and_offsets_pointer() {
+        let mut bytes = [10_u8, 20, 30, 40];
+        let Some(ptr) = NonNull::new(bytes.as_mut_ptr()) else {
+            panic!("non-null slice");
+        };
+        let raw = RawBuf::new(ptr, bytes.len());
+        let Some(mid) = raw.subrange(1, 2) else {
+            panic!("subrange in bounds");
+        };
+        assert_eq!(mid.len, 2);
+        // SAFETY: `mid` lies within `bytes` for 2 bytes.
+        let slice = unsafe {
+            core::slice::from_raw_parts(mid.ptr.as_ptr(), crate::num::usize_from(mid.len))
+        };
+        assert_eq!(slice, &[20, 30]);
+
+        let Some(empty_end) = raw.subrange(4, 0) else {
+            panic!("empty tail subrange in bounds");
+        };
+        assert_eq!(empty_end.len, 0);
+        assert!(raw.subrange(3, 2).is_none());
+        assert!(raw.subrange(u32::MAX, 1).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{MAX_SCATTER_PAGES, scatter_extend};
+
+    /// Whatever `scatter_extend` accepts is whole pages at a page boundary
+    /// and keeps the list within [`MAX_SCATTER_PAGES`]; it adds exactly the
+    /// member's pages; and it accepts every such member (no false refusal).
+    /// Any address, length and starting count; page sizes are the powers of
+    /// two up to 64 KiB (every page size the targets use), which keeps the
+    /// solver's division by a symbolic page tractable.
+    #[kani::proof]
+    fn scatter_extend_accepts_only_whole_pages_within_the_limit() {
+        let shift: u32 = kani::any();
+        kani::assume(shift <= 16);
+        let page = 1_usize << shift;
+        let mask = page - 1;
+        let so_far: usize = kani::any();
+        let addr: usize = kani::any();
+        let len: usize = kani::any();
+        let fits = addr & mask == 0
+            && len & mask == 0
+            && so_far <= MAX_SCATTER_PAGES
+            && (len >> shift) <= MAX_SCATTER_PAGES - so_far;
+        match scatter_extend(page, so_far, addr, len) {
+            Some(total) => {
+                assert!(fits);
+                assert!(total == so_far + (len >> shift));
+            }
+            None => assert!(!fits),
         }
     }
 }

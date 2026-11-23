@@ -32,8 +32,9 @@ completions, with buffer ownership tracked in the type system.
 | Path | Holds |
 |---|---|
 | `src/state.rs` | Typestate markers and the sealing pattern; `Access` (`KernelOnly`, `ReadWrite`, `ReadOnly`) with `Readable`, `Writable`: what user code may do with a reservation's memory, and what may back it (`Backs`) |
-| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `buffer_set!`) |
-| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Endpoint` (a `Transfer`'s ends: a buffer, a registered `Seekable` at an offset, a registered `Sequential`; decision 39), `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `TerminalOutcome`, `Ticket<'e, P>` (branded with its engine, decision 46) |
+| `src/stream.rs` | Multishot streams: sealed `StreamPhase`/`ActiveStream` (`StreamRunning`, `StreamCanceling`), `StreamKind`, `StreamId`, `StreamTicket<'e, P>`, `StreamBuf<'b, 'e>`, `StreamItem<'b, 'e>`, `StreamEvent<'b, 'e>`, proven `PbufBook` ring bookkeeping, and `stream_cq_headroom` admission math |
+| `src/buf.rs` | `IoBuf<S, St>`; `OpaqueSource` (memory held, maybe no address), `KernelSource` (the kernel may use its address; `protection`, which rejects kernel writes into read-only memory), `HandleSource` (a range of an object an open descriptor names; sibling of `KernelSource`), `MemorySource` (mapped, initialised, written by nothing else), `CpuAccessible` (`as_slice`), `CpuWritable` (`as_mut_slice`, `fill_from`); `Heap`; buffer sets (`Cons`, `Nil`, `Member`, `Includes`, `buffer_set!`) |
+| `src/op.rs` | `SyscallOpKind`, `SyscallOp`, `Endpoint` (a `Transfer`'s ends: a buffer, a registered `Seekable` at an offset, a registered `Sequential`; decision 39), `TargetDescriptor`, `DirectoryDescriptor`, `Completion`, `Done` (including `Done::Handoff`), `TerminalOutcome` (`transferred`, `lost`), `CancelEffect`/`FailureEffect` (`PartialLoss`), `Ticket<'e, P>` (branded with its engine, decision 46) |
 | `src/resource.rs` | Registered descriptors (decision 38): `Resource<'e>`, `Registered<'e, K>`, `ResourceId<'e>`, branded with the engine's invariant lifetime; sealed kinds `Seekable`, `Sequential`, `Datagram`, `Listener`, `Directory` |
 | `src/parcel.rs` | Objects in transit between engines (decision 46): sealed `Parcel`; `Descriptor<'p, K>`, a registered descriptor `Engine::detach` took out, which holds its blocking-mode count until `Engine::adopt` or its drop; `Operation<S>`, an unsubmitted operation naming nothing of its engine (`Engine::detach_op`, `adopt_op`), its buffer source sealed `Portable` (`Heap`) |
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
@@ -43,16 +44,20 @@ completions, with buffer ownership tracked in the type system.
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
-| `src/options.rs` | Three-tier socket setup (`SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); `SocketSetup` applied by `Inline` to a `Socket` that carries one (`apply_socket`, `refused`); `AcceptSetup`, `ConnectSetup` and the eBPF map insert unwired |
-| `src/graph.rs` | Branded operation DAG builder (`OpGraph`, `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and proven one-pass topological rewriter (decisions 21, 40, 41); kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role; a model without operands, unwired (ruling 0096) |
+| `src/direct.rs` | `DirectAlign`: power-of-two `O_DIRECT` / unbuffered I/O alignment validator (memory, file offset, transfer length, optional `max_io_bytes`) |
+| `src/options.rs` | Three-tier setup (`OpenSetup`/`CacheMode`, `SocketSetup`, `AcceptSetup`, `ConnectSetup`, `ReuseMode`) and Linux eBPF reuseport steering (decision 43); `OpenSetup` applied to `OpenAt`; `SocketSetup` applied by `Inline` to a `Socket`; `AcceptSetup` copied at submission and applied to `Accept` / `submit_accept_stream` accepted sockets before completion; `ConnectSetup` and eBPF map insert unwired |
+| `src/bounce.rs` | Pure state machine for two-step `Transfer` bounce lowering (`BounceSource`, `BounceStage`, `BounceAction`, `step`, `write_refused`) with `PartialLoss` tracking for sequential sources (decision 39) |
+| `src/graph.rs` | Branded operation DAGs (decisions 21, 40, 41): `Shape` (nodes and edges without operands, built by `GraphBuilder`, `NodeId`), sealed data ports (`PortKind`) and the proven one-pass topological rewriter (`plan`, `plan_for_engine`, 6 `REWRITE_RULES` including zero-buffer `CopyFileRange` and pipe-eligible `Splice` with `SpliceMask`), kTLS rewrite per descriptor (`KernelTls`), fused outcomes per role (`map_fused_outcome`); `GraphOp<'e, S>` and `OpGraph<'e, S>` (`OpBuilder::add`, intermediate handoff builders `read_seekable`, `recv_sequential`, `recv_sequential_after_stream`, `write_seekable`, `send_sequential`, `send_sequential_after_stream`, `into_ops`), run by `Engine::submit_graph` |
+| `src/graph/steps.rs` | Which nodes start, link, and end when one ends (`Progress`: `begin`, `link_chain`, `finish`, `cancel`, `ended`, `Step::cancel_linked`) over bit masks of predecessors; proven: each node starts at most once and only after its predecessors succeeded (or as a verified kernel link), ends exactly once, descendants of a failed or cancelled node end (ruling 0133), and a released handoff buffer never sees a holder run again; the engine's graph records step through it |
 | `src/slab.rs` | `Slab`, `SlabSlice`, `GranuleOrder`, `RegionId`, `PageSize`, `Pinning` |
 | `src/vm.rs` | `Reservation<A>` (address space reserved before the scope, its granules' states in host memory; `A: Access`), `VmSlice<'r, A>`, `VmId<'e>`, `VmRange<'e>` (branded with the engine; decision 46): what `VmCommit`, `VmDecommit`, `MemMap` and `MemUnmap` change; `Vouch`, the caller's word for a CPU view of any file (T2); the proven transition function (`settle`) and admission rule (`admits`) |
 | `src/slots.rs` | Preallocated slot table (`Slots`, `Vacant`) and per-slot driver state (`BySlot`) |
 | `src/num.rs` | The crate's only numeric `as` casts, each provably lossless |
 | `src/process.rs` | `ProcessControlBlock`: the process-wide state every engine borrows (§11) |
-| `src/engine.rs` | `Engine`, `Config`: slot table, routing, registered files; `queue`/`flush`/`submit_chain`; `Remote`, `Wakeup`, `wait_or_wake` |
-| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier`; `RegisteredFile` and its `ModeChange` (the blocking mode set at registration, undone at `unregister`) |
-| `src/sys/uring.rs` | Linux io_uring driver |
+| `src/engine.rs` | `Engine`, `Config` (including `handoff_buffers`, `handoff_buffer_size`): slot table, routing, `plan_caps`, registered files, `HandoffPool`; `queue`/`flush`/`submit_chain`; two-step `Transfer` bounce execution (`admit_bounce`, `finish_bounce`); `submit_graph` (planning via `Shape::plan_for_engine`, `PlannedOp` / `FusedPartner` / `Resolved` 1-to-1 outcome mapping, automatic `IOSQE_IO_LINK` lowering on `io_uring` chunked at `max_chain_len` while preserving `Inline` priority, `GraphRecord` + `GraphBuf`; handoff buffer leasing/release and node progression, ruling 0142); `Remote`, `Wakeup`, `wait_or_wake` |
+| `src/sys/mod.rs` | Driver contract (`Driver`, `Request`, `Start`, `Event`), `Primary`, `Notifier`; `RegisteredFile` and its `ModeChange` (the blocking mode set at registration, undone at `unregister`); `ZeroRead` (what a zero-byte receive means, by `SO_TYPE`, asked by `os::zero_read`); `scatter_extend`, Windows' scatter/gather page-list rule, shared by `fill_scatter_segments` and graph fusion (proven) |
+| `src/sys/pbuf.rs` | `BufferSlab`, `LeasedBuf<'b>`, fallback `StreamBufPool`, and Linux `io_uring` `KernelPbufRing` (`IORING_REGISTER_PBUF_RING` / `cqe_buffer_id`) |
+| `src/sys/uring.rs` | Linux io_uring driver (fixed files/buffers, `READV_FIXED`/`WRITEV_FIXED`, `OpenSetup` direct opens, `AcceptMultishot`, `RecvMultishot` + `KernelPbufRing`) |
 | `src/sys/epoll.rs` | Linux epoll driver (fallback) |
 | `src/sys/kqueue.rs` | kqueue driver (macOS, FreeBSD, DragonFly; `cfg(kqueue)`) |
 | `src/sys/iocp.rs` | Windows completion-port driver; signal waits on console events; name lookups through `GetAddrInfoExW`, whose completion routine posts to the port |
@@ -66,7 +71,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/fcntl.rs` | Closed per-system command table, argument shapes and engine-state guards for `RawFcntl` (decision 44), compiled on every target; unwired until `RawFcntl` lands (ruling 0096) |
 | `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors, and a failed `SocketSetup` closing its socket there; `VmCommit` past the data limit; writes, preallocations, copies and splices at the file-size limit (`RLIMIT_FSIZE`), in forked children with and without `ignore_file_size_signal`; on io_uring, `SendZeroCopy` and `register_slab` at the locked-memory limit |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
-| `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit` |
+| `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit`, plus `Inline::handles` predicate so graph link lowering preserves inline priority |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
 | `src/timers.rs` | Deadline queue for drivers without kernel timers |
 | `src/task.rs` | Optional `Future` layer over the engine |
@@ -317,7 +322,9 @@ cannot be zero, zero-sized capability tokens, and branded indices
 ## 5. Flat control flow
 
 Early returns keep the happy path one indent deep. Use `let ... else` to
-unpack or leave, `if let` chains instead of nested `if let`, `?` with
+unpack or leave, `if let` chains instead of nested `if let`, `if let`
+match guards (`Rust >= 1.95`) inside `match` arms (while keeping every
+crate-enum match exhaustive without `_` wildcards), `?` with
 `ok_or`/`map_err` to convert, and slice patterns instead of indexing. Nesting
 stays within the `excessive_nesting` threshold (four, counting the `impl`
 block); deeper code becomes a named function (as the pool's `worker` and the
@@ -812,9 +819,14 @@ When a lint's setting changes, update this section and the override table
 - `rustfmt` defaults plus `rustfmt.toml`; no manual formatting.
 - Language and library features up to Rust 1.100 are permitted (§0).
   Prefer the newer form where it is more ergonomic, more type-safe or
-  shorter (let chains, `cast_signed`, `is_none_or`, inline `const`
+  shorter (let chains, `if let` match guards (`Rust >= 1.95`), `cast_signed`, `is_none_or`, inline `const`
   blocks, and the like); do not keep an older idiom for a lower MSRV.
 - Do not commit unless asked.
+- Major features go on `feature/<slug>`, branched from `main`. Push and
+  merge only when asked. A pull request opens as a draft
+  (`gh pr create --draft`) and is marked ready only when asked; after
+  the merge, the source branch is deleted, on GitHub and locally
+  (`gh pr merge --merge --delete-branch`).
 
 ## 17. Review checklist
 

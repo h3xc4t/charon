@@ -598,6 +598,9 @@ validate everything first, then commit. Returning ownership on failure (`Err(val
   `manual_let_else`).
 - **`if let` chains** (edition 2024) replace nested `if let`/`if` towers (lint:
   `collapsible_if`).
+- **`if let` match guards** (`Rust >= 1.95`, e.g., `Pat if let Some(x) = expr => ...`)
+  flatten `match` arms that otherwise open with `if let`, when the match stays
+  exhaustive without `_` wildcards on crate enums.
 - **`?`** with `ok_or`/`ok_or_else`/`map_err` turns `Option` and foreign errors into your error
   type in one line.
 - **Slice patterns** destructure fixed headers without indexing.
@@ -2000,7 +2003,7 @@ then found nine types that could be `Copy`. Eight gained it (six tag enums, `Ste
 - [ ] No `unwrap`/`expect`/`panic!`/indexing outside tests; every `#[expect]` gives a `reason`.
 - [ ] Errors are `thiserror` enums with data, `#[non_exhaustive]` when public; failures leave
       state unchanged (§5).
-- [ ] Early returns, `let-else`, `if let` chains; nesting within `excessive_nesting` (§6).
+- [ ] Early returns, `let-else`, `if let` chains and match guards (`Rust >= 1.95`); nesting within `excessive_nesting` (§6).
 - [ ] No bare arithmetic on external values; no `as` (§7).
 - [ ] No allocation outside start-up/edges; capacity in the type; arenas and slabs explicit;
       "need memory" is an event (§8).

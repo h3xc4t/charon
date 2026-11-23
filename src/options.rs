@@ -46,6 +46,59 @@ use bitflags::bitflags;
 use crate::error::{Error, ErrorKind};
 use crate::op::BorrowedDescriptor;
 
+/// Page-cache policy requested when opening a file via
+/// [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheMode {
+    /// Normal kernel page-cache-backed I/O.
+    #[default]
+    Cached,
+    /// Unbuffered direct I/O (`O_DIRECT` on Linux/FreeBSD/DragonFly,
+    /// `F_NOCACHE` on Apple, `FILE_FLAG_NO_BUFFERING` on Windows).
+    Direct,
+}
+
+/// Typed options applied when opening a file via
+/// [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpenSetup {
+    /// Page-cache policy for the opened file descriptor.
+    pub cache: CacheMode,
+}
+
+impl OpenSetup {
+    /// Default options: normal page-cache I/O ([`CacheMode::Cached`]).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::cached()
+    }
+
+    /// Normal page-cache-backed open ([`CacheMode::Cached`]).
+    #[must_use]
+    pub const fn cached() -> Self {
+        Self { cache: CacheMode::Cached }
+    }
+
+    /// Direct, unbuffered open ([`CacheMode::Direct`]).
+    #[must_use]
+    pub const fn direct() -> Self {
+        Self { cache: CacheMode::Direct }
+    }
+}
+
+#[cfg(test)]
+mod open_setup_tests {
+    use super::*;
+
+    #[test]
+    fn open_setup_defaults_to_cached_and_direct_sets_direct() {
+        assert_eq!(OpenSetup::default(), OpenSetup::cached());
+        assert_eq!(OpenSetup::new(), OpenSetup::cached());
+        assert_eq!(OpenSetup::cached().cache, CacheMode::Cached);
+        assert_eq!(OpenSetup::direct().cache, CacheMode::Direct);
+    }
+}
+
 /// Address and port reuse intent for a socket before `bind`.
 ///
 /// Replaces raw `SO_REUSEADDR` / `SO_REUSEPORT` booleans so platforms with
@@ -1913,10 +1966,6 @@ pub(crate) const fn refused(setup: &SocketSetup<'_>) -> Result<(), Error> {
 /// # Errors
 ///
 /// As for [`apply_socket`].
-#[cfg_attr(
-    any(not(test), not(target_os = "linux"), miri),
-    expect(dead_code, reason = "unwired until Accept lands (decision 43; ruling 0096)")
-)]
 pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> Result<(), Error> {
     os::apply_common_accept(fd, &setup.common)?;
     #[cfg(unix)]

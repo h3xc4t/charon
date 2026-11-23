@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::options::SocketSetup;
+use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -30,12 +30,18 @@ pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
 #[cfg(windows)]
 pub type OwnedDescriptor = std::os::windows::io::OwnedHandle;
 
+/// Maximum number of buffer segments in a single vectored transfer
+/// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
+/// a contiguous read or write chain merged by [`OpGraph`](crate::graph::OpGraph).
+pub const MAX_IOV: usize = 16;
+
 flat_enum! {
     /// Every operation the router knows about, without payload. The
     /// discriminant indexes [`OP_BACKEND_TABLE`](crate::backend::OP_BACKEND_TABLE).
     ///
     /// This list is the routing vocabulary; [`SyscallOp`] holds the subset
     /// that can actually be submitted today.
+    #[derive(PartialOrd, Ord)]
     pub enum SyscallOpKind {
         /// Read file data.
         Read,
@@ -47,10 +53,28 @@ flat_enum! {
         /// Write from a pinned buffer: the io_uring lowering of `Write` from
         /// a registered slab, not submitted as such.
         WriteFixed,
+        /// Vectored read into up to [`MAX_IOV`] buffers.
+        Readv,
+        /// Vectored write from up to [`MAX_IOV`] buffers.
+        Writev,
+        /// Vectored read into a pinned slab: the io_uring lowering of
+        /// [`Readv`](Self::Readv) when every buffer lies in the same pinned
+        /// slab, not submitted as such.
+        ReadvFixed,
+        /// Vectored write from a pinned slab: the io_uring lowering of
+        /// [`Writev`](Self::Writev) when every buffer lies in the same pinned
+        /// slab, not submitted as such.
+        WritevFixed,
         /// Block-aligned read bypassing the page cache.
         ReadDirect,
         /// Block-aligned write bypassing the page cache.
         WriteDirect,
+        /// Vectored block-aligned read into up to [`MAX_IOV`] buffers
+        /// bypassing the page cache.
+        ReadvDirect,
+        /// Vectored block-aligned write from up to [`MAX_IOV`] buffers
+        /// bypassing the page cache.
+        WritevDirect,
         /// Flush file data (and optionally metadata) to storage.
         FsSync,
         /// Preallocate file space.
@@ -73,6 +97,8 @@ flat_enum! {
         Socket,
         /// Accept a connection.
         Accept,
+        /// Accept multiple connections in a stream.
+        AcceptMultishot,
         /// Connect a socket.
         Connect,
         /// Give a socket its local address.
@@ -83,6 +109,8 @@ flat_enum! {
         Send,
         /// Receive on a socket.
         Recv,
+        /// Receive multiple chunks in a stream.
+        RecvMultishot,
         /// Send without copying into kernel buffers.
         SendZeroCopy,
         /// Receive without copying out of kernel buffers.
@@ -723,8 +751,9 @@ impl<'e, S: KernelSource> Endpoint<'e, S> {
 #[derive(Debug)]
 pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Read up to `buf.capacity()` bytes. A buffer mapped read-only
-    /// ([`KernelSource::protection`]) is rejected at submit with
-    /// [`ErrorKind::InvalidInput`].
+    /// ([`KernelSource::protection`]) or a registered descriptor opened in
+    /// direct mode ([`CacheMode::Direct`](crate::options::CacheMode::Direct))
+    /// is rejected at submit with [`ErrorKind::InvalidInput`].
     Read {
         /// Where to read from.
         target: TargetDescriptor<'e, 'fd>,
@@ -742,7 +771,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless
     /// [`ProcessControlBlock::ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
-    /// was called.
+    /// was called. A registered descriptor opened in direct mode
+    /// ([`CacheMode::Direct`](crate::options::CacheMode::Direct)) is rejected
+    /// at submit with [`ErrorKind::InvalidInput`].
     Write {
         /// Where to write to.
         target: TargetDescriptor<'e, 'fd>,
@@ -750,6 +781,105 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         buf: IoBuf<S, Unsubmitted>,
         /// File offset, or `None` for the current position.
         offset: Option<u64>,
+    },
+    /// Direct (unbuffered) read of up to `buf.capacity()` bytes from a
+    /// descriptor opened in direct mode ([`OpenSetup::direct`]), bypassing
+    /// the kernel page cache.
+    ///
+    /// Submitted only after validating at submit time that `target` is in
+    /// direct mode, `buf` is writable, and `(buf.as_ptr(), buf.capacity(),
+    /// offset)` satisfies the target's
+    /// [`DirectAlign`](crate::direct::DirectAlign). Fails validation before
+    /// submission with [`ErrorKind::InvalidInput`] and returns the operation
+    /// intact in [`Rejected`](crate::engine::Rejected).
+    ReadDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffer whose address and capacity must satisfy
+        /// `DirectAlign::mem_align`, `DirectAlign::len_align`, and optional
+        /// `DirectAlign::max_io_bytes`.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
+    /// Direct (unbuffered) write of the first `buf.len()` bytes to a
+    /// descriptor opened in direct mode ([`OpenSetup::direct`]), bypassing
+    /// the kernel page cache.
+    ///
+    /// Submitted only after validating at submit time that `target` is in
+    /// direct mode and `(buf.as_ptr(), buf.len(), offset)` satisfies the
+    /// target's [`DirectAlign`](crate::direct::DirectAlign). Fails validation
+    /// before submission with [`ErrorKind::InvalidInput`] and returns the
+    /// operation intact in [`Rejected`](crate::engine::Rejected).
+    WriteDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Source buffer whose address and `len()` must satisfy
+        /// `DirectAlign::mem_align`, `DirectAlign::len_align`, and optional
+        /// `DirectAlign::max_io_bytes`.
+        buf: IoBuf<S, Unsubmitted>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
+    /// Read sequentially into up to [`MAX_IOV`] buffers, filling each up to its
+    /// `capacity()` in turn.
+    ///
+    /// Empty `bufs`, any zero-capacity segment, total byte capacity past
+    /// `u32::MAX`, or any read-only buffer ([`KernelSource::protection`]) is
+    /// rejected at submit with [`ErrorKind::InvalidInput`].
+    Readv {
+        /// Where to read from.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Where the bytes go, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset, or `None` for the current position (required for
+        /// pipes and sockets).
+        offset: Option<u64>,
+    },
+    /// Write sequentially from up to [`MAX_IOV`] buffers, draining `buf.len()`
+    /// bytes from each in turn.
+    ///
+    /// Empty `bufs`, any zero-length segment, or total byte count past
+    /// `u32::MAX` is rejected at submit with [`ErrorKind::InvalidInput`].
+    Writev {
+        /// Where to write to.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The buffers to write, drained from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset, or `None` for the current position.
+        offset: Option<u64>,
+    },
+    /// Vectored direct (unbuffered) read sequentially into up to [`MAX_IOV`]
+    /// buffers, filling each up to its `capacity()` in turn.
+    ///
+    /// Every segment, total length (plus optional `max_io_bytes`), and `offset`
+    /// must satisfy the target's [`DirectAlign`](crate::direct::DirectAlign),
+    /// `bufs` must be non-empty with writable segments, and `target` must be
+    /// opened in direct mode. Validation failures reject cleanly with
+    /// [`ErrorKind::InvalidInput`] and return all buffers intact.
+    ReadvDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffers, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
+    },
+    /// Vectored direct (unbuffered) write sequentially from up to [`MAX_IOV`]
+    /// buffers, draining `buf.len()` bytes from each in turn.
+    ///
+    /// Every segment, total length (plus optional `max_io_bytes`), and `offset`
+    /// must satisfy the target's [`DirectAlign`](crate::direct::DirectAlign),
+    /// `bufs` must be non-empty, and `target` must be opened in direct mode.
+    /// Validation failures reject cleanly with [`ErrorKind::InvalidInput`] and
+    /// return all buffers intact.
+    WritevDirect {
+        /// A seekable descriptor opened in direct mode.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Source buffers, drained from first to last.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// File offset in bytes matching `DirectAlign::offset_align`.
+        offset: u64,
     },
     /// Receive up to `buf.capacity()` bytes from a socket. A stream whose
     /// peer has shut down completes with zero bytes. A read-only buffer is
@@ -821,6 +951,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     Accept {
         /// The listening socket.
         target: TargetDescriptor<'e, 'fd>,
+        /// Optional options applied to each accepted socket before completion,
+        /// copied into the engine at submission.
+        setup: Option<&'fd AcceptSetup>,
     },
     /// Connect a socket to `address`. Readiness backends require a
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
@@ -894,6 +1027,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         access: FileAccess,
         /// What to do if the file exists, or does not.
         disposition: Disposition,
+        /// Typed open options such as [`OpenSetup::direct`].
+        setup: OpenSetup,
     },
     /// Close `descriptor`. The engine owns it from submission: a
     /// cancellation that stopped the close first hands it back in
@@ -1415,6 +1550,42 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::Write { target: t, buf, offset }
             }
+            Self::ReadDirect { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::ReadDirect { target, buf, offset });
+                };
+                SyscallOp::ReadDirect { target: t, buf, offset }
+            }
+            Self::WriteDirect { target, buf, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::WriteDirect { target, buf, offset });
+                };
+                SyscallOp::WriteDirect { target: t, buf, offset }
+            }
+            Self::Readv { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Readv { target, bufs, offset });
+                };
+                SyscallOp::Readv { target: t, bufs, offset }
+            }
+            Self::Writev { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Writev { target, bufs, offset });
+                };
+                SyscallOp::Writev { target: t, bufs, offset }
+            }
+            Self::ReadvDirect { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::ReadvDirect { target, bufs, offset });
+                };
+                SyscallOp::ReadvDirect { target: t, bufs, offset }
+            }
+            Self::WritevDirect { target, bufs, offset } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::WritevDirect { target, bufs, offset });
+                };
+                SyscallOp::WritevDirect { target: t, bufs, offset }
+            }
             Self::Recv { target, buf } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
                 SyscallOp::Recv { target: t, buf }
@@ -1430,9 +1601,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
             Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
-            Self::Accept { target } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Accept { target }) };
-                SyscallOp::Accept { target: t }
+            Self::Accept { target, setup } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::Accept { target, setup });
+                };
+                SyscallOp::Accept { target: t, setup }
             }
             Self::Connect { target, address } => {
                 let Some(t) = unbranded(target) else {
@@ -1454,11 +1627,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
                 SyscallOp::Shutdown { target: t, how }
             }
-            Self::OpenAt { dir, path, access, disposition } => {
+            Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = unbranded_dir(dir) else {
-                    return Err(Self::OpenAt { dir, path, access, disposition });
+                    return Err(Self::OpenAt { dir, path, access, disposition, setup });
                 };
-                SyscallOp::OpenAt { dir: d, path, access, disposition }
+                SyscallOp::OpenAt { dir: d, path, access, disposition, setup }
             }
             Self::Close { descriptor } => SyscallOp::Close { descriptor },
             Self::Statx { dir, path, symlinks, buf } => {
@@ -1550,6 +1723,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RenameAt { to_dir: None, .. }
             | Self::Read { .. }
             | Self::Write { .. }
+            | Self::ReadDirect { .. }
+            | Self::WriteDirect { .. }
+            | Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::ReadvDirect { .. }
+            | Self::WritevDirect { .. }
             | Self::Recv { .. }
             | Self::Send { .. }
             | Self::SendZeroCopy { .. }
@@ -1586,10 +1765,16 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             Self::Read { target, .. }
             | Self::Write { target, .. }
+            | Self::ReadDirect { target, .. }
+            | Self::WriteDirect { target, .. }
+            | Self::Readv { target, .. }
+            | Self::Writev { target, .. }
+            | Self::ReadvDirect { target, .. }
+            | Self::WritevDirect { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
             | Self::SendZeroCopy { target, .. }
-            | Self::Accept { target }
+            | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }
@@ -1640,6 +1825,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             Self::Read { .. } => SyscallOpKind::Read,
             Self::Write { .. } => SyscallOpKind::Write,
+            Self::ReadDirect { .. } => SyscallOpKind::ReadDirect,
+            Self::WriteDirect { .. } => SyscallOpKind::WriteDirect,
+            Self::Readv { .. } => SyscallOpKind::Readv,
+            Self::Writev { .. } => SyscallOpKind::Writev,
+            Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
+            Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1682,6 +1873,23 @@ pub enum Done<S: KernelSource> {
     Read(IoBuf<S, Completed>),
     /// The write buffer, unchanged.
     Write(IoBuf<S, Completed>),
+    /// The direct read buffer; its `len` is the number of bytes received
+    /// (zero on failure).
+    ReadDirect(IoBuf<S, Completed>),
+    /// The direct write buffer, unchanged.
+    WriteDirect(IoBuf<S, Completed>),
+    /// The read buffers, filled sequentially up to each segment's
+    /// `capacity()` across the bytes transferred (zero on failure or past the
+    /// transferred prefix).
+    Readv(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The write buffers, each `len` unchanged.
+    Writev(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The direct read buffers, filled sequentially up to each segment's
+    /// `capacity()` across the bytes transferred (zero on failure or past the
+    /// transferred prefix).
+    ReadvDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The direct write buffers, each `len` unchanged.
+    WritevDirect(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
     /// The receive buffer; its `len` is the number of bytes received.
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
@@ -1747,6 +1955,9 @@ pub enum Done<S: KernelSource> {
     /// The buffer end, if there was one: a source unchanged, a
     /// destination with its `len` set to the bytes received.
     Transfer(Option<IoBuf<S, Completed>>),
+    /// A graph node whose buffer stayed inside the engine (decision 40):
+    /// nothing to return; `outcome` carries the bytes moved.
+    Handoff,
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),
@@ -1793,6 +2004,17 @@ pub enum CancelEffect {
     /// This many bytes moved before the operation stopped; for a read they
     /// are in the returned buffer.
     Partial(NonZeroU32),
+    /// A two-step transfer read from a [`Sequential`]
+    /// source and delivered only `transferred` bytes before stopping: the
+    /// remaining `lost` bytes left the source without reaching the
+    /// destination (decision 39).
+    PartialLoss {
+        /// Bytes that reached the destination (may be zero).
+        transferred: u32,
+        /// Bytes consumed from the sequential source that did not reach the
+        /// destination.
+        lost: NonZeroU32,
+    },
     /// The operation's effect took place and cannot be undone, but its
     /// result was not reported (for operations without a byte count).
     Committed,
@@ -1808,6 +2030,17 @@ pub enum FailureEffect {
     /// This many bytes moved before the failure; for a read they are in the
     /// returned buffer.
     Partial(NonZeroU32),
+    /// A two-step transfer read from a [`Sequential`]
+    /// source and delivered only `transferred` bytes before failing: the
+    /// remaining `lost` bytes left the source without reaching the
+    /// destination (decision 39).
+    PartialLoss {
+        /// Bytes that reached the destination (may be zero).
+        transferred: u32,
+        /// Bytes consumed from the sequential source that did not reach the
+        /// destination.
+        lost: NonZeroU32,
+    },
     /// Some of the effect may have taken place. A failed `FsSync` is always
     /// uncertain: some data may have reached storage and some not. So is
     /// every [`BadAddress`](crate::error::ErrorKind::BadAddress) failure
@@ -1846,10 +2079,37 @@ impl TerminalOutcome {
             Self::Completed(bytes) => bytes,
             Self::Canceled(CancelEffect::Partial(bytes))
             | Self::Failed { effect: FailureEffect::Partial(bytes), .. } => bytes.get(),
+            Self::Canceled(CancelEffect::PartialLoss { transferred, .. })
+            | Self::Failed { effect: FailureEffect::PartialLoss { transferred, .. }, .. } => {
+                transferred
+            }
             Self::Canceled(
                 CancelEffect::NoEffect | CancelEffect::Committed | CancelEffect::Uncertain,
             )
             | Self::Failed { effect: FailureEffect::NoEffect | FailureEffect::Uncertain, .. } => 0,
+        }
+    }
+
+    /// Bytes consumed from a sequential source that did not reach the
+    /// destination during a failed or cancelled two-step transfer, or zero
+    /// otherwise.
+    #[must_use]
+    pub const fn lost(&self) -> u32 {
+        match *self {
+            Self::Canceled(CancelEffect::PartialLoss { lost, .. })
+            | Self::Failed { effect: FailureEffect::PartialLoss { lost, .. }, .. } => lost.get(),
+            Self::Completed(_)
+            | Self::Canceled(
+                CancelEffect::NoEffect
+                | CancelEffect::Partial(_)
+                | CancelEffect::Committed
+                | CancelEffect::Uncertain,
+            )
+            | Self::Failed {
+                effect:
+                    FailureEffect::NoEffect | FailureEffect::Partial(_) | FailureEffect::Uncertain,
+                ..
+            } => 0,
         }
     }
 

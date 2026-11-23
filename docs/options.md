@@ -68,13 +68,18 @@ A socket charon created ends in `Registered<'e, ..>` (decision 38), and
 the caller no longer holds its descriptor. Ruled by the user: both
 routes, each taking the same three tiers as `SocketSetup`.
 
-- **`AcceptSetup`, `ConnectSetup`.** Carried by the `Accept` (and
-  `AcceptMultishot`) or `Connect` operation and applied to the new or
-  connected socket before its completion reports it, so no other
-  operation can see it unconfigured. A failure to apply fails the
-  operation; for an accept the accepted socket is closed, so the effect
-  is `NoEffect` on the caller's side (the peer saw a connection open and
-  close).
+- **`AcceptSetup` (built), `ConnectSetup` (planned).** `AcceptSetup` is
+  carried by `SyscallOp::Accept` (`Option<&'fd AcceptSetup>`, copied at
+  submission) and `Engine::submit_accept_stream` (`Option<AcceptSetup>`),
+  and applied to each accepted socket before its completion or stream
+  event reports it, so no other operation sees it unconfigured. On failure,
+  the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
+  side; the peer saw a connection open and close). `ConnectSetup` remains
+  planned on `Connect`.
+- **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
+  (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
+  on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
+  `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** A new `SyscallOpKind` on a registered socket or file,
   for options that change later (pacing, low-water marks, keepalive).
   As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in
@@ -263,9 +268,22 @@ operation it belongs to is built.
 | Unnamed temporary file | `O_TMPFILE` | — | — | — | 3 | libc |
 | Open by descriptor alone | — | `O_EMPTY_PATH` | — | — | 3 | libc |
 
-Bypassing the cache has alignment rules that differ per system and file
-system (Linux reports them through `statx` `STATX_DIOALIGN`); the field
-names the result, and the alignment becomes a typed check at submit.
+Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
+implemented across `src/options.md`/options & `src/direct.rs`) uses
+`O_DIRECT` on Linux, FreeBSD, and DragonFly, `fcntl(F_NOCACHE, 1)` immediately
+after opening on Apple (closing the new descriptor cleanly on error), and
+`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` flags (`sys::windows::open_flags`)
+for Windows handles. At registration, `Engine` probes alignment requirements
+(`STATX_DIOALIGN` falling back to `BLKSSZGET` or `fstatvfs`/page size on Linux;
+`fstatvfs` on BSD/Apple; `FileModeInformation` `FILE_NO_INTERMEDIATE_BUFFERING`
++ `FileStorageInfo` + `FileAlignmentInformation` on Windows), preserves
+`Option<DirectAlign>` across `Engine::detach` / `adopt` via `parcel::Descriptor`,
+exposes it through `Engine::direct_align`, and enforces strict-provenance pointer,
+offset, length, and `max_io_bytes` checks in `ReadDirect` / `WriteDirect` before
+any driver sees the operation. Descriptors opened in direct mode reject cached
+`Read`, `Write`, `Transfer`, and cached seekable graph transfers with
+`ErrorKind::InvalidInput`, and cached descriptors likewise reject `ReadDirect`
+and `WriteDirect`.
 
 ### Durability (`Sync`)
 
