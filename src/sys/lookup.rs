@@ -70,15 +70,15 @@ pub(crate) fn address(family: i32, raw: &[u8], port: u16) -> Option<SocketAddr> 
         AF_INET => {
             let raw = raw.get(..SOCKADDR_IN_LEN)?;
             // The address bytes are in network order, the address's own.
-            let ip: [u8; 4] = raw.get(4..8)?.try_into().ok()?;
+            let ip = *raw.get(4..8)?.as_array::<4>()?;
             Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)))
         }
         AF_INET6 => {
             let raw = raw.get(..SOCKADDR_IN6_LEN)?;
             let word = |at: usize| -> Option<u32> {
-                Some(u32::from_ne_bytes(raw.get(at..at.checked_add(4)?)?.try_into().ok()?))
+                Some(u32::from_ne_bytes(*raw.get(at..at.checked_add(4)?)?.as_array()?))
             };
-            let ip: [u8; 16] = raw.get(8..24)?.try_into().ok()?;
+            let ip = *raw.get(8..24)?.as_array::<16>()?;
             // Flow information and scope as the fields hold them, as the
             // standard library converts them (and `sys::resolve` on Unix).
             let (flowinfo, scope) = (word(4)?, word(24)?);
@@ -125,9 +125,7 @@ impl Winsock {
         let mut data = WSADATA::default();
         // SAFETY: `data` is writable; version 2.2.
         let code = unsafe { WSAStartup(0x0202, &raw mut data) };
-        if code != 0 {
-            return Err(Error::from_win32(code.cast_unsigned()));
-        }
+        (code == 0).ok_or(Error::from_win32(code.cast_unsigned()))?;
         self.started.store(true, Ordering::Release);
         Ok(())
     }

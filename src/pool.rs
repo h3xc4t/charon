@@ -680,16 +680,12 @@ impl<'env> Pool<'env> {
                 break;
             }
         }
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let populates = sys::os::populates();
-        // Miri runs no `madvise`; no test under it commits.
-        #[cfg(any(not(target_os = "linux"), miri))]
-        let populates = false;
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let names = sys::os::names();
-        // Nothing is mapped here, or under Miri.
-        #[cfg(any(not(target_os = "linux"), miri))]
-        let names = false;
+        let (populates, names) = core::cfg_select! {
+            all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
+            // Miri runs no `madvise` and no test under it commits; nothing
+            // is mapped here, or under Miri.
+            _ => { (false, false) }
+        };
         Ok(Self { jobs, results, shared, quirks, populates, names })
     }
 

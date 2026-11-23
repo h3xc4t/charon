@@ -2245,15 +2245,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
-        #[cfg(unix)]
-        let borrowed = std::os::fd::AsFd::as_fd(&descriptor);
-        #[cfg(windows)]
-        let borrowed = std::os::windows::io::AsHandle::as_handle(&descriptor);
-        #[cfg(unix)]
-        let found = crate::sys::os::classify(borrowed);
-        // Telling a pipe from a socket needs Winsock started.
-        #[cfg(windows)]
-        let found = crate::sys::os::classify(borrowed, self.pcb.winsock());
+        let borrowed = core::cfg_select! {
+            unix => { std::os::fd::AsFd::as_fd(&descriptor) }
+            windows => { std::os::windows::io::AsHandle::as_handle(&descriptor) }
+        };
+        let found = core::cfg_select! {
+            unix => { crate::sys::os::classify(borrowed) }
+            // Telling a pipe from a socket needs Winsock started.
+            windows => { crate::sys::os::classify(borrowed, self.pcb.winsock()) }
+        };
         let found = match found {
             Ok(found) => found,
             Err(error) => return Err((error, descriptor)),
@@ -2386,9 +2386,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         id: impl Into<ResourceId<'env>>,
     ) -> Result<OwnedDescriptor, Error> {
         let id = id.into();
-        if self.files.get(id.index, id.generation).is_none() {
-            return Err(Error::new(ErrorKind::BadDescriptor));
-        }
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // A staged operation reaches the kernel, which then takes its own
         // reference to the file, only when it is handed over. Hand it over
         // before the engine may close the descriptor.
@@ -2398,9 +2396,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         // Exclusive now means exclusive below: only the engine clones the
         // `Arc`, and it is not doing so concurrently.
-        if Arc::get_mut(&mut registered.descriptor).is_none() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
         // Restore the mode first, so a failure leaves it registered as
         // it was. The primary's step can fail only on io_uring, which
         // changes no mode, so nothing restored ever needs making again.
@@ -2439,13 +2435,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         pcb: &'p ProcessControlBlock,
         id: Registered<'env, K>,
     ) -> Result<parcel::Descriptor<'p, K>, Error> {
-        if !core::ptr::eq(pcb, self.pcb) {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let id = id.id();
-        if self.files.get(id.index, id.generation).is_none() {
-            return Err(Error::new(ErrorKind::BadDescriptor));
-        }
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // As in `unregister`: staged operations reach the kernel first.
         self.primary.flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
@@ -2453,13 +2445,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         // io_uring's operations hold the kernel's reference, not the
         // engine's, so the count is what sees them.
-        if registered.flights != 0 || Arc::get_mut(&mut registered.descriptor).is_none() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
         #[cfg(windows)]
-        if registered.attachment == crate::sys::Attachment::Associated {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        (registered.attachment != crate::sys::Attachment::Associated)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         self.primary.unregister(registered.attachment)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
@@ -3071,9 +3061,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn ensure_routable(&self, kind: SyscallOpKind) -> Result<(), Error> {
-        if candidates(kind, self.active).next().is_none() {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        candidates(kind, self.active).next().ok_or(Error::new(ErrorKind::Unsupported))?;
         Ok(())
     }
 
@@ -3091,9 +3079,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if seekable {
             reject_direct(target)?;
         }
-        if !self.can_route_end(target, seekable, Flow::In, len) {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        self.can_route_end(target, seekable, Flow::In, len)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         if self.handoff_pool.total() > 0 && len > self.handoff_pool.buffer_size() {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
@@ -3114,9 +3101,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if seekable {
             reject_direct(target)?;
         }
-        if !self.can_route_end(target, seekable, Flow::Out, len) {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        self.can_route_end(target, seekable, Flow::Out, len)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         Ok(())
     }
 
@@ -3148,9 +3134,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let BounceDest::Seekable { offset, .. } = plan.dest {
             let end =
                 offset.checked_add(u64::from(step_len)).filter(|&end| i64::try_from(end).is_ok());
-            if end.is_none() {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            end.ok_or(Error::new(ErrorKind::InvalidInput))?;
         }
         Ok(step_len)
     }
@@ -3886,9 +3870,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         let resolved = resolve(&self.files, target)?;
-        if !self.has_cq_headroom(0, 1) {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
                 return Err(Error::new(ErrorKind::Busy));
@@ -3967,13 +3949,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        if self.stream_buffers == 0 {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let resolved = resolve(&self.files, target)?;
-        if !self.has_cq_headroom(0, 1) {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
                 return Err(Error::new(ErrorKind::Busy));
@@ -5583,9 +5561,7 @@ fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Resu
             (Flow::In, Protection::ReadWrite) => capacity,
             (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
         };
-        if seg_bytes == 0 {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (seg_bytes != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let seg_len = u32::try_from(seg_bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         total = total.checked_add(seg_len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
         *dst = RawBuf::new(address, seg_bytes);
@@ -5812,9 +5788,7 @@ fn describe<'a, S: KernelSource>(
             // Both backends pass `loff_t`s: a range past `i64::MAX` would
             // turn negative.
             let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
-            if end.is_none() {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            end.ok_or(Error::new(ErrorKind::InvalidInput))?;
             Request::Fallocate { target: resolve(files, target)?, offset, len, mode }
         }
         SyscallOp::Splice { from, from_offset, to, to_offset, len } => {
@@ -7129,9 +7103,7 @@ fn graph_read_request<'a>(
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::Busy))?;
     let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
-    if len > cap {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::In)
 }
@@ -7155,9 +7127,7 @@ fn graph_write_request<'a>(
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
     let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
     let len = override_len.unwrap_or(buf.len);
-    if len > cap {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::Out)
 }
@@ -7410,9 +7380,7 @@ fn map_request<'a>(
 ) -> Result<Request<'a>, Error> {
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let page = u64::try_from(crate::sys::os::page_size()).map_err(|_| invalid())?;
-    if offset.checked_rem(page) != Some(0) {
-        return Err(invalid());
-    }
+    (offset.checked_rem(page) == Some(0)).ok_or(invalid())?;
     let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
@@ -7539,9 +7507,7 @@ const fn open_at<'a>(
 /// the kernel would deliver them before the signalfd sees them.
 #[cfg(target_os = "linux")]
 fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
-    if !pcb.blocked(buf.signals())? {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    pcb.blocked(buf.signals())?.ok_or(Error::new(ErrorKind::InvalidInput))?;
     // SAFETY: an accepted operation's buffer moves into its slot
     // (`Held::SignalWait`) and stays there until the terminal event; a
     // rejected one's request is dropped before the operation goes back.
@@ -7570,9 +7536,7 @@ fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request
 /// process (process-wide on Windows, which has no per-thread mask).
 #[cfg(windows)]
 fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
-    if !pcb.blocked(buf.signals())? {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    pcb.blocked(buf.signals())?.ok_or(Error::new(ErrorKind::InvalidInput))?;
     // SAFETY: as on Linux: the buffer lives in the slot until the terminal
     // event, and a rejected operation's request is dropped first.
     let out = RawBuf::new(unsafe { buf.raw() }, crate::sys::signal::RECORD_LEN);
@@ -7633,9 +7597,7 @@ fn advised<S: KernelSource>(
     };
     let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
     let len = u32::try_from(capacity).map_err(|_| invalid())?;
-    if !aligned || len == 0 {
-        return Err(invalid());
-    }
+    (aligned && len != 0).ok_or(invalid())?;
     // A read-only view cannot be made writable: the kernel would refuse
     // the advice, so the request is refused before any backend sees it.
     if matches!((advice, buf.protection()), (Advice::PopulateWrite, Protection::ReadOnly)) {
@@ -16073,10 +16035,9 @@ mod tests {
     }
 
     fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
-        let mask = align.saturating_sub(1);
         for extra in 0..16_usize {
             let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
-            if (candidate.raw_parts().0.addr().get() & mask) != 0 {
+            if !candidate.raw_parts().0.addr().get().is_multiple_of(align) {
                 return candidate;
             }
         }

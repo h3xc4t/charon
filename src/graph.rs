@@ -655,24 +655,16 @@ impl<'g> GraphBuilder<'g> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<u16, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if self.nodes.len() >= MAX_NODES {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (self.nodes.len() < MAX_NODES).ok_or(Error::new(ErrorKind::Busy))?;
         let dst = u16::try_from(self.nodes.len()).map_err(|_| invalid())?;
         let new_edges = fixed_edges.len().checked_add(after.len()).ok_or_else(invalid)?;
         let total_edges = self.edges.len().checked_add(new_edges).ok_or_else(invalid)?;
-        if total_edges > MAX_EDGES {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (total_edges <= MAX_EDGES).ok_or(Error::new(ErrorKind::Busy))?;
         for &(src, _, _) in fixed_edges {
-            if src >= dst {
-                return Err(invalid());
-            }
+            (src < dst).ok_or(invalid())?;
         }
         for &dep in after {
-            if dep.index >= dst {
-                return Err(invalid());
-            }
+            (dep.index < dst).ok_or(invalid())?;
         }
         Ok(dst)
     }
@@ -1365,9 +1357,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, P>, Error> {
         let dst = self.shape.check(fixed_edges, after)?;
-        if self.ops.push(op).is_err() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.ops.push(op).map_err(|_| Error::new(ErrorKind::Busy))?;
         Ok(self.shape.commit(dst, node_op, P::PORT, fixed_edges, after))
     }
 
@@ -2467,9 +2457,7 @@ impl VectoredLinks {
         let mut out = [0_u32; MAX_IOV];
         let mut total = 0_u32;
         for (dst, &len) in out.iter_mut().zip(lengths) {
-            if len == 0 {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            (len != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
             total = total.checked_add(len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             *dst = len;
         }
@@ -2723,18 +2711,14 @@ fn resolve_outcomes_into<const N: usize>(
     planned_outcomes: &[NodeOutcome],
 ) -> Result<FixedList<NodeOutcome, N>, Error> {
     let invalid = || Error::new(ErrorKind::InvalidInput);
-    if planned_outcomes.len() != planned_len || outcome_map.len() > N {
-        return Err(invalid());
-    }
+    (planned_outcomes.len() == planned_len && outcome_map.len() <= N).ok_or(invalid())?;
     let mut resolved = FixedList::new(EMPTY_OUTCOME);
     for idx in 0..N {
         let Some(&target) = outcome_map.get(idx) else {
             break;
         };
         let outcome = resolve_target(target, planned_outcomes).ok_or_else(invalid)?;
-        if !resolved.push(outcome) {
-            return Err(invalid());
-        }
+        resolved.push(outcome).ok_or(invalid())?;
     }
     Ok(resolved)
 }

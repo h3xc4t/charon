@@ -508,9 +508,7 @@ pub(crate) fn sealed_for_reading(fd: BorrowedFd<'_>, end: u64) -> Result<(), Err
         Err(Errno::INVAL) => return Err(invalid()),
         Err(errno) => return Err(errno.into()),
     };
-    if !seals.contains(SealFlags::WRITE | SealFlags::SHRINK) {
-        return Err(invalid());
-    }
+    seals.contains(SealFlags::WRITE | SealFlags::SHRINK).ok_or(invalid())?;
     let size = rustix::fs::fstat(fd)?.st_size;
     if u64::try_from(size).is_ok_and(|size| size >= end) { Ok(()) } else { Err(invalid()) }
 }
@@ -1245,13 +1243,13 @@ pub(crate) fn new_socket(
     kind: SocketType,
 ) -> Result<std::os::fd::OwnedFd, Error> {
     let (family, kind) = socket_parts(domain, kind);
-    #[cfg(not(target_vendor = "apple"))]
-    let fd = rustix::net::socket_with(family, kind, socket_flags(), None)?;
-    #[cfg(target_vendor = "apple")]
-    let fd = {
-        let fd = rustix::net::socket(family, kind, None)?;
-        set_socket_flags(&fd)?;
-        fd
+    let fd = core::cfg_select! {
+        target_vendor = "apple" => {{
+            let fd = rustix::net::socket(family, kind, None)?;
+            set_socket_flags(&fd)?;
+            fd
+        }}
+        _ => { rustix::net::socket_with(family, kind, socket_flags(), None)? }
     };
     Ok(fd)
 }
@@ -1364,9 +1362,7 @@ fn hold_nonblocking<'m>(
     // The mode is read and counted under the lock, so a registration
     // cannot restore it between the two.
     let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !is_nonblocking(fd)? {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    is_nonblocking(fd)?.ok_or(Error::new(ErrorKind::InvalidInput))?;
     let Some(key) = key.filter(|key| shared.listed(*key)) else {
         // Non-blocking by the caller's doing: theirs to keep.
         return Ok(None);
@@ -1525,9 +1521,7 @@ fn socket_key(
         let code = std::io::Error::last_os_error().raw_os_error();
         return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
     }
-    if written != size || info.so == 0 {
-        return Err(Error::new(ErrorKind::Unsupported));
-    }
+    (written == size && info.so != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
     Ok(super::modes::SocketKey { device: 0, inode: info.so })
 }
 
@@ -1616,9 +1610,7 @@ fn socket_key(
         let code = std::io::Error::last_os_error().raw_os_error();
         return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
     }
-    if info.sock_pcb == 0 {
-        return Err(Error::new(ErrorKind::Unsupported));
-    }
+    (info.sock_pcb != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
     Ok(super::modes::SocketKey { device: 0, inode: info.sock_pcb })
 }
 
@@ -1722,11 +1714,13 @@ pub(crate) fn attempt_ready(
 )]
 fn accept_nowait(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
     loop {
-        #[cfg(not(target_vendor = "apple"))]
-        let accepted = rustix::net::accept_with(fd, socket_flags());
-        #[cfg(target_vendor = "apple")]
-        let accepted = rustix::net::accept(fd)
-            .and_then(|accepted| set_socket_flags(&accepted).map(|()| accepted));
+        let accepted = core::cfg_select! {
+            target_vendor = "apple" => {
+                rustix::net::accept(fd)
+                    .and_then(|accepted| set_socket_flags(&accepted).map(|()| accepted))
+            }
+            _ => { rustix::net::accept_with(fd, socket_flags()) }
+        };
         match accepted {
             Err(Errno::INTR) => {}
             other => return other.map(release),
@@ -1767,10 +1761,10 @@ fn writev(fd: BorrowedFd<'_>, bufs: &RawBufs, offset: Option<u64>) -> Result<usi
 }
 
 fn iov_limit() -> usize {
-    #[cfg(kqueue)]
-    let compiled = usize::try_from(libc::IOV_MAX).unwrap_or(crate::op::MAX_IOV);
-    #[cfg(not(kqueue))]
-    let compiled = crate::op::MAX_IOV;
+    let compiled = core::cfg_select! {
+        kqueue => { usize::try_from(libc::IOV_MAX).unwrap_or(crate::op::MAX_IOV) }
+        _ => { crate::op::MAX_IOV }
+    };
     // SAFETY: `_SC_IOV_MAX` queries a read-only POSIX runtime limit.
     let runtime = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
     let runtime = usize::try_from(runtime).unwrap_or(compiled).max(1);

@@ -672,9 +672,7 @@ pub(crate) fn fill_scatter_segments(
     segments: &mut [FILE_SEGMENT_ELEMENT; MAX_SCATTER_PAGES + 1],
 ) -> Result<(), Error> {
     let page = page_size();
-    if page == 0 {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (page != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let mut idx = 0_usize;
     let mut pages = 0_usize;
     for raw in bufs.iter() {
@@ -692,9 +690,7 @@ pub(crate) fn fill_scatter_segments(
             off = off.saturating_add(page);
         }
     }
-    if idx == 0 {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (idx != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let term = segments.get_mut(idx).ok_or(Error::new(ErrorKind::InvalidInput))?;
     *term = FILE_SEGMENT_ELEMENT { Alignment: 0 };
     Ok(())

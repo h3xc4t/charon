@@ -1325,13 +1325,9 @@ pub mod linux {
                 .checked_add(size_of::<AtomicU32>())
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             let page_size = rustix::param::page_size();
-            if page_size == 0 || !page_size.is_power_of_two() {
-                return Err(Error::new(ErrorKind::Other));
-            }
-            let mask = page_size.saturating_sub(1);
+            page_size.is_power_of_two().ok_or(Error::new(ErrorKind::Other))?;
             let mapped_len = slot_end
-                .checked_add(mask)
-                .map(|sum| sum & !mask)
+                .checked_next_multiple_of(page_size)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             // SAFETY: a fresh shared mapping at a kernel-chosen address aliases
             // no existing Rust allocation.

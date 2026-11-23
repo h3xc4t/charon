@@ -297,7 +297,7 @@ impl StreamBufPool {
     /// Number of unleased buffers available for staging.
     #[must_use]
     pub(crate) fn available_count(&self) -> u16 {
-        self.book.try_borrow().map_or(0, |book| book.available_count())
+        self.book.try_borrow().map_or_default(|book| book.available_count())
     }
 
     /// Whether `buf_id` is currently leased.
@@ -342,13 +342,9 @@ impl StreamBufPool {
         buf_id: u16,
         bytes_read: usize,
     ) -> Result<LeasedBuf<'_>, Error> {
-        if bytes_read > self.slab.buf_size() {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (bytes_read <= self.slab.buf_size()).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let book = self.book.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
-        if !book.is_leased(buf_id) {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        book.is_leased(buf_id).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let ptr = self.slab.buf_ptr(buf_id).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
         Ok(LeasedBuf::from_pool(ptr, bytes_read, buf_id, self))
     }
@@ -378,9 +374,7 @@ impl StreamBufPool {
     /// first `len` bytes must contain the completed read payload.
     #[cfg_attr(not(test), expect(dead_code, reason = "wired into Engine in Track 4c integration"))]
     pub(crate) unsafe fn checkout(&self, buf_id: u16, len: usize) -> Result<LeasedBuf<'_>, Error> {
-        if len > self.slab.buf_size() {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (len <= self.slab.buf_size()).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let ptr = self.slab.buf_ptr(buf_id).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
         let mut book = self.book.try_borrow_mut().map_err(|_| Error::new(ErrorKind::Busy))?;
         book.acquire(buf_id)?;
@@ -395,9 +389,7 @@ impl StreamBufPool {
         buf_id: u16,
         bytes: &[u8],
     ) -> Result<LeasedBuf<'_>, Error> {
-        if bytes.len() > self.slab.buf_size() {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (bytes.len() <= self.slab.buf_size()).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let ptr = self.slab.buf_ptr(buf_id).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
         // SAFETY: `buf_id` is staged and exclusively held for this test write.
         unsafe { ptr.as_ptr().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
@@ -698,7 +690,7 @@ mod linux {
         )]
         #[must_use]
         pub(crate) fn available_count(&self) -> u16 {
-            self.book.try_borrow().map_or(0, |book| book.available_count())
+            self.book.try_borrow().map_or_default(|book| book.available_count())
         }
 
         /// Current monotonic `u16` ring tail.
@@ -708,7 +700,7 @@ mod linux {
         )]
         #[must_use]
         pub(crate) fn ring_tail(&self) -> u16 {
-            self.book.try_borrow().map_or(0, |book| book.ring_tail())
+            self.book.try_borrow().map_or_default(|book| book.ring_tail())
         }
 
         /// Whether `buf_id` is currently leased.
@@ -750,9 +742,7 @@ mod linux {
             buf_id: u16,
             len: usize,
         ) -> Result<LeasedBuf<'_>, Error> {
-            if len > self.slab.buf_size() {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            (len <= self.slab.buf_size()).ok_or(Error::new(ErrorKind::InvalidInput))?;
             let ptr =
                 self.slab.buf_ptr(buf_id).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             let mut book = self.book.try_borrow_mut().map_err(|_| Error::new(ErrorKind::Busy))?;
@@ -933,7 +923,7 @@ mod tests {
             // SAFETY: `ptr` points to 128 zeroed bytes inside `slab`.
             assert_eq!(unsafe { ptr.as_ptr().read() }, 0);
         }
-        assert!(addrs.windows(2).all(|w| w[1] - w[0] == 128));
+        assert!(addrs.array_windows().all(|&[low, high]| high - low == 128));
     }
 
     #[test]

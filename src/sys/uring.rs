@@ -474,9 +474,7 @@ impl Ring {
     /// Memory the SQE points at must stay valid until the operation's CQE
     /// has been popped.
     unsafe fn stage_raw(&mut self, sqe: io_uring_sqe, raw_opcode: Option<u8>) -> Result<(), Errno> {
-        if !self.make_room(1) {
-            return Err(Errno::BUSY);
-        }
+        self.make_room(1).ok_or(Errno::BUSY)?;
         let start = self.sq_tail().load(Ordering::Relaxed);
         let index = start & self.sq_mask;
         let slot = usize_from(index);
@@ -815,12 +813,8 @@ impl<'env> Driver<'env> {
     )]
     fn prepare(&self, cookie: CompletionCookie, request: &Request<'_>) -> Result<Prepared, Start> {
         #[cfg(test)]
-        if self.declined == Some(request.kind()) {
-            return Err(Start::Declined);
-        }
-        if !self.supports(request.kind()) {
-            return Err(Start::Declined);
-        }
+        (self.declined != Some(request.kind())).ok_or(Start::Declined)?;
+        self.supports(request.kind()).ok_or(Start::Declined)?;
         let mut sqe = io_uring_sqe::default();
         let mut dirs: Dirs = [None, None];
         let mut raw_opcode = None;
@@ -1202,9 +1196,7 @@ impl<'env> Driver<'env> {
         if fixed.ranges.contains(&(start, end)) {
             return Ok(Pinning::Pinned);
         }
-        if len > MAX_BUFFER_BYTES {
-            return Err(Errno::INVAL.into());
-        }
+        (len <= MAX_BUFFER_BYTES).ok_or(Errno::INVAL)?;
         let full = u32::try_from(fixed.ranges.len()).map_or(true, |used| used >= fixed.size);
         let index = u16::try_from(fixed.ranges.len()).ok().filter(|_| !full);
         let index = index.ok_or(Error::new(crate::error::ErrorKind::Busy))?;
@@ -1302,10 +1294,10 @@ impl<'env> Driver<'env> {
         let mut prepared = self.prepare(cookie, request)?;
         self.keep(cookie, prepared.dirs)?;
         prepared.sqe.flags |= link;
-        #[cfg(test)]
-        let is_fixed = prepared.fixed_vectored;
-        #[cfg(not(test))]
-        let is_fixed = false;
+        let is_fixed = core::cfg_select! {
+            test => { prepared.fixed_vectored }
+            _ => { false }
+        };
         // SAFETY: as in `stage`. Room was made above.
         unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode) }
             .map_err(|errno| Start::Rejected(errno.into()))?;
