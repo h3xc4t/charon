@@ -189,6 +189,7 @@
 
 use core::marker::PhantomData;
 
+pub(crate) mod repeat;
 pub(crate) mod steps;
 
 use crate::buf::KernelSource;

@@ -1485,7 +1485,7 @@ it needs:
      opt-in flag.
    - *End of stream.* No new items are claimed; in-flight items drain,
      then the repeater ends `Completed`.
-   - *Stages, one commit each:* (1) a pure model `src/graph/repeat.rs`
+   - *Stages, one commit each:* (1) *(done)* a pure model `src/graph/repeat.rs`
      (lanes, one waiter, the per-target order gate, phases) with Kani
      proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
      stranded; (2) the template builder and admission; (3) engine wiring,

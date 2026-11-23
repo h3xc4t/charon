@@ -103,9 +103,9 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 62 harnesses on the development machine
+Run with `cargo kani --lib`: 73 harnesses on the development machine
 (x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
-covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`,
+covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, eleven in `graph/repeat.rs`,
 one in `direct.rs`, two in `stream.rs`,
 and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
@@ -159,6 +159,12 @@ and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | | `cancel_keeps_every_rule` | The same for a cancellation; a pending node ends with its descendants, a running one ends its descendants only, an ended one changes nothing. In both, the nodes ended are exactly the pending descendants: none is left pending, and none is ended that does not descend |
 | | `nothing_is_stranded` | A valid state with nothing running has every node ended, so with the two above each node ends exactly once. Negative controls: ending only direct successors (fails `finish` and `cancel`), starting on any one succeeded predecessor (fails `finish`), a running node's cancellation ending nothing (fails `cancel`), ending every pending node (fails `finish` and `cancel`) |
 | | `handoff_buffer_released_only_when_no_holder_can_run` | Whenever a buffer's holders (`producer \| consumers`) have all ended (`holders & !progress.ended() == 0`), none is running or pending and no later `finish` or `cancel` can start any holder, and `progress.is_done(len)` implies every buffer's holders have ended. Negative control: releasing when only the producer ended, ignoring consumer holders |
+| `graph/repeat.rs` | `begin_is_valid` | For any cap and up to two targets, a repeater of three lanes starts valid, its first lane waiting. Negative control: not arming the first lane |
+| | `received_keeps_every_rule`, `waiter_ended_keeps_every_rule`, `target_done_keeps_every_rule`, `item_ended_keeps_every_rule`, `cancel_keeps_every_rule`, `take_event_keeps_every_rule` | From any valid state of three lanes and two targets, each transition keeps the state valid (lanes above the cap idle, at most one waiting, distinct item numbers, the order gate, the phase rules); reports the terminal event exactly when the repeater ends; arms only an idle lane; cancels only instances in flight, and every one of them when the repeater stops; and releases every running lane whose gate opened. A failed item, or a failed stream, while claiming or draining stops the repeater as failed; a closed stream drains it. Stale events change nothing. Negative controls: not advancing `next_seq` (`received`), a closed stream leaving the repeater claiming and a failed one draining it (`waiter_ended`), no release (`target_done`, `item_ended`), a failed item not stopping (`item_ended`), the waiter left out of a stop's cancels (`cancel`), not arming after an event (`take_event`) |
+| | `sends_follow_receive_order` | A sink is allowed to send to a target only when no older running item still holds it: every older item's sinks to that target ended (succeeded, failed or skipped). Negative control: the gate ignoring older items |
+| | `the_oldest_holder_may_send` | The oldest running item that holds a target is always allowed to send to it, so the gate never holds every item back. Negative control: the gate counting the item itself as older |
+| | `nothing_is_stranded` | A valid repeater that has not ended has a lane waiting, running or reporting. Negative control: dropping "stopped means some lane is not idle" from `valid` |
+| | `ended_is_final` | Once ended, no transition changes the state or reports anything. Negative control: `cancel` accepted after the end |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index
