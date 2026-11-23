@@ -419,7 +419,7 @@ mod tests {
                 let shared = driver.shared.borrow();
                 assert_eq!(shared.engine.in_flight(), 1);
                 assert_eq!(shared.engine.in_limbo(), 1);
-                assert!(matches!(shared.watches.get_slot(0), Some((_, Watch::Detached))));
+                core::assert_matches!(shared.watches.get_slot(0), Some((_, Watch::Detached)));
             }
 
             // The terminal completion releases everything.

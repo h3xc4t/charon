@@ -448,9 +448,8 @@ impl PbufBook {
     /// Returns [`PbufError::InvalidCapacity`] if `capacity == 0`,
     /// `capacity > MAX_CAPACITY`, or `!capacity.is_power_of_two()`.
     pub fn new(capacity: u16) -> Result<Self, PbufError> {
-        if capacity == 0 || capacity > Self::MAX_CAPACITY || !capacity.is_power_of_two() {
-            return Err(PbufError::InvalidCapacity);
-        }
+        (capacity <= Self::MAX_CAPACITY && capacity.is_power_of_two())
+            .ok_or(PbufError::InvalidCapacity)?;
         let mask = capacity.saturating_sub(1);
         let cap_usize = usize::from(capacity);
         let leased = vec![false; cap_usize].into_boxed_slice();
@@ -523,12 +522,8 @@ impl PbufBook {
     /// * [`PbufError::AlreadyLeased`] if `buf_id` is already leased.
     pub fn acquire(&mut self, buf_id: u16) -> Result<(), PbufError> {
         let id_idx = usize::from(buf_id);
-        let Some(&already_leased) = self.leased.get(id_idx) else {
-            return Err(PbufError::OutOfRange);
-        };
-        if already_leased {
-            return Err(PbufError::AlreadyLeased);
-        }
+        let &already_leased = self.leased.get(id_idx).ok_or(PbufError::OutOfRange)?;
+        (!already_leased).ok_or(PbufError::AlreadyLeased)?;
         self.detach_free(buf_id)?;
         if let Some(slot) = self.leased.get_mut(id_idx) {
             *slot = true;
@@ -591,9 +586,7 @@ impl PbufBook {
         let Some(&currently_leased) = self.leased.get(id_idx) else {
             return Err(PbufError::OutOfRange);
         };
-        if !currently_leased {
-            return Err(PbufError::NotLeased);
-        }
+        currently_leased.ok_or(PbufError::NotLeased)?;
         let write_idx = self.free_head.wrapping_add(self.free_len) & self.mask;
         if let Some(slot) = self.free_queue.get_mut(usize::from(write_idx)) {
             *slot = buf_id;
@@ -616,9 +609,7 @@ impl PbufBook {
     fn detach_free(&mut self, buf_id: u16) -> Result<(), PbufError> {
         let id_idx = usize::from(buf_id);
         let pos = *self.free_pos.get(id_idx).ok_or(PbufError::OutOfRange)?;
-        if pos >= self.capacity || self.free_len == 0 {
-            return Err(PbufError::AlreadyLeased);
-        }
+        (pos < self.capacity && self.free_len != 0).ok_or(PbufError::AlreadyLeased)?;
         let head = self.free_head;
         if pos != head {
             let head_id = *self.free_queue.get(usize::from(head)).ok_or(PbufError::OutOfRange)?;
@@ -805,7 +796,7 @@ mod tests {
         assert!(!end.more);
         assert!(end.is_terminal());
         assert_eq!(end.terminal, Some(TerminalOutcome::Completed(0)));
-        assert!(matches!(end.item, StreamItem::Ended));
+        core::assert_matches!(end.item, StreamItem::Ended);
 
         // Also cover `StreamEvent::finish` delivering a final buffer when `!more`.
         let (bid2, _raw2) = pool.stage_recv().expect("stage 2");

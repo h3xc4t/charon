@@ -494,9 +494,7 @@ mod process {
     /// must share one); the system's error if it refuses the handler.
     /// Nothing is blocked on an error.
     pub(crate) fn block(block: &'static Block, set: SignalSet) -> Result<(), Error> {
-        if !set.is_subset(CONSOLE) {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        set.is_subset(CONSOLE).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let ours = core::ptr::from_ref(block).cast_mut();
         // `Release`: the partner of the handler's `Acquire`.
         let claimed = HANDLED.compare_exchange(

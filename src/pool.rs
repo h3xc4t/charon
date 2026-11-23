@@ -654,28 +654,38 @@ impl<'env> Pool<'env> {
         let capacity = shared.states.len();
         let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
+        // Each worker reports once it runs: `spawn_scoped` returns before
+        // the thread has set itself up (its signal stack, its `Local`), so
+        // without this a worker could still be starting, and allocating,
+        // after `Engine::scope` hands the engine to the caller.
+        let (started, running) = crossbeam_channel::bounded::<()>(0);
         let mut spawned = 0_usize;
         for index in 0..workers {
-            let (queue, done) = (queue.clone(), done.clone());
+            let (queue, done, started) = (queue.clone(), done.clone(), started.clone());
             let worker = thread::Builder::new()
                 .name(format!("charon-pool-{index}"))
-                .spawn_scoped(scope, move || worker(&queue, &done, shared));
+                .spawn_scoped(scope, move || worker(&queue, &done, started, shared));
             match worker {
                 Ok(_) => spawned = spawned.saturating_add(1_usize),
                 Err(error) if spawned == 0 => return Err(error.into()),
                 Err(_) => break,
             }
         }
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let populates = sys::os::populates();
-        // Miri runs no `madvise`; no test under it commits.
-        #[cfg(any(not(target_os = "linux"), miri))]
-        let populates = false;
-        #[cfg(all(target_os = "linux", not(miri)))]
-        let names = sys::os::names();
-        // Nothing is mapped here, or under Miri.
-        #[cfg(any(not(target_os = "linux"), miri))]
-        let names = false;
+        // Every worker drops its sender after reporting, or while
+        // unwinding if it failed to start, so with this one gone the loop
+        // ends; a worker that panicked is reported when the scope joins.
+        drop(started);
+        for _ in 0..spawned {
+            if running.recv().is_err() {
+                break;
+            }
+        }
+        let (populates, names) = core::cfg_select! {
+            all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
+            // Miri runs no `madvise` and no test under it commits; nothing
+            // is mapped here, or under Miri.
+            _ => { (false, false) }
+        };
         Ok(Self { jobs, results, shared, quirks, populates, names })
     }
 
@@ -786,9 +796,13 @@ impl<'env> Pool<'env> {
     }
 }
 
-fn worker(queue: &Receiver<Job>, done: &Sender<Event>, shared: &Shared) {
+fn worker(queue: &Receiver<Job>, done: &Sender<Event>, started: Sender<()>, shared: &Shared) {
     // This worker's own, for every job it runs.
     let local = sys::os::Local::new();
+    // `Pool::start` waits for this; it holds the receiver until every
+    // worker has reported, so the send cannot fail.
+    started.send(()).ok();
+    drop(started);
     for Job { cookie, work } in queue {
         let started = shared.state(cookie).is_some_and(|state| {
             state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()

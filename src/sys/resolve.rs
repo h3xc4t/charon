@@ -49,9 +49,7 @@ pub(crate) fn resolve(
     // is a valid `addrinfo` with null pointers, and `list` is writable.
     let code =
         unsafe { libc::getaddrinfo(host.as_ptr(), ptr::null(), &raw const hints, &raw mut list) };
-    if code != 0 {
-        return Err(gai_error(code));
-    }
+    (code == 0).ok_or_else(|| gai_error(code))?;
     // A success with no list is no address.
     let list = List(NonNull::new(list).ok_or(Error::new(ErrorKind::NotFound))?);
     Ok(Addrs::collect(list.iter().filter_map(|entry| address(entry, port))))

@@ -5,8 +5,12 @@ over the rules of a gnu23 C codebase built around explicit contracts, caller-own
 table-driven behaviour and independent verification. Rust can enforce much of what C could
 only document, so most rules here move **up** the enforcement ladder.
 
-- **Toolchain:** edition 2024. The language floor is **1.88**, which `if let` chains need, and
-  every crate below declares a lower MSRV. Verified on rustc/clippy **1.100**.
+- **Toolchain:** edition 2024. The language floor is **1.100**, which enables stabilized
+  language and library features through Rust 1.100 (`if let` chains and match guards, Rust 2024
+  match ergonomics, `core::cfg_select!`, inferred const-generic `_`, stabilized `!`, bit-wise
+  integer/`NonZero` methods, `core::mem::DropGuard`, `core::range` `Copy` ranges,
+  `core::alloc::Allocator`, `bool::ok_or`/`toggle`, `Option`/`Result::map_or_default`, and
+  `core::assert_matches!`). Verified on rustc/clippy **1.100**.
 - **Verification:** the code blocks are excerpts from a `#![no_std]` crate. That crate passes
   `cargo clippy --all-targets --all-features -- -D warnings`, `cargo fmt --check` and
   `cargo test` in dev and release under exactly the §2 baseline. It includes the
@@ -14,10 +18,10 @@ only document, so most rules here move **up** the enforcement ladder.
   unrelated methods to save space. `// ...` marks bodies that were elided. Prose rules
   without a code block are guidance and were not compiled.
 - **Crate versions checked:** `thiserror 2`, `bitflags 2`, `bitbybit 2` + `arbitrary-int 2`,
-  `zerocopy 0.8`, `bumpalo 3` (`collections`), `heapless 0.9`, `portable-atomic 1`, `fixed 1.30`,
+  `zerocopy 0.8`, `bumpalo 3` (`collections`), `heapless 0.9`, `portable-atomic 1`, `fixed 1.30+`,
   `ultraviolet 0.10`, `serde 1` and `defmt 1` (both optional), all with
-  `default-features = false`. Cargo's MSRV-aware resolver picks `fixed 1.30` under a 1.88
-  floor, because `fixed 1.31` needs Rust 1.93.
+  `default-features = false` (`fixed 1.31+` requires Rust >= 1.93 and builds cleanly under the
+  1.100 floor).
 - **Sources:** besides the C codebase, the API, unsafe, semver, feature and testing rules draw
   on *Rust for Rustaceans* (Gjengset). Where it differs from this guide, the guide wins in three
   places: every truthful trait is still derived, `#[must_use]` stays broad, and
@@ -59,7 +63,7 @@ Two consequences:
 ```toml
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 
 [lints.rust]
 unsafe_code = "deny"                  # opt in per module with #![allow(unsafe_code, reason = "..")]
@@ -214,9 +218,14 @@ re-export them (§11.3).
   caller could swap.
 - Keep fields private. Constructors validate; getters return by value. If you hold the type,
   the invariant held when it was built.
-- Use `NonZeroU16` and similar for lengths, divisors and ids that cannot be zero. They remove a
-  check, and the niche makes `Option<NonZeroU16>` the same size as `u16`. Dividing a `u32` by a
-  `NonZeroU32` (`total / items`) passes `arithmetic_side_effects` without a check.
+- Use `NonZeroU16` (`NonZero<T>`, including `NonZero<char>`, `1.89`) for lengths, divisors,
+  characters and ids that cannot be zero. They remove a check, and the niche makes
+  `Option<NonZeroU16>` the same size as `u16`. Dividing a `u32` by a `NonZeroU32` (`total / items`)
+  passes `arithmetic_side_effects` without a check, and `NonZero` also provides `const fn`
+  `div_ceil` (`1.92`), bit ops (`lowest_one`, `highest_one`, `isolate_lowest_one`,
+  `isolate_highest_one`, `bit_width`, `1.97`), and `from_str_radix` (`1.98`).
+- Store half-open or closed bounds in `Copy` types using `core::range::{Range, RangeInclusive,
+  RangeFrom}` (`1.95–1.98`, decoupled from `Iterator` so the range itself implements `Copy`).
 - Wrap intentional semantics in the type: `Wrapping<u32>` for ticks and `Saturating<u16>` for
   measurements (§7).
 
@@ -438,6 +447,9 @@ are disabled" (`CriticalSection<'cs>`, as in the `critical-section` crate).
   must handle it (lint: `wildcard_enum_match_arm`).
 - Mark public enums and error types `#[non_exhaustive]`. That forces downstream crates to have a
   `_` arm, so adding a variant is not a breaking change.
+- **Destructure infallible variants with `!` (`Rust >= 1.100`).** The never type `!` is stable:
+  `let Ok(v) = res;` on `Result<T, !>` compiles irrefutably with no `unwrap` and no dead `Err` arm,
+  and `Result<T, !>` / `ControlFlow<!, T>` inherit `#[must_use]` from `T` (`1.97`).
 - Don't write `if kind == X` chains. Either `match` exhaustively or index a table (§9.2).
 
 ---
@@ -449,6 +461,7 @@ are disabled" (`CriticalSection<'cs>`, as in the `critical-section` crate).
 ```rust
 pub const FRAME_LEN: usize = 64;
 pub const HEADER_LEN: usize = 8;
+pub const ZERO_FRAME: [u8; FRAME_LEN] = [0; _];   // `_` infers const array length (1.89)
 const _: () = assert!(FRAME_LEN > HEADER_LEN, "frame must hold a header");
 const _: () = assert!(FRAME_LEN.is_power_of_two(), "FRAME_LEN must be a power of two");
 const _: () = assert!(size_of::<u32>() == 4);
@@ -495,8 +508,15 @@ run if the const had failed to catch it.
 
 ### 4.3 `const fn` and const tables
 
-- Make every function `const fn` when it can be (`missing_const_for_fn`). Tables built from
-  `const fn` are checked at compile time and placed in flash/`.rodata`.
+- Make every function `const fn` when it can be (`missing_const_for_fn`). Under Rust 1.100,
+  `const` evaluation also covers `Result::flatten` (`1.89`), `NonNull::{from_ref, from_mut}` and
+  provenance helpers (`1.89`), `TypeId::of` (`1.91`), `slice::{as_array, as_mut_array}` (`1.93`), `Layout::{repeat, repeat_packed, extend_packed, dangling_ptr,
+  for_value_raw}` (`1.95`, `1.99`), `ControlFlow::{continue_ok, break_ok}` (`1.96`),
+  `bool::toggle` (`1.100`),
+  `UnsafeCell` accessors (`1.100`), `core::hint::cold_path` (`1.95`), and all integer/bit
+  methods (§7, §16.1). Tables built from `const fn` are checked at compile time and placed in
+  flash/`.rodata`. In Rust 1.100, `bool::{ok_or, ok_or_else}`, `slice::array_windows` and
+  `DropGuard::{new, dismiss}` are runtime APIs. Use explicit branches for const guards.
 - Check table invariants in a `const _: () = { .. }` block with a `while` loop (`for` is not yet
   usable in const). Checks like "every state has a `Stop` transition to `Idle`" become build
   errors.
@@ -563,12 +583,14 @@ indexing/slicing (§2.1). That leaves:
 
 | Instead of | Write |
 |---|---|
-| `v[i]`, `&s[a..b]` | `v.get(i)?`, `s.get(a..b).ok_or(E::Truncated)?`, `split_first_chunk::<N>()` |
-| `x.unwrap()` | `let Some(x) = x else { return Err(..) };` or `x.ok_or(E::..)?` |
+| `v[i]`, `&s[a..b]` | `v.get(i)?`, `s.get(a..b).ok_or(E::Truncated)?`, `split_first_chunk::<N>()`, `as_array::<N>()` (`1.93`), `array_windows::<N>()` (`1.94`), `element_offset` (`1.94`) / `subslice_range` (`1.98`) |
+| `x.unwrap()` | `let Some(x) = x else { return Err(..) };`, `x.ok_or(E::..)?`, or `let Ok(x) = inf;` on `Result<T, !>` (`1.100`) |
+| `.map(..).unwrap_or_default()` | `x.map_or_default(..)` on `Option` / `Result` (`1.98`) |
 | `assert!(n > 0)` on a constant | `const { assert!(..) }` / associated-const assert (§4.2) |
-| `assert!(input_ok)` | `if !input_ok { return Err(..) }` |
+| `assert!(input_ok)` | `input_ok.ok_or(E::..)?` / `ok_or_else(|| ..)?` (`1.98`) or `if !input_ok { return Err(..) }` |
 | `a + b` on sizes | `a.checked_add(b).ok_or(E::Overflow)?` (§7) |
-| `expect("checked above")` | restructure so the check *produces* the value (`let-else`, `NonZero::new`, branded index) |
+| `expect("checked above")` | restructure so the check *produces* the value (`let-else`, `NonZero::new`, branded index, `!`) |
+| `if !matches!(v, P)` + `panic!` (tests / debug) | `core::assert_matches!(v, P)` / `core::debug_assert_matches!(v, P)` (`1.96`) |
 
 A panic is acceptable **only** when all of these hold:
 
@@ -578,9 +600,11 @@ A panic is acceptable **only** when all of these hold:
 3. it sits in a `#[cold]` `-> !` helper (§3.4) or a one-line typed wrapper (`PerKey`, §9.2), so
    the `expect` covers one line, not a whole function.
 
-Use `debug_assert!` for invariants that already hold by construction, as a cheap tripwire for
-bugs elsewhere (`debug_assert!(ok, "SoA columns out of sync")`). It never validates input, and
-the release build must be correct without it.
+Use `debug_assert!` and `core::debug_assert_matches!` (`1.96`) for invariants that already
+hold by construction, as cheap tripwires for bugs elsewhere (`debug_assert!(ok, "SoA columns out
+of sync")`). They never validate input, and the release build must be correct without them. Mark
+rare error/recovery slow paths with `core::hint::cold_path()` (`1.95`) rather than splitting hot
+functions unnecessarily.
 
 ### 5.4 Transactional failure
 
@@ -594,16 +618,29 @@ validate everything first, then commit. Returning ownership on failure (`Err(val
 
 - **Use early return by default.** Validate and leave at the top, so the happy path stays one
   indent deep.
+- **`bool::ok_or` / `ok_or_else` (`1.98`) + `?`** guard boolean preconditions in one line
+  (`(version == 1).ok_or(ParseError::Version(version))?;`). Use **`bool::toggle()` (`1.100`)**
+  instead of `flag = !flag`.
 - **`let ... else`** unpacks or returns, replacing `match`/`if let` plus `unwrap` (lint:
   `manual_let_else`).
-- **`if let` chains** (edition 2024) replace nested `if let`/`if` towers (lint:
+- **`if let` and `while let` chains** (edition 2024) replace nested `if let`/`if` towers (lint:
   `collapsible_if`).
-- **`if let` match guards** (`Rust >= 1.95`, e.g., `Pat if let Some(x) = expr => ...`)
-  flatten `match` arms that otherwise open with `if let`, when the match stays
-  exhaustive without `_` wildcards on crate enums.
-- **`?`** with `ok_or`/`ok_or_else`/`map_err` turns `Option` and foreign errors into your error
-  type in one line.
-- **Slice patterns** destructure fixed headers without indexing.
+- **`if let` match guards** (`1.95`), including chained guards (`Pat if let Some(x) = expr && cond => ...`),
+  flatten `match` arms that otherwise open with nested `if let`. Keep every crate-enum `match`
+  exhaustive by following guarded arms with the unguarded variant arm rather than `_`.
+- **Destructuring and Rust 2024 match ergonomics:**
+  - Prefer direct pattern destructuring over temporary bindings or index chains: `split_first_chunk::<N>()`,
+    `slice::as_array::<N>()` (`1.93`), `slice::array_windows::<N>()` (`1.94`, e.g.,
+    `for &[a, b] in xs.array_windows::<2>()`), `strip_circumfix` (`1.98`), and `trim_prefix` /
+    `trim_suffix` (`1.100`).
+  - Rely on edition 2024 match ergonomics: omit redundant `ref`/`ref mut` when matching `&T`/`&mut T`;
+    for example, `let [x] = xs;` binds `x: &mut String` when `xs: &mut [String; 1]`.
+  - Destructure infallible `Result<T, !>` irrefutably (`let Ok(v) = res;`, `1.100`).
+- **Compact combinators and `cfg`:** use `?` with `ok_or`/`ok_or_else`/`map_err`,
+  `Option`/`Result::map_or_default` (`1.98`), `is_some_and`/`is_none_or`, `Result::flatten`
+  (`const` `1.89`), `ControlFlow::{continue_ok, break_ok}` (`1.96`), `Peekable::{next_if_map,
+  next_if_map_mut}` (`1.94`), and `core::cfg_select!` (`1.95`) instead of mutually exclusive
+  `#[cfg(...)]` ladders.
 - Nesting is limited to 3 blocks, enforced by `excessive_nesting` with
   `excessive-nesting-threshold = 3`. Closures count: a `thread::scope` body with a `spawn`
   closure containing a loop already reaches the limit. Deeper than that, extract a named
@@ -615,9 +652,7 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record<'_>, ParseError> {
     let Some((&[version, hi, lo], rest)) = bytes.split_first_chunk::<3>() else {
         return Err(ParseError::Truncated { need: 3, have: bytes.len() });
     };
-    if version != 1 {
-        return Err(ParseError::Version(version));
-    }
+    (version == 1).ok_or(ParseError::Version(version))?;
     let raw = u16::from_be_bytes([hi, lo]);
     let len = NonZeroU16::new(raw).ok_or(ParseError::ZeroLength(raw))?;
     let need = usize::from(len.get());
@@ -627,15 +662,17 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record<'_>, ParseError> {
     Ok(Record { len, payload })
 }
 
-/// `if let` chain instead of three nested blocks.
-pub fn first_even_payload_byte(bytes: &[u8]) -> Option<u8> {
-    if let Ok(rec) = parse_record(bytes)
-        && let Some(&b) = rec.payload.first()
-        && b % 2 == 0
-    {
-        return Some(b);
+/// Exhaustive match with an `if let` guard, `array_windows`, and `map_or_default`.
+pub fn first_adjacent_sum(bytes: &[u8], enabled: bool) -> u16 {
+    match (enabled, parse_record(bytes)) {
+        (true, Ok(rec))
+            if let Some(&[a, b]) = rec.payload.array_windows::<2>().find(|[a, b]| a == b) =>
+        {
+            u16::from(a).wrapping_add(u16::from(b))
+        }
+        (true, Ok(_)) | (false, _) => 0,
+        (true, Err(_)) => bytes.as_array::<2>().map_or_default(|&[a, _]| u16::from(a)),
     }
-    None
 }
 ```
 
@@ -656,9 +693,10 @@ Every operation that can leave its type's range names its behaviour. The lints
 | Sizes, offsets, untrusted input | `checked_add/sub/mul/div/rem/shl` → `Option`, then `?` / `ok_or` |
 | Counters, ticks, hashes (wrap by design) | `Wrapping<T>` type or `wrapping_*` methods |
 | Measurements, actuator outputs (clamp by design) | `Saturating<T>` type or `saturating_*` methods |
-| Need the carry/borrow | `overflowing_*`, `carrying_add` where stable |
-| Division by a nonzero divisor | `T / NonZeroT` (no check, no lint) |
-| Narrowing or sign change | `T::try_from(x)?`, never `as` |
+| Need the carry/borrow / wide multiply | `overflowing_*`, `carrying_add`, `borrowing_sub`, `carrying_mul`, `carrying_mul_add` (`1.91`, `const`) |
+| Mixed-sign unsigned arithmetic | `checked_sub_signed`, `wrapping_sub_signed`, `saturating_sub_signed`, `overflowing_sub_signed` (`1.90`, `const`); `checked_signed_diff` (`1.91`, `const`) |
+| Division / ceil by a nonzero divisor | `T / NonZeroT` (no check, no lint); `NonZero::div_ceil` (`1.92`, `const`) |
+| Narrowing, sign change, wire `bool` | `T::try_from(x)?` (incl. `bool::try_from(raw_u8)`, `1.95`), never `as` |
 | Widening | `u32::from(x_u16)`, `usize::from(u16)` |
 | Bit-pattern sign reinterpretation | `cast_signed()` / `cast_unsigned()` |
 | Midpoint, abs-diff | `midpoint`, `abs_diff`, `unsigned_abs` |
@@ -688,6 +726,9 @@ impl Tick {
   and anywhere results must match bit for bit across targets.
 - Compute in the natural width and store narrow with `try_from`. Don't widen to 64 bits on
   32-bit targets in hot code without measuring first.
+- Avoid `strict_*` (`1.91` — panics on overflow in release too) outside tests; restrict
+  `unchecked_{neg,shl,shr}` (`1.93`) to `unsafe` blocks with a `SAFETY` proof; and never use
+  `f32`/`f64::algebraic_*` (`1.98`) in deterministic or reference-checked paths.
 
 ---
 
@@ -716,7 +757,11 @@ alloc / std     only at the edges (CLI parsing, host tools), never on hot or per
   bytes written, or an error that reports how much is needed.
 - Capacity is a const generic or the caller's slice length. Running out is a return value
   (`Err(Full)`, `Err(value)`), never a panic, truncation or hidden fallback.
-- Provide `const fn *_bound(input_len) -> Option<usize>` helpers for worst-case sizes.
+- Provide `const fn *_bound(input_len) -> Option<usize>` helpers for worst-case sizes. Build
+  custom caller-owned, arena or slab allocators against `core::alloc::Allocator` (`1.100`) and
+  compute packed/repeated layouts with `const` `Layout::{repeat, repeat_packed, extend_packed,
+  dangling_ptr}` (`1.95`) and `Layout::for_value_raw` (`1.99`). Format integers without
+  allocating via `core::fmt::NumBuffer` and `{integer}::format_into` (`1.98`).
 - When a `Vec` really is used (host side), call `try_reserve`/`try_reserve_exact` and handle
   `TryReserveError`.
 - `large_stack_arrays` warns above 16 KiB. Put big buffers in `static`s or the start-up
@@ -1082,8 +1127,12 @@ in the generator, and emit `const _: () = assert!(..)` for every invariant you d
 - **Separate hot atomics by cache line.** Counters or indices written by different threads sit
   in their own `#[repr(align(64))]` wrapper (or `crossbeam_utils::CachePadded`); false sharing
   is a measured slowdown, not a correctness bug, so do it where profiling points.
-- **Read-modify-write loops** use `fetch_update` or `compare_exchange_weak` in a loop, never a
-  separate load and store.
+- **Read-modify-write loops** use `try_update`/`update` (`1.95` on `core::sync::atomic`) or
+  `fetch_update`/`compare_exchange_weak` (keep `fetch_update` when targeting `portable-atomic`),
+  never a separate load and store. Use `AtomicPtr::{fetch_ptr_add, fetch_ptr_sub, fetch_byte_add,
+  fetch_byte_sub}` (`1.91`) and `Atomic*::from_mut`/`from_mut_slice`/`get_mut_slice` (`1.98`)
+  where applicable; downgrade an exclusive lock without dropping contention via
+  `RwLockWriteGuard::downgrade` (`1.92`).
 - **Futures follow the waker contract.** `poll` stores the waker from *every* call (skip the
   clone only when `will_wake` says it is the same), never blocks, and is cancellation-safe:
   dropping the future at any `.await` point leaves no half-done state behind. Wakers are
@@ -1325,6 +1374,8 @@ pub struct Packet<'a> { header: &'a RawHeader, kind: Kind, flags: Flags, payload
 
 impl<'a> Packet<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, WireError> {
+        // Fixed-width fields can also be sliced via `split_first_chunk` / `as_array::<N>()` (`1.93`),
+        // and single-byte protocol flags checked via `bool::try_from(u8)` (`1.95`).
         let Ok((header, rest)) = RawHeader::ref_from_prefix(bytes) else {
             return Err(WireError::Truncated);                             // memory
         };
@@ -1385,8 +1436,16 @@ a bit.
 - **Unwind safety.** Unless the profile aborts on panic, unsafe code must leave every invariant
   valid at every point where a panic can unwind: a user callback, an overflow check, an
   allocation, an `Index`. Commit state changes after the last call that can panic, or restore
-  them in a drop guard. A panic may leak; it must never leave a dangling pointer or a
-  double-free behind.
+  them in **`core::mem::DropGuard`** (`1.100`) instead of rolling a
+  custom guard struct or pulling in `scopeguard`. A panic may leak; it must never leave a
+  dangling pointer or a double-free behind.
+- **`MaybeUninit`, `NonNull`, and `UnsafeCell` helpers:** prefer `[MaybeUninit<T>]::{write_copy_of_slice,
+  write_clone_of_slice, assume_init_ref, assume_init_mut, assume_init_drop}` (`1.93`, `const`)
+  and `[MaybeUninit<T; N>]`/`Cell` array `From`/`AsRef`/`AsMut` conversions (`1.95`) over raw
+  pointer casts; use `NonNull::{from_ref, from_mut, without_provenance, with_exposed_provenance,
+  expose_provenance}` (`1.89`, `const`) to preserve provenance; and use `UnsafeCell::{as_ref_unchecked,
+  as_mut_unchecked, replace}` (`1.100`, `const`) inside `unsafe` boundary modules instead of ad-hoc
+  `&*cell.get()`.
 - **Drop order is part of soundness.** Struct fields drop in declaration order, locals in reverse
   order. Where one field must outlive another (a kernel ring before the memory it points into),
   write the order down next to the fields or enforce it in an explicit `Drop` with
@@ -1469,7 +1528,9 @@ fallback), converts pointer/length pairs to slices, and ties lifetimes to the bo
 arguments. Use `#[repr(C)]` types only on that boundary, and `bindgen` output only inside `sys`.
 A panic must not unwind across an `extern "C"` boundary (it aborts since Rust 1.81); callbacks
 handed to C either catch it with `std::panic::catch_unwind` or are declared `extern "C-unwind"`
-on both sides.
+on both sides. When an interface requires defining a C-variadic function or non-standard ABI,
+use stabilized `extern "C"`/`"C-unwind"` variadics (`...` with `VaList`, `1.99`) or
+`extern "custom"` (`1.100`).
 
 ### 12.4 Inline assembly and SIMD
 
@@ -1477,9 +1538,10 @@ on both sides.
   `objdump -d` in release). Use `core::arch` intrinsics before `asm!`, and `asm!` only for
   instructions that no intrinsic exposes (vendor SIMD extensions, for example).
 - One `asm!` block holds the whole kernel: loads, arithmetic, stores and the loop. Use named
-  operands, `out(<class>) _` for scratch registers, `inout` for cursors, and
-  `options(nostack, preserves_flags, pure, nomem, readonly)` wherever true. Register state
-  never carries over between two `asm!` blocks.
+  operands, per-statement `#[cfg(...)]` (`1.93`) where an instruction differs slightly,
+  128-bit vector-register operands on x86 (`1.99`), `out(<class>) _` for scratch registers,
+  `inout` for cursors, and `options(nostack, preserves_flags, pure, nomem, readonly)` wherever
+  true. Register state never carries over between two `asm!` blocks.
 - Each kernel has a safe wrapper and an **identical-signature portable fallback** behind
   `#[cfg]`. A test compares the two on the host.
 - Alignment and lane-multiple requirements go in the **type** (`#[repr(align(16))]` wrapper,
@@ -1556,8 +1618,10 @@ the language** or **improves ergonomics significantly**, and say which in a comm
 | `proptest`, `trybuild`, `loom` (dev) | Property tests, compile-fail fixtures, interleaving model checks | dev-dependencies only |
 
 The following are **not allowed** in libraries: `anyhow`/`eyre` (they erase error types),
-`lazy_static`/`once_cell` (use `std::sync::OnceLock`/`LazyLock` or `const`), `num-traits` for
-one function, and any crate pulled in just for a macro you could write in ten lines.
+`lazy_static`/`once_cell` (use `std::sync::OnceLock`/`LazyLock` or `const`), `cfg-if` (use
+`core::cfg_select!`, `1.95`), `scopeguard` (use `core::mem::DropGuard`, `1.100`), `itoa` (use
+`core::fmt::NumBuffer` + `format_into`, `1.98`), `num-traits` for one function, and any crate
+pulled in just for a macro you could write in ten lines.
 
 Set `default-features = false` everywhere and enable features one at a time. Run `cargo deny`
 (licenses, advisories, duplicates) and `cargo udeps` or `cargo machete` in CI.
@@ -1657,6 +1721,7 @@ Test across: empty/full/one-element, `MAX`/wraparound, every truncation of a wir
 split point of a streaming input, invalid enum/flag values, stale handles, and exhaustion.
 Assert that **state is unchanged** after every failure.
 
+In tests, prefer `core::assert_matches!` (`1.96`) for pattern checks with bindings or guards.
 Unit tests live in a `#[cfg(test)] mod tests` beside the code and may reach private items;
 integration tests in `tests/` see only the public API and are the first user of it. Test-only
 helpers on production types are `#[cfg(test)]`, never `pub` with a "do not use" comment.
@@ -1667,13 +1732,17 @@ helpers on production types are `#[cfg(test)]`, never `pub` with a "do not use" 
 
 ### 16.1 Bit manipulation
 
-Use the inherent integer methods. They are `const`, have no UB, and compile to single
-instructions: `count_ones`, `leading_zeros`, `trailing_zeros`, `checked_ilog2`,
+Use the inherent integer and `NonZero` methods (`const fn`, no UB, compile to single
+instructions): `count_ones`, `leading_zeros`, `trailing_zeros`, `checked_ilog2`,
 `is_power_of_two`, `checked_next_power_of_two`, `rotate_left`, `swap_bytes`, `reverse_bits`,
-`to_be_bytes`/`from_le_bytes`, `checked_shl`/`checked_shr` (`None` when the shift count
-reaches the type's width), `isolate_lowest_one` where stable. Put any multi-step trick
-(bit-interleave, Hilbert index, parity-spread) behind a named `const fn` with a doc comment
-and a test against a bit-at-a-time reference. Don't write `x & (x - 1)` inline in system code.
+`to_be_bytes`/`from_le_bytes`, `checked_shl`/`checked_shr` (`None` when the shift count reaches
+the type's width), and the stabilized Rust `1.97` bit-scan/isolation methods: **`lowest_one`**,
+**`highest_one`**, **`isolate_lowest_one`**, **`isolate_highest_one`**, and **`bit_width`**.
+Never write inline bit-hacks (`x & (x - 1)`, `x & x.wrapping_neg()`, `T::BITS - x.leading_zeros()`)
+or unchecked shift subtraction (`1 << bit_idx` where `bit_idx` might equal width) in system code.
+For multi-word arithmetic use `carrying_add`, `borrowing_sub`, `carrying_mul`, and
+`carrying_mul_add` (`1.91`). Put any multi-step trick (bit-interleave, Hilbert index, parity-spread)
+behind a named `const fn` with a doc comment and a test against a bit-at-a-time reference.
 
 ### 16.2 Fixed-point
 
@@ -2003,10 +2072,13 @@ then found nine types that could be `Copy`. Eight gained it (six tag enums, `Ste
 - [ ] No `unwrap`/`expect`/`panic!`/indexing outside tests; every `#[expect]` gives a `reason`.
 - [ ] Errors are `thiserror` enums with data, `#[non_exhaustive]` when public; failures leave
       state unchanged (§5).
-- [ ] Early returns, `let-else`, `if let` chains and match guards (`Rust >= 1.95`); nesting within `excessive_nesting` (§6).
-- [ ] No bare arithmetic on external values; no `as` (§7).
-- [ ] No allocation outside start-up/edges; capacity in the type; arenas and slabs explicit;
-      "need memory" is an event (§8).
+- [ ] Early returns, `bool::ok_or`/`toggle`, `let-else`, `if let` chains and match guards
+      (`1.95`), Rust 2024 destructuring (`as_array`, `array_windows`, `!`), `map_or_default`, and
+      `core::cfg_select!`; nesting within `excessive_nesting` (§6).
+- [ ] No bare arithmetic on external values; no `as`; use `1.97` bit ops (`lowest_one`,
+      `highest_one`, `isolate_lowest_one`, `isolate_highest_one`, `bit_width`) instead of bit-hacks (§7, §16.1).
+- [ ] No allocation outside start-up/edges; capacity in the type; `core::alloc::Allocator` /
+      `NumBuffer` where custom allocators or formatting are needed (§8).
 - [ ] Per-kind data is in enum-indexed tables; behaviour uses exhaustive `match` (§9).
 - [ ] No implicit global state (a control block is passed instead); `static mut` only in a
       run-once entry function; atomics from `portable-atomic` (except memory shared outside
@@ -2027,8 +2099,9 @@ then found nine types that could be `Copy`. Eight gained it (six tag enums, `Ste
       features, and asserts its trait contract at compile time; tokens are not `Copy` (§18).
 - [ ] Each new dependency names the gap it closes; features are additive and every
       combination builds (§13).
-- [ ] Unsafe code is unwind-safe; drop order that soundness depends on is written down;
-      `Send`/`Sync` are asserted, not inherited by accident (§12.1).
+- [ ] Unsafe code is unwind-safe (`core::mem::DropGuard` preferred over custom guards); drop
+      order that soundness depends on is written down; `Send`/`Sync` are asserted, not
+      inherited by accident (§12.1).
 - [ ] Generic shells forward to non-generic cores; traits stay object-safe or sealed; no
       accidental breaking changes (§14, §14.1).
 - [ ] Tests include compile-fail cases, a reference model, mutants killed, and both profiles (§15).

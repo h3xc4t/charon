@@ -375,12 +375,8 @@ impl Iterator for Candidates {
     type Item = Backend;
 
     fn next(&mut self) -> Option<Backend> {
-        if self.0 == 0 {
-            return None;
-        }
-        let index = self.0.trailing_zeros();
-        // Clears the lowest set bit; `self.0` is non-zero here.
-        self.0 &= self.0.wrapping_sub(1);
+        let index = self.0.lowest_one()?;
+        self.0 ^= self.0.isolate_lowest_one();
         Backend::from_index(usize_from(index))
     }
 }
@@ -395,7 +391,10 @@ impl Iterator for Candidates {
 #[must_use]
 pub const fn select(kind: SyscallOpKind, active: BackendMask) -> Option<Backend> {
     let viable = kind.pick(&OP_BACKEND_TABLE).intersection(active).bits();
-    if viable == 0 { None } else { Backend::from_index(usize_from(viable.trailing_zeros())) }
+    match viable.lowest_one() {
+        Some(index) => Backend::from_index(usize_from(index)),
+        None => None,
+    }
 }
 
 #[cfg(test)]

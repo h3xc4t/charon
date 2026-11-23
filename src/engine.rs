@@ -2245,15 +2245,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
-        #[cfg(unix)]
-        let borrowed = std::os::fd::AsFd::as_fd(&descriptor);
-        #[cfg(windows)]
-        let borrowed = std::os::windows::io::AsHandle::as_handle(&descriptor);
-        #[cfg(unix)]
-        let found = crate::sys::os::classify(borrowed);
-        // Telling a pipe from a socket needs Winsock started.
-        #[cfg(windows)]
-        let found = crate::sys::os::classify(borrowed, self.pcb.winsock());
+        let borrowed = core::cfg_select! {
+            unix => { std::os::fd::AsFd::as_fd(&descriptor) }
+            windows => { std::os::windows::io::AsHandle::as_handle(&descriptor) }
+        };
+        let found = core::cfg_select! {
+            unix => { crate::sys::os::classify(borrowed) }
+            // Telling a pipe from a socket needs Winsock started.
+            windows => { crate::sys::os::classify(borrowed, self.pcb.winsock()) }
+        };
         let found = match found {
             Ok(found) => found,
             Err(error) => return Err((error, descriptor)),
@@ -2386,9 +2386,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         id: impl Into<ResourceId<'env>>,
     ) -> Result<OwnedDescriptor, Error> {
         let id = id.into();
-        if self.files.get(id.index, id.generation).is_none() {
-            return Err(Error::new(ErrorKind::BadDescriptor));
-        }
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // A staged operation reaches the kernel, which then takes its own
         // reference to the file, only when it is handed over. Hand it over
         // before the engine may close the descriptor.
@@ -2398,9 +2396,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         // Exclusive now means exclusive below: only the engine clones the
         // `Arc`, and it is not doing so concurrently.
-        if Arc::get_mut(&mut registered.descriptor).is_none() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
         // Restore the mode first, so a failure leaves it registered as
         // it was. The primary's step can fail only on io_uring, which
         // changes no mode, so nothing restored ever needs making again.
@@ -2439,13 +2435,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         pcb: &'p ProcessControlBlock,
         id: Registered<'env, K>,
     ) -> Result<parcel::Descriptor<'p, K>, Error> {
-        if !core::ptr::eq(pcb, self.pcb) {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let id = id.id();
-        if self.files.get(id.index, id.generation).is_none() {
-            return Err(Error::new(ErrorKind::BadDescriptor));
-        }
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // As in `unregister`: staged operations reach the kernel first.
         self.primary.flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
@@ -2453,13 +2445,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         // io_uring's operations hold the kernel's reference, not the
         // engine's, so the count is what sees them.
-        if registered.flights != 0 || Arc::get_mut(&mut registered.descriptor).is_none() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
         #[cfg(windows)]
-        if registered.attachment == crate::sys::Attachment::Associated {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        (registered.attachment != crate::sys::Attachment::Associated)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         self.primary.unregister(registered.attachment)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
@@ -3071,9 +3061,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn ensure_routable(&self, kind: SyscallOpKind) -> Result<(), Error> {
-        if candidates(kind, self.active).next().is_none() {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        candidates(kind, self.active).next().ok_or(Error::new(ErrorKind::Unsupported))?;
         Ok(())
     }
 
@@ -3091,9 +3079,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if seekable {
             reject_direct(target)?;
         }
-        if !self.can_route_end(target, seekable, Flow::In, len) {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        self.can_route_end(target, seekable, Flow::In, len)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         if self.handoff_pool.total() > 0 && len > self.handoff_pool.buffer_size() {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
@@ -3114,9 +3101,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if seekable {
             reject_direct(target)?;
         }
-        if !self.can_route_end(target, seekable, Flow::Out, len) {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
+        self.can_route_end(target, seekable, Flow::Out, len)
+            .ok_or(Error::new(ErrorKind::Unsupported))?;
         Ok(())
     }
 
@@ -3148,9 +3134,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let BounceDest::Seekable { offset, .. } = plan.dest {
             let end =
                 offset.checked_add(u64::from(step_len)).filter(|&end| i64::try_from(end).is_ok());
-            if end.is_none() {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            end.ok_or(Error::new(ErrorKind::InvalidInput))?;
         }
         Ok(step_len)
     }
@@ -3886,9 +3870,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         let resolved = resolve(&self.files, target)?;
-        if !self.has_cq_headroom(0, 1) {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
                 return Err(Error::new(ErrorKind::Busy));
@@ -3967,13 +3949,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        if self.stream_buffers == 0 {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let resolved = resolve(&self.files, target)?;
-        if !self.has_cq_headroom(0, 1) {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
                 return Err(Error::new(ErrorKind::Busy));
@@ -4213,7 +4191,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(flight) = self.slots.get_mut(index, generation) else {
             return;
         };
-        let FlightPhase::Stream(ref mut state) = flight.phase else {
+        let FlightPhase::Stream(state) = &mut flight.phase else {
             return;
         };
         if state.canceling {
@@ -4287,7 +4265,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         match started {
             Start::Accepted
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase =>
+                    && let FlightPhase::Stream(state) = &mut flight.phase =>
             {
                 state.mode =
                     StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
@@ -4298,7 +4276,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     pool.abort_staged(buf_id).ok();
                 }
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.mode = StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
                 }
@@ -4403,7 +4381,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     return self.finish_stream_error(index, generation, id, event.more, error);
                 }
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.items_delivered = state.items_delivered.saturating_add(1);
                 }
@@ -4477,7 +4455,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     );
                 };
                 if let Some(flight) = self.slots.get_mut(index, generation)
-                    && let FlightPhase::Stream(ref mut state) = flight.phase
+                    && let FlightPhase::Stream(state) = &mut flight.phase
                 {
                     state.items_delivered = state.items_delivered.saturating_add(1);
                 }
@@ -4518,7 +4496,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         canceling: bool,
     ) -> PendingStreamOutput {
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
@@ -4607,7 +4585,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.finish_stream_error(index, generation, id, false, error);
         }
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
@@ -4649,7 +4627,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let in_flight = matches!(started, Start::Accepted);
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackAccept { in_flight };
         }
@@ -4670,10 +4648,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Option<PendingStreamOutput> {
         let (prev_buf, canceling, zero_read) = {
             let flight = self.slots.get_mut(index, generation)?;
-            let FlightPhase::Stream(ref mut state) = flight.phase else {
+            let FlightPhase::Stream(state) = &mut flight.phase else {
                 return None;
             };
-            let prev = if let StreamMode::FallbackRecv { ref mut staged_buf, .. } = state.mode {
+            let prev = if let StreamMode::FallbackRecv { staged_buf, .. } = &mut state.mode {
                 staged_buf.take()
             } else {
                 None
@@ -4737,7 +4715,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let next_mode = self.rearm_fallback_recv_after_data(index, generation);
         if let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
             state.mode = next_mode;
@@ -4808,7 +4786,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackAccept { in_flight: true };
             return true;
@@ -4848,7 +4826,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
-            && let FlightPhase::Stream(ref mut state) = flight.phase
+            && let FlightPhase::Stream(state) = &mut flight.phase
         {
             state.mode = StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false };
             return true;
@@ -4869,7 +4847,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Option<PendingStreamOutput> {
         if more {
             if let Some(flight) = self.slots.get_mut(index, generation)
-                && let FlightPhase::Stream(ref mut state) = flight.phase
+                && let FlightPhase::Stream(state) = &mut flight.phase
                 && state.pending_error.is_none()
             {
                 state.pending_error = Some(error);
@@ -4878,7 +4856,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return None;
         }
         let pending = self.slots.get_mut(index, generation).and_then(|flight| {
-            let FlightPhase::Stream(ref mut state) = flight.phase else {
+            let FlightPhase::Stream(state) = &mut flight.phase else {
                 return None;
             };
             state.pending_error.take()
@@ -5583,9 +5561,7 @@ fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Resu
             (Flow::In, Protection::ReadWrite) => capacity,
             (Flow::In, Protection::ReadOnly) => return Err(Error::new(ErrorKind::InvalidInput)),
         };
-        if seg_bytes == 0 {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
+        (seg_bytes != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let seg_len = u32::try_from(seg_bytes).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
         total = total.checked_add(seg_len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
         *dst = RawBuf::new(address, seg_bytes);
@@ -5812,9 +5788,7 @@ fn describe<'a, S: KernelSource>(
             // Both backends pass `loff_t`s: a range past `i64::MAX` would
             // turn negative.
             let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
-            if end.is_none() {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            end.ok_or(Error::new(ErrorKind::InvalidInput))?;
             Request::Fallocate { target: resolve(files, target)?, offset, len, mode }
         }
         SyscallOp::Splice { from, from_offset, to, to_offset, len } => {
@@ -7129,9 +7103,7 @@ fn graph_read_request<'a>(
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::Busy))?;
     let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
-    if len > cap {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::In)
 }
@@ -7155,9 +7127,7 @@ fn graph_write_request<'a>(
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
     let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
     let len = override_len.unwrap_or(buf.len);
-    if len > cap {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
     let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::Out)
 }
@@ -7410,9 +7380,7 @@ fn map_request<'a>(
 ) -> Result<Request<'a>, Error> {
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let page = u64::try_from(crate::sys::os::page_size()).map_err(|_| invalid())?;
-    if offset.checked_rem(page) != Some(0) {
-        return Err(invalid());
-    }
+    (offset.checked_rem(page) == Some(0)).ok_or(invalid())?;
     let (index, generation) = (range.region.index, range.region.generation);
     let registration =
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
@@ -7539,9 +7507,7 @@ const fn open_at<'a>(
 /// the kernel would deliver them before the signalfd sees them.
 #[cfg(target_os = "linux")]
 fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
-    if !pcb.blocked(buf.signals())? {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    pcb.blocked(buf.signals())?.ok_or(Error::new(ErrorKind::InvalidInput))?;
     // SAFETY: an accepted operation's buffer moves into its slot
     // (`Held::SignalWait`) and stays there until the terminal event; a
     // rejected one's request is dropped before the operation goes back.
@@ -7570,9 +7536,7 @@ fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request
 /// process (process-wide on Windows, which has no per-thread mask).
 #[cfg(windows)]
 fn signal_wait<'a>(buf: &SignalBuf, pcb: &ProcessControlBlock) -> Result<Request<'a>, Error> {
-    if !pcb.blocked(buf.signals())? {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    }
+    pcb.blocked(buf.signals())?.ok_or(Error::new(ErrorKind::InvalidInput))?;
     // SAFETY: as on Linux: the buffer lives in the slot until the terminal
     // event, and a rejected operation's request is dropped first.
     let out = RawBuf::new(unsafe { buf.raw() }, crate::sys::signal::RECORD_LEN);
@@ -7633,9 +7597,7 @@ fn advised<S: KernelSource>(
     };
     let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
     let len = u32::try_from(capacity).map_err(|_| invalid())?;
-    if !aligned || len == 0 {
-        return Err(invalid());
-    }
+    (aligned && len != 0).ok_or(invalid())?;
     // A read-only view cannot be made writable: the kernel would refuse
     // the advice, so the request is refused before any backend sees it.
     if matches!((advice, buf.protection()), (Advice::PopulateWrite, Protection::ReadOnly)) {
@@ -7932,7 +7894,7 @@ mod outcome_tests {
             offset: 0,
             len: 4,
         });
-        assert!(matches!(unstarted(handoff), Done::Handoff));
+        core::assert_matches!(unstarted(handoff), Done::Handoff);
         let fused_cfr = PlannedOp::<Heap>::FusedCopyFileRange {
             from: Registered::new(ResourceId::new(0, 0)),
             from_offset: 0,
@@ -7941,7 +7903,7 @@ mod outcome_tests {
             len: 4,
             partner: cookie,
         };
-        assert!(matches!(unstarted(fused_cfr), Done::Handoff));
+        core::assert_matches!(unstarted(fused_cfr), Done::Handoff);
         let fused_splice = PlannedOp::<Heap>::FusedSplice {
             from: ResourceId::new(0, 0),
             from_offset: None,
@@ -7950,7 +7912,7 @@ mod outcome_tests {
             len: 4,
             partner: cookie,
         };
-        assert!(matches!(unstarted(fused_splice), Done::Handoff));
+        core::assert_matches!(unstarted(fused_splice), Done::Handoff);
     }
 }
 
@@ -8105,7 +8067,7 @@ mod tests {
             };
             assert_eq!(error.os_code(), rustix::io::Errno::NOSPC.raw_os_error());
             assert_eq!(effect, FailureEffect::NoEffect);
-            assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x"));
+            core::assert_matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x");
         });
     }
 
@@ -8176,12 +8138,12 @@ mod tests {
     fn pending_wakeup_comes_before_idle() {
         each(&ALL, |engine| {
             // Negative control: nothing in flight and nobody woke it.
-            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle));
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle);
             let remote = engine.remote();
             remote.wake();
             remote.wake(); // wakeups do not queue
-            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
-            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle));
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle);
         });
     }
 
@@ -8190,7 +8152,7 @@ mod tests {
         each(&ALL, |engine| {
             engine.remote().wake();
             assert!(engine.wait().expect("wait").is_none());
-            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle), "consumed");
+            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle, "consumed");
         });
     }
 
@@ -8207,7 +8169,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(20));
                     remote.wake();
                 });
-                assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
+                core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
             });
             assert!(started.elapsed() < Duration::from_secs(60));
             assert_eq!(engine.in_flight(), 1, "the timeout is still running");
@@ -8452,13 +8414,13 @@ mod tests {
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
             assert_eq!(done.outcome, TerminalOutcome::Completed(11));
-            assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"hello, styx"));
+            core::assert_matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"hello, styx");
 
             let _ticket =
                 engine.submit(SyscallOp::FsSync { target, data_only: true }).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::FsSync));
+            core::assert_matches!(done.done, Done::FsSync);
 
             let _ticket = engine
                 .submit(SyscallOp::Read { target, buf: IoBuf::new(Heap::new(64)), offset: Some(7) })
@@ -8526,7 +8488,7 @@ mod tests {
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
             let _ticket = engine.submit(read_op(reader.as_fd().into(), 16)).expect("submit");
             let done = only(engine);
-            assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol"));
+            core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
         });
     }
 
@@ -8634,7 +8596,7 @@ mod tests {
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
             assert_eq!(done.outcome, TerminalOutcome::Completed(5));
-            assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"lethe"));
+            core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"lethe");
         });
     }
 
@@ -8682,7 +8644,7 @@ mod tests {
                 engine.submit(allocate(target, 0, 4096, Allocation::Reserve)).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::Fallocate));
+            core::assert_matches!(done.done, Done::Fallocate);
             assert_eq!(size(), 4096, "grown to cover the range");
 
             let _ticket = engine
@@ -8728,10 +8690,10 @@ mod tests {
                     .submit(allocate(file.as_fd().into(), offset, len, Allocation::Reserve))
                     .expect_err("past i64::MAX");
                 assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-                assert!(matches!(
+                core::assert_matches!(
                     rejected.op,
                     SyscallOp::Fallocate { offset: o, len: l, .. } if o == offset && l.get() == len
-                ));
+                );
             }
             assert_eq!(engine.in_flight(), 0);
         });
@@ -8751,7 +8713,7 @@ mod tests {
                 .expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::Splice));
+            core::assert_matches!(done.done, Done::Splice);
 
             // From the pipe into a file at an offset.
             let _ticket = engine
@@ -8792,7 +8754,7 @@ mod tests {
                 .expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::Tee));
+            core::assert_matches!(done.done, Done::Tee);
 
             // The bytes are still in the first pipe: a splice from pipe to
             // pipe takes them.
@@ -8856,7 +8818,7 @@ mod tests {
                 let _canceling = engine.cancel(ticket);
                 let done = only(engine);
                 assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-                assert!(matches!(done.done, Done::Splice));
+                core::assert_matches!(done.done, Done::Splice);
             });
         }
     }
@@ -8869,7 +8831,7 @@ mod tests {
                 .submit(splice(reader.as_fd().into(), None, writer.as_fd().into(), None))
                 .expect_err("no backend takes it");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Splice { len: 16, .. }));
+            core::assert_matches!(rejected.op, SyscallOp::Splice { len: 16, .. });
             let rejected = engine
                 .submit(SyscallOp::Tee {
                     from: reader.as_fd().into(),
@@ -8878,7 +8840,7 @@ mod tests {
                 })
                 .expect_err("no backend takes it");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Tee { len: 16, .. }));
+            core::assert_matches!(rejected.op, SyscallOp::Tee { len: 16, .. });
             assert_eq!(engine.in_flight(), 0);
         });
     }
@@ -8911,7 +8873,7 @@ mod tests {
             let _ticket = engine.submit(copy(from, Some(7), to, Some(2), 64)).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(4), "up to end of input");
-            assert!(matches!(done.done, Done::CopyFileRange));
+            core::assert_matches!(done.done, Done::CopyFileRange);
             assert_eq!((position(&source), position(&sink)), (0, 0));
 
             // At each file's position, which advances.
@@ -8999,7 +8961,7 @@ mod tests {
                     .submit(copy(from, Some(0), to, Some(0), 16))
                     .expect_err("no backend takes it");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-                assert!(matches!(rejected.op, SyscallOp::CopyFileRange { len: 16, .. }));
+                core::assert_matches!(rejected.op, SyscallOp::CopyFileRange { len: 16, .. });
             }
             assert_eq!(engine.in_flight(), 0);
         });
@@ -9016,11 +8978,11 @@ mod tests {
                     .submit(copy(fd, from_offset, fd, to_offset, 1))
                     .expect_err("past i64::MAX");
                 assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-                assert!(matches!(
+                core::assert_matches!(
                     rejected.op,
                     SyscallOp::CopyFileRange { from_offset: f, to_offset: t, .. }
                         if f == from_offset && t == to_offset
-                ));
+                );
             }
             assert_eq!(engine.in_flight(), 0);
         });
@@ -9192,10 +9154,10 @@ mod tests {
             if engine.active_backends() == POOL {
                 let rejected = engine.submit(op).expect_err("no splice or pipe route on pool");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-                assert!(matches!(
+                core::assert_matches!(
                     rejected.op,
                     SyscallOp::Transfer { from: Endpoint::Seekable { offset: 1, .. }, len: 16, .. }
-                ));
+                );
                 return;
             }
             let total = engine.handoff_buffers_total();
@@ -9205,7 +9167,7 @@ mod tests {
             }
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(3));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(take(&reader_kept), b"tyx");
 
             put(&writer_kept, b"obol");
@@ -9252,7 +9214,7 @@ mod tests {
             let done =
                 transfer(engine, Endpoint::Sequential(pipe_out), Endpoint::Sequential(pipe_in), 16);
             assert_eq!(done.outcome, TerminalOutcome::Completed(5), "pipe to pipe");
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(take(&second_kept), b"lethe");
         });
     }
@@ -9275,7 +9237,7 @@ mod tests {
                 4,
             );
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(file_contents(&kept, 4), b"cher");
         });
     }
@@ -9391,7 +9353,7 @@ mod tests {
             };
             assert_eq!(error.kind(), ErrorKind::BadDescriptor);
             assert_eq!(effect, FailureEffect::Uncertain);
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
         });
     }
 
@@ -9435,7 +9397,7 @@ mod tests {
                         .submit(SyscallOp::Transfer { from, to, len: 4 })
                         .expect_err("no poller");
                     assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-                    assert!(matches!(rejected.op, SyscallOp::Transfer { len: 4, .. }));
+                    core::assert_matches!(rejected.op, SyscallOp::Transfer { len: 4, .. });
                 }
             }
             let op = SyscallOp::Transfer {
@@ -10070,8 +10032,9 @@ mod tests {
         };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(
-            matches!(done.done, Done::VmCommit | Done::VmDecommit | Done::MemUnmap),
+        core::assert_matches!(
+            done.done,
+            Done::VmCommit | Done::VmDecommit | Done::MemUnmap,
             "a change of granules completes as one"
         );
         done.outcome
@@ -10358,7 +10321,7 @@ mod tests {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch: None };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
+        core::assert_matches!(done.done, Done::MemMap, "a map completes as one");
         done.outcome
     }
 
@@ -10606,7 +10569,7 @@ mod tests {
                         SyscallOp::MemMap { target: target.into(), offset: 0, range, vouch: None };
                     let refused = engine.submit(op).expect_err("refused");
                     assert_eq!(refused.error.kind(), ErrorKind::InvalidInput, "case {case}");
-                    assert!(matches!(refused.op, SyscallOp::MemMap { .. }));
+                    core::assert_matches!(refused.op, SyscallOp::MemMap { .. });
                 }
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
                 let ok = sealed(SEALED);
@@ -10631,7 +10594,7 @@ mod tests {
         let op = SyscallOp::MemMap { target: file.as_fd().into(), offset, range, vouch };
         let _ticket = engine.submit(op).expect("submit");
         let done = only(engine);
-        assert!(matches!(done.done, Done::MemMap), "a map completes as one");
+        core::assert_matches!(done.done, Done::MemMap, "a map completes as one");
         done.outcome
     }
 
@@ -10662,7 +10625,7 @@ mod tests {
                 };
                 let refused = engine.submit(op).expect_err("no word");
                 assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
-                assert!(matches!(refused.op, SyscallOp::MemMap { vouch: None, .. }));
+                core::assert_matches!(refused.op, SyscallOp::MemMap { vouch: None, .. });
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
                 // An unmap of anonymous memory: busy while a slice holds
                 // it, invalid once given back.
@@ -10795,11 +10758,9 @@ mod tests {
                     assert_eq!(refused.error.kind(), ErrorKind::InvalidInput, "case {case}");
                 }
                 let outcome = map_vouched(engine, &read_only_file, 0, range);
-                assert!(
-                    matches!(
-                        outcome,
-                        TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
-                    ),
+                core::assert_matches!(
+                    outcome,
+                    TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. },
                     "{outcome:?}"
                 );
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
@@ -10940,7 +10901,7 @@ mod tests {
                     };
                     let refused = engine.submit(op).expect_err("no names");
                     assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-                    assert!(matches!(refused.op, SyscallOp::MemMap { .. }), "handed back");
+                    core::assert_matches!(refused.op, SyscallOp::MemMap { .. }, "handed back");
                     assert!(!reservation.is_committed(0), "untouched");
                 })
                 .expect("engine");
@@ -11009,7 +10970,7 @@ mod tests {
             assert_eq!(effect, FailureEffect::NoEffect);
             assert_eq!(error.kind(), ErrorKind::BadDescriptor);
             assert_eq!(error.os_code(), rustix::io::Errno::BADF.raw_os_error());
-            assert!(matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x"));
+            core::assert_matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x");
         });
     }
 
@@ -11215,8 +11176,9 @@ mod tests {
                 let at = usize::from(done.cookie == timeout.cookie());
                 outcomes[at] = Some(done.outcome);
             }
-            assert!(
-                matches!(outcomes[0], Some(TerminalOutcome::Failed { .. })),
+            core::assert_matches!(
+                outcomes[0],
+                Some(TerminalOutcome::Failed { .. }),
                 "{:?} {write:?}",
                 outcomes[0]
             );
@@ -11346,7 +11308,7 @@ mod tests {
             let [splicing, deadline] = chain_cookies(&ops, keys).expect("cookies");
             let started =
                 engine.primary.start_chain([splicing, deadline].into_iter().zip(&requests));
-            assert!(matches!(started, Start::Accepted));
+            core::assert_matches!(started, Start::Accepted);
             thread::sleep(Duration::from_millis(200));
             let mut events = VecDeque::new();
             engine.primary.poll(&mut events, Wait::No).expect("poll");
@@ -11390,7 +11352,7 @@ mod tests {
                 .submit_chain([splice(from.into(), None, to.into(), None), timeout()])
                 .expect_err("splice");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.ops, [SyscallOp::Splice { .. }, _]), "returned intact");
+            core::assert_matches!(rejected.ops, [SyscallOp::Splice { .. }, _], "returned intact");
             let rejected = engine
                 .submit_chain([
                     SyscallOp::Tee { from: from.into(), to: to.into(), len: 16 },
@@ -11479,7 +11441,7 @@ mod tests {
             let timeout = || SyscallOp::LinkTimeout { duration: Duration::from_millis(1) };
             let alone = engine.submit(timeout()).expect_err("alone");
             assert_eq!(alone.error.kind(), ErrorKind::InvalidInput);
-            assert!(matches!(alone.op, SyscallOp::LinkTimeout { .. }));
+            core::assert_matches!(alone.op, SyscallOp::LinkTimeout { .. });
             let staged = engine.queue(timeout()).expect_err("staged");
             assert_eq!(staged.error.kind(), ErrorKind::InvalidInput);
 
@@ -11494,7 +11456,7 @@ mod tests {
             assert_eq!(first.error.kind(), ErrorKind::InvalidInput);
             let twice = engine.submit_chain([read(), timeout(), timeout()]).expect_err("twice");
             assert_eq!(twice.error.kind(), ErrorKind::InvalidInput);
-            assert!(matches!(twice.ops, [SyscallOp::Read { .. }, _, _]), "returned intact");
+            core::assert_matches!(twice.ops, [SyscallOp::Read { .. }, _, _], "returned intact");
             assert!(engine.reap().is_none(), "nothing reached the kernel");
             assert_eq!(engine.in_flight(), 0);
         });
@@ -11665,8 +11627,7 @@ mod tests {
                     offset: Some(0),
                 })
                 .expect("submit");
-            assert!(
-                matches!(only(engine).done, Done::Read(ref buf) if buf.as_slice() == b"charon")
+            core::assert_matches!(only(engine).done, Done::Read(ref buf) if buf.as_slice() == b"charon"
             );
 
             let _file = engine.unregister(id).expect("unregister");
@@ -11906,7 +11867,7 @@ mod tests {
                 drop(engine.unregister(id).expect("unregister"));
                 assert_eq!(nonblocking(&kept), readiness, "the accept still needs it");
                 let _canceling = engine.cancel(ticket);
-                assert!(matches!(only(engine).outcome, TerminalOutcome::Canceled(_)));
+                core::assert_matches!(only(engine).outcome, TerminalOutcome::Canceled(_));
                 assert!(!nonblocking(&kept), "the accept's end restores the mode");
             })
             .expect("engine");
@@ -11941,7 +11902,7 @@ mod tests {
                     .expect("submit");
                 let done = only(engine);
                 assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-                assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol"));
+                core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
                 drop(done);
                 assert_eq!(slab.available(), 4, "every granule came back");
                 if uring {
@@ -12089,7 +12050,7 @@ mod tests {
                 .submit(SyscallOp::Send { target: left.as_fd().into(), buf: filled(b"x") })
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Send { .. }), "comes back intact");
+            core::assert_matches!(rejected.op, SyscallOp::Send { .. }, "comes back intact");
         });
     }
 
@@ -12190,7 +12151,7 @@ mod tests {
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"obol"));
+            core::assert_matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"obol");
             // The kernel posted the result flagged `F_MORE`, then the
             // notification; the engine saw one completion.
             assert_eq!(engine.held_back(), Some(1));
@@ -12267,7 +12228,7 @@ mod tests {
                     panic!("released, yet {:?}", done.outcome)
                 };
                 assert!(sent > 0 && usize_from(sent) <= STALLED_LEN);
-                assert!(matches!(done.done, Done::SendZeroCopy(_)));
+                core::assert_matches!(done.done, Done::SendZeroCopy(_));
                 client.shutdown(std::net::Shutdown::Write).expect("shutdown");
                 assert_eq!(reader.join().expect("reader"), usize_from(sent));
             });
@@ -12360,7 +12321,7 @@ mod tests {
             };
             assert_eq!(error.kind(), ErrorKind::Unsupported);
             assert_eq!(effect, FailureEffect::NoEffect);
-            assert!(matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"x"));
+            core::assert_matches!(done.done, Done::SendZeroCopy(ref buf) if buf.as_slice() == b"x");
             assert!(engine.wait().expect("wait").is_none());
         });
         each(&[EPOLL, POOL], |engine| {
@@ -12372,7 +12333,7 @@ mod tests {
                 })
                 .expect_err("only io_uring sends zero-copy");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::SendZeroCopy { .. }), "comes back intact");
+            core::assert_matches!(rejected.op, SyscallOp::SendZeroCopy { .. }, "comes back intact");
         });
     }
 
@@ -12393,7 +12354,7 @@ mod tests {
                     server = Some(created(done));
                 } else {
                     assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-                    assert!(matches!(done.done, Done::Connect));
+                    core::assert_matches!(done.done, Done::Connect);
                 }
             }
             let server = server.expect("accepted");
@@ -12410,7 +12371,7 @@ mod tests {
                 .expect("shutdown");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::Shutdown));
+            core::assert_matches!(done.done, Done::Shutdown);
             // The data, then end of stream: the shutdown sent a FIN.
             for expected in [&b"obol"[..], b""] {
                 let _recv = engine
@@ -12435,12 +12396,11 @@ mod tests {
                 .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
                 .expect("connect");
             let outcome = only(engine).outcome;
-            assert!(
-                matches!(
+            core::assert_matches!(
                     outcome,
                     TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
                         if error.kind() == ErrorKind::ConnectionRefused
-                ),
+                ,
                 "{outcome:?}"
             );
         });
@@ -12491,7 +12451,7 @@ mod tests {
                 .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
                 .expect("accepted, then failed");
             let outcome = only(engine).outcome;
-            assert!(matches!(outcome, TerminalOutcome::Failed { .. }), "{outcome:?}");
+            core::assert_matches!(outcome, TerminalOutcome::Failed { .. }, "{outcome:?}");
         });
     }
 
@@ -12505,7 +12465,7 @@ mod tests {
             let _canceling = engine.cancel(ticket);
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-            assert!(matches!(done.done, Done::Accept(None)), "{:?}", done.done);
+            core::assert_matches!(done.done, Done::Accept(None), "{:?}", done.done);
 
             let _client = std::net::TcpStream::connect(address).expect("connect");
             let _accept = engine
@@ -12526,7 +12486,7 @@ mod tests {
                 .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
                 .expect_err("blocking listener");
             assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-            assert!(matches!(rejected.op, SyscallOp::Accept { .. }), "comes back intact");
+            core::assert_matches!(rejected.op, SyscallOp::Accept { .. }, "comes back intact");
         });
         each(&[URING], |engine| {
             let _client = std::net::TcpStream::connect(address).expect("connect");
@@ -12565,7 +12525,7 @@ mod tests {
         let _ticket =
             engine.submit(SyscallOp::Bind { target: fd.as_fd().into(), address }).expect("bind");
         let done = only(engine);
-        assert!(matches!(done.done, Done::Bind));
+        core::assert_matches!(done.done, Done::Bind);
         done.outcome
     }
 
@@ -12574,7 +12534,7 @@ mod tests {
             .submit(SyscallOp::Listen { target: fd.as_fd().into(), backlog: 16 })
             .expect("listen");
         let done = only(engine);
-        assert!(matches!(done.done, Done::Listen));
+        core::assert_matches!(done.done, Done::Listen);
         done.outcome
     }
 
@@ -12614,22 +12574,20 @@ mod tests {
             let (_holder, taken) = listener();
             let fd = new_socket(engine);
             let outcome = bind(engine, &fd, &taken.to_string());
-            assert!(
-                matches!(
+            core::assert_matches!(
                     outcome,
                     TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
                         if error.kind() == ErrorKind::AddressInUse
-                ),
+                ,
                 "{outcome:?}"
             );
             // TEST-NET-1 (RFC 5737): assigned to no interface.
             let outcome = bind(engine, &fd, "192.0.2.1:0");
-            assert!(
-                matches!(
+            core::assert_matches!(
                     outcome,
                     TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
                         if error.kind() == ErrorKind::AddressNotAvailable
-                ),
+                ,
                 "{outcome:?}"
             );
             // Still unbound: a bind to a free address succeeds.
@@ -12653,7 +12611,7 @@ mod tests {
                 .submit(SyscallOp::Bind { target: fd.as_fd().into(), address })
                 .expect_err("no backend");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Bind { address: a, .. } if a == address));
+            core::assert_matches!(rejected.op, SyscallOp::Bind { address: a, .. } if a == address);
         });
         each(&WITH_INLINE, |engine| {
             let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
@@ -12661,7 +12619,7 @@ mod tests {
                 .submit(SyscallOp::Listen { target: left.as_fd().into(), backlog: 1 })
                 .expect_err("not an IP socket");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. }));
+            core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
         });
     }
 
@@ -12677,7 +12635,7 @@ mod tests {
             let _ticket =
                 engine.submit(SyscallOp::Bind { target: id.into(), address }).expect("bind");
             let done = only(engine);
-            assert!(matches!(done.done, Done::Bind));
+            core::assert_matches!(done.done, Done::Bind);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
             let bound = rustix::net::getsockname(&kept).expect("address");
             let bound = core::net::SocketAddr::try_from(bound).expect("an IP address");
@@ -12699,7 +12657,7 @@ mod tests {
                 .submit(SyscallOp::Listen { target: id.into(), backlog: 7 })
                 .expect_err("registered");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(rejected.op, SyscallOp::Listen { backlog: 7, .. }));
+            core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 7, .. });
             // Control: the refusal is the registration's, not the socket's.
             assert_eq!(listen(engine, &kept), TerminalOutcome::Completed(0));
         });
@@ -12717,9 +12675,8 @@ mod tests {
         match engine.submit(op) {
             Ok(_ticket) => Ok(created(only(engine))),
             Err(rejected) => {
-                assert!(
-                    matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
-                        if core::ptr::eq(s, setup)),
+                core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                        if core::ptr::eq(s, setup),
                     "handed back intact"
                 );
                 Err(rejected.error.kind())
@@ -12766,9 +12723,8 @@ mod tests {
 
             let alone = new_socket(engine);
             let outcome = bind(engine, &alone, &address);
-            assert!(
-                matches!(outcome, TerminalOutcome::Failed { error, .. }
-                    if error.kind() == ErrorKind::AddressInUse),
+            core::assert_matches!(outcome, TerminalOutcome::Failed { error, .. }
+                    if error.kind() == ErrorKind::AddressInUse,
                 "{outcome:?}"
             );
         });
@@ -12784,7 +12740,11 @@ mod tests {
             let mut setup = SocketSetup::new();
             setup.common.ipv6_v6only = Some(true);
             let kind = set_up_socket(engine, &setup).expect_err("refused");
-            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
+            core::assert_matches!(
+                kind,
+                ErrorKind::Unsupported | ErrorKind::InvalidInput,
+                "{kind:?}"
+            );
 
             let map = memfd();
             let mut setup = SocketSetup::new();
@@ -12824,9 +12784,13 @@ mod tests {
 
             let rejected = engine.queue(socket(&REFUSED)).expect_err("refused");
             let kind = rejected.error.kind();
-            assert!(matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput), "{kind:?}");
-            assert!(matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
-                if core::ptr::eq(s, &raw const REFUSED)));
+            core::assert_matches!(
+                kind,
+                ErrorKind::Unsupported | ErrorKind::InvalidInput,
+                "{kind:?}"
+            );
+            core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
+                if core::ptr::eq(s, &raw const REFUSED));
             engine.flush().expect("nothing staged");
             assert!(engine.reap().is_none(), "no completion for a rejection");
         });
@@ -12906,7 +12870,7 @@ mod tests {
             std::io::Write::write_all(&mut writer, b"!").expect("write");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(1));
-            assert!(matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"!"));
+            core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"!");
             assert_eq!(file_contents(&other, 1), b"", "the new file was not touched");
         });
     }
@@ -13281,12 +13245,12 @@ mod tests {
                     }
                     let mut completed = 0;
                     while let Some(done) = engine.wait().expect("wait") {
-                        assert!(matches!(
+                        core::assert_matches!(
                             done.outcome,
                             TerminalOutcome::Completed(_)
                                 | TerminalOutcome::Canceled(CancelEffect::NoEffect)
-                        ));
-                        assert!(matches!(done.done, Done::Read(ref buf) if buf.capacity() == 8));
+                        );
+                        core::assert_matches!(done.done, Done::Read(ref buf) if buf.capacity() == 8);
                         completed += 1;
                     }
                     assert_eq!(completed, engine.capacity());
@@ -13334,12 +13298,11 @@ mod tests {
 
     #[track_caller]
     fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
-        assert!(
-            matches!(
+        core::assert_matches!(
                 outcome,
                 TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
                     if error.kind() == kind
-            ),
+            ,
             "expected {kind:?}, got {outcome:?}"
         );
     }
@@ -13397,7 +13360,7 @@ mod tests {
             let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::UnlinkAt(ref back) if back.as_c_str() == c"elysium"));
+            core::assert_matches!(done.done, Done::UnlinkAt(ref back) if back.as_c_str() == c"elysium");
             assert!(!scratch.has("elysium"));
             let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
             assert_failed(only(engine).outcome, ErrorKind::NotFound);
@@ -13522,18 +13485,17 @@ mod tests {
             let _ticket = engine.submit(SyscallOp::Close { descriptor: file }).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::Close(None)), "closed, not handed back");
+            core::assert_matches!(done.done, Done::Close(None), "closed, not handed back");
 
             // Creating it again fails; a creating open may have had an
             // effect, so the failure is uncertain.
             let _ticket = engine.submit(create(FileAccess::Write)).expect("submit");
             let done = only(engine);
-            assert!(
-                matches!(
+            core::assert_matches!(
                     done.outcome,
                     TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
                         if error.kind() == ErrorKind::AlreadyExists
-                ),
+                ,
                 "{:?}",
                 done.outcome
             );
@@ -13591,7 +13553,7 @@ mod tests {
                 engine.submit(SyscallOp::Close { descriptor: writer.into() }).expect("submit");
             let done = only(engine);
             assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            assert!(matches!(done.done, Done::Close(None)));
+            core::assert_matches!(done.done, Done::Close(None));
             let mut rest = Vec::new();
             std::io::Read::read_to_end(&mut &reader, &mut rest).expect("end of stream");
             assert_eq!(rest, b"");
@@ -13798,7 +13760,7 @@ mod tests {
                     ])
                     .expect_err("not linked");
                 assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-                assert!(matches!(rejected.ops, [SyscallOp::SignalWait { .. }, _]), "intact");
+                core::assert_matches!(rejected.ops, [SyscallOp::SignalWait { .. }, _], "intact");
                 let rejected = engine
                     .submit_chain([
                         wait_op(Signal::User1),
@@ -13846,7 +13808,7 @@ mod tests {
                 // The other goes on waiting, past a timer.
                 let _timer =
                     engine.submit(SyscallOp::Timeout { duration: Duration::from_millis(50) });
-                assert!(matches!(only(engine).done, Done::Timeout), "still waiting");
+                core::assert_matches!(only(engine).done, Done::Timeout, "still waiting");
                 let sender = send_later(Signal::User1, Duration::from_millis(20));
                 let done = only(engine);
                 sender.join().expect("sender");
@@ -13956,7 +13918,7 @@ mod tests {
                 assert_eq!(done.cookie, timeout.cookie(), "no second signal");
                 let _canceling = engine.cancel(second);
                 let done = only(engine);
-                assert!(matches!(done.done, Done::SignalWait { info: None, .. }));
+                core::assert_matches!(done.done, Done::SignalWait { info: None, .. });
             });
         }
 
@@ -14008,7 +13970,7 @@ mod tests {
                     engine.submit(SyscallOp::Timeout { duration: Duration::from_secs(2) });
                 let done = only(engine);
                 assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-                assert!(matches!(done.done, Done::SignalWait { info: None, .. }));
+                core::assert_matches!(done.done, Done::SignalWait { info: None, .. });
                 assert_eq!(engine.retried(), Some(0), "not submitted again");
                 let _cancel = engine.cancel(Ticket::new(watchdog.expect("watchdog").cookie()));
                 while engine.wait().expect("wait").is_some() {}
@@ -14141,7 +14103,7 @@ mod tests {
             let tickets = engine.submit_graph(graph).expect("graph");
             let done = graph_done(engine, &tickets);
             let outcomes = outcomes_of(&done);
-            assert!(matches!(outcomes[0], TerminalOutcome::Failed { .. }), "{outcomes:?}");
+            core::assert_matches!(outcomes[0], TerminalOutcome::Failed { .. }, "{outcomes:?}");
             assert_eq!(outcomes[1..], [SKIPPED, SKIPPED, TerminalOutcome::Completed(1)]);
             // A skipped write hands its buffer back as it was.
             let Done::Write(buf) = &done[1].done else { panic!("a write") };
@@ -14265,7 +14227,12 @@ mod tests {
                 assert_eq!((first.cookie, first.outcome), (dep_cookie, SKIPPED));
                 let root = only(engine);
                 assert_eq!(root.cookie, root_cookie);
-                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+                core::assert_matches!(
+                    root.outcome,
+                    TerminalOutcome::Canceled(_),
+                    "{:?}",
+                    root.outcome
+                );
             } else {
                 let first = only(engine);
                 let second = only(engine);
@@ -14273,7 +14240,12 @@ mod tests {
                     if first.cookie == root_cookie { (first, second) } else { (second, first) };
                 assert_eq!((root.cookie, dep.cookie), (root_cookie, dep_cookie));
                 assert_eq!(dep.outcome, SKIPPED);
-                assert!(matches!(root.outcome, TerminalOutcome::Canceled(_)), "{:?}", root.outcome);
+                core::assert_matches!(
+                    root.outcome,
+                    TerminalOutcome::Canceled(_),
+                    "{:?}",
+                    root.outcome
+                );
             }
             assert!(started.elapsed() < Duration::from_secs(30));
             assert!(engine.wait().expect("wait").is_none());
@@ -14391,19 +14363,18 @@ mod tests {
                 assert!(at.replace(done.outcome).is_none(), "one completion per node");
             }
             let root_outcome = root_outcome.expect("root");
-            assert!(
-                matches!(
-                    root_outcome,
-                    TerminalOutcome::Completed(1) | TerminalOutcome::Canceled(_)
-                ),
+            core::assert_matches!(
+                root_outcome,
+                TerminalOutcome::Completed(1) | TerminalOutcome::Canceled(_),
                 "{root_outcome:?}"
             );
             let contents = file_contents(&file, 4);
             if engine.linked_chains().is_some()
                 && matches!(root_outcome, TerminalOutcome::Completed(1))
             {
-                assert!(
-                    matches!(dependent, Some(SKIPPED | TerminalOutcome::Completed(1))),
+                core::assert_matches!(
+                    dependent,
+                    Some(SKIPPED | TerminalOutcome::Completed(1)),
                     "{dependent:?}"
                 );
                 if dependent == Some(SKIPPED) {
@@ -14444,7 +14415,7 @@ mod tests {
         let dependent = tickets.next().expect("its dependent");
         let first = only(engine);
         assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
-        assert!(matches!(first.outcome, TerminalOutcome::Failed { .. }), "{:?}", first.outcome);
+        core::assert_matches!(first.outcome, TerminalOutcome::Failed { .. }, "{:?}", first.outcome);
         if engine.linked_chains().is_none() {
             assert!(engine.graphs.is_empty(), "every node ended");
         }
@@ -14647,7 +14618,7 @@ mod tests {
                 5,
             );
             assert_eq!(done.outcome, TerminalOutcome::Completed(5));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(take(&peer), b"heron");
             assert_eq!(engine.handoff_buffers_available(), total);
 
@@ -14659,7 +14630,7 @@ mod tests {
                 4,
             );
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(file_contents(&file_kept, 7), b"styxron");
             assert_eq!(engine.handoff_buffers_available(), total);
         });
@@ -14679,7 +14650,7 @@ mod tests {
             put(&src_peer, b"charon");
             let done = transfer(engine, Endpoint::Sequential(src), Endpoint::Sequential(dst), 16);
             assert_eq!(done.outcome, TerminalOutcome::Completed(6));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(take(&dst_peer), b"charon");
             assert_eq!(engine.handoff_buffers_available(), total);
         });
@@ -14706,7 +14677,7 @@ mod tests {
                 4,
             );
             assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            assert!(matches!(done.done, Done::Transfer(None)));
+            core::assert_matches!(done.done, Done::Transfer(None));
             assert_eq!(file_contents(&dst_kept, 6), b"\0\0erry");
             assert_eq!(engine.handoff_buffers_available(), total);
         })
@@ -14733,7 +14704,7 @@ mod tests {
                 };
                 let rejected = engine.submit(op).expect_err("zero handoff budget");
                 assert_eq!(rejected.error.kind(), ErrorKind::Busy);
-                assert!(matches!(rejected.op, SyscallOp::Transfer { len: 4, .. }));
+                core::assert_matches!(rejected.op, SyscallOp::Transfer { len: 4, .. });
                 assert_eq!(engine.in_flight(), 0);
             })
             .expect("engine");
@@ -14811,14 +14782,13 @@ mod tests {
                 Endpoint::Seekable { file: ro_sink, offset: 0 },
                 9,
             );
-            assert!(
-                matches!(
+            core::assert_matches!(
                     done.outcome,
                     TerminalOutcome::Failed {
                         effect: FailureEffect::PartialLoss { transferred: 0, lost },
                         ..
                     } if lost.get() == 9
-                ),
+                ,
                 "unexpected outcome: {:?}",
                 done.outcome
             );
@@ -14833,14 +14803,13 @@ mod tests {
             put(&sock_peer, b"gone");
             let seq_fail =
                 transfer(engine, Endpoint::Sequential(sock), Endpoint::Sequential(closed_sock), 4);
-            assert!(
-                matches!(
+            core::assert_matches!(
                     seq_fail.outcome,
                     TerminalOutcome::Failed {
                         effect: FailureEffect::PartialLoss { transferred: 0, lost },
                         ..
                     } if lost.get() == 4
-                ),
+                ,
                 "unexpected seq->closed outcome: {:?}",
                 seq_fail.outcome
             );
@@ -14854,10 +14823,10 @@ mod tests {
                 Endpoint::Sequential(closed_sock),
                 4,
             );
-            assert!(matches!(
+            core::assert_matches!(
                 file_fail.outcome,
                 TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
-            ));
+            );
             assert_eq!(file_fail.outcome.lost(), 0);
             assert_eq!(engine.handoff_buffers_available(), total);
         });
@@ -14893,12 +14862,11 @@ mod tests {
             drive_until_reap_idle(engine, Duration::from_millis(5));
             let _canceling = engine.cancel(running);
             let done = only(engine);
-            assert!(
-                matches!(
+            core::assert_matches!(
                     done.outcome,
                     TerminalOutcome::Canceled(CancelEffect::PartialLoss { transferred: 0, lost })
                         if lost.get() == 4
-                ),
+                ,
                 "expected Step 2 PartialLoss cancel, got {:?}",
                 done.outcome
             );
@@ -14988,13 +14956,13 @@ mod tests {
             .expect("skip graph");
             let tickets = engine.submit_graph(skipped_graph).expect("submit skip");
             let completions = graph_done(engine, &tickets);
-            assert!(matches!(
+            core::assert_matches!(
                 completions.as_slice(),
                 [
                     Completion { outcome: TerminalOutcome::Failed { .. }, .. },
                     Completion { outcome: SKIPPED, done: Done::Transfer(None), .. }
                 ]
-            ));
+            );
             assert_eq!(engine.handoff_buffers_available(), total);
         });
     }
@@ -15310,10 +15278,10 @@ mod tests {
             .expect("graph");
             let refused = engine.submit_graph(graph).expect_err("zero handoff buffers");
             assert_eq!(refused.error.kind(), ErrorKind::Busy);
-            assert!(matches!(
+            core::assert_matches!(
                 refused.graph.into_ops().as_slice(),
                 [GraphOp::ReadSeekable { len: 4, .. }, GraphOp::SendSequential { source: 0, .. }]
-            ));
+            );
         })
         .expect("engine");
 
@@ -15329,10 +15297,10 @@ mod tests {
             .expect("graph");
             let refused = engine.submit_graph(graph).expect_err("Unsupported before Busy");
             assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-            assert!(matches!(
+            core::assert_matches!(
                 refused.graph.into_ops().as_slice(),
                 [GraphOp::RecvSequential { len: 4, .. }, GraphOp::WriteSeekable { .. }]
-            ));
+            );
         })
         .expect("engine");
 
@@ -15388,7 +15356,7 @@ mod tests {
             let p1 = t1.into_iter().next().expect("p1");
             let _canceling = engine.cancel(p1);
             let done = engine.wait().expect("w0").expect("c");
-            assert!(matches!(done.outcome, TerminalOutcome::Canceled(_)));
+            core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_));
             let done2 = engine.wait().expect("w1").expect("c");
             assert_eq!(done2.outcome, SKIPPED);
             assert!(engine.wait().expect("idle").is_none());
@@ -15438,7 +15406,7 @@ mod tests {
             drive_until_reap_idle(engine, Duration::from_millis(5));
             let _canceling_c3 = engine.cancel(c3);
             let done_c3 = only(engine);
-            assert!(matches!(done_c3.outcome, TerminalOutcome::Canceled(_)));
+            core::assert_matches!(done_c3.outcome, TerminalOutcome::Canceled(_));
             assert_eq!(engine.handoff_buffers_available(), total);
         });
 
@@ -15554,7 +15522,7 @@ mod tests {
                     assert!(pair.contains(&(p_c, SKIPPED)));
                     let _cg = engine.cancel(gate);
                     let g_done = only(engine);
-                    assert!(matches!(g_done.outcome, TerminalOutcome::Canceled(_)));
+                    core::assert_matches!(g_done.outcome, TerminalOutcome::Canceled(_));
                     assert!(engine.graphs.is_empty());
                 }
             })
@@ -16073,10 +16041,9 @@ mod tests {
     }
 
     fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
-        let mask = align.saturating_sub(1);
         for extra in 0..16_usize {
             let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
-            if (candidate.raw_parts().0.addr().get() & mask) != 0 {
+            if !candidate.raw_parts().0.addr().get().is_multiple_of(align) {
                 return candidate;
             }
         }
@@ -16940,8 +16907,8 @@ mod tests {
                 let _c = engine.cancel(ct.remove(0));
                 let c1 = only(engine);
                 let c2 = only(engine);
-                assert!(matches!(c1.done, Done::Write(_)));
-                assert!(matches!(c2.done, Done::Write(_)));
+                core::assert_matches!(c1.done, Done::Write(_));
+                core::assert_matches!(c2.done, Done::Write(_));
                 assert!(engine.graphs.is_empty());
             })
             .expect("engine");
@@ -17166,11 +17133,11 @@ mod tests {
             let _unix_client =
                 std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
             let bad_done = only(engine);
-            assert!(matches!(
+            core::assert_matches!(
                 bad_done.outcome,
                 TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
-            ));
-            assert!(matches!(bad_done.done, Done::Accept(None)));
+            );
+            core::assert_matches!(bad_done.done, Done::Accept(None));
         });
     }
 
@@ -17217,8 +17184,8 @@ mod tests {
                         engine.wait_stream_event().expect("wait cancel").expect("terminal event");
                     assert!(end.is_terminal());
                     assert!(!end.more);
-                    assert!(matches!(end.item, StreamItem::Ended));
-                    assert!(matches!(end.terminal, Some(TerminalOutcome::Canceled(_))));
+                    core::assert_matches!(end.item, StreamItem::Ended);
+                    core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
                 }
                 drop(engine.unregister(id).expect("unregister after stream ended"));
             })
@@ -17252,15 +17219,15 @@ mod tests {
                 let ev = engine.wait_stream_event().expect("wait").expect("accepted");
                 assert_eq!(ev.id, ticket.id());
                 assert!(ev.more, "the accepted connection is not the end");
-                assert!(matches!(ev.item, StreamItem::Accept(_)));
+                core::assert_matches!(ev.item, StreamItem::Accept(_));
             }
             let end = engine.wait_stream_event().expect("wait").expect("end");
             assert!(end.is_terminal());
-            assert!(matches!(end.item, StreamItem::Ended));
-            assert!(matches!(
+            core::assert_matches!(end.item, StreamItem::Ended);
+            core::assert_matches!(
                 end.terminal,
                 Some(TerminalOutcome::Failed { error, .. }) if error.kind() == ErrorKind::Unsupported
-            ));
+            );
         })
         .expect("engine");
     }
@@ -17321,7 +17288,7 @@ mod tests {
                 loop {
                     let ev = engine.wait_stream_event().expect("wait eof").expect("eof event");
                     if ev.is_terminal() {
-                        assert!(matches!(ev.item, StreamItem::Ended));
+                        core::assert_matches!(ev.item, StreamItem::Ended);
                         assert_eq!(ev.terminal, Some(TerminalOutcome::Completed(0)));
                         break;
                     }
@@ -17334,8 +17301,8 @@ mod tests {
                 let _canceling = engine.cancel_stream(ticket2);
                 let end2 = engine.wait_stream_event().expect("wait cancel").expect("end event");
                 assert!(end2.is_terminal());
-                assert!(matches!(end2.item, StreamItem::Ended));
-                assert!(matches!(end2.terminal, Some(TerminalOutcome::Canceled(_))));
+                core::assert_matches!(end2.item, StreamItem::Ended);
+                core::assert_matches!(end2.terminal, Some(TerminalOutcome::Canceled(_)));
             })
             .expect("engine");
         }
@@ -17456,7 +17423,7 @@ mod tests {
                 let (more, item, terminal) = next_recv(engine);
                 assert!(!more);
                 assert_eq!(item, None);
-                assert!(matches!(terminal, Some(TerminalOutcome::Canceled(_))));
+                core::assert_matches!(terminal, Some(TerminalOutcome::Canceled(_)));
             })
             .expect("engine");
         }
@@ -17503,11 +17470,11 @@ mod tests {
                         assert_eq!(item, Some(Vec::new()));
                         continue;
                     }
-                    assert!(matches!(
+                    core::assert_matches!(
                         (item, terminal),
                         (None, Some(TerminalOutcome::Canceled(_)))
                             | (Some(_), Some(TerminalOutcome::Completed(0)))
-                    ));
+                    );
                     break;
                 }
                 assert!(engine.wait_stream_event().expect("wait").is_none(), "ended once");

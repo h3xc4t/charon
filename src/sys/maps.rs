@@ -87,7 +87,7 @@ impl<'a> Entry<'a> {
             return None;
         }
         let (access, rest) = field(rest)?;
-        let access: [u8; 4] = access.try_into().ok()?;
+        let access = *access.as_array::<4>()?;
         // Offset, device and inode.
         let (_, rest) = field(rest)?;
         let (_, rest) = field(rest)?;

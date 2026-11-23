@@ -260,7 +260,7 @@ pub struct SignalBuf {
     /// No backend on this system waits for signals yet, so there is no
     /// buffer to make.
     #[cfg(not(any(target_os = "linux", kqueue, windows)))]
-    never: core::convert::Infallible,
+    never: !,
 }
 
 // SAFETY: `SignalBuf` owns its allocation exclusively, like the `Box` it

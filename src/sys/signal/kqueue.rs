@@ -103,8 +103,10 @@ pub(crate) fn take(set: SignalSet) -> Result<Option<Taken>, Error> {
 #[cfg(not(target_vendor = "apple"))]
 fn origin(info: &libc::siginfo_t) -> SignalOrigin {
     let address = info.si_value.sival_ptr.addr();
-    let int =
-        address.to_ne_bytes().split_first_chunk().map_or(0, |(int, _)| i32::from_ne_bytes(*int));
+    let int = address
+        .to_ne_bytes()
+        .split_first_chunk()
+        .map_or_default(|(int, _)| i32::from_ne_bytes(*int));
     SignalOrigin {
         code: info.si_code,
         sender_pid: info.si_pid.cast_unsigned(),

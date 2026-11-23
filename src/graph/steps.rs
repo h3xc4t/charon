@@ -57,12 +57,9 @@ impl Iterator for Nodes {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        let lowest = self.0.isolate_lowest_one();
-        if lowest == 0 {
-            return None;
-        }
-        self.0 ^= lowest;
-        Some(usize_from(lowest.trailing_zeros()))
+        let index = self.0.lowest_one()?;
+        self.0 ^= self.0.isolate_lowest_one();
+        Some(usize_from(index))
     }
 }
 

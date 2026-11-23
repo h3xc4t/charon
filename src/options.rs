@@ -1325,13 +1325,9 @@ pub mod linux {
                 .checked_add(size_of::<AtomicU32>())
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             let page_size = rustix::param::page_size();
-            if page_size == 0 || !page_size.is_power_of_two() {
-                return Err(Error::new(ErrorKind::Other));
-            }
-            let mask = page_size.saturating_sub(1);
+            page_size.is_power_of_two().ok_or(Error::new(ErrorKind::Other))?;
             let mapped_len = slot_end
-                .checked_add(mask)
-                .map(|sum| sum & !mask)
+                .checked_next_multiple_of(page_size)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             // SAFETY: a fresh shared mapping at a kernel-chosen address aliases
             // no existing Rust allocation.
@@ -1786,19 +1782,8 @@ fn parse_flags_u32(digits: &[u8]) -> Option<u32> {
 #[cfg(any(target_os = "linux", test))]
 fn format_fdinfo_path(raw_fd: u32, buf: &mut [u8; 48]) -> Option<&core::ffi::CStr> {
     const PREFIX: &[u8] = b"/proc/self/fdinfo/";
-    let mut digits = [0_u8; 10];
-    let mut n = raw_fd;
-    let mut start = digits.len();
-    for slot in digits.iter_mut().rev() {
-        let rem = u8::try_from(n % 10).ok()?;
-        *slot = b'0'.saturating_add(rem);
-        start = start.saturating_sub(1);
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let digit_slice = digits.get(start..)?;
+    let mut number = core::fmt::NumBuffer::new();
+    let digit_slice = raw_fd.format_into(&mut number).as_bytes();
     let (prefix_dst, rest) = buf.split_at_mut_checked(PREFIX.len())?;
     prefix_dst.copy_from_slice(PREFIX);
     let (digits_dst, tail) = rest.split_at_mut_checked(digit_slice.len())?;
@@ -2540,37 +2525,36 @@ mod os {
         if dur.is_zero() {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
-        #[cfg(target_os = "linux")]
-        {
-            let secs = if dur.subsec_nanos() > 0 {
-                dur.as_secs().checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?
-            } else {
-                dur.as_secs()
-            };
-            let val =
-                libc::c_int::try_from(secs).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-            setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val)
-        }
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        {
-            #[repr(C)]
-            struct AcceptFilterArg {
-                af_name: [u8; 16],
-                af_arg: [u8; 240],
-            }
-            const _: () =
-                assert!(size_of::<AcceptFilterArg>() == size_of::<libc::accept_filter_arg>());
-            let mut arg = AcceptFilterArg { af_name: [0; 16], af_arg: [0; 240] };
-            let name = b"dataready";
-            for (dst, &src) in arg.af_name.iter_mut().zip(name) {
-                *dst = src;
-            }
-            setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER, &arg)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly")))]
-        {
-            let _ = fd;
-            Err(Error::new(ErrorKind::Unsupported))
+        core::cfg_select! {
+            target_os = "linux" => {{
+                let secs = if dur.subsec_nanos() > 0 {
+                    dur.as_secs().checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?
+                } else {
+                    dur.as_secs()
+                };
+                let val =
+                    libc::c_int::try_from(secs).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                setsockopt_cint(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val)
+            }}
+            any(target_os = "freebsd", target_os = "dragonfly") => {{
+                #[repr(C)]
+                struct AcceptFilterArg {
+                    af_name: [u8; 16],
+                    af_arg: [u8; 240],
+                }
+                const _: () =
+                    assert!(size_of::<AcceptFilterArg>() == size_of::<libc::accept_filter_arg>());
+                let mut arg = AcceptFilterArg { af_name: [0; 16], af_arg: [0; 240] };
+                let name = b"dataready";
+                for (dst, &src) in arg.af_name.iter_mut().zip(name) {
+                    *dst = src;
+                }
+                setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER, &arg)
+            }}
+            _ => {{
+                let _ = fd;
+                Err(Error::new(ErrorKind::Unsupported))
+            }}
         }
     }
 
@@ -2579,24 +2563,23 @@ mod os {
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt on Linux and FreeBSD")
     )]
     fn apply_freebind(fd: BorrowedFd<'_>) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
-        {
-            match socket_ip_family(fd)? {
-                IpFamily::V4 => sockopt::set_ip_freebind(fd, true).map_err(map_sockopt_errno),
-                IpFamily::V6 => sockopt::set_ipv6_freebind(fd, true).map_err(map_sockopt_errno),
-            }
-        }
-        #[cfg(target_os = "freebsd")]
-        {
-            match socket_ip_family(fd)? {
-                IpFamily::V4 => setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_BINDANY, 1),
-                IpFamily::V6 => setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY, 1),
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        {
-            let _ = fd;
-            Err(Error::new(ErrorKind::Unsupported))
+        core::cfg_select! {
+            target_os = "linux" => {{
+                match socket_ip_family(fd)? {
+                    IpFamily::V4 => sockopt::set_ip_freebind(fd, true).map_err(map_sockopt_errno),
+                    IpFamily::V6 => sockopt::set_ipv6_freebind(fd, true).map_err(map_sockopt_errno),
+                }
+            }}
+            target_os = "freebsd" => {{
+                match socket_ip_family(fd)? {
+                    IpFamily::V4 => setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_BINDANY, 1),
+                    IpFamily::V6 => setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY, 1),
+                }
+            }}
+            _ => {{
+                let _ = fd;
+                Err(Error::new(ErrorKind::Unsupported))
+            }}
         }
     }
 
@@ -3862,10 +3845,10 @@ map_flags:\t0x400\r\n";
             c_setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
             c_setup.linux.user_timeout = Some(Duration::from_millis(2500));
             apply_connect(client.as_fd(), &c_setup).expect("connect setup");
-            assert!(matches!(
+            core::assert_matches!(
                 rustix::net::connect(&client, &bound),
                 Ok(()) | Err(rustix::io::Errno::INPROGRESS)
-            ));
+            );
 
             let accepted =
                 rustix::net::accept_with(&listener, NetFlags::NONBLOCK | NetFlags::CLOEXEC)
@@ -3905,20 +3888,20 @@ map_flags:\t0x400\r\n";
                 shard_index: 0,
             }));
             let attach_err = apply_socket(listener.as_fd(), &bad_ebpf).unwrap_err();
-            assert!(matches!(
+            core::assert_matches!(
                 attach_err.kind(),
                 ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
-            ));
+            );
 
             // Raw `bpf(BPF_MAP_UPDATE_ELEM)` on an unprivileged process (or bad map
             // fd) fails cleanly with `PermissionDenied` or `BadDescriptor` /
             // `InvalidInput`.
             let raw_err =
                 linux::bpf_map_update_elem(&linux::BpfMapElemAttr::default()).unwrap_err();
-            assert!(matches!(
+            core::assert_matches!(
                 raw_err.kind(),
                 ErrorKind::PermissionDenied | ErrorKind::BadDescriptor | ErrorKind::InvalidInput
-            ));
+            );
         }
     }
 }

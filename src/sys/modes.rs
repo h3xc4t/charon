@@ -92,7 +92,10 @@ impl Shared {
     /// The number of registrations counted for `key`.
     #[cfg(any(test, kani))]
     fn count(&self, key: SocketKey) -> u32 {
-        self.entries.iter().find(|(listed, _)| *listed == key).map_or(0, |(_, count)| count.get())
+        self.entries
+            .iter()
+            .find(|(listed, _)| *listed == key)
+            .map_or_default(|(_, count)| count.get())
     }
 }
 

@@ -143,9 +143,7 @@ impl Slab {
     /// when [`PageSize::Huge`] pages are not available.
     pub fn new(order: GranuleOrder, count: u32, pages: PageSize) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if count == 0 {
-            return Err(invalid());
-        }
+        (count != 0).ok_or(invalid())?;
         let mapped = mapped_len(order, count, pages).ok_or_else(invalid)?;
         let base = sys::os::map_anonymous(mapped, pages)?;
         Ok(Self {
@@ -202,7 +200,7 @@ impl Slab {
     /// Granules not handed out.
     #[must_use]
     pub fn available(&self) -> u32 {
-        self.regions.try_borrow().map_or(0, |regions| {
+        self.regions.try_borrow().map_or_default(|regions| {
             self.count.saturating_sub(u32::try_from(regions.len()).unwrap_or(u32::MAX))
         })
     }
@@ -335,7 +333,7 @@ mod tests {
         assert!(slab.take().is_none(), "all three granules are out");
         let mut addresses = [a.as_ptr(), b.as_ptr(), c.as_ptr()].map(|p| p.as_ptr().addr());
         addresses.sort_unstable();
-        assert!(addresses.windows(2).all(|pair| pair[1] - pair[0] >= slab.granule()));
+        assert!(addresses.array_windows().all(|&[low, high]| high - low >= slab.granule()));
 
         let mut buf = IoBuf::new(a);
         buf.fill_from(&[7; 4096]);

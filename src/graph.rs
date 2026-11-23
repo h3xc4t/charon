@@ -655,24 +655,16 @@ impl<'g> GraphBuilder<'g> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<u16, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if self.nodes.len() >= MAX_NODES {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (self.nodes.len() < MAX_NODES).ok_or(Error::new(ErrorKind::Busy))?;
         let dst = u16::try_from(self.nodes.len()).map_err(|_| invalid())?;
         let new_edges = fixed_edges.len().checked_add(after.len()).ok_or_else(invalid)?;
         let total_edges = self.edges.len().checked_add(new_edges).ok_or_else(invalid)?;
-        if total_edges > MAX_EDGES {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        (total_edges <= MAX_EDGES).ok_or(Error::new(ErrorKind::Busy))?;
         for &(src, _, _) in fixed_edges {
-            if src >= dst {
-                return Err(invalid());
-            }
+            (src < dst).ok_or(invalid())?;
         }
         for &dep in after {
-            if dep.index >= dst {
-                return Err(invalid());
-            }
+            (dep.index < dst).ok_or(invalid())?;
         }
         Ok(dst)
     }
@@ -1365,9 +1357,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, P>, Error> {
         let dst = self.shape.check(fixed_edges, after)?;
-        if self.ops.push(op).is_err() {
-            return Err(Error::new(ErrorKind::Busy));
-        }
+        self.ops.push(op).map_err(|_| Error::new(ErrorKind::Busy))?;
         Ok(self.shape.commit(dst, node_op, P::PORT, fixed_edges, after))
     }
 
@@ -2458,18 +2448,13 @@ impl VectoredLinks {
     /// Returns [`ErrorKind::InvalidInput`] if `lengths` is empty, exceeds
     /// [`MAX_IOV`], contains a zero length, or sums past `u32::MAX`.
     pub fn new(lengths: &[u32]) -> Result<Self, Error> {
-        if lengths.is_empty() || lengths.len() > MAX_IOV {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        }
-        let Ok(count) = u8::try_from(lengths.len()) else {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        };
+        let invalid = || Error::new(ErrorKind::InvalidInput);
+        (1..=MAX_IOV).contains(&lengths.len()).ok_or_else(invalid)?;
+        let count = u8::try_from(lengths.len()).map_err(|_| invalid())?;
         let mut out = [0_u32; MAX_IOV];
         let mut total = 0_u32;
         for (dst, &len) in out.iter_mut().zip(lengths) {
-            if len == 0 {
-                return Err(Error::new(ErrorKind::InvalidInput));
-            }
+            (len != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
             total = total.checked_add(len).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             *dst = len;
         }
@@ -2723,18 +2708,14 @@ fn resolve_outcomes_into<const N: usize>(
     planned_outcomes: &[NodeOutcome],
 ) -> Result<FixedList<NodeOutcome, N>, Error> {
     let invalid = || Error::new(ErrorKind::InvalidInput);
-    if planned_outcomes.len() != planned_len || outcome_map.len() > N {
-        return Err(invalid());
-    }
+    (planned_outcomes.len() == planned_len && outcome_map.len() <= N).ok_or(invalid())?;
     let mut resolved = FixedList::new(EMPTY_OUTCOME);
     for idx in 0..N {
         let Some(&target) = outcome_map.get(idx) else {
             break;
         };
         let outcome = resolve_target(target, planned_outcomes).ok_or_else(invalid)?;
-        if !resolved.push(outcome) {
-            return Err(invalid());
-        }
+        resolved.push(outcome).ok_or(invalid())?;
     }
     Ok(resolved)
 }
@@ -2815,8 +2796,7 @@ mod tests {
             }
             let refused = g.add(wait(7), &[]).expect_err("full");
             assert_eq!(refused.error.kind(), ErrorKind::Busy);
-            assert!(
-                matches!(refused.op, SyscallOp::Timeout { duration } if duration.as_millis() == 7)
+            core::assert_matches!(refused.op, SyscallOp::Timeout { duration } if duration.as_millis() == 7
             );
             assert_eq!(g.len(), MAX_NODES);
             Ok::<_, Refusal>(())
@@ -2833,7 +2813,7 @@ mod tests {
             let link = SyscallOp::LinkTimeout { duration: Duration::from_millis(3) };
             let refused = g.add(link, &[first]).expect_err("no chain");
             assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
-            assert!(matches!(refused.op, SyscallOp::LinkTimeout { .. }));
+            core::assert_matches!(refused.op, SyscallOp::LinkTimeout { .. });
             assert_eq!(g.len(), 1);
             Ok::<_, Refusal>(())
         })
@@ -3298,7 +3278,7 @@ mod tests {
         let splice_peers = 0b01_1111;
         let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers, 0);
         assert_eq!(planned.len(), 5);
-        assert!(matches!(
+        core::assert_matches!(
             planned.nodes().iter().map(|n| n.op).collect::<Vec<_>>().as_slice(),
             [
                 NodeOp::ReadSeekable { .. },
@@ -3307,7 +3287,7 @@ mod tests {
                 NodeOp::RecvSequential { .. },
                 NodeOp::SendSequential { .. },
             ]
-        ));
+        );
     }
 
     #[test]
@@ -3322,7 +3302,7 @@ mod tests {
 
         let unmerged = linear_reads.plan(&PlanCaps::default());
         assert_eq!(unmerged.len(), 3);
-        assert!(matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read)));
+        core::assert_matches!(unmerged.nodes()[0].op, NodeOp::Syscall(SyscallOpKind::Read));
 
         let caps = PlanCaps { vectored_read: true, vectored_write: true, ..PlanCaps::default() };
         let merged = linear_reads.plan(&caps);

@@ -396,10 +396,10 @@ impl RegisteredFile {
     /// Whether `descriptor` is a device the `Inline` backend may run
     /// transfers on. A failed probe proves nothing, so it says no.
     pub(crate) fn classify(descriptor: &OwnedDescriptor) -> bool {
-        #[cfg(unix)]
-        let borrowed = std::os::fd::AsFd::as_fd(descriptor);
-        #[cfg(windows)]
-        let borrowed = std::os::windows::io::AsHandle::as_handle(descriptor);
+        let borrowed = core::cfg_select! {
+            unix => { std::os::fd::AsFd::as_fd(descriptor) }
+            windows => { std::os::windows::io::AsHandle::as_handle(descriptor) }
+        };
         os::is_inline_device(borrowed).unwrap_or(false)
     }
 }

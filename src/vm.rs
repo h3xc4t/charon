@@ -502,9 +502,7 @@ impl<A: Access> Reservation<A> {
         reserve: impl FnOnce(usize) -> Result<NonNull<u8>, Error>,
     ) -> Result<Self, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if count == 0 || order.bytes() < sys::os::page_size() {
-            return Err(invalid());
-        }
+        (count != 0 && order.bytes() >= sys::os::page_size()).ok_or(invalid())?;
         let len = span(order, count, 0, count).ok_or_else(invalid)?.1;
         let slots = usize::try_from(count).map_err(|_| invalid())?;
         let base = reserve(len)?;
@@ -539,8 +537,9 @@ impl<A: Access> Reservation<A> {
         self.core.count
     }
 
-    /// The granule table, for tests that change granules directly.
-    #[cfg(test)]
+    /// The granule table, for tests that change granules directly (none
+    /// runs under Miri).
+    #[cfg(all(test, not(miri)))]
     pub(crate) const fn core(&self) -> &Granules {
         &self.core
     }
@@ -630,9 +629,7 @@ impl Granules {
         assurance: Assurance,
     ) -> Result<(NonNull<u8>, usize), Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
-        if !admits(self.backs, change, assurance) {
-            return Err(invalid());
-        }
+        admits(self.backs, change, assurance).ok_or(invalid())?;
         let (offset, len) =
             span(self.granule, self.count, first, count.get()).ok_or_else(invalid)?;
         let table = self.table.try_borrow().map_err(|_| Error::new(ErrorKind::Busy))?;
@@ -873,6 +870,7 @@ unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     fn one() -> NonZeroU32 {
         NonZeroU32::MIN
     }

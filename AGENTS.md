@@ -148,7 +148,6 @@ reason. Anything not listed here follows the guide.
 | Error enums via `thiserror` (§5.1) | `Error { kind: ErrorKind, os_code }` | One normalised kind plus the raw OS code across three platforms; no dependency needed. `ErrorKind` is `#[non_exhaustive]` |
 | `excessive-nesting-threshold = 3` (§2.2) | 4 | The lint counts an `impl` block as a level, so a method with a `match` arm block is already at 4; the guide's 3 is for free functions |
 | `allow-*-in-tests` keys cover test code (§2.2) | Plus one `#[expect(clippy::expect_used, clippy::excessive_nesting)]` per test module | The keys do not reach test helper functions, and engine test bodies run inside per-backend closures |
-| Language floor 1.88 (§2.1) | `rust-version = "1.100"`: language and library features up to Rust 1.100 are permitted, and used wherever they give better ergonomics, better type safety or shorter syntax | Ruled by the user; charon is unreleased and builds on current stable. Clippy reads `rust-version` as its MSRV, so its lints suggest the newer forms. CI checks the floor with `cargo +1.100` |
 | `rustfmt.toml` from §2.3 | Stable settings only | `imports_granularity` and `group_imports` are nightly-only and stable rustfmt warns about them |
 
 ## 1. The enforcement ladder
@@ -321,29 +320,30 @@ cannot be zero, zero-sized capability tokens, and branded indices
 
 ## 5. Flat control flow
 
-Early returns keep the happy path one indent deep. Use `let ... else` to
-unpack or leave, `if let` chains instead of nested `if let`, `if let`
-match guards (`Rust >= 1.95`) inside `match` arms (while keeping every
-crate-enum match exhaustive without `_` wildcards), `?` with
-`ok_or`/`map_err` to convert, and slice patterns instead of indexing. Nesting
-stays within the `excessive_nesting` threshold (four, counting the `impl`
-block); deeper code becomes a named function (as the pool's `worker` and the
-engine's `offer` are). Keep `mut` to the smallest scope; take `&mut` only for the
-duration of a mutation.
+Early returns keep the happy path one indent deep:
 
-## 6. Arithmetic and casts
+- Use `bool::ok_or`/`ok_or_else` (`1.98`) + `?` for one-line boolean guards, and `bool::toggle()` (`1.100`) instead of `flag = !flag`.
+- Use `let ... else` to unpack or leave, `if let`/`while let` chains (`1.88`) instead of nested blocks, and `if let` match guards (`1.95`, including chained `&& let` guards) inside `match` arms while keeping every crate-enum match exhaustive without `_` wildcards.
+- Rely on Rust 2024 match ergonomics and destructuring: omit redundant `ref`/`ref mut`, borrow the scrutinee as `&mut` to bind its fields by mutable reference, and destructure slices/arrays via `split_first_chunk`, `slice::as_array::<N>` (`1.93`), `slice::array_windows::<N>` (`1.94`), `strip_circumfix` (`1.98`), `trim_prefix`/`trim_suffix` (`1.100`), and infallible `Result<T, !>` via `let Ok(v) = res` (`1.100`).
+- Use `Option`/`Result::map_or_default` (`1.98`), `ControlFlow::{continue_ok, break_ok}` (`1.96`), `?` with `ok_or`/`map_err`, and `core::cfg_select!` (`1.95`) for flat target/OS selection.
+
+Nesting stays within the `excessive_nesting` threshold (four, counting the `impl` block); deeper code becomes a named function (as the pool's `worker` and the engine's `offer` are). Keep `mut` to the smallest scope; take `&mut` only for the duration of a mutation.
+
+## 6. Arithmetic, bit ops and casts
 
 Every operation that can leave its type's range names its behaviour
-(guide §7):
+(guide §7, §16.1):
 
 | Intent | Rust |
 |---|---|
 | Sizes, offsets, anything derived from external input | `checked_*`, then `?` / `ok_or` |
 | Ring indices, generations, counters | `wrapping_*` (or `Wrapping<T>`), compared by wrapping distance |
 | Clamping by design | `saturating_*` |
-| Narrowing or sign change | `T::try_from(x)`, never `as` |
+| Mixed-sign unsigned diff / carry / nonzero ceil | `*_sub_signed` (`1.90`), `checked_signed_diff`/`carrying_add`/`borrowing_sub`/`carrying_mul` (`1.91`), `NonZero::div_ceil` (`1.92`) |
+| Narrowing, sign change, wire byte → `bool` | `T::try_from(x)` (incl. `bool::try_from`, `1.95`), never `as` |
 | Widening | `u32::from(x)`, `usize::from(x)` |
 | Bit-pattern sign reinterpretation | `cast_signed()` / `cast_unsigned()` |
+| Bit scan and isolation (`1.97`, `const`) | `lowest_one`, `highest_one`, `isolate_lowest_one`, `isolate_highest_one`, `bit_width` (on ints & `NonZero`); no inline `x & (x - 1)` / `x & x.wrapping_neg()` |
 | Enum discriminant to index | one helper per enum (`flat_enum!`'s `index`) |
 
 `arithmetic_side_effects` and `as_conversions` are denied (§14): there is no
@@ -526,8 +526,12 @@ states why it cannot lose information.
   An `unsafe trait` contract (`OpaqueSource`, `KernelSource`, `HandleSource`, `MemorySource`, `CpuAccessible`, `CpuWritable`) lists every property the safe
   code assumes, including behaviour across moves and threads.
 - Try type tricks before `unsafe`: `#[repr(transparent)]` newtypes, niches
-  (`NonNull`, `NonZero`), `MaybeUninit` through `core::array::from_fn`, tokens
-  and brands.
+  (`NonNull`, `NonZero`), `MaybeUninit` slice helpers (`write_copy_of_slice`,
+  `assume_init_ref`/`mut`/`drop`, `1.93`) and `core::array::from_fn`,
+  `NonNull` provenance helpers (`from_ref`, `from_mut`, `without_provenance`,
+  `1.89`), `UnsafeCell` accessors (`as_ref_unchecked`, `as_mut_unchecked`,
+  `1.100`), `core::mem::DropGuard` (`1.100`) for unwind-safe cleanup, tokens
+  and brands; hint cold slow paths with `core::hint::cold_path` (`1.95`).
 - Do not hold a `Box`, `Vec` or reference to memory the kernel also points at;
   moving them invalidates derived pointers. Hold a raw pointer and free it in
   `Drop` (see `Heap`).
@@ -624,7 +628,11 @@ message or wakeup mechanism, not shared mutable state.
 - **Atomics are `portable_atomic`**, so the user picks the backend through
   its features (`std` in most cases). Atomics whose other party is the
   kernel (the io_uring ring head, tail and flags) stay
-  `core::sync::atomic`: a lock-based fallback would be invisible to it.
+  `core::sync::atomic` (which also provides `try_update`/`update` (`1.95`),
+  `from_mut`/`from_mut_slice` (`1.98`), and `AtomicPtr::fetch_ptr_add`/`fetch_byte_add`
+  (`1.91`)); a lock-based fallback would be invisible to it. Where an `RwLock`
+  writer needs to yield exclusive access while retaining a read lock, use
+  `RwLockWriteGuard::downgrade` (`1.92`).
 - **Interior mutability, in order:** an atomic; a `crossbeam` structure
   (`crossbeam-queue`, `crossbeam-utils`); a small hand-written lock-free
   structure on `portable_atomic`, checked with `loom` and Miri; a lock
@@ -707,8 +715,10 @@ today (decision 29). Never write cryptographic primitives in this crate.
 
 Not allowed: `anyhow`/`eyre` (they erase error types), `lazy_static` /
 `once_cell` (`std` has `OnceLock`/`LazyLock`, and §11 keeps state out of
-statics anyway), and crates pulled in for a macro you
-could write in ten lines. Optional capabilities (`rayon` for `CpuBound`,
+statics anyway), `cfg-if` (use `core::cfg_select!`, `1.95`), `scopeguard`
+(use `core::mem::DropGuard`, `1.100`), `itoa` (use `core::fmt::NumBuffer` +
+`format_into`, `1.98`), and crates pulled in for a macro you could write in
+ten lines. Optional capabilities (`rayon` for `CpuBound`,
 runtime crates for executor integrations, protocol/RDMA crates) must stay
 behind opt-in Cargo features (`default-features = false`, off by default) so
 the core router remains minimal. Dev-only tools (`proptest`, `trybuild`,
@@ -817,10 +827,17 @@ When a lint's setting changes, update this section and the override table
 ## 16. Style
 
 - `rustfmt` defaults plus `rustfmt.toml`; no manual formatting.
-- Language and library features up to Rust 1.100 are permitted (§0).
-  Prefer the newer form where it is more ergonomic, more type-safe or
-  shorter (let chains, `if let` match guards (`Rust >= 1.95`), `cast_signed`, `is_none_or`, inline `const`
-  blocks, and the like); do not keep an older idiom for a lower MSRV.
+- Language and library features up to Rust 1.100 are permitted (guide §0,
+  `rust-version = "1.100"`). Prefer the newer form where it is more
+  ergonomic, more type-safe or shorter (`if let` chains, `if let` match
+  guards (`1.95`), Rust 2024 match ergonomics and slice/array destructuring via
+  `as_array`/`array_windows`, `core::cfg_select!`, `bool::ok_or`/`toggle`,
+  `Option`/`Result::map_or_default`, stabilized `!` with `let Ok(v) = res`,
+  `1.97` bit ops `lowest_one`/`highest_one`/`isolate_lowest_one`/
+  `isolate_highest_one`/`bit_width`, `core::mem::DropGuard`, `core::range`
+  `Copy` ranges, `core::assert_matches!`, `cast_signed`, `is_none_or`,
+  inferred const `[0; _]`, inline `const` blocks); do not keep an older
+  idiom for a lower MSRV.
 - Do not commit unless asked.
 - Major features go on `feature/<slug>`, branched from `main`. Push and
   merge only when asked. A pull request opens as a draft
@@ -837,8 +854,10 @@ When a lint's setting changes, update this section and the override table
 - [ ] Tables are `const` and derived; matches on crate enums are exhaustive
       (§3, §7).
 - [ ] Failures leave state unchanged; rejection and failure stay distinct (§4).
-- [ ] No unexplained panics, `as` casts or bare arithmetic on external values
-      (§4, §6).
+- [ ] Flat control flow (`let ... else`, let chains, `if let` match guards,
+      destructuring, `cfg_select!`, `map_or_default`) and no unexplained
+      panics, `as` casts, inline bit-hacks, or bare arithmetic on external
+      values (§4–§6).
 - [ ] In-flight memory stays with the engine (including across DAG edges);
       descriptors outlive their use; Windows pipes/sockets require explicit
       registration; `Inline` never blocks; declining is side-effect free (§8).
