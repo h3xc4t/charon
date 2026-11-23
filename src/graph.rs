@@ -1224,6 +1224,11 @@ pub enum GraphOp<'e, S: KernelSource> {
     /// A standalone operation submitted as it is, with any buffer owned by the
     /// operation itself.
     Syscall(SyscallOp<'e, 'static, S>),
+    /// Takes the next item from a receive stream on this engine.
+    StreamItem {
+        /// Stream named by the branded ticket given to the builder.
+        stream: crate::stream::StreamId,
+    },
     /// Reads up to `len` bytes from `file` at `offset` into a graph-owned
     /// intermediate buffer handed to downstream consumers.
     ReadSeekable {
@@ -1266,7 +1271,7 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
         match self {
             Self::Syscall(op) => op.kind(),
             Self::ReadSeekable { .. } => SyscallOpKind::Read,
-            Self::RecvSequential { .. } => SyscallOpKind::Recv,
+            Self::RecvSequential { .. } | Self::StreamItem { .. } => SyscallOpKind::Recv,
             Self::WriteSeekable { .. } => SyscallOpKind::Write,
             Self::SendSequential { .. } => SyscallOpKind::Send,
         }
@@ -1275,6 +1280,7 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     /// The registered descriptors named by this node, for flight counting.
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
         match self {
+            Self::StreamItem { .. } => [None, None],
             Self::Syscall(op) => op.registrations(),
             Self::ReadSeekable { file, .. } | Self::WriteSeekable { file, .. } => {
                 [Some(file.id()), None]
@@ -1414,6 +1420,33 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         self.push_handoff(
             NodeOp::ReadSeekable { ownership: Ownership::Intermediate },
             GraphOp::ReadSeekable { file, offset, len },
+            &[],
+            after,
+        )
+    }
+
+    /// Claims one item when this node starts. The graph holds its bytes until
+    /// every consumer finishes. A stream may have one waiting node at a time.
+    /// The node consumes this event on behalf of the caller, including a
+    /// terminal event if it arrives first. EOF completes the node with zero
+    /// bytes and skips dependents. An empty datagram runs its consumers.
+    /// Canceling a waiting node leaves the stream available to another node
+    /// or to the stream event API. A second concurrent waiter fails with
+    /// `Busy` when it starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an accept stream or `Busy` for a full graph.
+    pub fn recv_stream_item(
+        &mut self,
+        stream: &crate::stream::StreamTicket<'e, crate::stream::StreamRunning>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        (stream.kind() == crate::stream::StreamKind::Recv)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        self.push_handoff(
+            NodeOp::BufferSource { ownership: Ownership::Intermediate },
+            GraphOp::StreamItem { stream: stream.id() },
             &[],
             after,
         )
@@ -1602,7 +1635,9 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
         let mut holders = [0_u64; MAX_NODES];
         for (node, op) in self.ops.iter().enumerate() {
             let producer = match *op {
-                GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => node,
+                GraphOp::ReadSeekable { .. }
+                | GraphOp::RecvSequential { .. }
+                | GraphOp::StreamItem { .. } => node,
                 GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
                     usize::from(source)
                 }

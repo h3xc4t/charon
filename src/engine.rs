@@ -1207,9 +1207,15 @@ impl HandoffPool {
 /// and every downstream consumer of it have ended.
 #[derive(Debug)]
 struct GraphBuf {
-    memory: Heap,
+    memory: GraphMemory,
     len: u32,
     holders: u64,
+}
+
+#[derive(Debug)]
+enum GraphMemory {
+    Heap(Heap),
+    Stream { source: StreamId, lease: Option<crate::sys::pbuf::GraphLease> },
 }
 
 /// A graph with a node not yet ended: its edges, its nodes' cookies,
@@ -1378,6 +1384,7 @@ enum StreamMode {
 
 #[derive(Debug)]
 struct StreamState {
+    waiter: Option<CompletionCookie>,
     kind: StreamKind,
     mode: StreamMode,
     target: HeldDescriptor,
@@ -1413,21 +1420,30 @@ fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
 #[derive(Debug)]
 enum PendingStreamItem {
     Accept(OwnedDescriptor),
+    Recv(ReceivedBuffer),
+    Ended,
+}
+
+/// A completed receive held by the engine before a consumer borrows its bytes.
+/// Moving this token preserves the selected ring entry or staged pool buffer.
+/// Its consumer must materialize or recycle it before the engine tears down.
+#[must_use]
+#[derive(Debug)]
+enum ReceivedBuffer {
     #[cfg_attr(
         not(target_os = "linux"),
         expect(dead_code, reason = "only io_uring uses pbuf ring")
     )]
-    RecvRing {
+    Ring {
         buf_id: u16,
         len: usize,
     },
-    RecvPool {
+    Pool {
         buf_id: u16,
         len: usize,
     },
     /// An empty message on a message socket ([`ZeroRead::EmptyMessage`]).
-    RecvEmpty,
-    Ended,
+    Empty,
 }
 
 #[derive(Debug)]
@@ -1630,7 +1646,8 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
             unstarted_syscall(op)
         }
         PlannedOp::Direct(
-            GraphOp::ReadSeekable { .. }
+            GraphOp::StreamItem { .. }
+            | GraphOp::ReadSeekable { .. }
             | GraphOp::RecvSequential { .. }
             | GraphOp::WriteSeekable { .. }
             | GraphOp::SendSequential { .. },
@@ -2956,6 +2973,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         buffers_needed: &mut usize,
     ) -> Result<(), Error> {
         match op {
+            GraphOp::StreamItem { stream } => {
+                let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+                    self.slots.get(stream.slot(), stream.generation())
+                else {
+                    return Err(Error::new(ErrorKind::BadDescriptor));
+                };
+                if state.kind != StreamKind::Recv || state.canceling {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+            }
             GraphOp::Syscall(sys_op) => {
                 self.check_syscall_node(sys_op, pred, buffers_needed)?;
             }
@@ -2968,11 +2995,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 *buffers_needed = buffers_needed.saturating_add(1);
             }
             GraphOp::WriteSeekable { file, offset, source } => {
-                let len = handoff_producer_len(graph, *source);
+                let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
                 self.check_handoff_write(file.id(), Some(*offset), true, len)?;
             }
             GraphOp::SendSequential { stream, source } => {
-                let len = handoff_producer_len(graph, *source);
+                let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
                 self.check_handoff_write(stream.id(), None, false, len)?;
             }
         }
@@ -3320,6 +3347,24 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A graph node that has not started ends with its descendants.
         // A fused partner slot forwards to its carrier; an already-resolved
         // partner is waiting in `ready`.
+        if let (FlightPhase::Running(Held::HandoffRecv), Some(member)) = (&flight.phase, member)
+            && let Some(GraphBuf { memory: GraphMemory::Stream { source, .. }, .. }) = self
+                .graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.buffers.get(member.node))
+                .and_then(Option::as_ref)
+            && let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+                self.slots.get_mut(source.slot(), source.generation())
+            && state.waiter == Some(cookie)
+        {
+            state.waiter = None;
+            self.ready.push_back(Event::canceled(cookie));
+            self.cancel_node(Some(member));
+            return;
+        }
+        let Some(flight) = self.slots.get(index, generation) else {
+            return;
+        };
         let backend = match (&flight.phase, flight.backend) {
             (
                 FlightPhase::FusedPartner { carrier }
@@ -3546,8 +3591,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let ended = record.progress.ended();
         for entry in &mut record.buffers {
             let release = entry.as_ref().is_some_and(|buf| buf.holders & !ended == 0);
-            if release && let Some(buf) = entry.take() {
-                self.handoff_pool.give_back(buf.memory);
+            if !release {
+                continue;
+            }
+            let Some(buf) = entry.take() else {
+                continue;
+            };
+            match buf.memory {
+                GraphMemory::Heap(heap) => self.handoff_pool.give_back(heap),
+                GraphMemory::Stream { lease: Some(lease), .. } => {
+                    lease.release(self.stream_pool.as_ref(), &self.primary);
+                }
+                GraphMemory::Stream { lease: None, .. } => {}
             }
         }
     }
@@ -3621,6 +3676,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         else {
             return Ok(Expect::Success);
         };
+        if let PlannedOp::Direct(GraphOp::StreamItem { stream }) = op {
+            let stream = *stream;
+            let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+                self.slots.get_mut(stream.slot(), stream.generation())
+            else {
+                return Err(Error::new(ErrorKind::BadDescriptor));
+            };
+            state.waiter.is_none().ok_or(Error::new(ErrorKind::Busy))?;
+            state.waiter = Some(cookie);
+            self.slots.update(index, generation, |flight| Flight {
+                phase: FlightPhase::Running(Held::HandoffRecv),
+                ..flight
+            });
+            return Ok(Expect::Success);
+        }
         let (request, expect) = start_node_request(
             &self.files,
             &self.reservations,
@@ -3681,8 +3751,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 .get(member.node)
                 .and_then(Option::as_ref)
                 .ok_or(Error::new(ErrorKind::Busy))?;
-            let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
-            (buf.memory.as_ptr(), cap)
+            let GraphMemory::Heap(heap) = &buf.memory else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            let cap = u32::try_from(heap.capacity()).unwrap_or(u32::MAX);
+            (heap.as_ptr(), cap)
         };
         let raw = RawBuf::new(ptr, usize_from(plan.len.min(step_len).min(cap)));
         let request = bounce_read_request(&self.files, plan, raw)?;
@@ -3692,13 +3765,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool: self.pool.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
-        let memory = self
+        let GraphMemory::Heap(memory) = self
             .graphs
             .get_mut(member.graph.0, member.graph.1)
             .and_then(|record| record.buffers.get_mut(member.node))
             .and_then(Option::take)
             .ok_or(Error::new(ErrorKind::Busy))?
-            .memory;
+            .memory
+        else {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        };
         let (index, generation) = (cookie.slot().value(), cookie.generation());
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
@@ -3721,8 +3797,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else {
             return;
         };
-        if let Some(Some(buf)) = record.buffers.get_mut(member.node) {
-            let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+        if let Some(Some(buf)) = record.buffers.get_mut(member.node)
+            && let GraphMemory::Heap(heap) = &buf.memory
+        {
+            let cap = u32::try_from(heap.capacity()).unwrap_or(u32::MAX);
             buf.len = outcome.transferred().min(cap);
         }
         let ending = record.expected.get(member.node).map_or(Ending::Failed, |e| e.ending(outcome));
@@ -3740,10 +3818,94 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 }
             }
             self.collect();
+            self.progress_stream_graphs();
             if self.ready.is_empty() {
                 return None;
             }
         }
+    }
+
+    /// Routes selected stream events to their waiting graph nodes. Events for
+    /// other streams stay in delivery order for the public stream API.
+    fn progress_stream_graphs(&mut self) {
+        if self.active_streams == 0 || self.graphs.is_empty() {
+            return;
+        }
+        self.rearm_fallback_streams();
+        let mut at = 0;
+        while let Some(event) = self.stream_ready.get(at) {
+            let index = event.cookie.slot().value();
+            let generation = event.cookie.generation();
+            let waiter = match self.slots.get(index, generation) {
+                Some(Flight { phase: FlightPhase::Stream(state), .. }) => state.waiter,
+                _ => None,
+            };
+            let Some(cookie) = waiter else {
+                at = at.saturating_add(1);
+                continue;
+            };
+            let Some(event) = self.stream_ready.remove(at) else {
+                break;
+            };
+            let Some(output) = self.step_stream_event(event) else {
+                continue;
+            };
+            if let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+                self.slots.get_mut(index, generation)
+            {
+                state.waiter = None;
+            }
+            let result = self.receive_graph_item(cookie, output);
+            self.ready.push_back(Event::new(cookie, result));
+        }
+    }
+
+    fn receive_graph_item(
+        &mut self,
+        cookie: CompletionCookie,
+        output: PendingStreamOutput,
+    ) -> Result<u32, Error> {
+        let member = self
+            .slots
+            .get(cookie.slot().value(), cookie.generation())
+            .and_then(|flight| flight.graph)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let (lease, result) = match output.item {
+            PendingStreamItem::Recv(buffer) => {
+                let lease = self
+                    .lease_received_buffer(buffer)
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?
+                    .into_graph();
+                let len = lease.raw.len;
+                (Some(lease), Ok(len))
+            }
+            PendingStreamItem::Ended => (
+                None,
+                match output.terminal {
+                    Some(TerminalOutcome::Completed(n)) => Ok(n),
+                    Some(TerminalOutcome::Failed { error, .. }) => Err(error),
+                    Some(TerminalOutcome::Canceled(_)) => Err(Error::new(ErrorKind::Canceled)),
+                    None => Err(Error::new(ErrorKind::InvalidInput)),
+                },
+            ),
+            PendingStreamItem::Accept(_) => return Err(Error::new(ErrorKind::InvalidInput)),
+        };
+        if let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1)
+            && let Some(Some(GraphBuf { memory: GraphMemory::Stream { lease: held, .. }, .. })) =
+                record.buffers.get_mut(member.node)
+        {
+            if lease.is_none()
+                && let Some(expect) = record.expected.get_mut(member.node)
+            {
+                *expect = Expect::Never;
+            }
+            *held = lease;
+            return result;
+        }
+        if let Some(lease) = lease {
+            lease.release(self.stream_pool.as_ref(), &self.primary);
+        }
+        Err(Error::new(ErrorKind::InvalidInput))
     }
 
     /// Moves every event from `incoming` into `ready` or `stream_ready`.
@@ -4048,6 +4210,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let on = [reg_id, None];
         let phase = FlightPhase::Stream(StreamState {
+            waiter: None,
             kind,
             mode,
             target: held,
@@ -4121,6 +4284,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn next_stream_output(&mut self) -> Option<PendingStreamOutput> {
         loop {
+            self.progress_stream_graphs();
             self.rearm_fallback_streams();
             if let out @ Some(_) = self.drain_stream_ready() {
                 return out;
@@ -4144,36 +4308,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
         let item = match output.item {
             PendingStreamItem::Accept(fd) => StreamItem::Accept(fd),
-            #[cfg(target_os = "linux")]
-            PendingStreamItem::RecvRing { buf_id, len }
-                if let Some(ring) = self.primary.pbuf_ring()
-                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
-                    // with `len` received bytes and has not received it back.
-                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
-            {
-                StreamItem::Recv(StreamBuf::from_leased(leased))
-            }
-            PendingStreamItem::RecvPool { buf_id, len }
-                if let Some(pool) = &self.stream_pool
-                    // SAFETY: the fallback single-shot receive into `buf_id`
-                    // completed with `len` bytes and no driver holds it anymore.
-                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
-            {
-                StreamItem::Recv(StreamBuf::from_leased(leased))
-            }
-            PendingStreamItem::RecvEmpty => StreamItem::Recv(StreamBuf::empty()),
-            // The lease could not be taken: give the buffer back rather than
-            // leave it counted as leased, which would keep the pool's slab
-            // mapped for good when the pool drops.
-            PendingStreamItem::RecvRing { buf_id, .. } => {
-                self.recycle_ring_buf(buf_id);
-                StreamItem::Ended
-            }
-            PendingStreamItem::RecvPool { buf_id, .. } => {
-                if let Some(pool) = &self.stream_pool {
-                    pool.abort_staged(buf_id).ok();
-                }
-                StreamItem::Ended
+            PendingStreamItem::Recv(buffer) => {
+                self.lease_received_buffer(buffer).map_or(StreamItem::Ended, StreamItem::Recv)
             }
             PendingStreamItem::Ended => StreamItem::Ended,
         };
@@ -4181,6 +4317,46 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             (true, _) => StreamEvent::next(output.id, item),
             (false, Some(outcome)) => StreamEvent::finish(output.id, item, outcome),
             (false, None) => StreamEvent::ended(output.id, TerminalOutcome::Completed(0)),
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "each selected buffer can be claimed only once"
+    )]
+    fn lease_received_buffer(&self, buffer: ReceivedBuffer) -> Option<StreamBuf<'_, 'env>> {
+        match buffer {
+            #[cfg(target_os = "linux")]
+            ReceivedBuffer::Ring { buf_id, len }
+                if let Some(ring) = self.primary.pbuf_ring()
+                    // SAFETY: the kernel selected `buf_id` in this slot's CQE
+                    // with `len` received bytes and has not received it back.
+                    && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
+            {
+                Some(StreamBuf::from_leased(leased))
+            }
+            ReceivedBuffer::Pool { buf_id, len }
+                if let Some(pool) = &self.stream_pool
+                    // SAFETY: the fallback single-shot receive into `buf_id`
+                    // completed with `len` bytes and no driver holds it anymore.
+                    && let Ok(leased) = unsafe { pool.commit_staged(buf_id, len) } =>
+            {
+                Some(StreamBuf::from_leased(leased))
+            }
+            ReceivedBuffer::Empty => Some(StreamBuf::empty()),
+            // The lease could not be taken: give the buffer back rather than
+            // leave it counted as leased, which would keep the pool's slab
+            // mapped for good when the pool drops.
+            ReceivedBuffer::Ring { buf_id, .. } => {
+                self.recycle_ring_buf(buf_id);
+                None
+            }
+            ReceivedBuffer::Pool { buf_id, .. } => {
+                if let Some(pool) = &self.stream_pool {
+                    pool.abort_staged(buf_id).ok();
+                }
+                None
+            }
         }
     }
 
@@ -4466,7 +4642,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     id,
                     more: event.more,
                     terminal: (!event.more).then_some(TerminalOutcome::Completed(bytes)),
-                    item: PendingStreamItem::RecvRing { buf_id, len: usize_from(bytes) },
+                    item: PendingStreamItem::Recv(ReceivedBuffer::Ring {
+                        buf_id,
+                        len: usize_from(bytes),
+                    }),
                 })
             }
             Err(error) => {
@@ -4500,7 +4679,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             state.items_delivered = state.items_delivered.saturating_add(1);
         }
-        let item = PendingStreamItem::RecvEmpty;
+        let item = PendingStreamItem::Recv(ReceivedBuffer::Empty);
         if more {
             return PendingStreamOutput { id, more: true, terminal: None, item };
         }
@@ -4667,7 +4846,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 {
                     pool.abort_staged(buf_id).ok();
                 }
-                (0, PendingStreamItem::RecvEmpty)
+                (0, PendingStreamItem::Recv(ReceivedBuffer::Empty))
             }
             Ok(n) if n > 0 => {
                 let Some(buf_id) = prev_buf else {
@@ -4679,7 +4858,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                         Error::new(ErrorKind::InvalidInput),
                     );
                 };
-                (n, PendingStreamItem::RecvPool { buf_id, len: usize_from(n) })
+                (n, PendingStreamItem::Recv(ReceivedBuffer::Pool { buf_id, len: usize_from(n) }))
             }
             Ok(_) => {
                 if let Some(buf_id) = prev_buf
@@ -6105,7 +6284,8 @@ fn vectored_member_meta<'e, S: KernelSource>(
             buf,
             offset,
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
-        GraphOp::ReadSeekable { .. }
+        GraphOp::StreamItem { .. }
+        | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. }
@@ -6266,7 +6446,7 @@ fn node_splice_flags<S: KernelSource>(
                 Medium::Other => (false, false),
             }
         }
-        GraphOp::Syscall(_) => (false, false),
+        GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => (false, false),
     }
 }
 
@@ -6354,8 +6534,18 @@ fn lease_graph_buffers<S: KernelSource>(
     let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
     for (node, (&need, &mask)) in needs_buf.iter().zip(holders.iter()).enumerate().take(planned_len)
     {
-        if need && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take()) {
-            *slot = Some(GraphBuf { memory, len: 0, holders: mask });
+        if let Some(Some(PlannedOp::Direct(GraphOp::StreamItem { stream }))) = planned_ops.get(node)
+            && let Some(slot) = buffers.get_mut(node)
+        {
+            *slot = Some(GraphBuf {
+                memory: GraphMemory::Stream { source: *stream, lease: None },
+                len: 0,
+                holders: mask,
+            });
+        } else if need
+            && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take())
+        {
+            *slot = Some(GraphBuf { memory: GraphMemory::Heap(memory), len: 0, holders: mask });
         }
     }
     buffers
@@ -6371,7 +6561,9 @@ fn record_buffer_holder<S: KernelSource>(
     needs_buf: &mut [bool; MAX_NODES],
 ) {
     match op {
-        GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => {
+        GraphOp::StreamItem { .. }
+        | GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. } => {
             set_mask_and_need(holders, needs_buf, node);
         }
         GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
@@ -6628,9 +6820,10 @@ const fn handoff_in_end<'e, S: KernelSource>(
     match *op {
         GraphOp::ReadSeekable { file, offset, len } => Some((file.id(), Some(offset), len)),
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
-        GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } => {
-            None
-        }
+        GraphOp::StreamItem { .. }
+        | GraphOp::Syscall(_)
+        | GraphOp::WriteSeekable { .. }
+        | GraphOp::SendSequential { .. } => None,
     }
 }
 
@@ -6640,7 +6833,10 @@ const fn handoff_out_end<'e, S: KernelSource>(
     match *op {
         GraphOp::WriteSeekable { file, offset, .. } => Some((file.id(), Some(offset))),
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
-        GraphOp::Syscall(_) | GraphOp::ReadSeekable { .. } | GraphOp::RecvSequential { .. } => None,
+        GraphOp::StreamItem { .. }
+        | GraphOp::Syscall(_)
+        | GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. } => None,
     }
 }
 
@@ -7022,6 +7218,7 @@ fn start_node_request<'a, S: KernelSource>(
             let expect = Expect::of(&request);
             Ok((request, expect))
         }
+        PlannedOp::Direct(GraphOp::StreamItem { .. }) => Err(Error::new(ErrorKind::Unsupported)),
         PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
             let request =
                 graph_read_request(files, graphs, member, file.id(), Some(*offset), true, *len)?;
@@ -7102,9 +7299,12 @@ fn graph_read_request<'a>(
         .and_then(|record| record.buffers.get(member.node))
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::Busy))?;
-    let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
+    let GraphMemory::Heap(heap) = &buf.memory else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    let cap = u32::try_from(heap.capacity()).unwrap_or(u32::MAX);
     (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
+    let raw = RawBuf::new(heap.as_ptr(), usize_from(len));
     end_request(files, id, offset, seekable, raw, Flow::In)
 }
 
@@ -7125,10 +7325,13 @@ fn graph_write_request<'a>(
         .and_then(|record| record.buffers.get(usize::from(source)))
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let cap = u32::try_from(buf.memory.capacity()).unwrap_or(u32::MAX);
-    let len = override_len.unwrap_or(buf.len);
-    (len <= cap).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let raw = RawBuf::new(buf.memory.as_ptr(), usize_from(len));
+    let raw = match &buf.memory {
+        GraphMemory::Heap(heap) => RawBuf::new(heap.as_ptr(), heap.capacity())
+            .subrange(0, override_len.unwrap_or(buf.len))
+            .ok_or(Error::new(ErrorKind::InvalidInput))?,
+        GraphMemory::Stream { lease: Some(lease), .. } => lease.raw,
+        GraphMemory::Stream { lease: None, .. } => return Err(Error::new(ErrorKind::InvalidInput)),
+    };
     end_request(files, id, offset, seekable, raw, Flow::Out)
 }
 
@@ -7193,7 +7396,9 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
         PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
-        PlannedOp::Direct(GraphOp::RecvSequential { .. }) => Held::HandoffRecv,
+        PlannedOp::Direct(GraphOp::StreamItem { .. } | GraphOp::RecvSequential { .. }) => {
+            Held::HandoffRecv
+        }
         PlannedOp::Direct(GraphOp::WriteSeekable { .. }) => Held::HandoffWrite,
         PlannedOp::Direct(GraphOp::SendSequential { .. }) => Held::HandoffSend,
         PlannedOp::FusedCopyFileRange { partner, .. } => Held::FusedCopyFileRange { partner },
@@ -7201,9 +7406,14 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
     }
 }
 
-fn handoff_producer_len<S: KernelSource>(graph: &OpGraph<'_, S>, source: u16) -> u32 {
+fn handoff_producer_len<S: KernelSource>(
+    graph: &OpGraph<'_, S>,
+    source: u16,
+    stream_buffer_size: usize,
+) -> u32 {
     match graph.ops().get(usize::from(source)) {
         Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
+        Some(GraphOp::StreamItem { .. }) => u32::try_from(stream_buffer_size).unwrap_or(u32::MAX),
         Some(
             GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. },
         )
@@ -17303,6 +17513,175 @@ mod tests {
                 assert!(end2.is_terminal());
                 core::assert_matches!(end2.item, StreamItem::Ended);
                 core::assert_matches!(end2.terminal, Some(TerminalOutcome::Canceled(_)));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn graph_receive_item_holds_buffer_until_last_consumer() {
+        use crate::resource::Sequential;
+        use std::io::Write as _;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(1).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let file = memfd();
+                let kept = file.try_clone().expect("dup");
+                let dst = engine.register_as::<Seekable>(file).expect("register file");
+                let (reader, writer) = std::io::pipe().expect("pipe");
+                fill_nonblocking(&writer);
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("pipe");
+                let graph = OpGraph::build(|g| {
+                    let data = g.recv_stream_item(&stream, &[])?;
+                    g.write_seekable(dst, 0, data, &[])?;
+                    g.send_sequential(pipe, data, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("build");
+                let tickets = engine.submit_graph(graph).expect("submit");
+                tx.write_all(b"held").expect("send");
+                for _ in 0..2 {
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+                }
+                assert_eq!(file_contents(&kept, 4), b"held");
+                let _canceling = engine.cancel_stream(stream);
+                let end = engine.wait_stream_event().expect("wait").expect("terminal");
+                assert!(end.is_terminal());
+                drop(end);
+                let available = |engine: &Engine<'_, Heap>| {
+                    engine.stream_pool_available().or_else(|| {
+                        engine
+                            .primary
+                            .pbuf_ring()
+                            .map(crate::sys::pbuf::KernelPbufRing::available_count)
+                    })
+                };
+                assert_eq!(available(engine), Some(0));
+                let mut drain = vec![0_u8; 1 << 20_u32];
+                assert!(rustix::io::read(&reader, &mut drain).expect("drain") > 0);
+                let done = only(engine);
+                assert_eq!(Some(done.cookie), tickets.last().map(Ticket::cookie));
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                assert_eq!(available(engine), Some(1));
+                let mut delivered = [0; 4];
+                assert_eq!(
+                    rustix::io::read(&reader, &mut delivered).expect("read consumer output"),
+                    4
+                );
+                assert_eq!(&delivered, b"held");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn ordered_graph_items_consume_empty_and_nonempty_datagrams() {
+        use std::os::unix::net::UnixDatagram;
+
+        for (primary, fallback) in [(EPOLL, false), (URING, false), (URING, true)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = UnixDatagram::pair().expect("pair");
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let file = memfd();
+                let kept = file.try_clone().expect("dup");
+                let dst = engine.register_as::<Seekable>(file).expect("register file");
+                let graph = OpGraph::build(|g| {
+                    let empty = g.recv_stream_item(&stream, &[])?;
+                    let first = g.write_seekable(dst, 0, empty, &[])?;
+                    let data = g.recv_stream_item(&stream, &[first])?;
+                    g.write_seekable(dst, 0, data, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("build");
+                let tickets = engine.submit_graph(graph).expect("submit");
+                tx.send(b"").expect("empty");
+                tx.send(b"next").expect("data");
+                let completed = TerminalOutcome::Completed;
+                assert_eq!(
+                    outcomes_of(&graph_done(engine, &tickets)),
+                    [completed(0), completed(0), completed(4), completed(4)]
+                );
+                assert_eq!(file_contents(&kept, 4), b"next");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn canceling_graph_waiter_preserves_stream_and_eof_skips_consumers() {
+        for primary in [EPOLL, URING] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                let (tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let dst = engine.register_as::<Seekable>(memfd()).expect("register");
+                let build = || {
+                    OpGraph::build(|g| {
+                        let data = g.recv_stream_item(&stream, &[])?;
+                        g.write_seekable(dst, 0, data, &[])?;
+                        Ok::<_, Error>(())
+                    })
+                    .expect("graph")
+                };
+                let mut tickets = engine.submit_graph(build()).expect("submit");
+                let _canceling = engine.cancel(tickets.remove(0));
+                for _ in 0..2 {
+                    assert_eq!(only(engine).outcome, SKIPPED);
+                }
+                let tickets = engine.submit_graph(build()).expect("submit again");
+                drop(tx);
+                assert_eq!(
+                    outcomes_of(&graph_done(engine, &tickets)),
+                    [TerminalOutcome::Completed(0), SKIPPED]
+                );
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn received_buffer_survives_graph_progress_and_stream_cancellation() {
+        use std::io::Write as _;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("recv stream");
+                tx.write_all(b"held").expect("send");
+                let output = engine.wait_stream_output().expect("wait").expect("item");
+                let PendingStreamItem::Recv(buffer) = output.item else {
+                    panic!("expected received buffer");
+                };
+                let _canceling = engine.cancel_stream(stream);
+                let graph = OpGraph::build(|g| {
+                    g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[])?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("build graph");
+                let tickets = engine.submit_graph(graph).expect("submit graph");
+                assert_eq!(
+                    outcomes_of(&graph_done(engine, &tickets)),
+                    [TerminalOutcome::Completed(0)]
+                );
+                let end = engine.wait_stream_event().expect("wait").expect("end");
+                assert!(end.is_terminal());
+                drop(end);
+                let leased = engine.lease_received_buffer(buffer).expect("buffer still held");
+                assert_eq!(leased.as_slice(), b"held");
             })
             .expect("engine");
         }

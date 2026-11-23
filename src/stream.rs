@@ -248,6 +248,10 @@ impl<'b> StreamBuf<'b, '_> {
         Self { inner, brand: PhantomData }
     }
 
+    pub(crate) fn into_graph(self) -> crate::sys::pbuf::GraphLease {
+        self.inner.into_graph()
+    }
+
     /// An empty message, which holds no buffer.
     #[must_use]
     pub(crate) const fn empty() -> Self {

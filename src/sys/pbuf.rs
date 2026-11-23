@@ -175,6 +175,43 @@ pub(crate) struct LeasedBuf<'b> {
     owner: LeaseOwner<'b>,
 }
 
+/// Read-only graph input checked out of an engine's stream storage. The
+/// graph returns it to the same engine once all submitted consumers end.
+#[derive(Debug)]
+pub(crate) struct GraphLease {
+    pub(crate) raw: RawBuf,
+    owner: GraphLeaseOwner,
+}
+
+#[derive(Debug)]
+enum GraphLeaseOwner {
+    Empty,
+    Pool(u16),
+    #[cfg(target_os = "linux")]
+    Ring(u16),
+}
+
+impl GraphLease {
+    pub(crate) fn release(self, pool: Option<&StreamBufPool>, primary: &super::Primary<'_>) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = primary;
+        match self.owner {
+            GraphLeaseOwner::Empty => {}
+            GraphLeaseOwner::Pool(id) => {
+                if let Some(pool) = pool {
+                    pool.recycle_from_drop(id);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            GraphLeaseOwner::Ring(id) => {
+                if let Some(ring) = primary.pbuf_ring() {
+                    ring.recycle_shared(id).ok();
+                }
+            }
+        }
+    }
+}
+
 impl<'b> LeasedBuf<'b> {
     /// A zero-length view holding no buffer, for an empty message whose
     /// receive left no buffer selected (a datagram on `io_uring`) or gave
@@ -195,6 +232,17 @@ impl<'b> LeasedBuf<'b> {
         ring: &'b KernelPbufRing,
     ) -> Self {
         Self { ptr, len, buf_id, owner: LeaseOwner::Ring(ring) }
+    }
+
+    /// Transfers the recycle obligation to a graph in this engine.
+    pub(crate) fn into_graph(mut self) -> GraphLease {
+        let owner = match core::mem::replace(&mut self.owner, LeaseOwner::Nothing) {
+            LeaseOwner::Nothing => GraphLeaseOwner::Empty,
+            LeaseOwner::Pool(_) => GraphLeaseOwner::Pool(self.buf_id),
+            #[cfg(target_os = "linux")]
+            LeaseOwner::Ring(_) => GraphLeaseOwner::Ring(self.buf_id),
+        };
+        GraphLease { raw: RawBuf::new(self.ptr, self.len), owner }
     }
 
     /// Read-only view of the `len` received bytes.
