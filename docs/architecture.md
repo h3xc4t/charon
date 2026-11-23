@@ -1456,7 +1456,40 @@ it needs:
    ends. One node at a time can wait on a stream. EOF skips its dependents,
    while an empty datagram runs them. Canceling the waiter leaves the stream
    armed. **Next:** schedule repeated downstream work with bounded concurrency
-   and per-stream ordering.
+   and per-stream ordering (ruled, journal `COMPLETION-ENGINE:0145`;
+   defaults within it, `COMPLETION-ENGINE:0146`; branch
+   `feature/stream-graph-repeat`):
+   - *API.* `OpBuilder::for_each_stream_item(stream, max_in_flight,
+     |item, b| ..)` records a per-item template; the engine runs it for
+     each item until the stream ends. The template holds the stream item,
+     `send_sequential` sinks to registered `Sequential` targets and
+     ordering edges without data. The template builder exposes only those
+     nodes, so no caller buffer and no `write_seekable` (a fixed offset
+     would be overwritten by every item) can enter it.
+   - *Instances.* Each claimed item gets a fresh graph record built from
+     the template; no node ever runs twice, so the `Progress` proofs hold
+     unchanged.
+   - *Admission.* `submit_graph` reserves `max_in_flight` × template size
+     slots, `max_in_flight` graph records and their completion-queue room,
+     or returns `Busy` with the graph intact; never `Busy` mid-stream.
+     `max_in_flight` above the stream's buffer count is `InvalidInput`.
+   - *Reporting.* One `RepeatTicket<'e>` (not `Clone`, one cancel). Each
+     item reports `RepeatEvent::Item { seq, outcome }` as it ends, then one
+     terminal `Ended`. An item's lane frees only when its event is taken,
+     so the event queue is bounded by `max_in_flight`.
+   - *Ordering.* Item k's sinks to a target start only after every sink of
+     item k − 1 to that target ended. Completions report as they finish.
+   - *Failure.* The repeater ends `Failed` and its in-flight items are
+     cancelled. The stream stays armed: cancelling it is its
+     `StreamTicket`'s authority. Continuing past a failure is a later
+     opt-in flag.
+   - *End of stream.* No new items are claimed; in-flight items drain,
+     then the repeater ends `Completed`.
+   - *Stages, one commit each:* (1) a pure model `src/graph/repeat.rs`
+     (lanes, one waiter, the per-target order gate, phases) with Kani
+     proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
+     stranded; (2) the template builder and admission; (3) engine wiring,
+     tested on every Linux primary.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
