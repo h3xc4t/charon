@@ -397,3 +397,125 @@ fn canceling_graph_waiter_preserves_stream_and_eof_skips_consumers() {
         .expect("engine");
     }
 }
+
+#[test]
+fn a_failure_cancels_every_descendant() {
+    each(&ALL, |engine| {
+        let file = scratch_file();
+        let id = engine.register(file.try_clone().expect("dup")).expect("register");
+        let read_only = engine.register(scratch_read_only()).expect("register");
+        let graph = OpGraph::build(|g| {
+            let fails = g.add(
+                SyscallOp::Write { target: read_only.into(), buf: filled(b"x"), offset: Some(0) },
+                &[],
+            )?;
+            let child = g.add(
+                SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
+                &[fails],
+            )?;
+            g.add(
+                SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
+                &[child],
+            )?;
+            // Waits on nothing that failed.
+            g.add(SyscallOp::Write { target: id.into(), buf: filled(b"c"), offset: Some(2) }, &[])?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("graph");
+        let done = graph_done(engine, &tickets);
+        let outcomes = outcomes_of(&done);
+        core::assert_matches!(outcomes[0], TerminalOutcome::Failed { .. }, "{outcomes:?}");
+        assert_eq!(outcomes[1..], [SKIPPED, SKIPPED, TerminalOutcome::Completed(1)]);
+        // A skipped write hands its buffer back as it was.
+        let Done::Write(buf) = &done[1].done else { panic!("a write") };
+        assert_eq!(buf.as_slice(), b"a");
+        assert_eq!(file_contents(&file, 4), b"\0\0c", "only the independent write ran");
+    });
+}
+
+#[test]
+fn a_graph_no_backend_runs_comes_back_intact() {
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let file = scratch_file();
+        let id = engine.register(file.try_clone().expect("dup")).expect("register");
+        let graph = OpGraph::build(|g| {
+            let write = g.add(
+                SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
+                &[],
+            )?;
+            // The pool has no timers.
+            g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[write])?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("graph");
+        let refused = engine.submit_graph(graph).expect_err("no timers");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        let [
+            GraphOp::Syscall(SyscallOp::Write { buf, .. }),
+            GraphOp::Syscall(SyscallOp::Timeout { .. }),
+        ] = refused.graph.ops()
+        else {
+            panic!("the graph as built")
+        };
+        assert_eq!(buf.as_slice(), b"x");
+        assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
+        assert!(file_contents(&file, 1).is_empty(), "nothing ran");
+    })
+    .expect("engine");
+}
+
+/// Fails node A, whose dependent B the engine ends at once (unless linked
+/// on io_uring, where B ends with its own CQE), and reaps only A.
+fn reap_only_the_failure<'e>(engine: &mut Engine<'e, Heap>, file: &OwnedFd) -> Ticket<'e, Running> {
+    let id = engine.register(file.try_clone().expect("dup")).expect("register");
+    let read_only = engine.register(scratch_read_only()).expect("register");
+    let graph = OpGraph::build(|g| {
+        let fails = g.add(
+            SyscallOp::Write { target: read_only.into(), buf: filled(b"x"), offset: Some(0) },
+            &[],
+        )?;
+        g.add(
+            SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
+            &[fails],
+        )?;
+        Ok::<_, Rejected<'_, '_, Heap>>(())
+    })
+    .expect("graph");
+    let mut tickets = engine.submit_graph(graph).expect("graph").into_iter();
+    let failing = tickets.next().expect("the failing node");
+    let dependent = tickets.next().expect("its dependent");
+    let first = only(engine);
+    assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
+    core::assert_matches!(first.outcome, TerminalOutcome::Failed { .. }, "{:?}", first.outcome);
+    let chains: Option<u64> = core::cfg_select! {
+        target_os = "linux" => engine.linked_chains(),
+        _ => None,
+    };
+    if chains.is_none() {
+        assert!(engine.graphs.is_empty(), "every node ended");
+    }
+    dependent
+}
+
+#[test]
+fn a_dependent_ended_but_not_reaped_completes_once() {
+    each(&ALL, |engine| {
+        let file = scratch_file();
+        let dependent = reap_only_the_failure(engine, &file);
+        let cookie = engine.cancel(dependent).cookie();
+        let done = only(engine);
+        assert_eq!((done.cookie, done.outcome), (cookie, SKIPPED));
+        assert!(engine.wait().expect("wait").is_none(), "exactly one completion");
+        assert!(engine.graphs.is_empty(), "every node ended");
+    });
+    for backends in ALL {
+        let file = scratch_file();
+        // Leaving the scope ends the dependent once.
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            drop(reap_only_the_failure(engine, &file));
+        })
+        .expect("engine");
+        assert!(file_contents(&file, 1).is_empty(), "{backends:?}");
+    }
+}

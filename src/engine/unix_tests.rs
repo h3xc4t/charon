@@ -22,6 +22,14 @@ fn scratch_file() -> OwnedFd {
         .into()
 }
 
+/// Scratch file reopened for reads only, then unlinked.
+fn scratch_read_only() -> OwnedFd {
+    let scratch = Scratch::new("read-only");
+    let path = scratch.path.join("data");
+    std::fs::write(&path, []).expect("create");
+    std::fs::File::open(path).expect("open read-only").into()
+}
+
 use crate::buf::Heap;
 use crate::op::{
     Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind,
@@ -3278,10 +3286,7 @@ fn kernel_errors_are_normalised() {
     each(&ALL, |engine| {
         // A regular file opened read-only: every backend reaches the
         // kernel (io_uring itself, epoll through the pool).
-        let scratch = Scratch::new("read-only");
-        let path = scratch.path.join("data");
-        std::fs::write(&path, []).expect("create");
-        let file = std::fs::File::open(path).expect("open");
+        let file = scratch_read_only();
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: file.as_fd().into(),
@@ -3583,4 +3588,134 @@ pub(super) fn fill_nonblocking(fd: impl AsFd) {
     fcntl_setfl(&fd, saved | OFlags::NONBLOCK).expect("nonblock");
     while rustix::io::write(&fd, &[0_u8; 4096]).is_ok() {}
     fcntl_setfl(&fd, saved).expect("restore flags");
+}
+
+#[test]
+fn routing_falls_back_by_target() {
+    each(&[READINESS], |engine| {
+        let file = scratch_file();
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+
+        // Readiness drivers refuse regular files; the pool takes them.
+        let disk = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+        assert_eq!(engine.backend_of(disk.cookie()), Some(Backend::BlockingPool));
+        let pipe = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
+        let backend = core::cfg_select! {
+            target_os = "linux" => Backend::LinuxEpoll,
+            target_vendor = "apple" => Backend::DarwinKqueue,
+            _ => Backend::BsdKqueue,
+        };
+        assert_eq!(engine.backend_of(pipe.cookie()), Some(backend));
+    });
+    #[cfg(target_os = "linux")]
+    each(&[URING], |engine| {
+        let file = scratch_file();
+        let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
+        assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
+    });
+}
+
+#[test]
+fn pool_refuses_descriptors_that_can_block_forever() {
+    each(&[POOL], |engine| {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let rejected = engine
+            .submit(read_op(reader.as_fd().into(), 8))
+            .expect_err("a pipe read could block a worker forever");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::Read { buf, .. } = rejected.op else {
+            panic!("not the read that was submitted")
+        };
+        assert_eq!(buf.capacity(), 8);
+
+        let rejected = engine
+            .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+            .expect_err("the pool has no timers");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// A transfer the engine cannot start comes back intact: a copy
+/// longer than either buffer, an offset past `i64::MAX`, an id no
+/// longer registered.
+#[test]
+fn a_refused_transfer_comes_back_intact() {
+    use crate::resource::Seekable;
+    each(&ALL, |engine| {
+        for (to, len) in [(8, 6), (4, 5)] {
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Buffer(filled(b"lethe")),
+                to: Endpoint::Buffer(filled(&vec![b'.'; to])),
+                len,
+            };
+            let rejected = engine.submit(op).expect_err("longer than a buffer");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::Transfer {
+                from: Endpoint::Buffer(from),
+                to: Endpoint::Buffer(sink),
+                ..
+            } = rejected.op
+            else {
+                panic!("changed")
+            };
+            assert_eq!(from.as_slice(), b"lethe");
+            assert_eq!(sink.as_slice(), vec![b'.'; to]);
+        }
+
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("file");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Buffer(filled(b"lethe")),
+            to: Endpoint::Seekable { file, offset: 1 << 63_u32 },
+            len: 5,
+        };
+        let rejected = engine.submit(op).expect_err("past i64::MAX");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+
+        drop(engine.unregister(file).expect("unregister"));
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Buffer(filled(b"lethe")),
+            to: Endpoint::Seekable { file, offset: 0 },
+            len: 5,
+        };
+        let rejected = engine.submit(op).expect_err("stale");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+/// Negative controls: the pool takes no stream, so pool-only refuses
+/// a stream end while it still copies files; a chain checks its
+/// operations by their own kind, and no primary links a transfer.
+#[test]
+fn transfers_are_refused_without_a_route() {
+    use crate::resource::{Seekable, Sequential};
+    each(&ALL, |engine| {
+        let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let socket = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("file");
+        assert!(engine.supports(SyscallOpKind::Transfer), "files copy everywhere");
+        if engine.active_backends() == POOL {
+            for (from, to) in [
+                (Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(socket)),
+                (Endpoint::Sequential(socket), Endpoint::Buffer(IoBuf::new(Heap::new(4)))),
+            ] {
+                let rejected =
+                    engine.submit(SyscallOp::Transfer { from, to, len: 4 }).expect_err("no poller");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(rejected.op, SyscallOp::Transfer { len: 4, .. });
+            }
+        }
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Buffer(filled(b"obol")),
+            to: Endpoint::Seekable { file, offset: 0 },
+            len: 4,
+        };
+        let rejected = engine.submit_chain([op]).expect_err("not linked");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let [SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. }] = rejected.ops else {
+            panic!("changed")
+        };
+        assert_eq!(buf.as_slice(), b"obol");
+        assert_eq!(engine.in_flight(), 0);
+    });
 }

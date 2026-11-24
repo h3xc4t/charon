@@ -9335,45 +9335,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn routing_falls_back_by_target() {
-        each(&[EPOLL], |engine| {
-            let file = memfd();
-            let (reader, _writer) = std::io::pipe().expect("pipe");
-
-            // epoll refuses regular files; the pool takes them.
-            let disk = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
-            assert_eq!(engine.backend_of(disk.cookie()), Some(Backend::BlockingPool));
-            let pipe = engine.submit(read_op(reader.as_fd().into(), 8)).expect("submit");
-            assert_eq!(engine.backend_of(pipe.cookie()), Some(Backend::LinuxEpoll));
-        });
-        each(&[URING], |engine| {
-            let file = memfd();
-            let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
-            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
-        });
-    }
-
-    #[test]
-    fn pool_refuses_descriptors_that_can_block_forever() {
-        each(&[POOL], |engine| {
-            let (reader, _writer) = std::io::pipe().expect("pipe");
-            let rejected = engine
-                .submit(read_op(reader.as_fd().into(), 8))
-                .expect_err("a pipe read could block a worker forever");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let SyscallOp::Read { buf, .. } = rejected.op else {
-                panic!("not the read that was submitted")
-            };
-            assert_eq!(buf.capacity(), 8);
-
-            let rejected = engine
-                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
-                .expect_err("the pool has no timers");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        });
-    }
-
     const fn allocate<'e, 'fd>(
         target: TargetDescriptor<'e, 'fd>,
         offset: u64,
@@ -9972,54 +9933,6 @@ mod tests {
         });
     }
 
-    /// A transfer the engine cannot start comes back intact: a copy
-    /// longer than either buffer, an offset past `i64::MAX`, an id no
-    /// longer registered.
-    #[test]
-    fn a_refused_transfer_comes_back_intact() {
-        use crate::resource::Seekable;
-        each(&ALL, |engine| {
-            for (to, len) in [(8, 6), (4, 5)] {
-                let op = SyscallOp::Transfer {
-                    from: Endpoint::Buffer(filled(b"lethe")),
-                    to: Endpoint::Buffer(filled(&vec![b'.'; to])),
-                    len,
-                };
-                let rejected = engine.submit(op).expect_err("longer than a buffer");
-                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-                let SyscallOp::Transfer {
-                    from: Endpoint::Buffer(from),
-                    to: Endpoint::Buffer(sink),
-                    ..
-                } = rejected.op
-                else {
-                    panic!("changed")
-                };
-                assert_eq!(from.as_slice(), b"lethe");
-                assert_eq!(sink.as_slice(), vec![b'.'; to]);
-            }
-
-            let file = engine.register_as::<Seekable>(memfd()).expect("file");
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"lethe")),
-                to: Endpoint::Seekable { file, offset: 1 << 63_u32 },
-                len: 5,
-            };
-            let rejected = engine.submit(op).expect_err("past i64::MAX");
-            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-
-            drop(engine.unregister(file).expect("unregister"));
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"lethe")),
-                to: Endpoint::Seekable { file, offset: 0 },
-                len: 5,
-            };
-            let rejected = engine.submit(op).expect_err("stale");
-            assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
-            assert_eq!(engine.in_flight(), 0);
-        });
-    }
-
     /// A transfer fails as the operation it lowered to: a copy between
     /// files is `Uncertain`, as `CopyFileRange` is.
     #[test]
@@ -10064,44 +9977,6 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::BrokenPipe);
             assert_eq!(effect, FailureEffect::NoEffect);
             assert_eq!(transferred_bytes(done.done), b"obol");
-        });
-    }
-
-    /// Negative controls: the pool takes no stream, so pool-only refuses
-    /// a stream end while it still copies files; a chain checks its
-    /// operations by their own kind, and no primary links a transfer.
-    #[test]
-    fn transfers_are_refused_without_a_route() {
-        use crate::resource::{Seekable, Sequential};
-        each(&ALL, |engine| {
-            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-            let socket = engine.register_as::<Sequential>(OwnedFd::from(left)).expect("reg");
-            let file = engine.register_as::<Seekable>(memfd()).expect("file");
-            assert!(engine.supports(SyscallOpKind::Transfer), "files copy everywhere");
-            if engine.active_backends() == POOL {
-                for (from, to) in [
-                    (Endpoint::Buffer(filled(b"obol")), Endpoint::Sequential(socket)),
-                    (Endpoint::Sequential(socket), Endpoint::Buffer(IoBuf::new(Heap::new(4)))),
-                ] {
-                    let rejected = engine
-                        .submit(SyscallOp::Transfer { from, to, len: 4 })
-                        .expect_err("no poller");
-                    assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-                    core::assert_matches!(rejected.op, SyscallOp::Transfer { len: 4, .. });
-                }
-            }
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"obol")),
-                to: Endpoint::Seekable { file, offset: 0 },
-                len: 4,
-            };
-            let rejected = engine.submit_chain([op]).expect_err("not linked");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let [SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. }] = rejected.ops else {
-                panic!("changed")
-            };
-            assert_eq!(buf.as_slice(), b"obol");
-            assert_eq!(engine.in_flight(), 0);
         });
     }
 
@@ -12993,45 +12868,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_cancels_every_descendant() {
-        each(&ALL, |engine| {
-            let file = memfd();
-            let id = engine.register(file.try_clone().expect("dup")).expect("register");
-            let sealed = engine.register(reopened_read_only(&file)).expect("register");
-            let graph = OpGraph::build(|g| {
-                let fails = g.add(
-                    SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
-                    &[],
-                )?;
-                let child = g.add(
-                    SyscallOp::Write { target: id.into(), buf: filled(b"a"), offset: Some(0) },
-                    &[fails],
-                )?;
-                g.add(
-                    SyscallOp::Write { target: id.into(), buf: filled(b"b"), offset: Some(1) },
-                    &[child],
-                )?;
-                // Waits on nothing that failed.
-                g.add(
-                    SyscallOp::Write { target: id.into(), buf: filled(b"c"), offset: Some(2) },
-                    &[],
-                )?;
-                Ok::<_, Rejected<'_, '_, Heap>>(())
-            })
-            .expect("graph");
-            let tickets = engine.submit_graph(graph).expect("graph");
-            let done = graph_done(engine, &tickets);
-            let outcomes = outcomes_of(&done);
-            core::assert_matches!(outcomes[0], TerminalOutcome::Failed { .. }, "{outcomes:?}");
-            assert_eq!(outcomes[1..], [SKIPPED, SKIPPED, TerminalOutcome::Completed(1)]);
-            // A skipped write hands its buffer back as it was.
-            let Done::Write(buf) = &done[1].done else { panic!("a write") };
-            assert_eq!(buf.as_slice(), b"a");
-            assert_eq!(file_contents(&file, 4), b"\0\0c", "only the independent write ran");
-        });
-    }
-
-    #[test]
     fn changes_of_granules_meet_the_state_their_predecessors_left() {
         for &backends in &ALL {
             let reservation = reservation();
@@ -13086,37 +12922,6 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_no_backend_runs_comes_back_intact() {
-        Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
-            let file = memfd();
-            let id = engine.register(file.try_clone().expect("dup")).expect("register");
-            let graph = OpGraph::build(|g| {
-                let write = g.add(
-                    SyscallOp::Write { target: id.into(), buf: filled(b"x"), offset: Some(0) },
-                    &[],
-                )?;
-                // The pool has no timers.
-                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[write])?;
-                Ok::<_, Rejected<'_, '_, Heap>>(())
-            })
-            .expect("graph");
-            let refused = engine.submit_graph(graph).expect_err("no timers");
-            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
-            let [
-                GraphOp::Syscall(SyscallOp::Write { buf, .. }),
-                GraphOp::Syscall(SyscallOp::Timeout { .. }),
-            ] = refused.graph.ops()
-            else {
-                panic!("the graph as built")
-            };
-            assert_eq!(buf.as_slice(), b"x");
-            assert!(engine.graphs.is_empty() && engine.in_flight() == 0);
-            assert!(file_contents(&file, 1).is_empty(), "nothing ran");
-        })
-        .expect("engine");
-    }
-
-    #[test]
     fn cancelling_a_running_write_ends_its_dependent() {
         each(&ALL, |engine| {
             let file = memfd();
@@ -13167,60 +12972,6 @@ mod tests {
             }
             assert!(engine.graphs.is_empty());
         });
-    }
-
-    /// Fails node A, whose dependent B the engine ends at once (unless linked
-    /// on io_uring, where B ends with its own CQE), and reaps only A.
-    fn reap_only_the_failure<'e>(
-        engine: &mut Engine<'e, Heap>,
-        file: &OwnedFd,
-    ) -> Ticket<'e, Running> {
-        let id = engine.register(file.try_clone().expect("dup")).expect("register");
-        let sealed = engine.register(reopened_read_only(file)).expect("register");
-        let graph = OpGraph::build(|g| {
-            let fails = g.add(
-                SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
-                &[],
-            )?;
-            g.add(
-                SyscallOp::Write { target: id.into(), buf: filled(b"y"), offset: Some(0) },
-                &[fails],
-            )?;
-            Ok::<_, Rejected<'_, '_, Heap>>(())
-        })
-        .expect("graph");
-        let mut tickets = engine.submit_graph(graph).expect("graph").into_iter();
-        let failing = tickets.next().expect("the failing node");
-        let dependent = tickets.next().expect("its dependent");
-        let first = only(engine);
-        assert_eq!(first.cookie, failing.cookie(), "the failure comes first");
-        core::assert_matches!(first.outcome, TerminalOutcome::Failed { .. }, "{:?}", first.outcome);
-        if engine.linked_chains().is_none() {
-            assert!(engine.graphs.is_empty(), "every node ended");
-        }
-        dependent
-    }
-
-    #[test]
-    fn a_dependent_ended_but_not_reaped_completes_once() {
-        each(&ALL, |engine| {
-            let file = memfd();
-            let dependent = reap_only_the_failure(engine, &file);
-            let cookie = engine.cancel(dependent).cookie();
-            let done = only(engine);
-            assert_eq!((done.cookie, done.outcome), (cookie, SKIPPED));
-            assert!(engine.wait().expect("wait").is_none(), "exactly one completion");
-            assert!(engine.graphs.is_empty(), "every node ended");
-        });
-        for backends in ALL {
-            let file = memfd();
-            // Leaving the scope ends the dependent once.
-            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-                drop(reap_only_the_failure(engine, &file));
-            })
-            .expect("engine");
-            assert!(file_contents(&file, 1).is_empty(), "{backends:?}");
-        }
     }
 
     fn drive_until_reap_idle<S: KernelSource>(engine: &mut Engine<'_, S>, settle: Duration) {
