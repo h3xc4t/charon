@@ -2056,8 +2056,8 @@ fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     })
 }
 
-/// No `MSG_NOSIGNAL` here, so no send: the drivers decline `Send` before
-/// this could run.
+/// The readiness drivers decline `Send` where supported deployments can
+/// ignore `MSG_NOSIGNAL`, including older Darwin kernels.
 #[cfg(not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")))))]
 const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
     Err(Errno::NOTSUP)

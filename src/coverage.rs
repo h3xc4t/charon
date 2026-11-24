@@ -303,8 +303,7 @@ const fn lowered_pool(os: Os) -> KindSet {
 }
 
 /// What the Unix readiness drivers take on every system. `Send` is added
-/// where it cannot raise `SIGPIPE` (not on Apple systems, which lack
-/// `MSG_NOSIGNAL`).
+/// where `MSG_NOSIGNAL` can suppress `SIGPIPE` across supported deployments.
 const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Read,
     SyscallOpKind::Write,
