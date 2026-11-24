@@ -44,6 +44,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features rayon -- -D warnings
 
   # Clippy for every target with a driver: kqueue and IOCP are type-checked
   # here, not executed.
@@ -56,6 +57,7 @@ jobs:
       - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check-targets --locked -- -D warnings
+      - run: cargo check-targets --locked --features rayon -- -D warnings
 
   # Engine tests run on every Linux primary and assert that exactly the
   # requested backends passed their probes, so a runner without io_uring
@@ -77,6 +79,7 @@ jobs:
       - name: kernel
         run: uname -a && ulimit -a
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm
       - if: matrix.profile == 'release'
@@ -90,6 +93,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --locked --no-deps --features rayon
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -111,6 +117,12 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: cargo +nightly miri setup
       - run: cargo +nightly miri test --locked --lib
+      # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
+      # own intrusive list; charon's copies are checked under Tree Borrows.
+      # Rayon's global threads never exit.
+      - run: cargo +nightly miri test --locked --lib --features rayon
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
   loom:
     runs-on: ubuntu-24.04
@@ -135,6 +147,7 @@ jobs:
           --target x86_64-pc-windows-msvc,aarch64-apple-darwin,x86_64-unknown-freebsd
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +${{ env.MSRV }} check --locked --all-targets
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
       - run: >-
           cargo +${{ env.MSRV }} check --locked --lib
           --target x86_64-pc-windows-msvc

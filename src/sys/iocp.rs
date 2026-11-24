@@ -816,6 +816,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Splice { .. }
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
+            | Request::MemCopy { .. }
             | Request::MemAdvise { .. }
             | Request::Vm { .. } | Request::MemMap { .. }
             | Request::Socket { .. }

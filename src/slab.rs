@@ -37,7 +37,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ptr::NonNull;
 
-use crate::buf::{CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource};
+use crate::buf::{CpuAccessible, CpuView, CpuWritable, KernelSource, MemorySource, OpaqueSource};
 use crate::error::{Error, ErrorKind};
 use crate::slots::Slots;
 use crate::sys;
@@ -287,7 +287,8 @@ impl fmt::Debug for SlabSlice<'_> {
 // while any slice borrows the slab (and forever if one is leaked); its
 // address is fixed at `take`, so moves do not change it; granules are
 // disjoint and each is held by one slice at a time; the mapping is plain,
-// zero-filled (so initialised) process memory, usable from any thread.
+// zero-filled (so initialised) process memory, usable from any thread; it
+// is `CpuWritable` (below), so the CPU may read and write it.
 unsafe impl KernelSource for SlabSlice<'_> {
     fn as_ptr(&self) -> NonNull<u8> {
         self.address
@@ -295,6 +296,10 @@ unsafe impl KernelSource for SlabSlice<'_> {
 
     fn page_size(&self) -> PageSize {
         self.slab.page_size()
+    }
+
+    fn cpu_view(&self) -> CpuView {
+        CpuView::ReadWrite
     }
 }
 
@@ -324,6 +329,13 @@ mod tests {
 
     fn slab(count: u32) -> Slab {
         Slab::new(GranuleOrder::new(12).unwrap(), count, PageSize::Base).unwrap()
+    }
+
+    /// The CPU may load and store a slab's slices, so a copy may use one
+    /// at either end.
+    #[test]
+    fn slices_allow_cpu_loads_and_stores() {
+        assert_eq!(slab(1).take().unwrap().cpu_view(), CpuView::ReadWrite);
     }
 
     #[test]

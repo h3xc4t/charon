@@ -224,7 +224,10 @@ pub unsafe trait OpaqueSource {
 /// readable, initialised or unchanging: a shared file mapping that
 /// another process writes, or that a truncation leaves partly unbacked,
 /// qualifies. Reaching the bytes from Rust needs [`MemorySource`] and
-/// [`CpuAccessible`].
+/// [`CpuAccessible`]. The one exception is a copy between two buffers
+/// ([`SyscallOp::Transfer`](crate::op::SyscallOp::Transfer)): the engine
+/// loads and stores the bytes itself, only where
+/// [`cpu_view`](Self::cpu_view) allows it.
 ///
 /// # Safety
 ///
@@ -238,7 +241,11 @@ pub unsafe trait OpaqueSource {
 /// * no Rust reference to any of those bytes exists in this process, other
 ///   than one an [`IoBuf`] accessor forms under [`CpuAccessible`];
 /// * the address may be passed to the kernel from any thread, as a
-///   blocking-pool worker does.
+///   blocking-pool worker does;
+/// * [`cpu_view`](Self::cpu_view) gives the same answer, and answers
+///   [`CpuView::Read`] only if the [`CpuAccessible`] contract holds for
+///   the value, [`CpuView::ReadWrite`] only if the [`CpuWritable`]
+///   contract holds too.
 pub unsafe trait KernelSource: OpaqueSource {
     /// Start of the memory region.
     fn as_ptr(&self) -> NonNull<u8>;
@@ -266,6 +273,27 @@ pub unsafe trait KernelSource: OpaqueSource {
     fn protection(&self) -> Protection {
         Protection::ReadWrite
     }
+
+    /// What the CPU may do with the memory: what a copy between two
+    /// buffers ([`SyscallOp::Transfer`](crate::op::SyscallOp::Transfer))
+    /// checks at submit, since the engine takes every source and cannot ask
+    /// for the traits. [`CpuView::Kernel`] unless a source says otherwise,
+    /// which refuses such a copy; part of the safety contract.
+    fn cpu_view(&self) -> CpuView {
+        CpuView::Kernel
+    }
+}
+
+/// What the CPU may do with a [`KernelSource`]'s memory
+/// ([`KernelSource::cpu_view`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CpuView {
+    /// Only the kernel reaches it, through its address.
+    Kernel,
+    /// The CPU may load it: the [`CpuAccessible`] contract holds.
+    Read,
+    /// The CPU may also store to it: the [`CpuWritable`] contract holds.
+    ReadWrite,
 }
 
 /// Whether the kernel may write a [`KernelSource`]'s memory
@@ -635,10 +663,15 @@ unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 // SAFETY: the allocation is a zeroed boxed slice that lives, unmoved, until
-// `Drop`, and nothing but this value points at it.
+// `Drop`, and nothing but this value points at it; it is `CpuWritable`
+// (below), so the CPU may read and write it.
 unsafe impl KernelSource for Heap {
     fn as_ptr(&self) -> NonNull<u8> {
         self.memory.cast()
+    }
+
+    fn cpu_view(&self) -> CpuView {
+        CpuView::ReadWrite
     }
 }
 
@@ -951,6 +984,13 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
             Self::Tail(tail) => tail.protection(),
         }
     }
+
+    fn cpu_view(&self) -> CpuView {
+        match self {
+            Self::Head(head) => head.cpu_view(),
+            Self::Tail(tail) => tail.cpu_view(),
+        }
+    }
 }
 
 // SAFETY: a set holds exactly one member for its whole life and answers
@@ -1069,6 +1109,11 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     /// ([`KernelSource::protection`]).
     pub(crate) fn protection(&self) -> Protection {
         self.source.protection()
+    }
+
+    /// What the CPU may do with the memory ([`KernelSource::cpu_view`]).
+    pub(crate) fn cpu_view(&self) -> CpuView {
+        self.source.cpu_view()
     }
 }
 

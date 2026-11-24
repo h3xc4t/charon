@@ -5,12 +5,14 @@
 //! dispatch tables inspect the resulting bitmask instead of repeating
 //! capability checks on hot paths.
 //!
-//! Not called by the engine yet: `Engine::scope` takes the probe when its
-//! first consumer lands (`CpuBound` or kTLS, build order 8 and 9 in
-//! `docs/architecture.md`). Every flag is the result of an attempt, never
-//! inferred (AGENTS §10).
+//! The probe runs once per process: the first `Engine::scope` takes it and
+//! the [`ProcessControlBlock`](crate::process::ProcessControlBlock) keeps
+//! the result (`Probed`), so later engines open no probe socket or file.
+//! `Engine::hardware_caps` reports it. Every flag is the result of an
+//! attempt, never inferred (AGENTS §10).
 
 use bitflags::bitflags;
+use portable_atomic::{AtomicU32, Ordering};
 
 bitflags! {
     /// Hardware ISA and kernel offload capabilities probed at startup.
@@ -88,6 +90,35 @@ impl HardwareCaps {
         self.intersects(Self::AVX2.union(Self::AVX512).union(Self::NEON))
     }
 }
+
+/// The process's probe result, kept by the `ProcessControlBlock`: probed
+/// on the first [`get`](Self::get), read after.
+#[derive(Debug)]
+pub(crate) struct Probed(AtomicU32);
+
+impl Probed {
+    /// Set once the probe ran; no capability uses it.
+    const DONE: u32 = 1 << 31;
+
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// The probe result, probing first if no engine has. Engines that
+    /// start at once may each probe; they store the same answer.
+    pub(crate) fn get(&self) -> HardwareCaps {
+        // Acquire pairs with the Release store below.
+        let seen = self.0.load(Ordering::Acquire);
+        if seen & Self::DONE != 0 {
+            return HardwareCaps::from_bits_truncate(seen);
+        }
+        let caps = HardwareCaps::probe();
+        self.0.store(caps.bits() | Self::DONE, Ordering::Release);
+        caps
+    }
+}
+
+const _: () = assert!(HardwareCaps::all().bits() & Probed::DONE == 0, "DONE is no capability");
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn probe_cpu() -> HardwareCaps {
@@ -200,6 +231,21 @@ pub(crate) const fn is_usable_entry_name(name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_is_taken_once_and_kept() {
+        let probed = Probed::new();
+        let first = probed.get();
+        assert_eq!(first, HardwareCaps::probe());
+        assert_eq!(probed.0.load(Ordering::Relaxed), first.bits() | Probed::DONE);
+        assert_eq!(probed.get(), first, "the kept answer");
+        // A kept answer is returned as it is, without probing again.
+        let kept = Probed(AtomicU32::new(HardwareCaps::RDMA.bits() | Probed::DONE));
+        assert_eq!(kept.get(), HardwareCaps::RDMA);
+        // An empty answer is kept too: `DONE` tells it from no probe.
+        let none = Probed(AtomicU32::new(Probed::DONE));
+        assert_eq!(none.get(), HardwareCaps::empty());
+    }
 
     #[test]
     fn probe_runs_without_error_and_stays_consistent() {

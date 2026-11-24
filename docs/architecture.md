@@ -207,6 +207,7 @@ Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
 | IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
 | Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
 | Blocking pool | Withdraw the job | `Canceled(NoEffect)` if no worker started it; otherwise the real result |
+| `CpuBound` | Nothing: a copy is bounded | The real result, as for `Inline` |
 
 No backend reports `Canceled(Committed)` yet. That value is for operations whose
 effect cannot be undone and that report no byte count (planned path
@@ -231,8 +232,8 @@ submission); *RIO* is sockets only with pre-pinned buffers; *IoRing* is the
 
 ## Backends
 
-`Backend` currently has 21 variants, one bit each in `BackendMask` (`u32`,
-leaving room for planned backends such as `CpuBound` and `RdmaVerbs`); bit
+`Backend` currently has 22 variants, one bit each in `BackendMask` (`u32`,
+leaving room for planned backends such as `RdmaVerbs`); bit
 position is priority. Drivers exist today for these:
 
 | Backend | Driver | Serves | Notes |
@@ -242,6 +243,7 @@ position is priority. Drivers exist today for these:
 | `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, accept/connect on non-blocking sockets, timeout, cancel | Used when io_uring is unavailable; declines regular files |
 | `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
 | `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle; no socket creation, accept, connect or shutdown yet (`AcceptEx`/`ConnectEx` are open) |
+| `CpuBound` | `cpu.rs` (`CpuPool`) | copies between two buffers above `INLINE_COPY_MAX` | `rayon` feature only; rayon's global pool, shared by every engine; declines everything else to the next backend (step 7) |
 | `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix; statx on Linux | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
 
 **Sockets.** `Socket` and `Accept` create descriptors that are always
@@ -502,7 +504,7 @@ Planned backend tiers fit into this priority order (lowest bit wins):
 
 An engine has at most one primary driver, which owns the thread's wait,
 plus the auxiliaries (`BackendMask::AUXILIARY`: `Inline` and
-`BlockingPool` today, `CpuBound` later). The engine maps a backend to its
+`CpuBound` and `BlockingPool`). The engine maps a backend to its
 driver through one function (`Lane::of`), so a new auxiliary is a new
 lane, not a new `if` in every call.
 
@@ -790,6 +792,9 @@ the caller creates it, before the scope, as a slab's free list is.
   slot, and packets pointing outside the array are ignored. The array is
   freed only when no operation is in flight. End of file and a broken pipe
   read as zero bytes, as on Unix.
+- **`CpuBound`** (`rayon` feature): one bounded `crossbeam-channel` of
+  results, as many entries as the engine has slots, allocated in
+  `Engine::scope`; rayon boxes one job per copy above `INLINE_COPY_MAX`.
 - **Blocking pool:** `crossbeam-channel` job and result channels, workers
   spawned with `std::thread::scope` that borrow a per-slot state array and
   the notifier. `Engine::scope` runs its closure only once every spawned
@@ -1133,8 +1138,9 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **The rest of `Transfer` (decision 39):** the routes through a bounce
   buffer (with its budget sized in `Engine::scope`) or a pipe pair, and
-  their partial-with-loss outcome; buffer to buffer (`CpuBound`);
-  transfers in chains. Data ports and planning (decisions 40, 41).
+  their partial-with-loss outcome; buffer to buffer on `CpuBound`
+  (step 7 stage 3; `Inline` and the pool copy today); transfers in
+  chains. Data ports and planning (decisions 40, 41).
 - **Bundled hand-over (decision 46):** an operation and the registered
   descriptors it names in one parcel, which adopt registers before it
   re-brands the operation. Descriptors and operations that name none
@@ -1143,16 +1149,18 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
   threshold, once those operations exist.
-- **`CpuBound` backend:** scoped Rayon execution for parallelizable
-  unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
-  userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
-  unparallelizable copies or when Rayon is disabled.
-- **Hardware & offload probing (`HardwareCaps`):** the probe exists
-  (`src/caps.rs`, unwired): CPU SIMD/crypto ISAs, Linux kTLS (a
-  `TCP_ULP "tls"` attempt), DMA heaps (a heap opens) and RDMA. Still to
-  come: calling it from `Engine::scope` with its first consumer
-  (build order, "Order from here", step 7). Hardware kTLS offload is
-  per socket and has no start-up flag.
+- **`CpuBound` backend:** Rayon execution, barriered inside the engine's
+  teardown, for parallelizable unbounded-runtime work: large `buf -> buf`
+  copies (built, step 7), SIMD transforms, hashing and userspace
+  AEAD/TLS/QUIC (planned), falling back to `BlockingPool` for
+  unparallelizable work or when the `rayon` feature is off.
+- **Hardware & offload probing (`HardwareCaps`):** the probe
+  (`src/caps.rs`): CPU SIMD/crypto ISAs, Linux kTLS (a `TCP_ULP "tls"`
+  attempt), DMA heaps (a heap opens) and RDMA. The first `Engine::scope`
+  of a process takes it and the `ProcessControlBlock` keeps the result,
+  which every engine reports (`Engine::hardware_caps`); nothing inside
+  charon reads it yet (build order, "Order from here", step 7). Hardware
+  kTLS offload is per socket and has no start-up flag.
 - **Graph / DAG execution layer:** the planning model exists
   (`src/graph.rs`, unwired): branded builder, sealed ports, the `const`
   rewrite table with Kani proofs, kTLS per descriptor, fused outcomes per
@@ -1358,11 +1366,12 @@ Each phase unlocks the next without breaking earlier invariants:
       systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, kTLS,
-      DMA heaps, RDMA). *Probe written, unwired:* `Engine::scope` calls it
-      with its first consumer (9 or 12).
-   9. Add `Backend::CpuBound` (scoped/barriered Rayon pool + `BlockingPool`
-      fallback for unparallelizable work) and size-threshold routing between
-      `Inline` and `CpuBound`.
+      DMA heaps, RDMA). *Done:* taken once per process in `Engine::scope`,
+      kept by the `ProcessControlBlock`, reported by
+      `Engine::hardware_caps` (step 7, stage 1).
+   9. *(Done, step 7 stage 3.)* Add `Backend::CpuBound` (barriered Rayon
+      pool + `BlockingPool` fallback for unparallelizable work) and
+      size-threshold routing between `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
    10. *(Slices 1–3 of step 6 done: `OpGraph` / `OpBuilder` support
        standalone `SyscallOp`s and typed graph-owned intermediate buffer
@@ -1445,10 +1454,10 @@ it needs:
 5. *(Done in part, branch `feature/transfer`, stacked on
    `feature/socket-setup`.)* `Transfer` (decision 39): the operands
    graph nodes need. The single-request cells run; the two-step cells
-   (bounce buffer, pipe pair) and buffer to buffer are `Unsupported`
+   (bounce buffer, pipe pair) and buffer to buffer were `Unsupported`
    until steps 6 and 7 (ruled "Single-step now", "Registered only",
    "Planned for now", journal `COMPLETION-ENGINE:0129`).
-6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
+6. *(Done.)* Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
    per descriptor as modelled. In four slices (ruled, journal
    `COMPLETION-ENGINE:0133`): ordered execution on every primary
    *(done)*; graph-owned buffer handoff and two-step `Transfer` bounce
@@ -1543,7 +1552,99 @@ it needs:
      tested on every Linux primary. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
-   and 9).
+   and 9). Ruled (journal `COMPLETION-ENGINE:0154`; branch
+   `feature/cpu-bound`):
+   - *First consumer.* `Transfer` from a buffer to a buffer, the last
+     `Unsupported` cell of decision 39. Up to `INLINE_COPY_MAX` bytes
+     (a constant, 4 KiB to start: an estimate until measured, §15) it runs
+     `Inline` during `submit`, a bounded copy; above it, on `CpuBound`.
+     The two buffers are distinct owned `IoBuf`s, so the copy never
+     overlaps; `len` above either buffer's length is `InvalidInput` at
+     submit. A started copy runs to its end: a cancel request has no
+     effect, as for `Inline`, because the work is bounded.
+   - *`CpuBound` backend.* `Backend::CpuBound`, the bit just below
+     `BlockingPool`'s, so it is offered first (bit order is priority,
+     §7), an auxiliary lane (`Lane::Cpu`) behind the optional `rayon`
+     feature, off by default (§12). The variant and its mask bit exist
+     in every build, so no bit moves with the feature; only
+     `BackendMask::IMPLEMENTED` adds it, and without the feature the
+     engine's lane is an uninhabited stub. Every engine of the process shares rayon's global pool, so
+     the threads are never oversubscribed by one pool per engine: cutting
+     context switches is one of charon's main goals (user ruling,
+     journal `COMPLETION-ENGINE:0155`, overriding `0154` item 3). The
+     first `Engine::scope` with the feature builds it eagerly
+     (`rayon::ThreadPoolBuilder::build_global`), not on a first copy;
+     the `ProcessControlBlock` records that it did, so later engines do
+     not try again. Its size is the process's, so there is no `Config`
+     field: rayon's own (`RAYON_NUM_THREADS`, else the available
+     parallelism), or whatever the caller built before the first engine,
+     which charon adopts. *Checked* (stage 3, rayon-core 1.13.0
+     `registry.rs`): `build_global`'s error has an I/O `source` only when
+     threads failed to start; "already initialized" has none, and comes
+     both from adoption and from an earlier failed attempt, which
+     consumes rayon's `Once` and leaves no pool (the first `spawn` would
+     then panic). So `cpu::start_pool` returns the I/O error, and on the
+     sourceless one asks `rayon::current_num_threads` under
+     `catch_unwind`: a panic there is `ErrorKind::Other`. A pool that
+     cannot start is `Engine::scope`'s error, never a lazy panic later.
+     The pool is rayon's state, not charon's: the one exception to §11's
+     "no global state", ruled by the user. A copy above
+     `INLINE_COPY_MAX` is one `rayon::spawn`; inside it the copy splits
+     in halves (`cpu::halves`, Kani-proven to cover it exactly) with
+     `rayon::join` until each piece is at most 64 KiB (an estimate,
+     §15), and once every piece is done the task posts the result on a
+     `crossbeam-channel` and only then wakes the engine (post, then
+     notify, §11). A task is `'static` (nothing joins the global pool),
+     so it owns its sender and the engine's `RemoteShared` (the `Arc`
+     behind `Remote`, whose notifier duplicate outlives the scope); a
+     panic in it is caught and reported as `Other` with an unknown
+     effect, since rayon aborts on an uncaught one. Teardown drains every
+     copy of that engine before the scope returns; when the drain fails
+     and the buffers leak, `CpuPool`'s `Drop` still waits for each copy
+     not yet received, so no task outlives the scope or memory borrowed
+     for it (§8; leak if quiescence fails, never free). A cancel has no
+     effect on a copy rayon took, as for `Inline`: it is bounded. With
+     no primary the engine selects on the pool's channel, `CpuBound`'s
+     and the wakeup channel; with neither pool nor primary, on
+     `CpuBound`'s alone.
+   - *Without `rayon`.* `CpuBound` is absent from the active set and
+     the blocking pool runs the large copy: a memory copy always
+     terminates, so §11 holds. `plan_caps().cpu_bound` stays `false`
+     (graph compute fusion is later work).
+   - *`HardwareCaps`.* The first `Engine::scope` of a process probes and
+     the `ProcessControlBlock` keeps the result, so later engines open no
+     probe socket or file; `Engine::hardware_caps()` reports it. No internal consumer yet: a
+     copy needs no ISA choice; kTLS and crypto read it later.
+   - *Unsafe.* The copy works on raw pointers from `KernelSource`
+     buffers (a `KernelSource` never becomes a slice, §9), in a new
+     boundary module `src/cpu.rs`, added to the §9 list with its reason.
+     *Deviation* (stage 2, journal `COMPLETION-ENGINE:0157`; overridable):
+     a `KernelSource` need not be mapped or readable, so a CPU copy from
+     any of them would fault or race where the kernel reports `EFAULT`.
+     The engine takes every source and cannot ask for `CpuAccessible` or
+     `CpuWritable`, so the source says it at run time:
+     `KernelSource::cpu_view` (`CpuView::Kernel`, `Read`, `ReadWrite`),
+     part of the trait's safety contract, `Kernel` by default. `Heap` and
+     `SlabSlice` answer `ReadWrite`, `VmSlice` by its access, a buffer set
+     by its member. `cpu::MemCopy::new` checks it with both lengths when
+     the copy is described, so `Inline` and the pool run a checked value.
+     A copy is exactly `len` bytes; `len` above the source's `len` or the
+     destination's capacity is `InvalidInput`, as ruled. Both buffers come
+     back in `Done::TransferBuffers`, since `Done::Transfer` holds one. A
+     copy the pool has not started is cancelled with no effect; a started
+     one runs to its end. A chain refuses a copy (`Unsupported`, no
+     kernel link takes it). A graph without the pool admits a copy above
+     `INLINE_COPY_MAX`, and the node fails when it starts, as any node no
+     backend takes does; `submit` refuses it at once.
+   - *Stages, one commit each:* (1) *(done)* `HardwareCaps` in
+     `Engine::scope` and `hardware_caps()`, the probe taken once per
+     process and kept by the `ProcessControlBlock` (`caps::Probed`); (2) *(done)* buffer to buffer `Transfer`: `Inline`
+     up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
+     row and `docs/coverage.md`; (3) *(done)* `Backend::CpuBound` with the `rayon`
+     feature, the global pool started from the `ProcessControlBlock`,
+     its lane and post-then-notify, taking the large copies, AGENTS §11
+     and §0 updated for the ruled exception, with the command list run once more with `--features rayon`
+     (CI as well). Each stage tested on every Linux primary.
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
 9. Full OS socket families, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` (typed
    `cmsg`), `SendHandles`/`RecvHandles` (decisions 47 and 48,

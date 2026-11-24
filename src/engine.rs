@@ -49,7 +49,9 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
+use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
+use crate::cpu::{CpuPool, MemCopy};
 use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
@@ -402,6 +404,11 @@ enum Held<S: KernelSource, P: Phase> {
     TransferIn(IoBuf<S, InFlight<P>>),
     /// A `Transfer` out of its source buffer.
     TransferOut(IoBuf<S, InFlight<P>>),
+    /// A `Transfer` between two buffers, which the CPU copies.
+    TransferCopy {
+        from: IoBuf<S, InFlight<P>>,
+        to: IoBuf<S, InFlight<P>>,
+    },
     /// A `Transfer` between two descriptors, lowered to the kind named.
     Transfer(SyscallOpKind),
     /// A two-step `Transfer` through an engine-owned bounce buffer.
@@ -503,10 +510,13 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
-    /// A `Transfer`'s buffer end, moved in flight, or the kind its two
-    /// descriptors lowered to (`describe` refuses two buffers).
+    /// A `Transfer`'s buffer ends, moved in flight, or the kind its two
+    /// descriptors lowered to.
     fn transfer(from: Endpoint<'_, S>, to: Endpoint<'_, S>) -> Self {
         match (from, to) {
+            (Endpoint::Buffer(from), Endpoint::Buffer(to)) => {
+                Self::TransferCopy { from: from.submit(), to: to.submit() }
+            }
             (_, Endpoint::Buffer(buf)) => Self::TransferIn(buf.submit()),
             (Endpoint::Buffer(buf), _) => Self::TransferOut(buf.submit()),
             (Endpoint::Seekable { .. }, Endpoint::Seekable { .. }) => {
@@ -623,6 +633,9 @@ impl<S: KernelSource> Held<S, Running> {
             Self::CopyFileRange => Held::CopyFileRange,
             Self::TransferIn(buf) => Held::TransferIn(buf.cancel()),
             Self::TransferOut(buf) => Held::TransferOut(buf.cancel()),
+            Self::TransferCopy { from, to } => {
+                Held::TransferCopy { from: from.cancel(), to: to.cancel() }
+            }
             Self::Transfer(via) => Held::Transfer(via),
             Self::TransferBounce(bounce) => Held::TransferBounce(bounce.cancel()),
             Self::HandoffRead => Held::HandoffRead,
@@ -683,6 +696,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -731,6 +745,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_) => SyscallOpKind::Transfer,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
@@ -777,6 +792,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -808,6 +824,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -916,6 +933,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -1028,6 +1046,12 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::TransferOut(buf) => Done::Transfer(Some(unsafe { buf.complete() })),
+            Self::TransferCopy { from, to } => Done::TransferBuffers {
+                // SAFETY: forwarded from the caller.
+                from: unsafe { from.complete() },
+                // SAFETY: forwarded from the caller.
+                to: unsafe { to.complete_with_len(usize_from(transferred)) },
+            },
             Self::Transfer(_) => Done::Transfer(None),
             Self::TransferBounce(bounce) => {
                 // SAFETY: forwarded from the caller.
@@ -1283,6 +1307,7 @@ impl Expect {
             | Request::ReadvDirect { bufs, .. }
             | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
+            Request::MemCopy { copy } => Self::Bytes(copy.len()),
             Request::Timeout { .. } => Self::Never,
             Request::Recv { .. }
             | Request::Send { .. }
@@ -1720,6 +1745,9 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Splice { .. } => Done::Splice,
         SyscallOp::Tee { .. } => Done::Tee,
         SyscallOp::CopyFileRange { .. } => Done::CopyFileRange,
+        SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. } => {
+            Done::TransferBuffers { from: from.unsent(), to: to.unread() }
+        }
         SyscallOp::Transfer { from, to, .. } => Done::Transfer(match (from, to) {
             (_, Endpoint::Buffer(buf)) => Some(buf.unread()),
             (Endpoint::Buffer(buf), _) => Some(buf.unsent()),
@@ -2012,6 +2040,8 @@ pub struct Engine<'env, S: KernelSource> {
     inline: Option<Inline>,
     primary: Primary<'env>,
     pool: Option<Pool<'env>>,
+    /// Present if `CpuBound` is allowed (`rayon` feature).
+    cpu: Option<CpuPool>,
     /// Scratch staging queue populated by driver polls and sorted by
     /// [`sort_incoming`](Self::sort_incoming).
     incoming: VecDeque<Event>,
@@ -2028,6 +2058,8 @@ pub struct Engine<'env, S: KernelSource> {
     /// From [`Config::release_grace`].
     release_grace: Duration,
     /// The process's state, shared with every other engine.
+    /// The process's hardware capabilities, probed once (`caps`).
+    caps: HardwareCaps,
     pcb: &'env ProcessControlBlock,
     /// Apple `F_NOCACHE` opens recorded at `OpenAt` completion until `register`
     /// consumes them (XNU `F_GETFL` cannot report `F_NOCACHE`).
@@ -2052,8 +2084,9 @@ pub enum Wakeup<S: KernelSource> {
 }
 
 /// State behind every [`Remote`]: allocated once, in [`Engine::scope`].
+/// `CpuBound`'s tasks hold it too, to wake the engine after posting.
 #[derive(Debug)]
-struct RemoteShared {
+pub(crate) struct RemoteShared {
     /// Set by [`Remote::wake`], cleared by the engine when it reports
     /// [`Wakeup::Remote`].
     requested: AtomicBool,
@@ -2085,10 +2118,17 @@ impl Remote {
         if self.shared.requested.swap(true, Ordering::Release) {
             return;
         }
-        self.shared.notifier.notify();
+        self.shared.notify();
+    }
+}
+
+impl RemoteShared {
+    /// Wakes the engine's wait: its primary's, or a pool-only one.
+    pub(crate) fn notify(&self) {
+        self.notifier.notify();
         // Full means a wakeup is already pending; disconnected means the
         // engine is gone. Neither needs another.
-        self.shared.pool.try_send(()).ok();
+        self.pool.try_send(()).ok();
     }
 }
 
@@ -2135,7 +2175,9 @@ impl<S: KernelSource> Engine<'_, S> {
     /// Returns [`ErrorKind::InvalidInput`] if [`Config::ring_entries`] exceeds
     /// the ring maximum while io_uring is allowed or [`Config::handoff_buffers`]
     /// is non-zero with a zero [`Config::handoff_buffer_size`], or the error
-    /// if a notifier or pool threads could not be created. A primary backend
+    /// if a notifier or pool threads could not be created, or (`rayon`
+    /// feature, `CpuBound` allowed) if rayon's global pool could not start
+    /// or an earlier attempt left none. A primary backend
     /// that fails its probe is skipped instead (see
     /// [`active_backends`](Self::active_backends)).
     pub fn scope<R>(
@@ -2158,6 +2200,11 @@ impl<S: KernelSource> Engine<'_, S> {
         {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        // Eagerly, so a pool that cannot start is this call's error.
+        #[cfg(feature = "rayon")]
+        if allowed.contains(BackendMask::CPU_BOUND) {
+            pcb.cpu_pool()?;
+        }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
@@ -2178,6 +2225,8 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            #[cfg(feature = "rayon")]
+            cpu: allowed.contains(BackendMask::CPU_BOUND),
             quirks: config.quirks,
             release_grace: config.release_grace,
             shared: &shared,
@@ -2206,6 +2255,9 @@ struct Parts<'env> {
     stream_cq_reserve: u32,
     repeaters: u32,
     workers: usize,
+    /// Whether `CpuBound` is allowed.
+    #[cfg(feature = "rayon")]
+    cpu: bool,
     quirks: Quirks,
     release_grace: Duration,
     shared: &'env pool::Shared,
@@ -2239,6 +2291,13 @@ impl<'env> Parts<'env> {
             pool: wake_sender,
         });
         let cap_usize = usize_from(self.capacity);
+        let cpu = core::cfg_select! {
+            feature = "rayon" => { self.cpu.then(|| CpuPool::new(cap_usize, Arc::clone(&remote))) }
+            _ => { None::<CpuPool> }
+        };
+        if cpu.is_some() {
+            active |= BackendMask::CPU_BOUND;
+        }
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
@@ -2255,6 +2314,7 @@ impl<'env> Parts<'env> {
             inline,
             primary,
             pool,
+            cpu,
             incoming: VecDeque::with_capacity(cap_usize),
             ready: VecDeque::with_capacity(cap_usize),
             stream_ready: VecDeque::with_capacity(cap_usize),
@@ -2262,6 +2322,7 @@ impl<'env> Parts<'env> {
             wake,
             quirks: self.quirks,
             release_grace: self.release_grace,
+            caps: self.pcb.hardware_caps(),
             pcb: self.pcb,
             #[cfg(target_vendor = "apple")]
             opened_direct: Vec::new(),
@@ -2290,10 +2351,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// The backends this engine routes to: its primary backend, if one
-    /// passed its probe, and the blocking pool, if it has workers.
+    /// passed its probe, `Inline` and `CpuBound` (`rayon` feature) if
+    /// allowed, and the blocking pool, if it has workers.
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
+    }
+
+    /// The CPU instruction sets and kernel offloads of this process,
+    /// probed when its first engine started ([`HardwareCaps::probe`]) and
+    /// kept by the [`ProcessControlBlock`]: every engine on it reports the
+    /// same, and none probes again.
+    #[must_use]
+    pub const fn hardware_caps(&self) -> HardwareCaps {
+        self.caps
     }
 
     /// Number of operations not yet completed, including those in limbo.
@@ -2332,6 +2403,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
+            Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
         })
     }
 
@@ -3161,16 +3233,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if !running {
                 return Ok(None);
             }
-            match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => {
-                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
-                    self.sort_incoming();
-                }
-                (None, Some(pool)) => {
-                    pool.wait(&mut self.incoming, &self.wake)?;
-                    self.sort_incoming();
-                }
-                (None, None) => return Ok(None),
+            if !self.wait_any()? {
+                return Ok(None);
             }
         }
     }
@@ -4007,6 +4071,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 }
             }
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
+            // A bounce's ends read or write a descriptor; rayon takes none.
+            Lane::Cpu => false,
         })
     }
 
@@ -4055,6 +4121,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
@@ -4110,6 +4177,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => backend,
@@ -4208,6 +4276,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Pool => {
                 if let Some(pool) = &mut self.pool {
                     pool.cancel(cookie);
+                }
+            }
+            Lane::Cpu => {
+                if let Some(cpu) = &mut self.cpu {
+                    cpu.cancel(cookie);
                 }
             }
         }
@@ -4536,6 +4609,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         if let Some(Flight {
@@ -4592,6 +4666,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         let GraphMemory::Heap(memory) = self
@@ -4767,6 +4842,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
         }
+        if let Some(cpu) = &mut self.cpu {
+            cpu.poll(&mut self.incoming, Wait::No).ok();
+        }
         self.sort_incoming();
     }
 
@@ -4811,19 +4889,44 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if self.slots.len() <= background {
                 return Ok(Wakeup::Idle);
             }
-            match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => {
-                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
-                    self.sort_incoming();
-                }
-                (None, Some(pool)) => {
-                    pool.wait(&mut self.incoming, &self.wake)?;
-                    self.sort_incoming();
-                }
-                // No backend is active, so nothing can have been accepted.
-                (None, None) => return Ok(Wakeup::Idle),
+            // No backend that waits is active, so nothing can have been
+            // accepted.
+            if !self.wait_any()? {
+                return Ok(Wakeup::Idle);
             }
         }
+    }
+
+    /// Blocks until a backend has an event or a [`Remote`] wakes the
+    /// engine: in the primary, or, with none, on the channels of the pool
+    /// and `CpuBound` and the wakeup channel. `false` if no backend could
+    /// ever report anything.
+    fn wait_any(&mut self) -> Result<bool, Error> {
+        if self.primary.backend().is_some() {
+            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+        } else {
+            match (&mut self.pool, &mut self.cpu) {
+                (Some(pool), None) => pool.wait(&mut self.incoming, &self.wake)?,
+                (None, None) => return Ok(false),
+                (pool, Some(cpu)) => {
+                    let never = crossbeam_channel::never();
+                    let results = pool.as_ref().map_or(&never, |pool| pool.results());
+                    crossbeam_channel::select! {
+                        recv(results) -> event => {
+                            self.incoming.push_back(event.map_err(|_| Error::new(ErrorKind::Other))?);
+                        }
+                        recv(cpu.results()) -> event => {
+                            let event = event.map_err(|_| Error::new(ErrorKind::Other))?;
+                            cpu.received(event, &mut self.incoming);
+                        }
+                        // Only the engine's own sender could disconnect it.
+                        recv(self.wake) -> _ => {}
+                    }
+                }
+            }
+        }
+        self.sort_incoming();
+        Ok(true)
     }
 
     /// A handle that wakes [`wait_or_wake`](Self::wait_or_wake) from any
@@ -6105,6 +6208,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Tee
             | Done::CopyFileRange
             | Done::Transfer(_)
+            | Done::TransferBuffers { .. }
             | Done::Handoff
             | Done::MemAdvise(_)
             | Done::VmCommit
@@ -6191,6 +6295,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
@@ -6452,6 +6557,10 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             self.slots.leak();
             self.graphs.leak();
         }
+        // Before any field drops: `CpuPool`'s `Drop` waits for every copy
+        // rayon still runs, whose buffers (handoff ones included) must
+        // outlive it even when the drain failed and leaked them.
+        self.cpu = None;
         // Duplicates the caller kept see the mode registration found.
         // Nothing can report a failure here; the descriptor closes anyway.
         for (_, _, registered) in self.files.iter() {
@@ -6465,6 +6574,7 @@ struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     primary: &'a mut Primary<'env>,
     pool: Option<&'a mut Pool<'env>>,
+    cpu: Option<&'a mut CpuPool>,
 }
 
 impl Lanes<'_, '_> {
@@ -6487,6 +6597,9 @@ impl Lanes<'_, '_> {
             },
             Lane::Pool => {
                 self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
+            }
+            Lane::Cpu => {
+                self.cpu.as_deref_mut().map_or(Start::Declined, |cpu| cpu.start(cookie, request))
             }
         }
     }
@@ -6529,6 +6642,7 @@ enum Lane {
     Inline,
     Primary,
     Pool,
+    Cpu,
 }
 
 impl Lane {
@@ -6538,6 +6652,8 @@ impl Lane {
             Self::Inline
         } else if bit.contains(BackendMask::BLOCKING_POOL) {
             Self::Pool
+        } else if bit.contains(BackendMask::CPU_BOUND) {
+            Self::Cpu
         } else {
             Self::Primary
         }
@@ -6711,6 +6827,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
+        | Request::MemCopy { .. }
         | Request::Vm { .. } | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
@@ -6926,10 +7043,10 @@ const fn unbrand_id(id: ResourceId<'_>) -> ResourceId<'static> {
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Unsupported`] for two buffers (planned until `CpuBound`);
-/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX` or a read-only
-/// destination buffer; [`ErrorKind::BadDescriptor`] for an id no longer
-/// registered.
+/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX`, a read-only
+/// destination buffer, or two buffers the CPU may not copy `len` bytes
+/// between ([`MemCopy::new`]); [`ErrorKind::BadDescriptor`] for an id no
+/// longer registered.
 fn transfer_route<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     from: &Endpoint<'_, S>,
@@ -6940,7 +7057,9 @@ fn transfer_route<'a, S: KernelSource>(
 ) -> Result<TransferRoute<'a>, Error> {
     let capped = |buf, flow| raw(buf, flow).map(|raw| RawBuf { len: raw.len.min(len), ..raw });
     match (from, to) {
-        (Endpoint::Buffer(_), Endpoint::Buffer(_)) => Err(Error::new(ErrorKind::Unsupported)),
+        (Endpoint::Buffer(from), Endpoint::Buffer(to)) => {
+            Ok(TransferRoute::Direct(Request::MemCopy { copy: MemCopy::new(from, to, len)? }))
+        }
         (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => {
             let target = resolve(files, (*file).into())?;
             reject_direct(target)?;
@@ -9312,6 +9431,7 @@ mod tests {
                     K::Splice,
                     K::Tee,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -9354,6 +9474,7 @@ mod tests {
                     K::Recv,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -9387,6 +9508,7 @@ mod tests {
                     K::Socket,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -10199,7 +10321,9 @@ mod tests {
                 (stream(socket), stream(peer), true, true, Ok(Err(BounceSource::Sequential))),
                 (stream(pipe_out), stream(device), true, true, Ok(Err(BounceSource::Sequential))),
                 (stream(device), stream(pipe_in), true, true, Ok(Err(BounceSource::Sequential))),
-                (buffer(), buffer(), true, true, Err(ErrorKind::Unsupported)),
+                (Endpoint::Buffer(filled(b"charon")), buffer(), true, true, Ok(Ok(K::MemCopy))),
+                // An empty source holds fewer than `len` bytes.
+                (buffer(), buffer(), true, true, Err(ErrorKind::InvalidInput)),
                 (at(file, 1 << 63_u32), buffer(), true, true, Err(ErrorKind::InvalidInput)),
             ];
             for (from, to, has_copy, has_splice, expected) in cells {
@@ -10330,23 +10454,32 @@ mod tests {
         });
     }
 
-    /// A transfer the engine cannot start comes back intact: no route,
-    /// an offset past `i64::MAX`, an id no longer registered.
+    /// A transfer the engine cannot start comes back intact: a copy
+    /// longer than either buffer, an offset past `i64::MAX`, an id no
+    /// longer registered.
     #[test]
     fn a_refused_transfer_comes_back_intact() {
         use crate::resource::Seekable;
         each(&ALL, |engine| {
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"lethe")),
-                to: Endpoint::Buffer(IoBuf::new(Heap::new(8))),
-                len: 5,
-            };
-            let rejected = engine.submit(op).expect_err("two buffers");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. } = rejected.op else {
-                panic!("changed")
-            };
-            assert_eq!(buf.as_slice(), b"lethe");
+            for (to, len) in [(8, 6), (4, 5)] {
+                let op = SyscallOp::Transfer {
+                    from: Endpoint::Buffer(filled(b"lethe")),
+                    to: Endpoint::Buffer(filled(&vec![b'.'; to])),
+                    len,
+                };
+                let rejected = engine.submit(op).expect_err("longer than a buffer");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::Transfer {
+                    from: Endpoint::Buffer(from),
+                    to: Endpoint::Buffer(sink),
+                    ..
+                } = rejected.op
+                else {
+                    panic!("changed")
+                };
+                assert_eq!(from.as_slice(), b"lethe");
+                assert_eq!(sink.as_slice(), vec![b'.'; to]);
+            }
 
             let file = engine.register_as::<Seekable>(memfd()).expect("file");
             let op = SyscallOp::Transfer {
@@ -10365,6 +10498,317 @@ mod tests {
             };
             let rejected = engine.submit(op).expect_err("stale");
             assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    /// `len` bytes of a pattern, a buffer holding them and three more, and
+    /// a destination with room to spare, for a copy of `len`.
+    fn copy_op<'e>(len: usize) -> (Vec<u8>, SyscallOp<'e, 'static, Heap>) {
+        let pattern: Vec<u8> =
+            (0..len.saturating_add(3)).map(|i| u8::try_from(i % 251).expect("below 251")).collect();
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Buffer(filled(&pattern)),
+            to: Endpoint::Buffer(IoBuf::new(Heap::new(len.saturating_add(8)))),
+            len: u32::try_from(len).expect("small"),
+        };
+        (pattern, op)
+    }
+
+    /// What a copy of `len` from [`copy_op`] must come back as: exactly
+    /// `len` bytes copied, both buffers returned, the source unchanged.
+    fn copied(done: &Completion<Heap>, pattern: &[u8], len: usize) {
+        assert_eq!(done.outcome, TerminalOutcome::Completed(u32::try_from(len).expect("small")));
+        let within = pattern.get(..len).expect("within");
+        core::assert_matches!(
+            done.done,
+            Done::TransferBuffers { ref from, ref to }
+                if from.as_slice() == pattern && to.as_slice() == within
+        );
+    }
+
+    /// Between two buffers the CPU copies: during `submit` up to
+    /// `INLINE_COPY_MAX`, on the blocking pool above where `CpuBound` is
+    /// not active (`cpu_bound_takes_the_large_copies`).
+    #[test]
+    fn transfer_copies_between_buffers() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        each(&WITH_INLINE, |engine| {
+            for (len, backend) in
+                [(0, Backend::Inline), (max, Backend::Inline), (max + 1, Backend::BlockingPool)]
+            {
+                let (pattern, op) = copy_op(len);
+                let ticket = engine.submit(op).expect("submit");
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(backend), "{len} bytes");
+                copied(&only(engine), &pattern, len);
+            }
+        });
+        // Without `Inline`, the pool takes every copy.
+        each(&ALL, |engine| {
+            let (pattern, op) = copy_op(16);
+            let ticket = engine.submit(op).expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            copied(&only(engine), &pattern, 16);
+        });
+    }
+
+    /// `CpuBound` beside each primary, beside the pool alone, and with
+    /// neither, where the engine waits on its channel.
+    #[cfg(feature = "rayon")]
+    const CPU: [BackendMask; 5] = [
+        URING.union(BackendMask::CPU_BOUND),
+        EPOLL.union(BackendMask::CPU_BOUND),
+        POOL.union(BackendMask::CPU_BOUND),
+        BackendMask::CPU_BOUND,
+        BackendMask::CPU_BOUND.union(BackendMask::INLINE),
+    ];
+
+    /// Above `INLINE_COPY_MAX` rayon copies, in pieces on its threads for
+    /// a copy many chunks long; it declines smaller ones, so without
+    /// `Inline` nothing takes them.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cpu_bound_takes_the_large_copies() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        each(&CPU, |engine| {
+            for len in [max + 1, (1 << 20) + 5] {
+                let (pattern, op) = copy_op(len);
+                let ticket = engine.submit(op).expect("submit");
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::CpuBound), "{len}");
+                copied(&only(engine), &pattern, len);
+            }
+            let (pattern, op) = copy_op(max);
+            match engine.submit(op) {
+                Ok(ticket) => {
+                    assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::CpuBound));
+                    copied(&only(engine), &pattern, max);
+                }
+                Err(rejected) => {
+                    assert!(!engine.active_backends().contains(BackendMask::BLOCKING_POOL));
+                    assert!(!engine.active_backends().contains(BackendMask::INLINE));
+                    assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                }
+            }
+        });
+    }
+
+    /// Copies on rayon and on the pool at once, with no primary: the
+    /// engine waits on both channels and takes both, in any order.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cpu_bound_and_the_pool_finish_side_by_side() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        let config = config(POOL.union(BackendMask::CPU_BOUND));
+        Engine::scope(&PCB, &config, |engine| {
+            let (rayon_pattern, op) = copy_op(1 << 20);
+            let on_rayon = engine.submit(op).expect("rayon").cookie();
+            // A copy only the pool takes: `Inline`'s size, `Inline` absent.
+            let (pool_pattern, op) = copy_op(max);
+            let on_pool = engine.submit(op).expect("pool").cookie();
+            assert_eq!(engine.backend_of(on_pool), Some(Backend::BlockingPool));
+            for _ in 0..2 {
+                let done = engine.wait().expect("wait").expect("one in flight");
+                if done.cookie == on_rayon {
+                    copied(&done, &rayon_pattern, 1 << 20);
+                } else {
+                    copied(&done, &pool_pattern, max);
+                }
+            }
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+
+    /// Teardown waits for a copy rayon still runs: the scope returns once
+    /// it has posted, and nothing touches the buffers after.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn teardown_waits_for_rayon_copies() {
+        for backends in CPU {
+            Engine::scope(&PCB, &config(backends), |engine| {
+                let (_, op) = copy_op(8 << 20);
+                let _ticket = engine.submit(op).expect("submit");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// The barrier itself: a `CpuPool` dropped with a copy whose event
+    /// nobody took (a failed drain) waits for it, so the buffers are
+    /// written in full before anything may free them.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_dropped_cpu_side_waits_for_its_copies() {
+        use crate::sys::Driver as _;
+        PCB.cpu_pool().expect("rayon");
+        let (wake, _woken) = crossbeam_channel::bounded(1);
+        let remote = Arc::new(RemoteShared {
+            requested: AtomicBool::new(false),
+            notifier: Notifier::None,
+            pool: wake,
+        });
+        let len = 8 << 20;
+        let (pattern, op) = copy_op(len);
+        let SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. } = op
+        else {
+            panic!("a copy")
+        };
+        let copy = MemCopy::new(&from, &to, u32::try_from(len).expect("small")).expect("valid");
+        let mut cpu = CpuPool::new(1, remote);
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
+        assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
+        drop(cpu);
+        let mut to = to;
+        to.set_len(len);
+        assert_eq!(to.as_slice(), pattern.get(..len).expect("within"));
+    }
+
+    /// A cancel has no effect on a copy rayon took: it completes, both
+    /// buffers returned.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_cancelled_rayon_copy_completes() {
+        each(&CPU, |engine| {
+            let len = 1 << 20_u32;
+            let (pattern, op) = copy_op(len);
+            let ticket = engine.submit(op).expect("submit");
+            let _canceling = engine.cancel(ticket);
+            copied(&only(engine), &pattern, len);
+        });
+    }
+
+    /// A `Remote` wakes an engine whose only backend is `CpuBound`.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_remote_wakes_a_cpu_bound_engine() {
+        Engine::scope(&PCB, &config(BackendMask::CPU_BOUND), |engine| {
+            engine.remote().wake();
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
+            let (pattern, op) = copy_op(1 << 16);
+            let _ticket = engine.submit(op).expect("submit");
+            engine.remote().wake();
+            let mut woken = false;
+            loop {
+                match engine.wait_or_wake().expect("wait") {
+                    Wakeup::Completion(done) => {
+                        copied(&done, &pattern, 1 << 16);
+                        break;
+                    }
+                    Wakeup::Remote => woken = true,
+                    Wakeup::Idle => panic!("a copy is in flight"),
+                }
+            }
+            // Reported before the completion, after it, or with it pending.
+            woken |= matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+            assert!(woken);
+        })
+        .expect("engine");
+    }
+
+    /// A copy too large for `Inline` never spills into it: without the
+    /// pool it is refused, both buffers intact.
+    #[test]
+    fn a_large_copy_without_the_pool_is_refused() {
+        let backends = BackendMask::LINUX_EPOLL.union(BackendMask::INLINE);
+        Engine::scope(&PCB, &config(backends), |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            let (pattern, op) = copy_op(usize_from(crate::cpu::INLINE_COPY_MAX) + 1);
+            let rejected = engine.submit(op).expect_err("no backend takes it");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::Transfer { from: Endpoint::Buffer(from), .. } = rejected.op else {
+                panic!("changed")
+            };
+            assert_eq!(from.as_slice(), pattern);
+            let (pattern, op) = copy_op(8);
+            let _ticket = engine.submit(op).expect("small copies run inline");
+            copied(&only(engine), &pattern, 8);
+        })
+        .expect("engine");
+    }
+
+    /// Cancelling a copy changes nothing it did: it finished, or the
+    /// pool never started it; either way both buffers come back.
+    #[test]
+    fn a_cancelled_copy_returns_both_buffers() {
+        each(&ALL, |engine| {
+            let len = 1 << 20_u32;
+            let (pattern, op) = copy_op(len);
+            let ticket = engine.submit(op).expect("submit");
+            let _canceling = engine.cancel(ticket);
+            let done = only(engine);
+            match done.outcome {
+                TerminalOutcome::Completed(_) => copied(&done, &pattern, len),
+                TerminalOutcome::Canceled(effect) => {
+                    assert_eq!(effect, CancelEffect::NoEffect);
+                    let Done::TransferBuffers { from, to } = done.done else { panic!("both") };
+                    assert_eq!(from.as_slice(), pattern);
+                    assert_eq!(to.len(), 0);
+                }
+                TerminalOutcome::Failed { .. } => panic!("a copy cannot fail: {:?}", done.outcome),
+            }
+        });
+    }
+
+    /// A copy in a graph runs after its predecessor, and one whose
+    /// predecessor failed ends without effect, both buffers returned.
+    #[test]
+    fn a_copy_runs_as_a_graph_node() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let sealed = engine.register(reopened_read_only(&file)).expect("register");
+            let graph = OpGraph::build(|g| {
+                let writes = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(copy_op(4).1, &[writes])?;
+                let fails = g.add(
+                    SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(copy_op(4).1, &[fails])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let mut done = graph_done(engine, &tickets).into_iter();
+            let (_, ran, _, skipped) = (
+                done.next().expect("write"),
+                done.next().expect("copy"),
+                done.next().expect("failed write"),
+                done.next().expect("skipped copy"),
+            );
+            copied(&ran, &copy_op(4).0, 4);
+            assert!(
+                !matches!(skipped.outcome, TerminalOutcome::Completed(_)),
+                "{:?}",
+                skipped.outcome
+            );
+            let Done::TransferBuffers { from, to } = skipped.done else { panic!("both buffers") };
+            assert_eq!(from.as_slice(), copy_op(4).0);
+            assert_eq!(to.len(), 0);
+        });
+    }
+
+    /// A copy is not a kernel operation, so no chain links it: refused,
+    /// both buffers intact (transfers in chains are later work).
+    #[test]
+    fn a_copy_in_a_chain_is_refused_intact() {
+        each(&ALL, |engine| {
+            let (pattern, op) = copy_op(8);
+            let rejected = engine.submit_chain([op]).expect_err("no link takes a copy");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let [
+                SyscallOp::Transfer {
+                    from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), ..
+                },
+            ] = rejected.ops
+            else {
+                panic!("changed")
+            };
+            assert_eq!(from.as_slice(), pattern);
+            assert_eq!(to.len(), 0);
             assert_eq!(engine.in_flight(), 0);
         });
     }
@@ -13060,6 +13504,7 @@ mod tests {
                     | Done::ReadDirect(_)
                     | Done::WriteDirect(_)
                     | Done::Transfer(_)
+                    | Done::TransferBuffers { .. }
                     | Done::Handoff
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
@@ -13161,6 +13606,7 @@ mod tests {
             | Done::ReadDirect(_)
             | Done::WriteDirect(_)
             | Done::Transfer(_)
+            | Done::TransferBuffers { .. }
             | Done::Handoff
             | Done::MemAdvise(_)
             | Done::VmCommit
@@ -19465,5 +19911,14 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    #[test]
+    fn every_engine_reports_the_process_probe() {
+        let probed = HardwareCaps::probe();
+        each(&ALL, |engine| {
+            assert_eq!(engine.hardware_caps(), probed);
+            assert_eq!(engine.hardware_caps(), PCB.hardware_caps(), "kept by the block");
+        });
     }
 }
