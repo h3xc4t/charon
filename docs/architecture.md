@@ -1554,7 +1554,8 @@ it needs:
      reservation in `Slots` and the proven admission arithmetic
      (`repeat::need`); (3) *(done)* engine wiring (`submit_repeat`, `RepeatTicket`,
      `RepeatEvent`, the repeater's own instances exempt from its claim),
-     tested on every Linux primary. Stage 3 must not lower a gated sink
+     tested on io_uring (native and emulated receives), epoll, and macOS
+     kqueue. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9). Ruled (journal `COMPLETION-ENGINE:0154`; branch

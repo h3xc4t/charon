@@ -126,11 +126,10 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
   evaluated by `build`, `clippy` and `test` (guide §4.2).
-- Engine and task tests issue real syscalls and are compiled out under Miri. Everything else must
-  pass Miri.
-- Engine and task tests run once per Linux primary (io_uring, epoll,
-  pool-only). A new engine behaviour is tested on every primary it applies
-  to.
+- Engine and task tests issue real syscalls and are compiled out under Miri.
+  Everything else must pass Miri.
+- Shared engine and task tests run on each applicable Linux primary
+  (io_uring, epoll, pool-only) and macOS primary (kqueue, pool-only).
 - Kani proofs (`#[cfg(kani)] mod proofs`) are compiled only by
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
@@ -897,8 +896,8 @@ When a lint's setting changes, update this section and the override table
       before the async/executor layer (§11).
 - [ ] New dependencies name the gap they close and keep optional backends or
       runtime integrations feature-gated (§12).
-- [ ] Every engine behaviour is tested on each Linux primary, in both
-      profiles; kqueue and IOCP changes are type-checked for their targets
+- [ ] Every engine behaviour is tested on each applicable Linux and macOS
+      primary in both profiles. FreeBSD and IOCP receive cross-target checks
       (§15).
 - [ ] `docs/architecture.md`, `docs/quirks.md`, `docs/options.md`,
       `docs/sockets.md` and the lint section (§14) are up to date.

@@ -3152,3 +3152,64 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
     // Fallback guaranteed unaligned against any >= 2 alignment via tiny heap.
     IoBuf::new(Heap::new(0))
 }
+
+mod copies;
+mod repeaters;
+
+#[cfg(kqueue)]
+#[test]
+fn supported_kinds_follow_the_kqueue_configuration() {
+    use SyscallOpKind as K;
+
+    let pool = [
+        K::Read,
+        K::Write,
+        K::Readv,
+        K::Writev,
+        K::ReadDirect,
+        K::WriteDirect,
+        K::ReadvDirect,
+        K::WritevDirect,
+        K::FsSync,
+        K::OpenAt,
+        K::Close,
+        K::Statx,
+        K::UnlinkAt,
+        K::RenameAt,
+        K::MkdirAt,
+        K::Socket,
+        K::Shutdown,
+        K::MemCopy,
+        K::Transfer,
+        K::MemAdvise,
+        K::AsyncCancel,
+    ];
+    let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout];
+    let quirks = Quirks::DNS_MAY_BLOCK | Quirks::LAZY_COMMIT | Quirks::SIGNAL_WAIT_MAY_BLOCK;
+    for (backends, buffers, quirks) in [
+        (POOL, 0, Quirks::empty()),
+        (KQUEUE, 0, Quirks::empty()),
+        (POOL, 4, quirks),
+        (KQUEUE, 4, quirks),
+    ] {
+        let cfg = config(backends).with_stream_buffers(buffers).with_quirks(quirks);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            let readiness = backends == KQUEUE;
+            for kind in K::ALL {
+                let supported = pool.contains(&kind)
+                    || (readiness && kqueue.contains(&kind))
+                    || (readiness && buffers != 0 && kind == K::RecvMultishot)
+                    || (readiness && kind == K::Send && !cfg!(target_vendor = "apple"))
+                    || (readiness
+                        && kind == K::SignalWait
+                        && (!cfg!(target_vendor = "apple")
+                            || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
+                    || (quirks.contains(Quirks::DNS_MAY_BLOCK) && kind == K::ResolveDns)
+                    || (quirks.contains(Quirks::LAZY_COMMIT) && kind == K::VmCommit);
+                assert_eq!(engine.supports(kind), supported, "{backends:?} {quirks:?} {kind:?}");
+            }
+        })
+        .expect("engine");
+    }
+}
