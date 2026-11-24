@@ -1674,8 +1674,8 @@ Decisions 35, 36 and 45 are built (see item 7).
   `fcntl(F_KINFO)` (`kf_sock_pcb`) and macOS's
   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`soi_so`) return unique,
   non-zero keys across non-IP families (`AF_ROUTE`, `AF_BLUETOOTH`,
-  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Unverified until charon executes
-  on FreeBSD and macOS.
+  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Native macOS tests cover IPv4 and Unix-domain sockets. The listed
+  families and FreeBSD runtime behavior remain unverified.
 - **Non-IP Winsock extension support on IOCP.** Which IOCP socket
   extensions (`AcceptEx`, `ConnectEx`, `RIO`) support Windows' non-IP
   families (`AF_UNIX` stream, `AF_BTH`, `AF_HYPERV`) versus falling back

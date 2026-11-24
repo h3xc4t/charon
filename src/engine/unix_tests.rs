@@ -23,7 +23,9 @@ fn scratch_file() -> OwnedFd {
 }
 
 use crate::buf::Heap;
-use crate::op::{FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind};
+use crate::op::{
+    Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind,
+};
 use crate::options::{ReuseMode, SocketSetup};
 use crate::path::MetadataBuf;
 use crate::resource::Directory;
@@ -2285,4 +2287,210 @@ fn a_setup_needs_inline() {
 
 pub(super) fn with_inline() -> [BackendMask; ALL.len()] {
     ALL.map(|primary| primary | BackendMask::INLINE)
+}
+
+pub(super) fn open<'e>(
+    name: &str,
+    access: FileAccess,
+    disposition: Disposition,
+) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::OpenAt {
+        dir: None,
+        path: path(name),
+        access,
+        disposition,
+        setup: crate::options::OpenSetup::cached(),
+    }
+}
+
+/// io_uring looks a path operation's directory up by number in a worker
+/// thread, after `submit` returned; the driver's own reference keeps
+/// the number naming the same directory.
+#[test]
+fn a_borrowed_directory_may_be_closed_once_submitted() {
+    each(&ALL, |engine| {
+        let (target, decoy) = (Scratch::new("target"), Scratch::new("decoy"));
+        for round in 0..20 {
+            let name = format!("shade-{round}");
+            let dir = target.dir.try_clone().expect("dup");
+            let _ticket = engine
+                .submit(SyscallOp::MkdirAt { dir: Some(dir.as_fd().into()), path: path(&name) })
+                .expect("submit");
+            drop(dir);
+            // Most likely takes the number `dir` had.
+            let reused = decoy.dir.try_clone().expect("dup");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            drop(reused);
+            assert!(target.has(&name) && !decoy.has(&name), "{name}");
+        }
+    });
+}
+
+#[test]
+fn files_are_opened_written_and_closed() {
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("open");
+        let borrowed = Some(scratch.dir.as_fd().into());
+        let create = |access| SyscallOp::OpenAt {
+            dir: borrowed,
+            path: path("obol"),
+            access,
+            disposition: Disposition::CreateNew,
+            setup: crate::options::OpenSetup::cached(),
+        };
+        let _ticket = engine.submit(create(FileAccess::ReadWrite)).expect("submit");
+        let file = created(only(engine));
+        assert!(scratch.has("obol"));
+        let _ticket = engine
+            .submit(SyscallOp::Write {
+                target: file.as_fd().into(),
+                buf: filled(b"fare"),
+                offset: Some(0),
+            })
+            .expect("submit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        assert_eq!(file_contents(&file, 8), b"fare");
+
+        let _ticket = engine.submit(SyscallOp::Close { descriptor: file }).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::Close(None), "closed, not handed back");
+
+        // Creating it again fails; a creating open may have had an
+        // effect, so the failure is uncertain.
+        let _ticket = engine.submit(create(FileAccess::Write)).expect("submit");
+        let done = only(engine);
+        core::assert_matches!(
+                done.outcome,
+                TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                    if error.kind() == ErrorKind::AlreadyExists
+            ,
+            "{:?}",
+            done.outcome
+        );
+        let Done::OpenAt { file: None, path: back } = done.done else { panic!("a file") };
+        assert_eq!(back.as_c_str(), c"obol");
+
+        // Opening a missing file has no effect.
+        let missing = scratch.path.join("charybdis");
+        let missing = missing.to_str().expect("UTF-8 temporary directory");
+        let _ticket = engine
+            .submit(open(missing, FileAccess::Read, Disposition::OpenExisting))
+            .expect("submit");
+        assert_failed(only(engine).outcome, ErrorKind::NotFound);
+
+        // Truncating needs write access: refused, and handed back.
+        let rejected = engine
+            .submit(open(missing, FileAccess::Read, Disposition::CreateOrTruncate))
+            .expect_err("read-only truncation");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::OpenAt { path: back, .. } = rejected.op else { panic!("changed") };
+        assert_eq!(back.as_c_str().to_bytes(), missing.as_bytes());
+        assert_eq!(engine.in_flight(), 0);
+        assert!(!scratch.has("charybdis"));
+    });
+}
+
+#[test]
+fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() {
+    use rustix::net::sockopt;
+
+    use crate::options::AcceptFlags;
+
+    let mut setup = AcceptSetup::new();
+    setup.common.flags = AcceptFlags::NODELAY;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: Some(&setup) })
+            .expect("accept with setup");
+        let _client = std::net::TcpStream::connect(address).expect("connect");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let accepted = created(done);
+        assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+
+        // Applying `TCP_NODELAY` on a Unix domain socket fails `apply_accept`,
+        // drops the accepted fd, and turns the completion into `Failed`.
+        let scratch = Scratch::new("accept");
+        let sock_path = scratch.path.join("listener.sock");
+        let unix_listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix");
+        unix_listener.set_nonblocking(true).expect("nonblocking");
+        let _bad_accept = engine
+            .submit(SyscallOp::Accept { target: unix_listener.as_fd().into(), setup: Some(&setup) })
+            .expect("submit unix accept");
+        let _unix_client =
+            std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
+        let bad_done = only(engine);
+        core::assert_matches!(
+            bad_done.outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
+        );
+        core::assert_matches!(bad_done.done, Done::Accept(None));
+    });
+}
+
+#[test]
+fn accept_stream_accepts_multiple_cancels_cleanly_and_falls_back() {
+    use rustix::net::sockopt;
+
+    use crate::options::AcceptFlags;
+
+    let mut setup = AcceptSetup::new();
+    setup.common.flags = AcceptFlags::NODELAY;
+
+    let cases = core::cfg_select! {
+        target_os = "linux" => [(URING, false), (URING, true), (EPOLL, false)],
+        _ => [(KQUEUE, false)],
+    };
+    for case in cases {
+        Engine::<Heap>::scope(&PCB, &config(case.0), |engine| {
+            #[cfg(target_os = "linux")]
+            if case.1 {
+                engine.decline_on_uring(SyscallOpKind::AcceptMultishot);
+            }
+            let (listener, address) = listener();
+            let id = engine.register(listener).expect("register listener");
+            let ticket =
+                engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
+            assert_eq!(ticket.kind(), StreamKind::Accept);
+            // `wait()` returns `Idle` because no single-shot ops are in flight.
+            assert!(engine.wait().expect("wait single-shot").is_none());
+
+            let mut clients = Vec::new();
+            for _ in 0..3 {
+                let client = std::net::TcpStream::connect(address).expect("connect");
+                clients.push(client);
+                let ev = engine.wait_stream_event().expect("wait stream").expect("event");
+                assert_eq!(ev.id, ticket.id());
+                assert!(ev.more);
+                assert!(!ev.is_terminal());
+                let StreamItem::Accept(accepted) = ev.item else {
+                    panic!("expected StreamItem::Accept");
+                };
+                assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+            }
+
+            // Cancelling ends the stream with a terminal event and frees the registration.
+            let _canceling = engine.cancel_stream(ticket);
+            {
+                let end = engine.wait_stream_event().expect("wait cancel").expect("terminal event");
+                assert!(end.is_terminal());
+                assert!(!end.more);
+                core::assert_matches!(end.item, StreamItem::Ended);
+                core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+            }
+            drop(engine.unregister(id).expect("unregister after stream ended"));
+        })
+        .expect("engine");
+    }
+
+    each(&[POOL], |engine| {
+        let (listener, _) = listener();
+        let err = engine
+            .submit_accept_stream(listener.as_fd().into(), None)
+            .expect_err("pool cannot accept");
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    });
 }

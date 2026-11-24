@@ -914,15 +914,15 @@ collision, about `n² / 2⁶⁵` among `n` sockets, which no test can rule
 out. Where a sandbox refuses process information (`EPERM`), registering
 a blocking socket fails, as on FreeBSD. Apple's other systems (iOS and
 the rest) have no `proc_pidfdinfo` in `libc`: there registering a
-blocking socket on kqueue is `Unsupported`. On kqueue systems the
-identity is **unverified** by test (including whether `F_KINFO` and
-`proc_pidfdinfo` return unique non-zero keys for non-IP families such as
+blocking socket on kqueue is `Unsupported`. Native macOS tests check that duplicates share a key and that distinct
+IPv4 and Unix-domain sockets have different keys. FreeBSD runtime behavior
+and keys for other families remain unverified (including
 `AF_ROUTE`, `AF_BLUETOOTH`, `AF_VSOCK`, `AF_SYSTEM` and `AF_NDRV`): if
 two open sockets share a key, one's mode can stay non-blocking after its
 last registration, or be cleared while the other is registered.
 
 **Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
-on epoll, left on io_uring and the pool; restored by `unregister` and
+on epoll and macOS kqueue, left on io_uring and the pool; restored by `unregister` and
 by the scope's end; a mode it did not set stays),
 `a_shared_socket_keeps_its_mode_until_the_last_registration_goes`
 (duplicates in one engine in both orders, two engines with the inner

@@ -1545,8 +1545,8 @@ fn socket_key(
 /// first 64 bits of a SHA-256 of the address under a salt fixed at boot
 /// (`vm_kernel_addrhash_internal`), so a socket keeps its handle while it
 /// is open and two open sockets share one only by a hash collision, about
-/// `n² / 2⁶⁵` among `n` of them; no test can pin that. Type-checked only:
-/// not run on macOS here.
+/// `n² / 2⁶⁵` among `n` of them; no test can rule out collisions. Native macOS tests cover
+/// duplicates and distinct IPv4 and Unix-domain sockets.
 ///
 /// # Errors
 ///
@@ -2205,6 +2205,34 @@ fn writev_nowait(
     retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, limit))
 }
 
+#[cfg(all(
+    test,
+    not(miri),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "dragonfly")
+))]
+mod socket_tests {
+    use super::*;
+    /// The key that counts a socket's registrations names its open file
+    /// description: duplicates share it, another socket, even of another
+    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
+    #[test]
+    fn socket_keys_name_the_open_file_description() {
+        use rustix::net::{AddressFamily, SocketType};
+        let key = |fd: &std::os::fd::OwnedFd| {
+            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
+                .expect("key")
+        };
+        let socket =
+            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
+        let first = socket(AddressFamily::INET);
+        let duplicate = first.try_clone().expect("dup");
+        assert_eq!(key(&first), key(&duplicate));
+        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
+            assert_ne!(key(&first), key(&other));
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use rustix::fs::{Statx, StatxFlags};
@@ -2264,27 +2292,6 @@ mod tests {
         assert!(intact(whole), "named again when reserved again");
         // SAFETY: as above.
         unsafe { unmap(base, 3 * page) }.expect("release");
-    }
-
-    /// The key that counts a socket's registrations names its open file
-    /// description: duplicates share it, another socket, even of another
-    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
-    #[test]
-    #[cfg(not(miri))]
-    fn socket_keys_name_the_open_file_description() {
-        use rustix::net::{AddressFamily, SocketType};
-        let key = |fd: &std::os::fd::OwnedFd| {
-            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
-                .expect("key")
-        };
-        let socket =
-            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
-        let first = socket(AddressFamily::INET);
-        let duplicate = first.try_clone().expect("dup");
-        assert_eq!(key(&first), key(&duplicate));
-        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
-            assert_ne!(key(&first), key(&other));
-        }
     }
 
     #[test]
