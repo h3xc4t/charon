@@ -38,14 +38,6 @@
 //! is reported exactly once, and that a valid state that has not ended
 //! always has an instance or an event to make progress with.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "unwired until stage 3 of the repeat slice (journal COMPLETION-ENGINE:0146)"
-    )
-)]
-
 use super::MAX_REPEAT_IN_FLIGHT;
 use super::steps::{Ending, bit};
 use crate::error::ErrorKind;
@@ -62,7 +54,7 @@ pub(crate) enum StreamEnd {
 
 /// How a repeater ended: its terminal event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum End {
+pub enum End {
     /// The stream closed, or 2^64 − 1 items were numbered, and every item
     /// ended. `items` counts the items received.
     Completed {
@@ -106,6 +98,7 @@ enum Lane {
 
 impl Lane {
     /// The item's number, for a lane that holds an item.
+    #[cfg(any(test, kani))]
     const fn seq(self) -> Option<u64> {
         match self {
             Self::Running { seq, .. } | Self::Reporting { seq } => Some(seq),
@@ -164,6 +157,7 @@ impl<const L: usize> Repeat<L> {
     }
 
     /// Whether the terminal event was reported.
+    #[cfg(any(test, kani))]
     pub(crate) fn is_ended(&self) -> bool {
         self.phase == Phase::Ended
     }

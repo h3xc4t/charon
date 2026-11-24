@@ -708,7 +708,10 @@ the UTF-16 host), the reservation table (`Config::registered_reservations`
 entries of one pointer each), the graph table (`Config::graphs` records
 of about 3.5 KiB each: 3 624 bytes on 64-bit Linux — a node's predecessor
 mask, cookie, expected byte count, and optional intermediate `GraphBuf`
-slot per node, plus the stepper's state), the preallocated handoff/bounce
+slot per node, plus the stepper's state), the repeater table
+(`Config::repeaters` records of about 8.6 KiB each: 8 840 bytes on 64-bit
+Linux — the template's shape and sink descriptors, and each of 64 lanes'
+instance state), the preallocated handoff/bounce
 buffer pool (`Config::handoff_buffers` heap buffers of
 `Config::handoff_buffer_size` bytes each — 16 buffers × 16 KiB = 256 KiB
 by default), io_uring's per-slot timespec array, and the state shared by every `Remote` (an `Arc`, one duplicated
@@ -1477,11 +1480,11 @@ it needs:
    - *Instances.* Each claimed item gets a fresh graph record built from
      the template; no node ever runs twice, so the `Progress` proofs hold
      unchanged.
-   - *Admission.* *(done, crate-private)* Admitting reserves `in_flight` ×
+   - *Admission.* *(done)* Admitting reserves `in_flight` ×
      template size slots and `in_flight` graph records (`Slots::reserve`:
      ordinary inserts leave reserved slots alone, and the completion-queue
      check counts them as in flight) and one repeater record
-     (`Config::repeaters`, default 4, about 5 KiB each allocated up front: the template is kept as its shape and sink descriptors; zero disables repeaters), so a running repeater
+     (`Config::repeaters`, default 4, about 8.6 KiB each allocated up front: the template is kept as its shape and sink descriptors, next to each lane's state; zero disables repeaters), so a running repeater
      is never `Busy`. It claims its stream: no other graph node may wait
      on it (refused at submit, and at start for a node submitted earlier)
      and the stream event API skips its events, which wait in order for
@@ -1496,8 +1499,20 @@ it needs:
      whole. Teardown retires every repeater first, so claimed events drain.
    - *Reporting.* One `RepeatTicket<'e>` (not `Clone`, one cancel). Each
      item reports `RepeatEvent::Item { seq, outcome }` as it ends, then one
-     terminal `Ended`. An item's lane frees only when its event is taken,
-     so the event queue is bounded by `max_in_flight`.
+     terminal `Ended { end, error }` (`next_repeat_event`,
+     `wait_repeat_event`). An item's lane frees only when its event is
+     taken, so the event queue is bounded by `max_in_flight`. An item's
+     outcome is `Completed(item length)` when every sink completed, else
+     the first failed node's outcome (a sink that sent short counts as
+     failed and reports its own `Completed` count), else the first
+     cancelled one's; when another sink of the item moved bytes, its
+     effect is `Uncertain`, never understated. *Deviation from ruling
+     `0146` D2*: `Ended` carries `RepeatEnd` (`Completed { items: u64 }`,
+     `Failed`, `Canceled`) and the stream's error if the stream failed,
+     not a `TerminalOutcome`, whose `u32` count cannot hold the items and
+     whose error belongs to an item. Instances' completions are not
+     reported by `reap`, and `wait` treats a repeater's operations as it
+     treats a stream: `Wakeup::Idle` while only they run.
    - *Ordering.* Item k's sinks to a target start only after every sink of
      item k − 1 to that target ended. Completions report as they finish.
    - *Failure.* The repeater ends `Failed` and its in-flight items are
@@ -1505,13 +1520,25 @@ it needs:
      `StreamTicket`'s authority. Continuing past a failure is a later
      opt-in flag.
    - *End of stream.* No new items are claimed; in-flight items drain,
-     then the repeater ends `Completed`.
+     then the repeater ends `Completed`. The stream's end (or failure)
+     reached the repeater's waiting instance, so its ticket holder sees no
+     further event from it.
+   - *Wiring.* Arming a lane takes one instance's share out of the
+     reserve and plans the template again (a sink unregistered since
+     fails the repeater); the plan must keep the template's nodes one for
+     one, which admission checks (`Unsupported` otherwise), so the order
+     gate names the right sinks. A sink the gate holds back is started
+     in `Progress` but offered to no backend until its lane is released;
+     cancelling it ends it without effect. Each freed slot and graph
+     record goes back to the reserve while the repeater lives, so
+     occupied plus reserved stays what admission held. Teardown cancels
+     every repeater through its lanes, then retires it.
    - *Stages, one commit each:* (1) *(done)* a pure model `src/graph/repeat.rs`
      (lanes, one waiter, the per-target order gate, phases) with Kani
      proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
      stranded; (2) *(done)* the template builder and admission, with slot
      reservation in `Slots` and the proven admission arithmetic
-     (`repeat::need`); (3) engine wiring (`submit_repeat`, `RepeatTicket`,
+     (`repeat::need`); (3) *(done)* engine wiring (`submit_repeat`, `RepeatTicket`,
      `RepeatEvent`, the repeater's own instances exempt from its claim),
      tested on every Linux primary. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.

@@ -1674,8 +1674,9 @@ pub const MAX_REPEAT_IN_FLIGHT: usize = 64;
 /// fixed offset (which every item would overwrite) can enter the
 /// template. A template without sinks consumes each item and drops it.
 ///
-/// Running one is not wired into the engine yet (stage 3 of the repeat
-/// slice); until then a `RepeatGraph` can be built and inspected only.
+/// [`Engine::submit_repeat`](crate::engine::Engine::submit_repeat) runs it;
+/// each item's instance ends in a [`RepeatEvent::Item`], the run in one
+/// [`RepeatEvent::Ended`].
 #[derive(Debug)]
 pub struct RepeatGraph<'e, S: KernelSource> {
     /// One item's nodes and edges; node 0 is the stream item, every other
@@ -1876,12 +1877,139 @@ impl<'e, S: KernelSource> RepeatGraph<'e, S> {
     }
 
     /// The index of the target node `node`'s sink sends to.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the engine from stage 3 of the repeat slice")
-    )]
     pub(crate) fn sink_target(&self, node: usize) -> Option<usize> {
         self.sink_targets.get(node).copied().flatten().map(usize::from)
+    }
+
+    /// The nodes whose sinks send to target `target`, one bit each.
+    pub(crate) fn sinks_to(&self, target: usize) -> u64 {
+        (0..self.len()).fold(0, |mask, node| {
+            if self.sink_target(node) == Some(target) { mask | steps::bit(node) } else { mask }
+        })
+    }
+
+    /// How many distinct targets the sinks send to.
+    pub(crate) fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+pub use repeat::End as RepeatEnd;
+
+/// Names a running repeated stream subgraph; equal to the
+/// [`RepeatEvent::repeat`] of every event it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepeatId {
+    index: u32,
+    generation: u16,
+}
+
+impl RepeatId {
+    pub(crate) const fn new(index: u32, generation: u16) -> Self {
+        Self { index, generation }
+    }
+
+    pub(crate) const fn index(self) -> u32 {
+        self.index
+    }
+
+    pub(crate) const fn generation(self) -> u16 {
+        self.generation
+    }
+}
+
+/// The authority to cancel one running [`RepeatGraph`], from
+/// [`Engine::submit_repeat`](crate::engine::Engine::submit_repeat).
+///
+/// Not `Clone`: it authorises exactly one
+/// [`cancel_repeat`](crate::engine::Engine::cancel_repeat).
+///
+/// ```compile_fail,E0599
+/// fn twice(ticket: charon::graph::RepeatTicket<'_>) {
+///     let _copy = ticket.clone();
+/// }
+/// ```
+///
+/// It is branded with its engine, so another engine cannot cancel it:
+///
+/// ```compile_fail
+/// use charon::buf::Heap;
+/// use charon::engine::{Config, Engine};
+/// use charon::graph::RepeatTicket;
+/// use charon::process::ProcessControlBlock;
+/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
+/// fn mix(ticket: RepeatTicket<'_>) {
+///     Engine::<Heap>::scope(&PCB, &Config::default(), |inner| {
+///         inner.cancel_repeat(ticket);
+///     })
+///     .ok();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "the ticket is the only way to cancel the repeater"]
+pub struct RepeatTicket<'e> {
+    id: RepeatId,
+    /// Makes `'e` invariant, so no other engine's lifetime may stand in
+    /// for it.
+    brand: PhantomData<fn(&'e ()) -> &'e ()>,
+}
+
+impl RepeatTicket<'_> {
+    pub(crate) const fn new(id: RepeatId) -> Self {
+        Self { id, brand: PhantomData }
+    }
+
+    /// The id its events carry.
+    #[must_use]
+    pub const fn id(&self) -> RepeatId {
+        self.id
+    }
+
+    pub(crate) const fn into_id(self) -> RepeatId {
+        self.id
+    }
+}
+
+/// What a running [`RepeatGraph`] reports, from
+/// [`Engine::next_repeat_event`](crate::engine::Engine::next_repeat_event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepeatEvent {
+    /// One item's instance ended, every node of it.
+    ///
+    /// `outcome` is [`TerminalOutcome::Completed`] with the item's length
+    /// if every sink completed (or the template has none). Otherwise it is
+    /// the first failed node's outcome, or else the first cancelled
+    /// node's, with its error; if another sink of the item moved bytes,
+    /// its effect is reported as `Uncertain` rather than understated.
+    Item {
+        /// The repeater.
+        repeat: RepeatId,
+        /// The item's number, in receive order from zero.
+        seq: u64,
+        /// How the item ended.
+        outcome: TerminalOutcome,
+    },
+    /// The repeater ended; nothing follows. A stream that ended or failed
+    /// while the repeater waited on it reported that to the repeater, not
+    /// to its [`StreamTicket`](crate::stream::StreamTicket) holder; a
+    /// repeater that stopped for any other reason leaves its stream armed.
+    Ended {
+        /// The repeater.
+        repeat: RepeatId,
+        /// How it ended.
+        end: RepeatEnd,
+        /// The stream's error, if the stream failed.
+        error: Option<Error>,
+    },
+}
+
+impl RepeatEvent {
+    /// The repeater that reported it.
+    #[must_use]
+    pub const fn repeat(&self) -> RepeatId {
+        match *self {
+            Self::Item { repeat, .. } | Self::Ended { repeat, .. } => repeat,
+        }
     }
 }
 
