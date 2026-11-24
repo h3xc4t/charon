@@ -283,6 +283,9 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
     }
+    if matches!(os, Os::Apple) {
+        set = set.union(KindSet::of(&[K::Fallocate]));
+    }
     if os.is_unix() {
         set = set.union(KindSet::of(&[
             K::Readv,
@@ -570,7 +573,7 @@ mod tests {
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.
-    const COLUMNS: [(&str, Backend, Os); 11] = [
+    const COLUMNS: [(&str, Backend, Os); 12] = [
         ("Inline (Unix)", Backend::Inline, Os::Linux),
         ("Inline (Windows)", Backend::Inline, Os::Windows),
         ("io_uring", Backend::LinuxIoUring, Os::Linux),
@@ -579,7 +582,8 @@ mod tests {
         ("pool (Linux)", Backend::BlockingPool, Os::Linux),
         ("kqueue (Apple)", Backend::DarwinKqueue, Os::Apple),
         ("kqueue (BSD)", Backend::BsdKqueue, Os::Bsd),
-        ("pool (Apple, BSD)", Backend::BlockingPool, Os::Bsd),
+        ("pool (Apple)", Backend::BlockingPool, Os::Apple),
+        ("pool (BSD)", Backend::BlockingPool, Os::Bsd),
         ("IOCP", Backend::WinIocp, Os::Windows),
         ("pool (Windows)", Backend::BlockingPool, Os::Windows),
     ];

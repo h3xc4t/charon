@@ -127,7 +127,7 @@ enum Work {
         descriptor: HeldDescriptor,
         data_only: bool,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Fallocate {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -368,7 +368,7 @@ impl Work {
             | Self::ReadvDirect { .. }
             | Self::WritevDirect { .. }
             | Self::FsSync { .. } => self.run_on_descriptor(local),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
@@ -411,7 +411,7 @@ impl Work {
             Self::FsSync { ref descriptor, data_only } => {
                 (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
@@ -878,9 +878,9 @@ impl Driver for Pool<'_> {
             Request::FsSync { target, .. } => (target, Some(0)),
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Request::Fallocate { target, .. } => (target, Some(0)),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
@@ -971,11 +971,11 @@ impl Driver for Pool<'_> {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Request::Fallocate { offset, len, mode, .. } => {
                 Work::Fallocate { descriptor, offset, len, mode }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
             Request::Fallocate { .. } => return Start::Declined,
             Request::Splice { .. }
             | Request::MemMap { .. }

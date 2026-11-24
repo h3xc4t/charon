@@ -14,7 +14,7 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use crate::op::Allocation;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue))]
@@ -834,8 +834,13 @@ pub(crate) fn perform_blocking(
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
             0
         }
+        #[cfg(target_vendor = "apple")]
+        Request::Fallocate { offset, len, mode: Allocation::PunchHole, .. } => {
+            punch_hole(fd, offset, len.get())?;
+            0
+        }
         #[cfg(not(target_os = "linux"))]
-        Request::Fallocate { .. } => return Err(Errno::INVAL.into()),
+        Request::Fallocate { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         // Pipes can wait forever; the pool takes neither. It copies file
         // ranges with `copy_file_range`, which takes two descriptors.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
@@ -944,6 +949,26 @@ pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<
         rustix::mm::madvise(buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len), advice)
     }?;
     Ok(0)
+}
+
+/// Frees storage for a byte range without changing the file size.
+#[cfg(target_vendor = "apple")]
+fn punch_hole(fd: BorrowedFd<'_>, offset: u64, len: u64) -> Result<(), Error> {
+    use std::os::fd::AsRawFd;
+
+    let invalid = Error::new(ErrorKind::InvalidInput);
+    let mut range = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: i64::try_from(offset).map_err(|_| invalid)?,
+        fp_length: i64::try_from(len).map_err(|_| invalid)?,
+    };
+    // SAFETY: fd is borrowed for the call and F_PUNCHHOLE reads a live fpunchhole_t.
+    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_PUNCHHOLE, &raw mut range) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// `fallocate(2)`'s mode for `mode`.

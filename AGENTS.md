@@ -559,6 +559,7 @@ states why it cannot lose information.
   identity, `sys/user.h`'s `kinfo_file` mirrored in `unix.rs`),
   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` on macOS (the same, XNU's
   `socket_fdinfo` mirrored in `unix.rs`),
+  `fcntl(F_PUNCHHOLE)` on Apple systems for `Fallocate(PunchHole)`,
   `prctl(PR_SET_VMA_ANON_NAME)`, whose
   `rustix` wrapper takes the range as a slice, and `read`, `pread`, `write`, `pwrite`,
   `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices

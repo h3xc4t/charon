@@ -1104,7 +1104,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]), which refuses before
     /// changing storage ([`FailureEffect::NoEffect`]) or may end the
     /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
-    /// not exceed `i64::MAX`. Linux only so far.
+    /// not exceed `i64::MAX`. On Apple systems only
+    /// [`Allocation::PunchHole`] is available, and the range must be
+    /// aligned to the file system's block size.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,

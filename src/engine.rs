@@ -6859,10 +6859,13 @@ fn describe<'a, S: KernelSource>(
             Request::FsSync { target: resolve(files, target)?, data_only }
         }
         SyscallOp::Fallocate { target, offset, len, mode } => {
-            // Both backends pass `loff_t`s: a range past `i64::MAX` would
-            // turn negative.
+            // The kernel takes signed offsets and lengths.
             let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
             end.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            #[cfg(target_vendor = "apple")]
+            if !matches!(mode, crate::op::Allocation::PunchHole) {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
             Request::Fallocate { target: resolve(files, target)?, offset, len, mode }
         }
         SyscallOp::Splice { from, from_offset, to, to_offset, len } => {

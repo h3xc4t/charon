@@ -305,7 +305,12 @@ requests that the drive flush its cache. Filesystem errors from
 |---|---|---|---|---|---|---|
 | Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc; Windows *unverified* |
 | Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 | libc; Windows *unverified* |
+| Deallocate a range in place | `FALLOC_FL_PUNCH_HOLE` with `FALLOC_FL_KEEP_SIZE` | — | `F_PUNCHHOLE` | — | 1 | libc |
 | Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (decision 39, `Transfer`) | libc, windows-sys |
+
+Charon uses `F_PUNCHHOLE` for `Fallocate(PunchHole)` on Apple systems.
+The file system checks alignment and keeps the file's logical length.
+[Apple's `fcntl` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fcntl.2).
 
 ### Memory (`Reservation`, `VmCommit`, `MemMap`, `Slab`)
 

@@ -329,9 +329,13 @@ planned.
 `ReserveKeepSize`, `PunchHole`, `ZeroRange`) instead of raw
 `FALLOC_FL_*` flags, and a `NonZeroU64` length. A range ending past
 `i64::MAX` is rejected with `InvalidInput` before any backend sees it,
-since both backends hand the kernel signed offsets. A failure may have
-allocated part of the range, so it is `Uncertain`. io_uring and the pool
-(storage descriptors only, like `FsSync`) run it; Linux only.
+since the kernel takes signed offsets. A failure may have changed part
+of the range, so it is `Uncertain`. On Linux, io_uring and the blocking
+pool run all modes. On Apple systems the pool uses `F_PUNCHHOLE` for
+`PunchHole` and rejects other modes at submission. The file system checks
+alignment and may reject the command. Darwin runs
+`punch_hole_preserves_length_and_neighbouring_blocks` against the file system
+and checks that other modes return the operation intact.
 
 **Zero-copy sends.** `SendZeroCopy` is `Send` with the kernel reading the
 buffer in place (`IORING_OP_SEND_ZC`, `MSG_NOSIGNAL`). The kernel posts
