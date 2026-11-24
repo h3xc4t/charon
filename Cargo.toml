@@ -35,6 +35,12 @@ include = [
 [lib]
 name = "charon"
 
+# Optional backends, each additive (AGENTS.md §12, §13).
+[features]
+# `Backend::CpuBound`: copies between buffers above `INLINE_COPY_MAX` on
+# rayon's global pool instead of the blocking pool.
+rayon = ["dep:rayon"]
+
 # docs.rs builds one page per target with a driver.
 [package.metadata.docs.rs]
 targets = [
@@ -62,6 +68,10 @@ heapless = { version = "0.9.4", default-features = false }
 # (native, `std`, `critical-section`; guide §10); `core` fixes it. No
 # feature here: a binary enables the fallback it wants.
 portable-atomic = { version = "1.15.0", default-features = false }
+# Work-stealing threads for `Backend::CpuBound` (`rayon` feature, off by
+# default): `std` has no pool that splits one job across threads. Every
+# engine shares rayon's global pool (journal COMPLETION-ENGINE:0155).
+rayon = { version = "1.12.0", default-features = false, optional = true }
 
 # Model checking of the lock-free console state (AGENTS.md §11), only under
 # `--cfg loom`; it replaces the atomics and the lock through `crate::sync`.

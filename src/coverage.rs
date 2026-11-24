@@ -252,6 +252,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::ResolveDns,
             K::AsyncCancel,
         ]),
+        // Rayon's threads exist on every system (`rayon` feature).
+        (Backend::CpuBound, _) => KindSet::of(&[K::MemCopy]),
         (Backend::BlockingPool, _) => lowered_pool(os),
         _ => KindSet::EMPTY,
     }
@@ -324,6 +326,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::DARWIN_KQUEUE)
     .union(BackendMask::BSD_KQUEUE)
+    .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 
 /// Routing-table entries whose mechanism the backend lacks: they are
@@ -571,11 +574,12 @@ mod tests {
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.
-    const COLUMNS: [(&str, Backend, Os); 10] = [
+    const COLUMNS: [(&str, Backend, Os); 11] = [
         ("Inline (Unix)", Backend::Inline, Os::Linux),
         ("Inline (Windows)", Backend::Inline, Os::Windows),
         ("io_uring", Backend::LinuxIoUring, Os::Linux),
         ("epoll", Backend::LinuxEpoll, Os::Linux),
+        ("CpuBound (all)", Backend::CpuBound, Os::Linux),
         ("pool (Linux)", Backend::BlockingPool, Os::Linux),
         ("kqueue (Apple)", Backend::DarwinKqueue, Os::Apple),
         ("kqueue (BSD)", Backend::BsdKqueue, Os::Bsd),

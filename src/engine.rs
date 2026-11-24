@@ -51,7 +51,7 @@ use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
-use crate::cpu::MemCopy;
+use crate::cpu::{CpuPool, MemCopy};
 use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
@@ -2040,6 +2040,8 @@ pub struct Engine<'env, S: KernelSource> {
     inline: Option<Inline>,
     primary: Primary<'env>,
     pool: Option<Pool<'env>>,
+    /// Present if `CpuBound` is allowed (`rayon` feature).
+    cpu: Option<CpuPool>,
     /// Scratch staging queue populated by driver polls and sorted by
     /// [`sort_incoming`](Self::sort_incoming).
     incoming: VecDeque<Event>,
@@ -2082,8 +2084,9 @@ pub enum Wakeup<S: KernelSource> {
 }
 
 /// State behind every [`Remote`]: allocated once, in [`Engine::scope`].
+/// `CpuBound`'s tasks hold it too, to wake the engine after posting.
 #[derive(Debug)]
-struct RemoteShared {
+pub(crate) struct RemoteShared {
     /// Set by [`Remote::wake`], cleared by the engine when it reports
     /// [`Wakeup::Remote`].
     requested: AtomicBool,
@@ -2115,10 +2118,17 @@ impl Remote {
         if self.shared.requested.swap(true, Ordering::Release) {
             return;
         }
-        self.shared.notifier.notify();
+        self.shared.notify();
+    }
+}
+
+impl RemoteShared {
+    /// Wakes the engine's wait: its primary's, or a pool-only one.
+    pub(crate) fn notify(&self) {
+        self.notifier.notify();
         // Full means a wakeup is already pending; disconnected means the
         // engine is gone. Neither needs another.
-        self.shared.pool.try_send(()).ok();
+        self.pool.try_send(()).ok();
     }
 }
 
@@ -2165,7 +2175,9 @@ impl<S: KernelSource> Engine<'_, S> {
     /// Returns [`ErrorKind::InvalidInput`] if [`Config::ring_entries`] exceeds
     /// the ring maximum while io_uring is allowed or [`Config::handoff_buffers`]
     /// is non-zero with a zero [`Config::handoff_buffer_size`], or the error
-    /// if a notifier or pool threads could not be created. A primary backend
+    /// if a notifier or pool threads could not be created, or (`rayon`
+    /// feature, `CpuBound` allowed) if rayon's global pool could not start
+    /// or an earlier attempt left none. A primary backend
     /// that fails its probe is skipped instead (see
     /// [`active_backends`](Self::active_backends)).
     pub fn scope<R>(
@@ -2188,6 +2200,11 @@ impl<S: KernelSource> Engine<'_, S> {
         {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        // Eagerly, so a pool that cannot start is this call's error.
+        #[cfg(feature = "rayon")]
+        if allowed.contains(BackendMask::CPU_BOUND) {
+            pcb.cpu_pool()?;
+        }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
@@ -2208,6 +2225,8 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            #[cfg(feature = "rayon")]
+            cpu: allowed.contains(BackendMask::CPU_BOUND),
             quirks: config.quirks,
             release_grace: config.release_grace,
             shared: &shared,
@@ -2236,6 +2255,9 @@ struct Parts<'env> {
     stream_cq_reserve: u32,
     repeaters: u32,
     workers: usize,
+    /// Whether `CpuBound` is allowed.
+    #[cfg(feature = "rayon")]
+    cpu: bool,
     quirks: Quirks,
     release_grace: Duration,
     shared: &'env pool::Shared,
@@ -2269,6 +2291,13 @@ impl<'env> Parts<'env> {
             pool: wake_sender,
         });
         let cap_usize = usize_from(self.capacity);
+        let cpu = core::cfg_select! {
+            feature = "rayon" => { self.cpu.then(|| CpuPool::new(cap_usize, Arc::clone(&remote))) }
+            _ => { None::<CpuPool> }
+        };
+        if cpu.is_some() {
+            active |= BackendMask::CPU_BOUND;
+        }
         let mut engine = Engine {
             slots: Slots::new(self.capacity),
             files: Slots::new(self.files),
@@ -2285,6 +2314,7 @@ impl<'env> Parts<'env> {
             inline,
             primary,
             pool,
+            cpu,
             incoming: VecDeque::with_capacity(cap_usize),
             ready: VecDeque::with_capacity(cap_usize),
             stream_ready: VecDeque::with_capacity(cap_usize),
@@ -2321,7 +2351,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// The backends this engine routes to: its primary backend, if one
-    /// passed its probe, and the blocking pool, if it has workers.
+    /// passed its probe, `Inline` and `CpuBound` (`rayon` feature) if
+    /// allowed, and the blocking pool, if it has workers.
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
@@ -2372,6 +2403,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
+            Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
         })
     }
 
@@ -3201,16 +3233,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if !running {
                 return Ok(None);
             }
-            match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => {
-                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
-                    self.sort_incoming();
-                }
-                (None, Some(pool)) => {
-                    pool.wait(&mut self.incoming, &self.wake)?;
-                    self.sort_incoming();
-                }
-                (None, None) => return Ok(None),
+            if !self.wait_any()? {
+                return Ok(None);
             }
         }
     }
@@ -4047,6 +4071,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 }
             }
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
+            // A bounce's ends read or write a descriptor; rayon takes none.
+            Lane::Cpu => false,
         })
     }
 
@@ -4095,6 +4121,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
@@ -4150,6 +4177,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => backend,
@@ -4248,6 +4276,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Pool => {
                 if let Some(pool) = &mut self.pool {
                     pool.cancel(cookie);
+                }
+            }
+            Lane::Cpu => {
+                if let Some(cpu) = &mut self.cpu {
+                    cpu.cancel(cookie);
                 }
             }
         }
@@ -4576,6 +4609,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         if let Some(Flight {
@@ -4632,6 +4666,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         let GraphMemory::Heap(memory) = self
@@ -4807,6 +4842,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
         }
+        if let Some(cpu) = &mut self.cpu {
+            cpu.poll(&mut self.incoming, Wait::No).ok();
+        }
         self.sort_incoming();
     }
 
@@ -4851,19 +4889,44 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if self.slots.len() <= background {
                 return Ok(Wakeup::Idle);
             }
-            match (self.primary.backend(), &mut self.pool) {
-                (Some(_), _) => {
-                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
-                    self.sort_incoming();
-                }
-                (None, Some(pool)) => {
-                    pool.wait(&mut self.incoming, &self.wake)?;
-                    self.sort_incoming();
-                }
-                // No backend is active, so nothing can have been accepted.
-                (None, None) => return Ok(Wakeup::Idle),
+            // No backend that waits is active, so nothing can have been
+            // accepted.
+            if !self.wait_any()? {
+                return Ok(Wakeup::Idle);
             }
         }
+    }
+
+    /// Blocks until a backend has an event or a [`Remote`] wakes the
+    /// engine: in the primary, or, with none, on the channels of the pool
+    /// and `CpuBound` and the wakeup channel. `false` if no backend could
+    /// ever report anything.
+    fn wait_any(&mut self) -> Result<bool, Error> {
+        if self.primary.backend().is_some() {
+            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+        } else {
+            match (&mut self.pool, &mut self.cpu) {
+                (Some(pool), None) => pool.wait(&mut self.incoming, &self.wake)?,
+                (None, None) => return Ok(false),
+                (pool, Some(cpu)) => {
+                    let never = crossbeam_channel::never();
+                    let results = pool.as_ref().map_or(&never, |pool| pool.results());
+                    crossbeam_channel::select! {
+                        recv(results) -> event => {
+                            self.incoming.push_back(event.map_err(|_| Error::new(ErrorKind::Other))?);
+                        }
+                        recv(cpu.results()) -> event => {
+                            let event = event.map_err(|_| Error::new(ErrorKind::Other))?;
+                            cpu.received(event, &mut self.incoming);
+                        }
+                        // Only the engine's own sender could disconnect it.
+                        recv(self.wake) -> _ => {}
+                    }
+                }
+            }
+        }
+        self.sort_incoming();
+        Ok(true)
     }
 
     /// A handle that wakes [`wait_or_wake`](Self::wait_or_wake) from any
@@ -6232,6 +6295,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
+            cpu: self.cpu.as_mut(),
         };
         lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
@@ -6493,6 +6557,10 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             self.slots.leak();
             self.graphs.leak();
         }
+        // Before any field drops: `CpuPool`'s `Drop` waits for every copy
+        // rayon still runs, whose buffers (handoff ones included) must
+        // outlive it even when the drain failed and leaked them.
+        self.cpu = None;
         // Duplicates the caller kept see the mode registration found.
         // Nothing can report a failure here; the descriptor closes anyway.
         for (_, _, registered) in self.files.iter() {
@@ -6506,6 +6574,7 @@ struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     primary: &'a mut Primary<'env>,
     pool: Option<&'a mut Pool<'env>>,
+    cpu: Option<&'a mut CpuPool>,
 }
 
 impl Lanes<'_, '_> {
@@ -6528,6 +6597,9 @@ impl Lanes<'_, '_> {
             },
             Lane::Pool => {
                 self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
+            }
+            Lane::Cpu => {
+                self.cpu.as_deref_mut().map_or(Start::Declined, |cpu| cpu.start(cookie, request))
             }
         }
     }
@@ -6570,6 +6642,7 @@ enum Lane {
     Inline,
     Primary,
     Pool,
+    Cpu,
 }
 
 impl Lane {
@@ -6579,6 +6652,8 @@ impl Lane {
             Self::Inline
         } else if bit.contains(BackendMask::BLOCKING_POOL) {
             Self::Pool
+        } else if bit.contains(BackendMask::CPU_BOUND) {
+            Self::Cpu
         } else {
             Self::Primary
         }
@@ -10453,7 +10528,8 @@ mod tests {
     }
 
     /// Between two buffers the CPU copies: during `submit` up to
-    /// `INLINE_COPY_MAX`, on the blocking pool above.
+    /// `INLINE_COPY_MAX`, on the blocking pool above where `CpuBound` is
+    /// not active (`cpu_bound_takes_the_large_copies`).
     #[test]
     fn transfer_copies_between_buffers() {
         let max = usize_from(crate::cpu::INLINE_COPY_MAX);
@@ -10474,6 +10550,159 @@ mod tests {
             assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
             copied(&only(engine), &pattern, 16);
         });
+    }
+
+    /// `CpuBound` beside each primary, beside the pool alone, and with
+    /// neither, where the engine waits on its channel.
+    #[cfg(feature = "rayon")]
+    const CPU: [BackendMask; 5] = [
+        URING.union(BackendMask::CPU_BOUND),
+        EPOLL.union(BackendMask::CPU_BOUND),
+        POOL.union(BackendMask::CPU_BOUND),
+        BackendMask::CPU_BOUND,
+        BackendMask::CPU_BOUND.union(BackendMask::INLINE),
+    ];
+
+    /// Above `INLINE_COPY_MAX` rayon copies, in pieces on its threads for
+    /// a copy many chunks long; it declines smaller ones, so without
+    /// `Inline` nothing takes them.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cpu_bound_takes_the_large_copies() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        each(&CPU, |engine| {
+            for len in [max + 1, (1 << 20) + 5] {
+                let (pattern, op) = copy_op(len);
+                let ticket = engine.submit(op).expect("submit");
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::CpuBound), "{len}");
+                copied(&only(engine), &pattern, len);
+            }
+            let (pattern, op) = copy_op(max);
+            match engine.submit(op) {
+                Ok(ticket) => {
+                    assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::CpuBound));
+                    copied(&only(engine), &pattern, max);
+                }
+                Err(rejected) => {
+                    assert!(!engine.active_backends().contains(BackendMask::BLOCKING_POOL));
+                    assert!(!engine.active_backends().contains(BackendMask::INLINE));
+                    assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                }
+            }
+        });
+    }
+
+    /// Copies on rayon and on the pool at once, with no primary: the
+    /// engine waits on both channels and takes both, in any order.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cpu_bound_and_the_pool_finish_side_by_side() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        let config = config(POOL.union(BackendMask::CPU_BOUND));
+        Engine::scope(&PCB, &config, |engine| {
+            let (rayon_pattern, op) = copy_op(1 << 20);
+            let on_rayon = engine.submit(op).expect("rayon").cookie();
+            // A copy only the pool takes: `Inline`'s size, `Inline` absent.
+            let (pool_pattern, op) = copy_op(max);
+            let on_pool = engine.submit(op).expect("pool").cookie();
+            assert_eq!(engine.backend_of(on_pool), Some(Backend::BlockingPool));
+            for _ in 0..2 {
+                let done = engine.wait().expect("wait").expect("one in flight");
+                if done.cookie == on_rayon {
+                    copied(&done, &rayon_pattern, 1 << 20);
+                } else {
+                    copied(&done, &pool_pattern, max);
+                }
+            }
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+
+    /// Teardown waits for a copy rayon still runs: the scope returns once
+    /// it has posted, and nothing touches the buffers after.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn teardown_waits_for_rayon_copies() {
+        for backends in CPU {
+            Engine::scope(&PCB, &config(backends), |engine| {
+                let (_, op) = copy_op(8 << 20);
+                let _ticket = engine.submit(op).expect("submit");
+            })
+            .expect("engine");
+        }
+    }
+
+    /// The barrier itself: a `CpuPool` dropped with a copy whose event
+    /// nobody took (a failed drain) waits for it, so the buffers are
+    /// written in full before anything may free them.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_dropped_cpu_side_waits_for_its_copies() {
+        use crate::sys::Driver as _;
+        PCB.cpu_pool().expect("rayon");
+        let (wake, _woken) = crossbeam_channel::bounded(1);
+        let remote = Arc::new(RemoteShared {
+            requested: AtomicBool::new(false),
+            notifier: Notifier::None,
+            pool: wake,
+        });
+        let len = 8 << 20;
+        let (pattern, op) = copy_op(len);
+        let SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. } = op
+        else {
+            panic!("a copy")
+        };
+        let copy = MemCopy::new(&from, &to, u32::try_from(len).expect("small")).expect("valid");
+        let mut cpu = CpuPool::new(1, remote);
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::MemCopy, u24::new(0), 0);
+        assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
+        drop(cpu);
+        let mut to = to;
+        to.set_len(len);
+        assert_eq!(to.as_slice(), pattern.get(..len).expect("within"));
+    }
+
+    /// A cancel has no effect on a copy rayon took: it completes, both
+    /// buffers returned.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_cancelled_rayon_copy_completes() {
+        each(&CPU, |engine| {
+            let len = 1 << 20_u32;
+            let (pattern, op) = copy_op(len);
+            let ticket = engine.submit(op).expect("submit");
+            let _canceling = engine.cancel(ticket);
+            copied(&only(engine), &pattern, len);
+        });
+    }
+
+    /// A `Remote` wakes an engine whose only backend is `CpuBound`.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn a_remote_wakes_a_cpu_bound_engine() {
+        Engine::scope(&PCB, &config(BackendMask::CPU_BOUND), |engine| {
+            engine.remote().wake();
+            assert!(matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote));
+            let (pattern, op) = copy_op(1 << 16);
+            let _ticket = engine.submit(op).expect("submit");
+            engine.remote().wake();
+            let mut woken = false;
+            loop {
+                match engine.wait_or_wake().expect("wait") {
+                    Wakeup::Completion(done) => {
+                        copied(&done, &pattern, 1 << 16);
+                        break;
+                    }
+                    Wakeup::Remote => woken = true,
+                    Wakeup::Idle => panic!("a copy is in flight"),
+                }
+            }
+            // Reported before the completion, after it, or with it pending.
+            woken |= matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
+            assert!(woken);
+        })
+        .expect("engine");
     }
 
     /// A copy too large for `Inline` never spills into it: without the

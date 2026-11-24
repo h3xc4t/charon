@@ -207,6 +207,7 @@ Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
 | IOCP | `CancelIoEx` | `Canceled(NoEffect)` or `Canceled(Partial(n))` from the packet's byte count (`ERROR_OPERATION_ABORTED`), or the real result |
 | Timers (all) | Remove the deadline | `Canceled(NoEffect)` at once if it has not fired |
 | Blocking pool | Withdraw the job | `Canceled(NoEffect)` if no worker started it; otherwise the real result |
+| `CpuBound` | Nothing: a copy is bounded | The real result, as for `Inline` |
 
 No backend reports `Canceled(Committed)` yet. That value is for operations whose
 effect cannot be undone and that report no byte count (planned path
@@ -231,8 +232,8 @@ submission); *RIO* is sockets only with pre-pinned buffers; *IoRing* is the
 
 ## Backends
 
-`Backend` currently has 21 variants, one bit each in `BackendMask` (`u32`,
-leaving room for planned backends such as `CpuBound` and `RdmaVerbs`); bit
+`Backend` currently has 22 variants, one bit each in `BackendMask` (`u32`,
+leaving room for planned backends such as `RdmaVerbs`); bit
 position is priority. Drivers exist today for these:
 
 | Backend | Driver | Serves | Notes |
@@ -242,6 +243,7 @@ position is priority. Drivers exist today for these:
 | `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, accept/connect on non-blocking sockets, timeout, cancel | Used when io_uring is unavailable; declines regular files |
 | `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
 | `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle; no socket creation, accept, connect or shutdown yet (`AcceptEx`/`ConnectEx` are open) |
+| `CpuBound` | `cpu.rs` (`CpuPool`) | copies between two buffers above `INLINE_COPY_MAX` | `rayon` feature only; rayon's global pool, shared by every engine; declines everything else to the next backend (step 7) |
 | `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix; statx on Linux | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
 
 **Sockets.** `Socket` and `Accept` create descriptors that are always
@@ -502,7 +504,7 @@ Planned backend tiers fit into this priority order (lowest bit wins):
 
 An engine has at most one primary driver, which owns the thread's wait,
 plus the auxiliaries (`BackendMask::AUXILIARY`: `Inline` and
-`BlockingPool` today, `CpuBound` later). The engine maps a backend to its
+`CpuBound` and `BlockingPool`). The engine maps a backend to its
 driver through one function (`Lane::of`), so a new auxiliary is a new
 lane, not a new `if` in every call.
 
@@ -790,6 +792,9 @@ the caller creates it, before the scope, as a slab's free list is.
   slot, and packets pointing outside the array are ignored. The array is
   freed only when no operation is in flight. End of file and a broken pipe
   read as zero bytes, as on Unix.
+- **`CpuBound`** (`rayon` feature): one bounded `crossbeam-channel` of
+  results, as many entries as the engine has slots, allocated in
+  `Engine::scope`; rayon boxes one job per copy above `INLINE_COPY_MAX`.
 - **Blocking pool:** `crossbeam-channel` job and result channels, workers
   spawned with `std::thread::scope` that borrow a per-slot state array and
   the notifier. `Engine::scope` runs its closure only once every spawned
@@ -1144,10 +1149,11 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   on primaries other than io_uring (they arrive with `OpGraph`).
 - **`Inline` for `buf -> buf` work:** small copies/SIMD under the size
   threshold, once those operations exist.
-- **`CpuBound` backend:** scoped Rayon execution for parallelizable
-  unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
-  userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
-  unparallelizable copies or when Rayon is disabled.
+- **`CpuBound` backend:** Rayon execution, barriered inside the engine's
+  teardown, for parallelizable unbounded-runtime work: large `buf -> buf`
+  copies (built, step 7), SIMD transforms, hashing and userspace
+  AEAD/TLS/QUIC (planned), falling back to `BlockingPool` for
+  unparallelizable work or when the `rayon` feature is off.
 - **Hardware & offload probing (`HardwareCaps`):** the probe
   (`src/caps.rs`): CPU SIMD/crypto ISAs, Linux kTLS (a `TCP_ULP "tls"`
   attempt), DMA heaps (a heap opens) and RDMA. The first `Engine::scope`
@@ -1363,9 +1369,9 @@ Each phase unlocks the next without breaking earlier invariants:
       DMA heaps, RDMA). *Done:* taken once per process in `Engine::scope`,
       kept by the `ProcessControlBlock`, reported by
       `Engine::hardware_caps` (step 7, stage 1).
-   9. Add `Backend::CpuBound` (scoped/barriered Rayon pool + `BlockingPool`
-      fallback for unparallelizable work) and size-threshold routing between
-      `Inline` and `CpuBound`.
+   9. *(Done, step 7 stage 3.)* Add `Backend::CpuBound` (barriered Rayon
+      pool + `BlockingPool` fallback for unparallelizable work) and
+      size-threshold routing between `Inline` and `CpuBound`.
 4. **Graph / DAG execution layer:**
    10. *(Slices 1–3 of step 6 done: `OpGraph` / `OpBuilder` support
        standalone `SyscallOp`s and typed graph-owned intermediate buffer
@@ -1556,10 +1562,13 @@ it needs:
      overlaps; `len` above either buffer's length is `InvalidInput` at
      submit. A started copy runs to its end: a cancel request has no
      effect, as for `Inline`, because the work is bounded.
-   - *`CpuBound` backend.* `Backend::CpuBound`, bit just above
-     `BlockingPool` (bit order is priority, §7), an auxiliary lane
-     (`Lane::Cpu`) behind the optional `rayon` feature, off by default
-     (§12). Every engine of the process shares rayon's global pool, so
+   - *`CpuBound` backend.* `Backend::CpuBound`, the bit just below
+     `BlockingPool`'s, so it is offered first (bit order is priority,
+     §7), an auxiliary lane (`Lane::Cpu`) behind the optional `rayon`
+     feature, off by default (§12). The variant and its mask bit exist
+     in every build, so no bit moves with the feature; only
+     `BackendMask::IMPLEMENTED` adds it, and without the feature the
+     engine's lane is an uninhabited stub. Every engine of the process shares rayon's global pool, so
      the threads are never oversubscribed by one pool per engine: cutting
      context switches is one of charon's main goals (user ruling,
      journal `COMPLETION-ENGINE:0155`, overriding `0154` item 3). The
@@ -1569,17 +1578,35 @@ it needs:
      not try again. Its size is the process's, so there is no `Config`
      field: rayon's own (`RAYON_NUM_THREADS`, else the available
      parallelism), or whatever the caller built before the first engine,
-     which charon adopts. Whether `build_global`'s error tells adoption
-     from a failure to start threads is checked against rayon's source in
-     stage 3; a pool that cannot start is `Engine::scope`'s error, never
-     a lazy panic later. The pool is rayon's state, not charon's: the one
-     exception to §11's "no global state", ruled by the user. A large
-     copy is split into chunks copied in parallel; the last chunk to
-     finish posts the result on a `crossbeam-channel` and only then wakes
-     the primary's notifier (post, then notify, §11). Teardown drains
-     every copy of that engine before the scope returns, so no task
-     outlives the scope or the buffers it reads (§8; leak if quiescence
-     fails, never free).
+     which charon adopts. *Checked* (stage 3, rayon-core 1.13.0
+     `registry.rs`): `build_global`'s error has an I/O `source` only when
+     threads failed to start; "already initialized" has none, and comes
+     both from adoption and from an earlier failed attempt, which
+     consumes rayon's `Once` and leaves no pool (the first `spawn` would
+     then panic). So `cpu::start_pool` returns the I/O error, and on the
+     sourceless one asks `rayon::current_num_threads` under
+     `catch_unwind`: a panic there is `ErrorKind::Other`. A pool that
+     cannot start is `Engine::scope`'s error, never a lazy panic later.
+     The pool is rayon's state, not charon's: the one exception to §11's
+     "no global state", ruled by the user. A copy above
+     `INLINE_COPY_MAX` is one `rayon::spawn`; inside it the copy splits
+     in halves (`cpu::halves`, Kani-proven to cover it exactly) with
+     `rayon::join` until each piece is at most 64 KiB (an estimate,
+     §15), and once every piece is done the task posts the result on a
+     `crossbeam-channel` and only then wakes the engine (post, then
+     notify, §11). A task is `'static` (nothing joins the global pool),
+     so it owns its sender and the engine's `RemoteShared` (the `Arc`
+     behind `Remote`, whose notifier duplicate outlives the scope); a
+     panic in it is caught and reported as `Other` with an unknown
+     effect, since rayon aborts on an uncaught one. Teardown drains every
+     copy of that engine before the scope returns; when the drain fails
+     and the buffers leak, `CpuPool`'s `Drop` still waits for each copy
+     not yet received, so no task outlives the scope or memory borrowed
+     for it (§8; leak if quiescence fails, never free). A cancel has no
+     effect on a copy rayon took, as for `Inline`: it is bounded. With
+     no primary the engine selects on the pool's channel, `CpuBound`'s
+     and the wakeup channel; with neither pool nor primary, on
+     `CpuBound`'s alone.
    - *Without `rayon`.* `CpuBound` is absent from the active set and
      the blocking pool runs the large copy: a memory copy always
      terminates, so §11 holds. `plan_caps().cpu_bound` stays `false`
@@ -1613,7 +1640,7 @@ it needs:
      `Engine::scope` and `hardware_caps()`, the probe taken once per
      process and kept by the `ProcessControlBlock` (`caps::Probed`); (2) *(done)* buffer to buffer `Transfer`: `Inline`
      up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
-     row and `docs/coverage.md`; (3) `Backend::CpuBound` with the `rayon`
+     row and `docs/coverage.md`; (3) *(done)* `Backend::CpuBound` with the `rayon`
      feature, the global pool started from the `ProcessControlBlock`,
      its lane and post-then-notify, taking the large copies, AGENTS §11
      and §0 updated for the ruled exception, with the command list run once more with `--features rayon`

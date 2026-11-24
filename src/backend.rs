@@ -62,6 +62,10 @@ flat_enum! {
         PosixSelect,
         /// Signal-driven I/O (`SIGIO`).
         PosixSigio,
+        /// Rayon's global pool (`rayon` feature): parallel CPU work on
+        /// memory the engine holds, which it declines to the blocking pool
+        /// when it cannot split it.
+        CpuBound,
         /// User-space pool of blocking worker threads.
         BlockingPool,
     }
@@ -130,6 +134,8 @@ bitflags! {
         const POSIX_SELECT = Backend::PosixSelect.mask().bits();
         /// See [`Backend::PosixSigio`].
         const POSIX_SIGIO = Backend::PosixSigio.mask().bits();
+        /// See [`Backend::CpuBound`].
+        const CPU_BOUND = Backend::CpuBound.mask().bits();
         /// See [`Backend::BlockingPool`].
         const BLOCKING_POOL = Backend::BlockingPool.mask().bits();
 
@@ -176,12 +182,13 @@ impl BackendMask {
         } else {
             Self::empty()
         };
-        primary.union(Self::INLINE).union(Self::BLOCKING_POOL)
+        let cpu = if cfg!(feature = "rayon") { Self::CPU_BOUND } else { Self::empty() };
+        primary.union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
     };
 
-    /// Backends that run beside the primary: `Inline` and the blocking
-    /// pool. Neither owns the engine's wait.
-    pub const AUXILIARY: Self = Self::INLINE.union(Self::BLOCKING_POOL);
+    /// Backends that run beside the primary: `Inline`, `CpuBound` and the
+    /// blocking pool. None owns the engine's wait.
+    pub const AUXILIARY: Self = Self::INLINE.union(Self::CPU_BOUND).union(Self::BLOCKING_POOL);
 
     /// Backends that own the engine's wait: at most one of them is active.
     pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
@@ -275,8 +282,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // so it never waits on a peer.
         K::CopyFileRange => B::BLOCKING_POOL,
         // A CPU copy between two buffers: small ones during `submit`,
-        // larger ones on a thread, so the engine's own never stalls.
-        K::MemCopy => B::INLINE.union(B::BLOCKING_POOL),
+        // larger ones on rayon's threads, or the pool's without `rayon`,
+        // so the engine's own never stalls.
+        K::MemCopy => B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL),
         // Lowered to one of these at submit, and routed as that one.
         K::Transfer => {
             let mut mask = B::empty();
@@ -450,7 +458,9 @@ mod tests {
     #[test]
     fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
         let primaries = BackendMask::IMPLEMENTED & BackendMask::PRIMARY;
-        assert!(BackendMask::IMPLEMENTED.contains(BackendMask::AUXILIARY));
+        assert!(
+            BackendMask::IMPLEMENTED.contains(BackendMask::INLINE | BackendMask::BLOCKING_POOL)
+        );
         assert!(!BackendMask::PRIMARY.intersects(BackendMask::AUXILIARY));
         assert_eq!(BackendMask::PRIMARY | BackendMask::AUXILIARY, BackendMask::all());
         if cfg!(target_os = "linux") {
@@ -498,6 +508,22 @@ mod tests {
             select(SyscallOpKind::ResolveDns, BackendMask::BLOCKING_POOL),
             Some(Backend::BlockingPool)
         );
+    }
+
+    /// A large copy goes to rayon before the blocking pool, and to the
+    /// pool without it; nothing else is offered to `CpuBound`.
+    #[test]
+    fn copies_prefer_cpu_bound_to_the_pool() {
+        use BackendMask as B;
+        let both = B::CPU_BOUND | B::BLOCKING_POOL;
+        let order: heapless::Vec<_, { Backend::COUNT }> =
+            candidates(SyscallOpKind::MemCopy, both).collect();
+        assert_eq!(order, [Backend::CpuBound, Backend::BlockingPool]);
+        assert_eq!(select(SyscallOpKind::MemCopy, B::BLOCKING_POOL), Some(Backend::BlockingPool));
+        for kind in SyscallOpKind::ALL {
+            let expected = matches!(kind, SyscallOpKind::MemCopy | SyscallOpKind::Transfer);
+            assert_eq!(capable(kind).contains(B::CPU_BOUND), expected, "{kind:?}");
+        }
     }
 
     /// Realistic fully-built active sets: every operation that has no route

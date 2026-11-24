@@ -32,7 +32,9 @@ opt-in will open.
 
 Each column is the backend as built for the system named. Only the Linux
 columns run in tests; the kqueue and IOCP columns, and the pool on other
-systems, are type-checked, not executed. `Engine::supports` answers from
+systems, are type-checked, not executed. `CpuBound` is the same on
+every system and exists only with the `rayon` feature; without it the
+pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
@@ -41,59 +43,59 @@ allows, clamped) are in `docs/quirks.md` only.
 ## Matrix
 
 <!-- matrix:begin -->
-| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple, BSD) | IOCP | pool (Windows) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `Write` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `ReadFixed` | – | – | P | – | P | – | – | P | – | P |
-| `WriteFixed` | – | – | P | – | P | – | – | P | – | P |
-| `Readv` | – | – | N | N | N T1? | N | N | N T1? | – | P T1? |
-| `Writev` | – | – | N | N | N T1? | N | N | N T1? | – | P T1? |
-| `ReadvFixed` | – | – | P | – | P | – | – | P | – | P |
-| `WritevFixed` | – | – | P | – | P | – | – | P | – | P |
-| `ReadDirect` | – | – | N | – | N | – | – | N | N | N |
-| `WriteDirect` | – | – | N | – | N | – | – | N | N | N |
-| `ReadvDirect` | – | – | N | – | N | – | – | N | N | N |
-| `WritevDirect` | – | – | N | – | N | – | – | N | N | N |
-| `FsSync` | – | – | N | – | N | – | – | N | P | N |
-| `Fallocate` | – | – | N | – | N | – | – | P | – | P |
-| `OpenAt` | – | – | N | – | N | – | – | N | – | P |
-| `Close` | – | – | N | – | N | – | – | N | – | P |
-| `Statx` | – | – | N | – | N | – | – | P | – | P |
-| `UnlinkAt` | – | – | N | – | N | – | – | N | – | P |
-| `RenameAt` | – | – | N | – | N | – | – | N | – | P |
-| `MkdirAt` | – | – | N | – | N | – | – | N | – | P |
-| `WatchVnode` | – | – | P | P | – | P | P | – | P | – |
-| `Socket` | N | P | N | – | N | – | – | N | – | P |
-| `Accept` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
-| `AcceptMultishot` | – | – | N | P | – | P | P | – | P | – |
-| `Connect` | – | – | N | N | R T1? | N | N | R T1? | P | R T1? |
-| `Bind` | N | P | P | – | – | – | – | – | – | – |
-| `Listen` | N | P | P | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | R T1? | P | N | R T1? | N | R T1? |
-| `Recv` | – | – | N | N | R T1? | N | N | R T1? | N | R T1? |
-| `RecvMultishot` | – | – | N | P | – | P | P | – | P | – |
-| `SendZeroCopy` | – | – | N T1 | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
-| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | N | – | – | N | P | P |
-| `Splice` | – | – | N | P | P | – | – | P | – | P |
-| `Tee` | – | – | N | P | P | – | – | P | – | P |
-| `CopyFileRange` | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
-| `MemCopy` | N | N | – | – | N | – | – | N | – | N |
-| `Transfer` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `MemAdvise` | – | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
-| `VmCommit` | – | – | – | – | N T1 | – | – | R T1 | – | N |
-| `VmDecommit` | – | – | – | – | N | – | – | P | – | N |
-| `MemMap` | – | – | – | – | N T2 | – | – | P T2? | – | P T2? |
-| `MemUnmap` | – | – | – | – | N | – | – | P | – | P |
-| `MsgRing` | – | – | P | P | – | P | P | – | P | – |
-| `Timeout` | N | N | N | N | R T1? | N | N | R T1? | N | R T1? |
-| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – |
-| `SignalWait` | – | – | N | N | – | R T1 | N | – | N T1 | – |
-| `FutexWait` | – | – | P | – | P | – | – | P | – | P |
-| `FutexWake` | – | – | P | – | P | – | – | P | – | P |
-| `AsyncCancel` | – | – | N | N | N | N | N | N | N | N |
-| `ResolveDns` | – | – | – | – | R T1 | – | – | R T1 | N | R T1? |
+| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple, BSD) | IOCP | pool (Windows) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N | N T1? |
+| `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N | N T1? |
+| `ReadFixed` | – | – | P | – | – | P | – | – | P | – | P |
+| `WriteFixed` | – | – | P | – | – | P | – | – | P | – | P |
+| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | – | P T1? |
+| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | – | P T1? |
+| `ReadvFixed` | – | – | P | – | – | P | – | – | P | – | P |
+| `WritevFixed` | – | – | P | – | – | P | – | – | P | – | P |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | P | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | P | – | P |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | – | P |
+| `Close` | – | – | N | – | – | N | – | – | N | – | P |
+| `Statx` | – | – | N | – | – | N | – | – | P | – | P |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | – | P |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | – | P |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | – | P |
+| `WatchVnode` | – | – | P | P | – | – | P | P | – | P | – |
+| `Socket` | N | P | N | – | – | N | – | – | N | – | P |
+| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | P | R T1? |
+| `AcceptMultishot` | – | – | N | P | – | – | P | P | – | P | – |
+| `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | P | R T1? |
+| `Bind` | N | P | P | – | – | – | – | – | – | – | – |
+| `Listen` | N | P | P | – | – | – | – | – | – | – | – |
+| `Send` | – | – | N | N | – | R T1? | P | N | R T1? | N | R T1? |
+| `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | N | R T1? |
+| `RecvMultishot` | – | – | N | P | – | – | P | P | – | P | – |
+| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | P | P |
+| `Splice` | – | – | N | P | – | P | – | – | P | – | P |
+| `Tee` | – | – | N | P | – | P | – | – | P | – | P |
+| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
+| `MemCopy` | N | N | – | – | N | N | – | – | N | – | N |
+| `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
+| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | P T2? | – | P T2? |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | – | P T2? |
+| `MemUnmap` | – | – | – | – | – | N | – | – | P | – | P |
+| `MsgRing` | – | – | P | P | – | – | P | P | – | P | – |
+| `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | N | R T1? |
+| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – |
+| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | N T1 | – |
+| `FutexWait` | – | – | P | – | – | P | – | – | P | – | P |
+| `FutexWake` | – | – | P | – | – | P | – | – | P | – | P |
+| `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N |
+| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | N | R T1? |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -137,8 +139,9 @@ descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
 Q5; `mprotect(2)` with `madvise(2)`, a commit on the kqueue systems only
 with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
 `mmap(2)` with `MAP_FIXED`, on Linux only so far); `MemCopy`, a copy
-between two buffers, is the CPU's, run `Inline` up to 4 KiB and on the
-pool above.
+between two buffers, is the CPU's, run `Inline` up to 4 KiB and above
+it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
+without it.
 
 <!-- uring:begin -->
 35 of 63 opcodes have a kind.

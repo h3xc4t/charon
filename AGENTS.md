@@ -42,7 +42,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select`; `TRANSFER_ROUTES`, the kinds a `Transfer` lowers to |
 | `src/caps.rs` | `HardwareCaps`: CPU ISA and kernel offload capabilities attempted, never inferred (`KTLS` by a `TCP_ULP` attempt); `Probed`, the result the `ProcessControlBlock` keeps: the first `Engine::scope` probes, every engine reports it (`Engine::hardware_caps`) |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
-| `src/cpu.rs` | CPU work on memory the engine holds: `MemCopy`, the copy a buffer-to-buffer `Transfer` lowers to, checked when described (`cpu_view`, both lengths) and run `Inline` up to `INLINE_COPY_MAX` (4 KiB) or on the blocking pool |
+| `src/cpu.rs` | CPU work on memory the engine holds: `MemCopy`, the copy a buffer-to-buffer `Transfer` lowers to, checked when described (`cpu_view`, both lengths) and run `Inline` up to `INLINE_COPY_MAX` (4 KiB), above it on `CpuBound` or, without the `rayon` feature, the blocking pool; `CpuPool`, the `CpuBound` driver (`rayon` feature; an uninhabited stub without it): copies split in halves (`halves`, proven) on rayon's global pool, started once by `start_pool` from the `ProcessControlBlock`, post then notify through the engine's `RemoteShared`, a teardown barrier on copies not yet received |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
 | `src/direct.rs` | `DirectAlign`: power-of-two `O_DIRECT` / unbuffered I/O alignment validator (memory, file offset, transfer length, optional `max_io_bytes`) |
@@ -108,6 +108,14 @@ cargo publish --dry-run              # what crates.io would receive
 actionlint                           # after changing .github/workflows
 ```
 
+With the `rayon` feature, run `clippy --all-targets`, `check-targets`,
+`test --lib` (both profiles), `doc`, Miri and the MSRV check once more
+with `--features rayon`; CI does. Miri with `rayon` runs under
+`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks"`:
+crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
+its own list (`internal.rs:567`), not in charon's code; rayon's global
+threads never exit, which `-Zmiri-ignore-leaks` allows.
+
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
 `cargo kani`, whose proofs need more memory than a hosted runner has. It
 runs on the development machine: a commit that
@@ -144,7 +152,8 @@ reason. Anything not listed here follows the guide.
 |---|---|---|
 | Libraries are `#![no_std]` (§8.1) | `std` crate | Threads, `OwnedFd`/`OwnedHandle`, `std::thread::scope` and OS errors are the job. Still write `core::` paths where an item lives there (`std_instead_of_core`) |
 | `Vec`, `VecDeque`, `Box` banned (§2.2) | Allowed, sized in `Engine::scope`, where the size is only known at run time | Host-side engine allocated once at start-up; per-operation allocation needs a reason (§8). A collection whose bound is a constant is `heapless` (guide §10). `HashMap` and `HashSet` stay banned: per-operation state is slot-indexed |
-| `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files; one `Arc` per engine behind `Remote`; `task`'s waker | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy`. `std::task::Wake` needs `Arc`, and a `Remote` inside a `'static` waker cannot borrow from the scope |
+| `Arc` banned (§2.2) | `Arc<OwnedDescriptor>` for registered files; one `Arc` per engine behind `Remote`, which `CpuBound`'s tasks also hold; `task`'s waker | Registration is dynamic, so workers cannot borrow a descriptor from the scope; the strong count is also what makes `unregister` report `Busy`. `std::task::Wake` needs `Arc`, and a `Remote` inside a `'static` waker cannot borrow from the scope, nor can a rayon task, which nothing joins |
+| No global state (guide §10) | Rayon's global pool, with the `rayon` feature (`CpuBound`); the `ProcessControlBlock` records that the first engine started it | One pool for every engine cuts context switches, a main goal (user ruling, journal `COMPLETION-ENGINE:0155`); the pool is rayon's state, not charon's |
 | `Rc<RefCell<_>>` banned (§8.5) | Used by `task::Driver` | Futures on one thread share one engine; the borrow never crosses a waker call |
 | `panic = "abort"` in release (§2.1) | Unwinding kept | `Engine::scope` promises teardown (drain, join) when the closure panics, and tests check it |
 | Error enums via `thiserror` (§5.1) | `Error { kind: ErrorKind, os_code }` | One normalised kind plus the raw OS code across three platforms; no dependency needed. `ErrorKind` is `#[non_exhaustive]` |
@@ -616,15 +625,18 @@ message or wakeup mechanism, not shared mutable state.
   process, not to one engine (today: the Windows console handler's
   blocked and pending signals, armed waits and ports, whether
   Winsock is started, the sockets registration made non-blocking
-  with how many registrations need them so, and the hardware probe's
-  result), lives in a
+  with how many registrations need them so, the hardware probe's
+  result, and whether rayon's global pool was started), lives in a
   `ProcessControlBlock`: private interior-mutable fields, `const fn
   new()`, allocated by the user (a `static`, or the stack) and passed to
   every engine by shared reference (`Engine::scope`). Its documentation
   says every engine of the process must get the same block; engines on
   different blocks disagree about state the system has once and behave
   erratically. No `static`, `OnceLock` or `thread_local!` holds state in
-  the library. The one exception is a system callback without a context
+  the library. The one exception besides the next is rayon's global pool
+  (`rayon` feature, `CpuBound`), ruled by the user to cut context
+  switches (journal `COMPLETION-ENGINE:0155`): it is rayon's state, not
+  charon's; the block records that the first engine started it. The one exception is a system callback without a context
   argument (the console handler): it reaches the block through one
   `static` pointer, set once by a call that takes `&'static self`
   (blocking signals); a different block is then rejected.
@@ -662,7 +674,10 @@ message or wakeup mechanism, not shared mutable state.
 - **`CpuBound` (Rayon) tasks share the scope invariant.** Any Rayon task
   touching `RawBuf` must be scoped or barriered inside `Engine::scope` so
   teardown cannot exit while a task still accesses in-flight memory (leak if
-  quiescence fails; never free early).
+  quiescence fails; never free early). Tasks on the global pool are
+  `'static`: they own their event sender and the engine's `RemoteShared`,
+  and `CpuPool`'s `Drop` waits for every copy whose event the engine has
+  not received.
 - **Nothing in the blocking pool may block indefinitely.** Workers only get
   storage descriptors or bounded unparallelizable work; a new pool operation
   must justify why it always terminates. Outside an opt-in tier (§18): a
@@ -707,10 +722,11 @@ next to it in `Cargo.toml`. Enable features one at a time, with
 | `bitbybit` + `arbitrary-int` | Bit fields with width-checked `uN` types |
 | `portable-atomic` | Atomics whose backend the user picks through features (§11); `core`'s fix it |
 | `heapless` | Collections whose bound is a constant, with no allocation (guide §10): `AddrBuf`'s addresses, the UTF-16 host of a Windows lookup |
+| `rayon` (optional, `rayon` feature) | Work-stealing threads that split one copy across cores, for `CpuBound`; `std` has no such pool |
 | `libc` (Linux, kqueue targets) | `signalfd(2)`, `pthread_sigmask(3)` and `sigtimedwait(2)` (`sigpending`, `sigwait` on Apple systems), which `rustix` lacks (`SignalWait`); `getaddrinfo(3)`, which `rustix` lacks and `std` wraps losing its errors (`ResolveDns`); `prctl(PR_SET_VMA_ANON_NAME)`, whose `rustix` wrapper takes the range as a slice (decision 37); `fcntl(F_KINFO)` on FreeBSD and `proc_pidfdinfo(3)` on macOS, a socket's identity, which `rustix` lacks (decision 38, Q8); byte transfers through a raw address, since `rustix` takes only slices and a `KernelSource` must never become one |
 
 Planned optional crates (architecture decisions 22–23), each behind its own
-feature: `rayon` (`CpuBound`), `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
+feature: `quinn-proto` (`quic`), RustCrypto `aes-gcm`,
 `chacha20poly1305` and `sha2` (`crypto`), `tokio` and `async-io` (adapters).
 `bbqueue` is a candidate for byte streams with one writer and one reader
 (protocol receive framing, `CpuBound` byte pipes), not for any queue

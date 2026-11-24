@@ -42,6 +42,9 @@ use crate::op::SignalSet;
 pub struct ProcessControlBlock {
     /// The hardware probe, taken once for every engine (`caps`).
     caps: crate::caps::Probed,
+    /// Whether rayon's global pool runs for `CpuBound` (`cpu::start_pool`).
+    #[cfg(feature = "rayon")]
+    cpu_pool: portable_atomic::AtomicBool,
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
@@ -76,6 +79,8 @@ impl ProcessControlBlock {
     pub const fn new() -> Self {
         Self {
             caps: crate::caps::Probed::new(),
+            #[cfg(feature = "rayon")]
+            cpu_pool: portable_atomic::AtomicBool::new(false),
             #[cfg(windows)]
             console: crate::sys::console::Block::new(),
             #[cfg(windows)]
@@ -155,13 +160,24 @@ impl ProcessControlBlock {
         Ok(self.console.blocked(signals))
     }
 
-    /// The sockets registration made non-blocking, for readiness
-    /// primaries.
     /// The process's hardware capabilities, probed by the first caller.
     pub(crate) fn hardware_caps(&self) -> crate::caps::HardwareCaps {
         self.caps.get()
     }
 
+    /// Starts rayon's global pool for `CpuBound`, or adopts the one the
+    /// caller built, once for every engine of the process.
+    ///
+    /// # Errors
+    ///
+    /// If the pool's threads could not start ([`crate::cpu::start_pool`]).
+    #[cfg(feature = "rayon")]
+    pub(crate) fn cpu_pool(&self) -> Result<(), Error> {
+        crate::cpu::start_pool(&self.cpu_pool)
+    }
+
+    /// The sockets registration made non-blocking, for readiness
+    /// primaries.
     #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const fn modes(&self) -> &crate::sys::modes::Lock {
         &self.modes

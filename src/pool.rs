@@ -784,6 +784,12 @@ impl<'env> Pool<'env> {
         }
     }
 
+    /// The channel the workers' results arrive on, for an engine that
+    /// selects on it beside `CpuBound`'s.
+    pub(crate) const fn results(&self) -> &Receiver<Event> {
+        &self.results
+    }
+
     /// Blocks until one result arrives or `wake` is signalled, then takes
     /// whatever else is ready.
     pub(crate) fn wait(

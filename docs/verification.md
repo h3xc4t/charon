@@ -103,10 +103,10 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 75 harnesses on the development machine
+Run with `cargo kani --lib`: 76 harnesses on the development machine
 (x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
 covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, twelve in `graph/repeat.rs`,
-one in `direct.rs`, two in `stream.rs`,
+one in `direct.rs`, one in `cpu.rs`, two in `stream.rs`,
 and 46 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
@@ -119,6 +119,7 @@ and 46 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | | `any_bits_decode_safely` | Any 64 bits decode to a kind exactly when the low byte is a valid discriminant |
 | `num.rs` | `usize_from_is_lossless`, `u64_from_usize_is_lossless`, `split_u64_recombines` | The casts and splits lose nothing |
 | `direct.rs` | `direct_alignment_enforces_mem_offset_and_len` | For every power-of-two `mem_align`, `offset_align`, `len_align` (`1..=65536`), optional `max_io_bytes`, symbolic strict-provenance address `addr: usize`, `len: usize`, and `offset: u64`, `DirectAlign::check_single` admits iff all mathematical `%` alignment checks and `max_io_bytes` hold (returning `InvalidInput` otherwise), and non-zero/non-power-of-two inputs are rejected. Negative control: omitting `check_offset` in `DirectAlign::check_single` |
+| `cpu.rs` | `halves_cover_exactly` | For every `u32` length, the two halves a `CpuBound` copy splits into add up to it exactly and differ by at most one byte, so the split covers the copy and ends |
 | | `round_up_to_millis_never_fires_early` | Never shorter, less than 1 ms longer, whole milliseconds unless saturated at `Duration::MAX` |
 | | `element_index_is_exact_for_*`, `element_index_rejects_zero_sizes` | `Some(i)` exactly for the address of element `i`, for element sizes 3, 32 (`OVERLAPPED`) and 4096 |
 | `slots.rs` | `new_tables_are_valid` | A new table is empty, its free list complete |

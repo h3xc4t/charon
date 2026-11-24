@@ -1194,7 +1194,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// in [`Done::Transfer`].
     ///
     /// Between two buffers the CPU copies exactly `len` bytes: during
-    /// `submit` up to `INLINE_COPY_MAX` (4 KiB), else on the blocking pool.
+    /// `submit` up to `INLINE_COPY_MAX` (4 KiB), else on `CpuBound`, rayon's
+    /// threads (`rayon` feature), or the blocking pool.
     /// It is rejected with [`ErrorKind::InvalidInput`] if `len` exceeds the
     /// source's `len` or the destination's capacity, or if the source's
     /// [`KernelSource::cpu_view`] does

@@ -1,6 +1,8 @@
 //! Work the CPU does on memory the engine holds: today, the copy between
 //! two buffers that a `Transfer` lowers to ([`MemCopy`]), run `Inline` up
-//! to [`INLINE_COPY_MAX`] bytes and on the blocking pool above.
+//! to [`INLINE_COPY_MAX`] bytes and above it on rayon's global pool
+//! (`CpuBound`, `rayon` feature), split across its threads, or on the
+//! blocking pool without it.
 //!
 //! The engine passes only raw addresses here, as it does to the kernel: a
 //! [`KernelSource`] never becomes a slice (AGENTS §9). What makes the
@@ -26,7 +28,8 @@ use crate::sys::RawBuf;
 pub(crate) const INLINE_COPY_MAX: u32 = 4 * 1024;
 
 /// A copy of `len` bytes from one buffer into another, checked: only
-/// [`MemCopy::new`] makes one.
+/// [`MemCopy::new`] makes one, and `split` divides one into pieces, each a
+/// sub-range of both checked ranges, disjoint from the other piece.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MemCopy {
     /// `len` bytes the CPU may load.
@@ -64,17 +67,34 @@ impl MemCopy {
         self.from.len
     }
 
+    /// The first `low` bytes and the rest, as two copies.
+    #[cfg(feature = "rayon")]
+    fn split(self, low: u32) -> Option<(Self, Self)> {
+        let high = self.len().checked_sub(low)?;
+        let head = Self { from: self.from.subrange(0, low)?, to: self.to.subrange(0, low)? };
+        let tail = Self { from: self.from.subrange(low, high)?, to: self.to.subrange(low, high)? };
+        Some((head, tail))
+    }
+
     /// Copies the bytes, and returns how many.
     pub(crate) const fn run(self) -> u32 {
         // SAFETY: `new` checked that the CPU may load `len` bytes at
-        // `from` and store `len` bytes at `to` (`cpu_view`, both lengths);
-        // the two are distinct buffers, and a `KernelSource`'s memory lies
+        // `from` and store `len` bytes at `to` (`cpu_view`, both lengths),
+        // and a piece from `split` lies inside those ranges, apart from the
+        // other piece, which may run at the same time; the two buffers are
+        // distinct, and a `KernelSource`'s memory lies
         // in no other allocation, so the ranges are disjoint; the engine
         // holds both, untouched, until this copy's event is taken, which is
         // after this call.
         unsafe { copy(self.from, self.to) }
     }
 }
+
+// SAFETY: a copy names two ranges of buffers the engine holds, untouched,
+// until its event is taken (`MemCopy::run`); the `KernelSource` contract
+// lets their addresses be used from any thread. The pool's workers and
+// rayon's threads run it there.
+unsafe impl Send for MemCopy {}
 
 /// Copies `from.len` bytes from `from` into `to`, and returns that count.
 ///
@@ -90,6 +110,289 @@ const unsafe fn copy(from: RawBuf, to: RawBuf) -> u32 {
         core::ptr::copy_nonoverlapping(from.ptr.as_ptr(), to.ptr.as_ptr(), usize_from(from.len));
     }
     from.len
+}
+
+/// The two halves a copy of `len` bytes splits into: equal, or the second
+/// one byte longer, together exactly `len`.
+#[cfg(any(feature = "rayon", kani))]
+const fn halves(len: u32) -> (u32, u32) {
+    let low = len / 2;
+    (low, len.abs_diff(low))
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) use parallel::{CpuPool, start_pool};
+
+/// Without `rayon` there is no `CpuBound` side: the engine's is always
+/// `None`, and its uses compile unchanged.
+#[cfg(not(feature = "rayon"))]
+#[derive(Debug)]
+pub(crate) enum CpuPool {}
+
+#[cfg(not(feature = "rayon"))]
+impl CpuPool {
+    pub(crate) const fn results(&self) -> &crossbeam_channel::Receiver<crate::sys::Event> {
+        match *self {}
+    }
+
+    pub(crate) const fn received(
+        &mut self,
+        _event: crate::sys::Event,
+        _out: &mut alloc::collections::VecDeque<crate::sys::Event>,
+    ) {
+        match *self {}
+    }
+}
+
+#[cfg(not(feature = "rayon"))]
+impl crate::sys::Driver for CpuPool {
+    fn backend(&self) -> crate::backend::Backend {
+        match *self {}
+    }
+
+    fn supports(&self, _kind: crate::op::SyscallOpKind) -> bool {
+        match *self {}
+    }
+
+    fn start(
+        &mut self,
+        _cookie: crate::cookie::CompletionCookie,
+        _request: &crate::sys::Request<'_>,
+    ) -> crate::sys::Start {
+        match *self {}
+    }
+
+    fn cancel(&mut self, _cookie: crate::cookie::CompletionCookie) {
+        match *self {}
+    }
+
+    fn poll(
+        &mut self,
+        _out: &mut alloc::collections::VecDeque<crate::sys::Event>,
+        _wait: crate::sys::Wait,
+    ) -> Result<(), Error> {
+        match *self {}
+    }
+}
+
+/// `CpuBound`: copies run on rayon's global pool, which every engine of the
+/// process shares (journal `COMPLETION-ENGINE:0155`).
+#[cfg(feature = "rayon")]
+mod parallel {
+    use alloc::collections::VecDeque;
+    use alloc::sync::Arc;
+    use core::panic::AssertUnwindSafe;
+    use portable_atomic::{AtomicBool, Ordering};
+    use std::panic::catch_unwind;
+
+    use crossbeam_channel::{Receiver, Sender};
+
+    use super::{INLINE_COPY_MAX, MemCopy, halves};
+    use crate::backend::Backend;
+    use crate::cookie::CompletionCookie;
+    use crate::coverage::{self, Os};
+    use crate::engine::RemoteShared;
+    use crate::error::{Error, ErrorKind};
+    use crate::op::SyscallOpKind;
+    use crate::sys::{Driver, Event, Moved, Request, Start, Wait};
+
+    /// Largest piece one rayon task copies; larger copies split in halves
+    /// until each piece fits. An estimate until measured (AGENTS §15).
+    const CHUNK: u32 = 64 * 1024;
+
+    /// Starts rayon's global pool, or adopts the one already running, once
+    /// for every engine: `started` is the `ProcessControlBlock`'s.
+    ///
+    /// `build_global` fails with no `source` when a global pool was
+    /// already set up: by the caller, or by another engine at the same
+    /// time (rayon's `Once` makes it wait for that one). Its I/O error is
+    /// a failure to start threads. A first attempt that failed also
+    /// consumes the `Once`, so a later one reports "already initialized"
+    /// with no pool behind it; asking the pool its size tells, since
+    /// rayon panics there instead of starting one.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error that kept rayon's threads from starting, or
+    /// [`ErrorKind::Other`] if an earlier attempt left no pool.
+    pub(crate) fn start_pool(started: &AtomicBool) -> Result<(), Error> {
+        // Acquire pairs with the Release store below.
+        if started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Err(error) = rayon::ThreadPoolBuilder::new().build_global() {
+            let io = core::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<std::io::Error>());
+            if let Some(io) = io {
+                return Err(Error::from(std::io::Error::new(io.kind(), error.to_string())));
+            }
+            catch_unwind(rayon::current_num_threads).map_err(|_| Error::new(ErrorKind::Other))?;
+        }
+        started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Copies `copy`, in halves on rayon's threads while it is larger than
+    /// [`CHUNK`].
+    fn run_parallel(copy: MemCopy) {
+        let (low, _) = halves(copy.len());
+        match copy.split(low) {
+            Some((head, tail)) if copy.len() > CHUNK => {
+                rayon::join(move || run_parallel(head), move || run_parallel(tail));
+            }
+            _ => {
+                copy.run();
+            }
+        }
+    }
+
+    /// A rayon task: copies, posts the event, then wakes the engine.
+    fn copy_and_post(
+        copy: MemCopy,
+        cookie: CompletionCookie,
+        done: &Sender<Event>,
+        remote: &RemoteShared,
+    ) {
+        let event = match catch_unwind(AssertUnwindSafe(|| run_parallel(copy))) {
+            Ok(()) => Event::new(cookie, Ok(copy.len())),
+            // A piece panicked: nobody knows what was copied.
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+        // Post, then notify (AGENTS §11): the engine resets its notifier
+        // before reading the channel. Disconnected: the engine is gone.
+        if done.send(event).is_ok() {
+            remote.notify();
+        }
+    }
+
+    /// The engine's side of `CpuBound`.
+    ///
+    /// A task is `'static` and nothing joins it, so it owns what it uses
+    /// after the copy: a sender for its event and the engine's
+    /// [`RemoteShared`], whose notifier duplicate outlives the scope.
+    /// What protects the buffers is the barrier in `Drop`.
+    #[derive(Debug)]
+    pub(crate) struct CpuPool {
+        done: Sender<Event>,
+        results: Receiver<Event>,
+        remote: Arc<RemoteShared>,
+        /// Copies started whose event this side has not received.
+        outstanding: usize,
+    }
+
+    impl CpuPool {
+        /// A side for an engine of `capacity` slots: one event each, so
+        /// the channel is never full.
+        pub(crate) fn new(capacity: usize, remote: Arc<RemoteShared>) -> Self {
+            let (done, results) = crossbeam_channel::bounded(capacity);
+            Self { done, results, remote, outstanding: 0 }
+        }
+
+        /// The channel the copies' events arrive on, for an engine with no
+        /// primary to select on.
+        pub(crate) const fn results(&self) -> &Receiver<Event> {
+            &self.results
+        }
+
+        /// Takes `event`, received from [`results`](Self::results).
+        pub(crate) fn received(&mut self, event: Event, out: &mut VecDeque<Event>) {
+            self.outstanding = self.outstanding.saturating_sub(1);
+            out.push_back(event);
+        }
+    }
+
+    impl Driver for CpuPool {
+        fn backend(&self) -> Backend {
+            Backend::CpuBound
+        }
+
+        fn supports(&self, kind: SyscallOpKind) -> bool {
+            coverage::native(Backend::CpuBound, Os::CURRENT).contains(kind)
+        }
+
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "rayon takes one request kind; every other one is declined, as the pool's name lists them"
+        )]
+        fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+            let copy = match *request {
+                Request::MemCopy { copy } if copy.len() > INLINE_COPY_MAX => copy,
+                _ => return Start::Declined,
+            };
+            let (done, remote) = (self.done.clone(), Arc::clone(&self.remote));
+            self.outstanding = self.outstanding.saturating_add(1);
+            // One boxed job per copy, rayon's own allocation: a global
+            // pool takes `'static` jobs by value, and only copies above
+            // `INLINE_COPY_MAX` come here (AGENTS §8).
+            rayon::spawn(move || copy_and_post(copy, cookie, &done, &remote));
+            Start::Accepted
+        }
+
+        /// A copy runs to its end: it is bounded, as `Inline`'s is.
+        fn cancel(&mut self, _cookie: CompletionCookie) {}
+
+        fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
+            while let Ok(event) = self.results.try_recv() {
+                self.received(event, out);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for CpuPool {
+        /// Waits for every copy whose event the engine has not taken: only
+        /// when its drain failed and it leaks the buffers, which may be
+        /// borrowed from memory the scope frees once it returns. A copy
+        /// always ends, and posts even if it panicked, so this ends.
+        fn drop(&mut self) {
+            while self.outstanding > 0 && self.results.recv().is_ok() {
+                self.outstanding = self.outstanding.saturating_sub(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::buf::{Heap, IoBuf};
+
+        /// A copy many chunks long, split unevenly, lands byte for byte,
+        /// and a split past its length is refused.
+        #[test]
+        fn a_split_copy_lands_whole() {
+            let len = CHUNK * 3 + 7;
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251).to_le_bytes()[0]).collect();
+            let mut from = IoBuf::new(Heap::new(bytes.len()));
+            from.fill_from(&bytes);
+            let to = IoBuf::new(Heap::new(bytes.len()));
+            let copy = MemCopy::new(&from, &to, len).expect("valid");
+            assert!(copy.split(len + 1).is_none());
+            let (head, tail) = copy.split(5).expect("within");
+            assert_eq!((head.len(), tail.len()), (5, len - 5));
+            run_parallel(copy);
+            let mut to = to;
+            to.set_len(bytes.len());
+            assert_eq!(to.as_slice(), bytes.as_slice());
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::halves;
+
+    /// The halves cover the copy exactly, and differ by at most a byte, so
+    /// splitting ends.
+    #[kani::proof]
+    fn halves_cover_exactly() {
+        let len: u32 = kani::any();
+        let (low, high) = halves(len);
+        assert_eq!(u64::from(low) + u64::from(high), u64::from(len));
+        assert!(low <= high && high - low <= 1);
+    }
 }
 
 #[cfg(test)]
