@@ -158,7 +158,8 @@ pending, and only a call that takes it ends its delivery. FreeBSD and
 DragonFly have `sigtimedwait(2)`, which with a zero timeout takes a
 pending signal of a set or returns `EAGAIN`; the kqueue driver uses it
 there. Apple systems lack it, and their `sigwait(3)` waits until a signal
-of the set is pending.
+of the set is pending. On macOS, `pthread_kill` makes the signal pending
+on the targeted thread without waking its `EVFILT_SIGNAL` registration.
 
 **What it threatens.** P6: the engine thread does not block. The only
 route is to ask `sigpending(2)` which signals are pending, then
@@ -173,7 +174,7 @@ thread blocked. Apple's `siginfo` is not reported by `sigwait`, so
 | Choice | Behaviour | Cost |
 |---|---|---|
 | Refuse (default) | `SignalWait` on Apple systems is `Unsupported` (the coverage matrix shows `R T1`) | No signal waits there |
-| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes signal waits, taking the first pending signal of the set (in `SignalSet::iter` order) with `sigwait` | The engine thread can block while another thread races it for the signal; no sender reported |
+| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active it caps the time spent in `kevent` at 10 ms to check for thread-directed signals. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
 
 **Why refusing is the default.** P6 is what lets an application drive the
 engine from an event loop; a caller who knows no other thread takes the
@@ -183,7 +184,8 @@ signals (the usual case: they are blocked everywhere, and nothing calls
 **Pinned on macOS** by `tests/sigterm.rs`. With `SIGTERM` blocked, the
 default refuses the wait. With the flag, kqueue reports a process-directed
 `SIGTERM`, `sigpending` sees it, and `sigwait` returns it without sender
-information.
+information. `a_thread_directed_signal_completes_a_blocking_wait` checks
+that a signal sent with `pthread_kill` also wakes a blocked engine.
 
 The other thread can be a second charon engine waiting for the same
 signal: both kqueues report it, both see it pending, and one engine's
@@ -670,9 +672,10 @@ reported it, so the wait would never end (read in `sys/kern/kern_sig.c`,
 Charon reads the action only at submit: setting `SIG_IGN` while a wait
 is in flight can leave it waiting until cancelled. Apple systems are
 assumed to discard the same way; not checked. The macOS test in
-`tests/sigterm.rs` pins process-directed delivery with Q2. Thread-directed
-delivery on macOS, both deliveries through FreeBSD's `sigtimedwait`, and
-FreeBSD's real-time range remain unverified.
+`tests/sigterm.rs` pins process-directed delivery with Q2. The native
+kqueue test `a_thread_directed_signal_completes_a_blocking_wait` pins
+thread-directed delivery. Both deliveries through FreeBSD's
+`sigtimedwait` and FreeBSD's real-time range remain unverified.
 
 On Windows the signals are console control events (Q3 has the mapping).
 Charon installs one console handler for the process, the first time

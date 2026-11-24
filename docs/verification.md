@@ -111,9 +111,9 @@ and 46 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
 
-On Apple Silicon, `cargo kani --lib` verified all 58 harnesses compiled
-for macOS. The two eBPF map validation harnesses compile alongside their
-Linux-only implementation.
+On Apple Silicon, `cargo kani --lib` verified all 72 harnesses compiled
+on the branch rebased onto main at `95910fc`. The two eBPF map validation
+harnesses compile alongside their Linux-only implementation.
 
 | Module | Harness | Property |
 |---|---|---|

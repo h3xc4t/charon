@@ -1137,7 +1137,7 @@ allocator metadata from backing memory:
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
 | `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux and macOS |
 | Cookies, slot table, slab offsets, metadata buffer, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
-| kqueue timer cancellation and slot reuse | Native driver test | macOS |
+| kqueue timers and signals | Timer cancellation, slot reuse, process-directed signals and thread-directed signals while waiting | macOS |
 | Intel macOS, FreeBSD kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet

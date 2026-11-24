@@ -41,7 +41,10 @@ bitflags! {
         /// therefore refused there.
         ///
         /// With this flag the kqueue driver takes the signal with
-        /// `sigpending` and then `sigwait`. If another thread takes it
+        /// `sigpending` and then `sigwait`. Active waits also check pending
+        /// signals at intervals of up to 10 ms while waiting in kqueue
+        /// because thread-directed signals do not wake its signal filter.
+        /// If another thread takes the signal
         /// between the two calls, `sigwait` blocks the engine's thread
         /// until another signal of the set comes (P6). The sender is not
         /// reported: [`SignalInfo::origin`](crate::op::SignalInfo::origin)
