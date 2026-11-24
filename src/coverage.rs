@@ -277,9 +277,11 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
+        set = set.union(KindSet::of(&[K::Statx]));
+    }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[
-            K::Statx,
             K::Fallocate,
             K::CopyFileRange,
             K::MemAdvise,

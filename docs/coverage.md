@@ -30,9 +30,8 @@ on `MemAdvise` is a native route whose planned `DontNeed` opt-ins are T2,
 and `R T1?` on `Recv` for the pool is a route that only a planned T1
 opt-in will open.
 
-Each column is the backend as built for the system named. Only the Linux
-columns run in tests; the kqueue and IOCP columns, and the pool on other
-systems, are type-checked, not executed. `CpuBound` is the same on
+Each column is the backend as built for the system named. Native tests exercise
+the Linux and macOS backends. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
@@ -61,7 +60,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Fallocate` | – | – | N | – | – | N | – | – | P | – | P |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | – | P |
 | `Close` | – | – | N | – | – | N | – | – | N | – | P |
-| `Statx` | – | – | N | – | – | N | – | – | P | – | P |
+| `Statx` | – | – | N | – | – | N | – | – | N | – | P |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | – | P |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | – | P |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | – | P |

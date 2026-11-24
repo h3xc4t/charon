@@ -129,11 +129,12 @@ impl RawPath {
     }
 }
 
-/// What a metadata buffer holds: `struct statx` on Linux. Elsewhere no
-/// backend fills one yet, so a byte stands in.
+/// Native metadata returned by the platform.
 #[cfg(target_os = "linux")]
 pub(crate) type StatStorage = rustix::fs::Statx;
-#[cfg(not(target_os = "linux"))]
+#[cfg(kqueue)]
+pub(crate) type StatStorage = rustix::fs::Stat;
+#[cfg(not(any(target_os = "linux", kqueue)))]
 pub(crate) type StatStorage = u8;
 
 /// Room for the metadata [`SyscallOp::Statx`](crate::op::SyscallOp::Statx)
@@ -175,13 +176,13 @@ impl MetadataBuf {
     ///
     /// An operation that fills the buffer completed successfully, and
     /// nothing writes it any more.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const unsafe fn read(&self) -> StatStorage {
         // SAFETY: the allocation is live and aligned, and nothing writes it
         // meanwhile (the caller's contract).
         let value = unsafe { self.ptr.as_ptr().read() };
         // SAFETY: the caller's contract: the kernel or a worker wrote the
-        // whole `struct statx`, every field of which is an integer.
+        // native metadata value.
         unsafe { value.assume_init() }
     }
 }
@@ -212,8 +213,8 @@ pub(crate) struct RawMetadata(NonNull<core::mem::MaybeUninit<StatStorage>>);
 
 impl RawMetadata {
     #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(dead_code, reason = "only Linux fills it")
+        not(any(target_os = "linux", kqueue, test)),
+        expect(dead_code, reason = "no metadata route on this target")
     )]
     pub(crate) const fn as_ptr(self) -> *mut StatStorage {
         self.0.as_ptr().cast()
@@ -225,7 +226,7 @@ impl RawMetadata {
     ///
     /// The operation must be in flight, and nothing else may access the
     /// buffer meanwhile.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const unsafe fn write(self, value: StatStorage) {
         // SAFETY: the buffer is allocated, aligned and exclusively the
         // operation's while it is in flight.

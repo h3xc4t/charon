@@ -15,8 +15,10 @@ use rustix::io::Errno;
 use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(target_os = "linux")]
-use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
+use crate::op::Allocation;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
+#[cfg(any(target_os = "linux", kqueue))]
+use crate::op::{FileKind, Symlinks, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
@@ -1119,16 +1121,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     let valid = StatxFlags::from_bits_retain(statx.stx_mask);
     let has = |flag| valid.contains(flag).then_some(());
     let mode = u32::from(statx.stx_mode);
-    let kind = has(StatxFlags::TYPE).map(|()| match FileType::from_raw_mode(mode) {
-        FileType::RegularFile => FileKind::File,
-        FileType::Directory => FileKind::Directory,
-        FileType::Symlink => FileKind::Symlink,
-        FileType::Fifo => FileKind::Fifo,
-        FileType::Socket => FileKind::Socket,
-        FileType::CharacterDevice => FileKind::CharDevice,
-        FileType::BlockDevice => FileKind::BlockDevice,
-        FileType::Unknown => FileKind::Other,
-    });
+    let kind = has(StatxFlags::TYPE).map(|()| file_kind(FileType::from_raw_mode(mode)));
     let mtime = statx.stx_mtime;
     Some(Metadata {
         kind,
@@ -1142,12 +1135,72 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
+#[cfg(any(target_os = "linux", kqueue))]
+const fn file_kind(ty: FileType) -> FileKind {
+    match ty {
+        FileType::RegularFile => FileKind::File,
+        FileType::Directory => FileKind::Directory,
+        FileType::Symlink => FileKind::Symlink,
+        FileType::Fifo => FileKind::Fifo,
+        FileType::Socket => FileKind::Socket,
+        FileType::CharacterDevice => FileKind::CharDevice,
+        FileType::BlockDevice => FileKind::BlockDevice,
+        FileType::Unknown => FileKind::Other,
+    }
+}
+
+/// Reports the same basic metadata through the BSD stat family.
+#[cfg(kqueue)]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Stat, Error> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    if path.is_empty() {
+        return Ok(match dir {
+            Some(fd) => fstat(fd)?,
+            None => statat(rustix::fs::CWD, c".", AtFlags::empty())?,
+        });
+    }
+    let flags = match symlinks {
+        Symlinks::Follow => AtFlags::empty(),
+        Symlinks::DoNotFollow => AtFlags::SYMLINK_NOFOLLOW,
+    };
+    Ok(statat(base(dir), path, flags)?)
+}
+
+/// # Safety
+///
+/// As for [`MetadataBuf::read`].
+#[cfg(kqueue)]
+#[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
+pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
+    // SAFETY: the worker wrote a complete stat before reporting success.
+    let stat = unsafe { buf.read() };
+    Some(Metadata {
+        kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
+        permissions: Some(stat.st_mode & 0o7777),
+        size: u64::try_from(stat.st_size).ok(),
+        links: core::cfg_select! {
+            target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
+            target_vendor = "apple" => Some(u32::from(stat.st_nlink)),
+            _ => Some(stat.st_nlink),
+        },
+        inode: Some(stat.st_ino),
+        modified: u32::try_from(stat.st_mtime_nsec)
+            .ok()
+            .filter(|&ns| ns < 1_000_000_000)
+            .map(|nanoseconds| Timestamp { seconds: stat.st_mtime, nanoseconds }),
+    })
+}
+
 /// No backend fills a metadata buffer here yet.
 ///
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", kqueue)))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }

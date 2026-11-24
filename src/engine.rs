@@ -6392,6 +6392,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Ok(())
     }
 
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+    /// The backend running an operation, while it is in flight.
+    fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
+        self.slots.get(cookie.slot().value(), cookie.generation()).and_then(|flight| flight.backend)
+    }
+
     #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) fn stream_pool_available(&self) -> Option<u16> {
         self.stream_pool.as_ref().map(StreamBufPool::available_count)
@@ -8829,11 +8835,6 @@ const fn advised<S: KernelSource>(
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
 impl<'env, S: KernelSource> Engine<'env, S> {
-    /// The backend running an operation, while it is in flight.
-    fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
-        self.slots.get(cookie.slot().value(), cookie.generation()).and_then(|flight| flight.backend)
-    }
-
     /// Fixed reads and writes io_uring has issued, if it is the primary.
     const fn fixed_transfers(&self) -> Option<u32> {
         if let Primary::Uring(driver) = &self.primary {
@@ -9142,12 +9143,8 @@ mod tests {
     use std::fs::File;
     use std::os::unix::fs::FileExt;
 
-    use crate::op::{
-        Allocation, Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType,
-        Symlinks, UnlinkKind,
-    };
+    use crate::op::{Allocation, Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
     use crate::options::{ReuseMode, SocketSetup};
-    use crate::path::MetadataBuf;
     use crate::state::{KernelOnly, ReadOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
 
@@ -14585,130 +14582,6 @@ mod tests {
         }
     }
 
-    /// A new, empty directory under the system's temporary directory, open
-    /// as a descriptor, removed with everything in it when dropped.
-    struct Scratch {
-        path: std::path::PathBuf,
-        dir: OwnedFd,
-    }
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            use portable_atomic::AtomicU32;
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("charon-{tag}-{}-{unique}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            std::fs::create_dir(&path).expect("scratch directory");
-            let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
-            let dir = rustix::fs::open(&path, flags, rustix::fs::Mode::empty()).expect("open");
-            Self { path, dir }
-        }
-
-        fn has(&self, name: &str) -> bool {
-            self.path.join(name).exists()
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            // Best effort; a leftover directory fails no test.
-            std::fs::remove_dir_all(&self.path).ok();
-        }
-    }
-
-    fn path(name: &str) -> KernelPath {
-        KernelPath::from(alloc::ffi::CString::new(name).expect("no NUL"))
-    }
-
-    #[track_caller]
-    fn assert_failed(outcome: TerminalOutcome, kind: ErrorKind) {
-        core::assert_matches!(
-                outcome,
-                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                    if error.kind() == kind
-            ,
-            "expected {kind:?}, got {outcome:?}"
-        );
-    }
-
-    #[test]
-    fn directories_are_created_renamed_and_removed() {
-        each(&ALL, |engine| {
-            let scratch = Scratch::new("paths");
-            let id = engine
-                .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
-                .expect("register");
-            let borrowed = Some(scratch.dir.as_fd().into());
-            let registered = Some(id.into());
-            let expected = if engine.active_backends().contains(BackendMask::LINUX_IO_URING) {
-                Backend::LinuxIoUring
-            } else {
-                Backend::BlockingPool
-            };
-
-            let ticket = engine
-                .submit(SyscallOp::MkdirAt { dir: borrowed, path: path("asphodel") })
-                .expect("submit");
-            assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
-            let done = only(engine);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            let Done::MkdirAt(back) = done.done else { panic!("not a mkdir") };
-            assert_eq!(back.as_c_str(), c"asphodel");
-            assert!(scratch.has("asphodel"));
-
-            // It exists now. Registered directories go by number, never by
-            // fixed-file index, which io_uring refuses for paths.
-            let _ticket =
-                engine.submit(SyscallOp::MkdirAt { dir: registered, path: back }).expect("submit");
-            assert_failed(only(engine).outcome, ErrorKind::AlreadyExists);
-
-            let _ticket = engine
-                .submit(SyscallOp::RenameAt {
-                    from_dir: registered,
-                    from: path("asphodel"),
-                    to_dir: borrowed,
-                    to: path("elysium"),
-                })
-                .expect("submit");
-            let done = only(engine);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            let Done::RenameAt { from, to } = done.done else { panic!("not a rename") };
-            assert_eq!((from.as_c_str(), to.as_c_str()), (c"asphodel", c"elysium"));
-            assert!(!scratch.has("asphodel") && scratch.has("elysium"));
-
-            let unlink =
-                |name, kind| SyscallOp::UnlinkAt { dir: registered, path: path(name), kind };
-            let _ticket = engine.submit(unlink("elysium", UnlinkKind::File)).expect("submit");
-            assert_failed(only(engine).outcome, ErrorKind::IsADirectory);
-            assert!(scratch.has("elysium"), "unchanged after the failure");
-            let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
-            let done = only(engine);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            core::assert_matches!(done.done, Done::UnlinkAt(ref back) if back.as_c_str() == c"elysium");
-            assert!(!scratch.has("elysium"));
-            let _ticket = engine.submit(unlink("elysium", UnlinkKind::Directory)).expect("submit");
-            assert_failed(only(engine).outcome, ErrorKind::NotFound);
-
-            // Every hold on the directory ended with its operation.
-            drop(engine.unregister(id).expect("unregister"));
-        });
-    }
-
-    #[test]
-    fn absolute_paths_need_no_directory() {
-        each(&ALL, |engine| {
-            let scratch = Scratch::new("absolute");
-            let absolute = scratch.path.join("tartarus");
-            let absolute = absolute.to_str().expect("UTF-8 temporary directory");
-            let _ticket = engine
-                .submit(SyscallOp::MkdirAt { dir: None, path: path(absolute) })
-                .expect("submit");
-            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-            assert!(scratch.has("tartarus"));
-        });
-    }
-
     /// io_uring looks a path operation's directory up by number in a worker
     /// thread, after `submit` returned; the driver's own reference keeps
     /// the number naming the same directory.
@@ -14922,70 +14795,6 @@ mod tests {
             })
             .expect("engine");
         }
-    }
-
-    /// Describes `name` in `dir`, checking the operation succeeded, and
-    /// hands the buffer back.
-    fn describe_file<'e>(
-        engine: &mut Engine<'e, Heap>,
-        dir: Option<DirectoryDescriptor<'e, '_>>,
-        name: &str,
-        symlinks: Symlinks,
-        buf: MetadataBuf,
-    ) -> (Option<Metadata>, MetadataBuf, TerminalOutcome) {
-        let _ticket = engine
-            .submit(SyscallOp::Statx { dir, path: path(name), symlinks, buf })
-            .expect("submit");
-        let done = only(engine);
-        let Done::Statx { metadata, path: back, buf } = done.done else {
-            return (None, MetadataBuf::new(), done.outcome);
-        };
-        assert_eq!(back.as_c_str().to_bytes(), name.as_bytes());
-        (metadata, buf, done.outcome)
-    }
-
-    #[test]
-    fn files_are_described() {
-        each(&ALL, |engine| {
-            let scratch = Scratch::new("statx");
-            std::fs::write(scratch.path.join("lethe"), b"forget").expect("write");
-            std::os::unix::fs::symlink("lethe", scratch.path.join("river")).expect("symlink");
-            let id = engine
-                .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
-                .expect("register");
-            let dir = Some(scratch.dir.as_fd().into());
-
-            let (metadata, buf, outcome) =
-                describe_file(engine, dir, "lethe", Symlinks::DoNotFollow, MetadataBuf::new());
-            assert_eq!(outcome, TerminalOutcome::Completed(0));
-            let file = metadata.expect("metadata");
-            assert_eq!(file.kind, Some(FileKind::File));
-            assert_eq!(file.size, Some(6));
-            assert_eq!(file.links, Some(1));
-            assert!(file.permissions.is_some_and(|bits| bits & 0o600 == 0o600), "{file:?}");
-            assert!(file.inode.is_some() && file.modified.is_some());
-
-            // The link itself, then what it points to; the buffer is reused.
-            let (metadata, buf, _) =
-                describe_file(engine, dir, "river", Symlinks::DoNotFollow, buf);
-            assert_eq!(metadata.and_then(|link| link.kind), Some(FileKind::Symlink));
-            let (metadata, buf, _) = describe_file(engine, dir, "river", Symlinks::Follow, buf);
-            assert_eq!(
-                metadata.map(|target| (target.kind, target.inode)),
-                Some((file.kind, file.inode))
-            );
-
-            // An empty path describes the (registered) directory itself.
-            let (metadata, buf, _) =
-                describe_file(engine, Some(id.into()), "", Symlinks::Follow, buf);
-            assert_eq!(metadata.and_then(|this| this.kind), Some(FileKind::Directory));
-
-            let (metadata, _, outcome) =
-                describe_file(engine, dir, "acheron", Symlinks::Follow, buf);
-            assert_failed(outcome, ErrorKind::NotFound);
-            assert_eq!(metadata, None);
-            drop(engine.unregister(id).expect("unregister"));
-        });
     }
 
     mod signals {

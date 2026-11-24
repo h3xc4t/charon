@@ -34,14 +34,14 @@ use crate::coverage::{self, Os};
 use crate::cpu;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 use crate::sys::RawMetadata;
 #[cfg(unix)]
 use crate::sys::RawPath;
@@ -215,7 +215,7 @@ enum Work {
         descriptor: sys::RawDescriptor,
     },
     /// The buffer belongs to the engine's slot, like a read buffer.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     Statx {
         dir: Option<HeldDescriptor>,
         path: RawPath,
@@ -291,7 +291,7 @@ impl Work {
                 // withdrawn, in which case it never runs.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::Statx { ref dir, path, symlinks, out } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
@@ -426,9 +426,10 @@ impl Work {
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Statx { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
-            Self::Statx { .. }
-            | Self::CopyFileRange { .. }
+            Self::CopyFileRange { .. }
             | Self::MemAdvise { .. }
             | Self::MemMap { .. }
             | Self::MemUnmap { .. } => return Err(invalid()),
@@ -542,12 +543,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", kqueue))]
         Request::Statx { dir, path, symlinks, out } => {
             persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
         }
-        // `statx` is Linux's.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", kqueue)))]
         Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {

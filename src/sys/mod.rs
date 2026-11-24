@@ -648,13 +648,25 @@ pub(crate) enum Request<'a> {
         descriptor: RawDescriptor,
     },
     Statx {
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         dir: Option<Target<'a>>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         path: RawPath,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         symlinks: Symlinks,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         out: RawMetadata,
     },
     MkdirAt {
