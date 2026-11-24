@@ -2843,3 +2843,312 @@ fn unsupported_advice_returns_the_buffer_intact() {
         .expect("engine");
     }
 }
+
+#[test]
+fn direct_io_open_write_read_on_all_primaries() {
+    each(&ALL, |engine| {
+        let scratch = DirectScratch::new("rw");
+        let _ticket = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(scratch.dir.as_fd().into()),
+                path: path("obol-direct"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::direct(),
+            })
+            .expect("submit OpenAt(Direct)");
+        let fd = created(only(engine));
+
+        let file_id = engine.register_as::<Seekable>(fd).expect("register Seekable").id();
+        let align = engine
+            .direct_align(file_id)
+            .expect("direct_align lookup")
+            .expect("descriptor opened with OpenSetup::direct must report DirectAlign");
+        assert!(align.mem_align().is_power_of_two());
+        assert!(align.offset_align().is_power_of_two());
+        assert!(align.len_align().is_power_of_two());
+
+        let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+        let offset = u64::try_from(align.offset_align().get()).expect("usize fits u64");
+
+        let mut wbuf =
+            IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let pattern: Vec<u8> =
+            (0..chunk).map(|i| u8::try_from(i % 251).expect("mod fits u8")).collect();
+        wbuf.fill_from(&pattern);
+
+        let _wt = engine
+            .submit(SyscallOp::WriteDirect { target: file_id.into(), buf: wbuf, offset })
+            .expect("submit WriteDirect");
+        let wdone = only(engine);
+        let expected_u32 = u32::try_from(chunk).expect("chunk fits u32");
+        assert_eq!(wdone.outcome, TerminalOutcome::Completed(expected_u32));
+        let Done::WriteDirect(wbuf) = wdone.done else { panic!("expected Done::WriteDirect") };
+        assert_eq!(wbuf.as_slice(), pattern);
+
+        let rbuf = IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let _rt = engine
+            .submit(SyscallOp::ReadDirect { target: file_id.into(), buf: rbuf, offset })
+            .expect("submit ReadDirect");
+        let rdone = only(engine);
+        assert_eq!(rdone.outcome, TerminalOutcome::Completed(expected_u32));
+        let Done::ReadDirect(rbuf) = rdone.done else { panic!("expected Done::ReadDirect") };
+        assert_eq!(rbuf.as_slice(), pattern);
+
+        // Aligned zero-length ReadDirect and WriteDirect succeed cleanly as 0 bytes.
+        let empty_aligned =
+            IoBuf::new(Heap::aligned(0, align.mem_align().get()).expect("empty aligned heap"));
+        let _et = engine
+            .submit(SyscallOp::WriteDirect {
+                target: file_id.into(),
+                buf: empty_aligned,
+                offset: 0,
+            })
+            .expect("submit empty aligned WriteDirect");
+        let zero_write = only(engine);
+        assert_eq!(zero_write.outcome, TerminalOutcome::Completed(0));
+        let Done::WriteDirect(empty_aligned) = zero_write.done else { panic!("Done::WriteDirect") };
+
+        let _ert = engine
+            .submit(SyscallOp::ReadDirect {
+                target: file_id.into(),
+                buf: empty_aligned.reset(),
+                offset: 0,
+            })
+            .expect("submit empty aligned ReadDirect");
+        let zero_read = only(engine);
+        assert_eq!(zero_read.outcome, TerminalOutcome::Completed(0));
+        let Done::ReadDirect(empty_aligned) = zero_read.done else { panic!("Done::ReadDirect") };
+        assert_eq!(empty_aligned.as_slice(), []);
+
+        // Borrowed direct descriptor also works when probed at submit time.
+        let owned = engine.unregister(file_id).expect("unregister");
+        assert_eq!(
+            engine.direct_align(file_id).expect_err("stale id"),
+            Error::new(ErrorKind::BadDescriptor)
+        );
+        let rbuf2 =
+            IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let _bt = engine
+            .submit(SyscallOp::ReadDirect { target: owned.as_fd().into(), buf: rbuf2, offset })
+            .expect("submit ReadDirect on borrowed O_DIRECT fd");
+        let bdone = only(engine);
+        assert_eq!(bdone.outcome, TerminalOutcome::Completed(expected_u32));
+        let Done::ReadDirect(rbuf2) = bdone.done else { panic!("Done::ReadDirect") };
+        assert_eq!(rbuf2.as_slice(), pattern);
+    });
+}
+
+pub(super) struct DirectScratch {
+    pub(super) path: std::path::PathBuf,
+    pub(super) dir: OwnedFd,
+}
+
+impl DirectScratch {
+    pub(super) fn new(name: &str) -> Self {
+        static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::path::PathBuf::from("/var/tmp")
+            .join(format!("charon-direct-{name}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create /var/tmp direct scratch dir");
+        let dir = std::fs::File::open(&path).expect("open /var/tmp direct scratch dir").into();
+        Self { path, dir }
+    }
+}
+
+impl Drop for DirectScratch {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.path));
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn direct_mode_follows_the_open_file_description() {
+    let scratch = DirectScratch::new("cache-mode");
+    let path = scratch.path.join("data");
+    let file = std::fs::File::create(&path).expect("create file");
+    let separate = std::fs::File::open(path).expect("open same inode");
+    let duplicate = file.try_clone().expect("duplicate fd");
+    for enabled in [false, true, false] {
+        rustix::fs::fcntl_nocache(&file, enabled).expect("set cache mode");
+        for fd in [&file, &duplicate] {
+            assert_eq!(crate::sys::os::probe_direct(fd.as_fd()).expect("probe").is_some(), enabled);
+        }
+        assert_eq!(crate::sys::os::probe_direct(separate.as_fd()).expect("independent open"), None);
+    }
+}
+
+#[expect(clippy::panic, reason = "test helper fails if rejected operation variant changes")]
+fn assert_direct_invalid_ops<'e>(
+    engine: &mut Engine<'e, Heap>,
+    direct_id: Registered<'e, Seekable>,
+    cached_id: Registered<'e, Seekable>,
+    align: crate::direct::DirectAlign,
+) {
+    let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+    let aligned_heap = Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap");
+
+    // 1. ReadDirect on a cached descriptor is rejected.
+    let rej = engine
+        .submit(SyscallOp::ReadDirect {
+            target: cached_id.into(),
+            buf: IoBuf::new(aligned_heap),
+            offset: 0,
+        })
+        .expect_err("ReadDirect on cached fd must fail");
+    assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    let SyscallOp::ReadDirect { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+    // 2. Cached Read / Write on a direct descriptor are rejected.
+    let rej = engine
+        .submit(SyscallOp::Read { target: direct_id.into(), buf: returned_buf, offset: Some(0) })
+        .expect_err("cached Read on direct fd must fail");
+    assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    let SyscallOp::Read { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+    let mut wbuf = returned_buf;
+    wbuf.fill_from(&vec![0x11_u8; chunk]);
+    let rej = engine
+        .submit(SyscallOp::Write { target: direct_id.into(), buf: wbuf, offset: Some(0) })
+        .expect_err("cached Write on direct fd must fail");
+    assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    let SyscallOp::Write { buf: returned_buf, .. } = rej.op else { panic!("op") };
+
+    // 3. Unaligned file offset is rejected without starting I/O.
+    let rej = engine
+        .submit(SyscallOp::WriteDirect { target: direct_id.into(), buf: returned_buf, offset: 1 })
+        .expect_err("unaligned offset must fail");
+    assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+
+    // 4. Unaligned length and unaligned buffer pointer are rejected.
+    if align.len_align().get() > 1 {
+        let bad_len_buf = IoBuf::new(
+            Heap::aligned(chunk.saturating_sub(1), align.mem_align().get()).expect("aligned heap"),
+        );
+        let rej = engine
+            .submit(SyscallOp::ReadDirect { target: direct_id.into(), buf: bad_len_buf, offset: 0 })
+            .expect_err("unaligned capacity must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    }
+    if align.mem_align().get() > 1 {
+        let unaligned = alloc_unaligned_heap(chunk, align.mem_align().get());
+        let rej = engine
+            .submit(SyscallOp::ReadDirect { target: direct_id.into(), buf: unaligned, offset: 0 })
+            .expect_err("unaligned pointer must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(engine.in_flight(), 0);
+}
+
+#[test]
+fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
+    each(&ALL, |engine| {
+        let scratch = DirectScratch::new("reject");
+        let _t1 = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(scratch.dir.as_fd().into()),
+                path: path("direct"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::direct(),
+            })
+            .expect("submit");
+        let direct_file = created(only(engine));
+        let direct_id = engine.register_as::<Seekable>(direct_file).expect("register direct");
+
+        let _t2 = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(scratch.dir.as_fd().into()),
+                path: path("cached"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::cached(),
+            })
+            .expect("submit");
+        let cached_file = created(only(engine));
+        let cached_id = engine.register_as::<Seekable>(cached_file).expect("register cached");
+
+        let align = engine.direct_align(direct_id).expect("ok").expect("direct");
+        assert_eq!(engine.direct_align(cached_id).expect("ok"), None);
+        assert_direct_invalid_ops(engine, direct_id, cached_id, align);
+
+        // Borrowed cached fd is also rejected on ReadDirect.
+        let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+        let cached_owned = engine.unregister(cached_id).expect("unregister");
+        let aligned_buf =
+            IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let rej = engine
+            .submit(SyscallOp::ReadDirect {
+                target: cached_owned.as_fd().into(),
+                buf: aligned_buf,
+                offset: 0,
+            })
+            .expect_err("ReadDirect on borrowed cached fd must fail");
+        assert_eq!(rej.error.kind(), ErrorKind::InvalidInput);
+    });
+}
+
+#[test]
+fn direct_io_detach_and_adopt_preserves_direct_align() {
+    let scratch = DirectScratch::new("parcel");
+    let (parcel, expected_align, chunk) = Engine::<Heap>::scope(
+        &PCB,
+        &config(core::cfg_select! { target_os = "linux" => URING, _ => KQUEUE, }),
+        |e1| {
+            let _t = e1
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("parcel-direct"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit");
+            let fd = created(only(e1));
+            let reg = e1.register_as::<Seekable>(fd).expect("register");
+            let align = e1.direct_align(reg).expect("ok").expect("direct");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mut wbuf =
+                IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned"));
+            let payload = vec![0x3c_u8; chunk];
+            wbuf.fill_from(&payload);
+            let _w = e1
+                .submit(SyscallOp::WriteDirect { target: reg.into(), buf: wbuf, offset: 0 })
+                .expect("write");
+            assert_eq!(
+                only(e1).outcome,
+                TerminalOutcome::Completed(u32::try_from(chunk).expect("u32"))
+            );
+            let parcel = e1.detach(&PCB, reg).expect("detach");
+            (parcel, align, chunk)
+        },
+    )
+    .expect("e1");
+
+    Engine::<Heap>::scope(&PCB, &config(POOL), |e2| {
+        let reg2 = e2.adopt(parcel).expect("adopt");
+        assert_eq!(e2.direct_align(reg2), Ok(Some(expected_align)));
+        let rbuf =
+            IoBuf::new(Heap::aligned(chunk, expected_align.mem_align().get()).expect("aligned"));
+        let _r = e2
+            .submit(SyscallOp::ReadDirect { target: reg2.into(), buf: rbuf, offset: 0 })
+            .expect("read");
+        let done = only(e2);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(u32::try_from(chunk).expect("u32")));
+        let Done::ReadDirect(rbuf) = done.done else { panic!("Done::ReadDirect") };
+        assert_eq!(rbuf.as_slice(), vec![0x3c_u8; chunk]);
+    })
+    .expect("e2");
+}
+
+pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
+    for extra in 0..16_usize {
+        let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
+        if !candidate.raw_parts().0.addr().get().is_multiple_of(align) {
+            return candidate;
+        }
+    }
+    // Fallback guaranteed unaligned against any >= 2 alignment via tiny heap.
+    IoBuf::new(Heap::new(0))
+}

@@ -474,7 +474,7 @@ A failed `DontNeed` is `Uncertain`
 (`only_dont_need_fails_uncertainly`); a cancelled advice never ran and is
 `NoEffect`, its bytes intact (`mem_advise_cancel_returns_the_buffer`, which
 sees both a cancel in time and a completion first on every primary).
-Linux only; capacities above `u32::MAX` are rejected rather than cut short
+Capacities above `u32::MAX` are rejected rather than cut short
 to io_uring's 32-bit length (`mem_advise_rejects_more_than_u32_bytes`, on
 a 4 GiB-and-a-page mapping).
 
@@ -2873,8 +2873,8 @@ The questions previously open here are settled by Design decisions 6,
     Windows. At registration, `Engine` probes non-zero power-of-two
     `DirectAlign` (`STATX_DIOALIGN` / `BLKSSZGET` / `fstatvfs` on Linux;
     `fstatvfs` on BSD/Apple; `FileModeInformation` + `FileStorageInfo` +
-    `FileAlignmentInformation` on Windows; Apple `OpenAt(Direct)` tracked
-    by `(fd, st_dev, st_ino)`), preserves `Option<DirectAlign>` across
+    `FileAlignmentInformation` on Windows; Apple cache mode read
+    from the open file description with `F_GETFL`), preserves `Option<DirectAlign>` across
     `detach` / `adopt` via `parcel::Contents`, and exposes
     `Engine::direct_align`. `ReadDirect` and `WriteDirect` validate direct
     mode, writable buffer protection, `offset <= i64::MAX`, `len <= u32::MAX`,

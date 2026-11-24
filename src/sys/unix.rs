@@ -614,13 +614,18 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
-/// Probes whether `fd` is in direct I/O mode on FreeBSD or DragonFly.
-#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+/// Reads the cache mode of this open file description.
+#[cfg(kqueue)]
 pub(crate) fn probe_direct(
     fd: BorrowedFd<'_>,
 ) -> Result<Option<crate::direct::DirectAlign>, Error> {
     let flags = rustix::fs::fcntl_getfl(fd)?;
-    if !flags.contains(direct_open_flag()) {
+    let direct = core::cfg_select! {
+        // XNU bsd/sys/fcntl.h: F_NOCACHE sets FNOCACHE in the file status flags.
+        target_vendor = "apple" => rustix::fs::OFlags::from_bits_retain(0x0004_0000),
+        _ => direct_open_flag(),
+    };
+    if !flags.contains(direct) {
         return Ok(None);
     }
     let stat = rustix::fs::fstat(fd)?;
@@ -629,39 +634,6 @@ pub(crate) fn probe_direct(
         return Ok(None);
     }
     fallback_direct_align(fd, &stat).map(Some)
-}
-
-/// XNU exposes no `F_GETFL` bit or getter for `F_NOCACHE`, so probing an
-/// external descriptor cannot prove direct mode; `Engine` tracks
-/// descriptors opened via `OpenSetup::direct` separately.
-#[cfg(target_vendor = "apple")]
-#[expect(clippy::unnecessary_wraps, reason = "same signature as the other Unix systems'")]
-pub(crate) const fn probe_direct(
-    _fd: BorrowedFd<'_>,
-) -> Result<Option<crate::direct::DirectAlign>, Error> {
-    Ok(None)
-}
-
-/// Block alignment for an Apple descriptor opened via
-/// [`OpenSetup::direct`](crate::options::OpenSetup::direct).
-#[cfg(target_vendor = "apple")]
-pub(crate) fn probe_direct_align(
-    fd: BorrowedFd<'_>,
-) -> Result<Option<crate::direct::DirectAlign>, Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    let file_type = FileType::from_raw_mode(stat.st_mode);
-    if !matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
-        return Ok(None);
-    }
-    fallback_direct_align(fd, &stat).map(Some)
-}
-
-/// `(st_dev, st_ino)` identity for tracking Apple `OpenAt(Direct)` opens.
-#[cfg(target_vendor = "apple")]
-pub(crate) fn file_identity(fd: BorrowedFd<'_>) -> Result<(u64, u64), Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    let dev = u64::try_from(stat.st_dev).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    Ok((dev, stat.st_ino))
 }
 
 /// Whether `fd` is a character device whose transfers the kernel finishes

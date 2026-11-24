@@ -950,23 +950,14 @@ type-checked).
 
 ### Direct I/O: Apple `F_NOCACHE`, mode probing, and filesystem support
 
-XNU exposes neither an `O_DIRECT` open flag nor an `F_GETFL` bit (or
-`fcntl` getter) to query whether `F_NOCACHE` was previously enabled on an
-arbitrary descriptor, and its VFS layer still accepts unaligned byte
-ranges via sub-block read-modify-write. Because charon promises P10 ("an
-operation does what it names, or is refused") without guessing descriptor
-history or degrading `ReadDirect` / `WriteDirect` into unaligned buffered
-emulation:
-
-- `Engine` records `(raw_fd, st_dev, st_ino)` for descriptors opened on
-  Apple with `OpenSetup::direct()` (`CacheMode::Direct`) at `OpenAt`
-  completion until `register` / `register_as` consumes the identity and
-  probes block alignment via `fstatvfs` / `st_blksize` / `page_size()`,
-  preserving `DirectAlign` across `detach` / `adopt` via `parcel::Descriptor`.
-  External Apple descriptors passed to `Engine::register` or borrowed
-  directly cannot be proven `F_NOCACHE`, so they report `direct_align == None`
-  and refuse `ReadDirect` / `WriteDirect` with `InvalidInput`. Type-checked
-  for `aarch64-apple-darwin`; not executed here.
+- On Apple, `F_NOCACHE` sets the open file description’s `FNOCACHE` bit,
+  visible through `F_GETFL`. Charon reads it when registering or borrowing
+  a descriptor and probes alignment for direct storage. Duplicates share
+  the mode. Independent opens of the same inode retain their own mode.
+  The macOS test `direct_mode_follows_the_open_file_description` checks
+  all three descriptors as the flag is set and cleared.
+  [XNU fcntl implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_descrip.c),
+  [XNU file status flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h).
 - On Linux, packet-mode pipes created with `pipe2(O_DIRECT)` also carry
   `OFlags::DIRECT` in `F_GETFL`; `probe_direct` checks `fstat` for
   `RegularFile | BlockDevice` so pipes never masquerade as direct storage.
