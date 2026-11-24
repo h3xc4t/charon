@@ -1556,13 +1556,25 @@ it needs:
    - *`CpuBound` backend.* `Backend::CpuBound`, bit just above
      `BlockingPool` (bit order is priority, §7), an auxiliary lane
      (`Lane::Cpu`) behind the optional `rayon` feature, off by default
-     (§12). `Engine::scope` builds one `rayon::ThreadPool` per engine,
-     sized by a new `Config::cpu_threads` (default: available
-     parallelism), never rayon's global pool (§11, no global state). A
-     large copy is split into chunks copied in parallel; the last chunk
-     to finish posts the result on a `crossbeam-channel` and only then
-     wakes the primary's notifier (post, then notify, §11). Teardown
-     drains every copy's completion before the pool drops, so no task
+     (§12). Every engine of the process shares rayon's global pool, so
+     the threads are never oversubscribed by one pool per engine: cutting
+     context switches is one of charon's main goals (user ruling,
+     journal `COMPLETION-ENGINE:0155`, overriding `0154` item 3). The
+     first `Engine::scope` with the feature builds it eagerly
+     (`rayon::ThreadPoolBuilder::build_global`), not on a first copy;
+     the `ProcessControlBlock` records that it did, so later engines do
+     not try again. Its size is the process's, so there is no `Config`
+     field: rayon's own (`RAYON_NUM_THREADS`, else the available
+     parallelism), or whatever the caller built before the first engine,
+     which charon adopts. Whether `build_global`'s error tells adoption
+     from a failure to start threads is checked against rayon's source in
+     stage 3; a pool that cannot start is `Engine::scope`'s error, never
+     a lazy panic later. The pool is rayon's state, not charon's: the one
+     exception to §11's "no global state", ruled by the user. A large
+     copy is split into chunks copied in parallel; the last chunk to
+     finish posts the result on a `crossbeam-channel` and only then wakes
+     the primary's notifier (post, then notify, §11). Teardown drains
+     every copy of that engine before the scope returns, so no task
      outlives the scope or the buffers it reads (§8; leak if quiescence
      fails, never free).
    - *Without `rayon`.* `CpuBound` is absent from the active set and
@@ -1579,8 +1591,9 @@ it needs:
      and `hardware_caps()`; (2) buffer to buffer `Transfer`: `Inline`
      up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
      row and `docs/coverage.md`; (3) `Backend::CpuBound` with the `rayon`
-     feature, its own pool, lane and post-then-notify, taking the large
-     copies, with the command list run once more with `--features rayon`
+     feature, the global pool started from the `ProcessControlBlock`,
+     its lane and post-then-notify, taking the large copies, AGENTS §11
+     and §0 updated for the ruled exception, with the command list run once more with `--features rayon`
      (CI as well). Each stage tested on every Linux primary.
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
 9. Full OS socket families, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` (typed
