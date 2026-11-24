@@ -17,8 +17,7 @@
 //! removes a descriptor's registrations when it is closed, so dropping an
 //! operation's duplicate descriptor also deregisters it.
 //!
-//! Type-checked for macOS and FreeBSD; not executed by the test suite,
-//! which runs on Linux.
+//! The native timer test exercises cancellation and slot reuse on kqueue hosts.
 #![allow(unsafe_code, reason = "kevent system calls")]
 
 use alloc::collections::VecDeque;
@@ -516,6 +515,54 @@ impl DriverTrait for Driver<'_> {
         if !woken.is_empty() {
             self.on_signals(woken, out);
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd as _;
+    use std::time::Instant;
+
+    #[test]
+    fn canceled_timer_slot_can_deliver_its_successor() -> Result<(), Error> {
+        let kq = notifier()?;
+        let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
+        let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes);
+        let cookie = |generation| {
+            CompletionCookie::for_slot(
+                SyscallOpKind::Timeout,
+                arbitrary_int::u24::new(0),
+                generation,
+            )
+        };
+        let first = cookie(1);
+        let next = cookie(2);
+        let mut events = VecDeque::new();
+        assert!(driver.supports(SyscallOpKind::Timeout));
+        assert!(matches!(
+            driver.start(first, &Request::Timeout { duration: Duration::from_secs(60) }),
+            Start::Accepted
+        ));
+        driver.cancel(first);
+        assert!(matches!(
+            driver.start(next, &Request::Timeout { duration: Duration::from_millis(1) }),
+            Start::Accepted
+        ));
+        driver.cancel(first);
+        let started = Instant::now();
+        while events.len() < 2 && started.elapsed() < Duration::from_secs(5) {
+            driver.poll(&mut events, Wait::No)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            events.pop_front().map(|e| (e.cookie, e.result)),
+            Some((first, Err(Error::new(ErrorKind::Canceled))))
+        );
+        assert_eq!(events.pop_front().map(|e| (e.cookie, e.result)), Some((next, Ok(0))));
+        driver.poll(&mut events, Wait::No)?;
+        assert!(events.is_empty());
         Ok(())
     }
 }

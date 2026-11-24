@@ -28,9 +28,10 @@ rustflags = [
     # PIE relocation model
     "-Crelocation-model=pic",
 
-    # RELRO full (ignored on unsupported targets)
-    "-Crelro-level=full",
-
     # Control Flow Guard (ignored on unsupported targets)
     "-Ccontrol-flow-guard=true",
 ]
+
+# Apple's Mach-O linker rejects the ELF -z relro and -z now switches.
+[target.'cfg(all(unix, not(target_vendor = "apple")))']
+rustflags = ["-Crelro-level=full"]
