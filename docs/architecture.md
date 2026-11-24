@@ -1448,7 +1448,7 @@ it needs:
    (bounce buffer, pipe pair) and buffer to buffer are `Unsupported`
    until steps 6 and 7 (ruled "Single-step now", "Registered only",
    "Planned for now", journal `COMPLETION-ENGINE:0129`).
-6. Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
+6. *(Done.)* Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
    per descriptor as modelled. In four slices (ruled, journal
    `COMPLETION-ENGINE:0133`): ordered execution on every primary
    *(done)*; graph-owned buffer handoff and two-step `Transfer` bounce
@@ -1543,7 +1543,45 @@ it needs:
      tested on every Linux primary. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
-   and 9).
+   and 9). Ruled (journal `COMPLETION-ENGINE:0154`; branch
+   `feature/cpu-bound`):
+   - *First consumer.* `Transfer` from a buffer to a buffer, the last
+     `Unsupported` cell of decision 39. Up to `INLINE_COPY_MAX` bytes
+     (a constant, 4 KiB to start: an estimate until measured, §15) it runs
+     `Inline` during `submit`, a bounded copy; above it, on `CpuBound`.
+     The two buffers are distinct owned `IoBuf`s, so the copy never
+     overlaps; `len` above either buffer's length is `InvalidInput` at
+     submit. A started copy runs to its end: a cancel request has no
+     effect, as for `Inline`, because the work is bounded.
+   - *`CpuBound` backend.* `Backend::CpuBound`, bit just above
+     `BlockingPool` (bit order is priority, §7), an auxiliary lane
+     (`Lane::Cpu`) behind the optional `rayon` feature, off by default
+     (§12). `Engine::scope` builds one `rayon::ThreadPool` per engine,
+     sized by a new `Config::cpu_threads` (default: available
+     parallelism), never rayon's global pool (§11, no global state). A
+     large copy is split into chunks copied in parallel; the last chunk
+     to finish posts the result on a `crossbeam-channel` and only then
+     wakes the primary's notifier (post, then notify, §11). Teardown
+     drains every copy's completion before the pool drops, so no task
+     outlives the scope or the buffers it reads (§8; leak if quiescence
+     fails, never free).
+   - *Without `rayon`.* `CpuBound` is absent from the active set and
+     the blocking pool runs the large copy: a memory copy always
+     terminates, so §11 holds. `plan_caps().cpu_bound` stays `false`
+     (graph compute fusion is later work).
+   - *`HardwareCaps`.* `Engine::scope` probes once and stores the result;
+     `Engine::hardware_caps()` reports it. No internal consumer yet: a
+     copy needs no ISA choice; kTLS and crypto read it later.
+   - *Unsafe.* The copy works on raw pointers from `KernelSource`
+     buffers (a `KernelSource` never becomes a slice, §9), in a new
+     boundary module `src/cpu.rs`, added to the §9 list with its reason.
+   - *Stages, one commit each:* (1) `HardwareCaps` in `Engine::scope`
+     and `hardware_caps()`; (2) buffer to buffer `Transfer`: `Inline`
+     up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
+     row and `docs/coverage.md`; (3) `Backend::CpuBound` with the `rayon`
+     feature, its own pool, lane and post-then-notify, taking the large
+     copies, with the command list run once more with `--features rayon`
+     (CI as well). Each stage tested on every Linux primary.
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).
 9. Full OS socket families, `SendMsg`/`RecvMsg`/`SendMsgZeroCopy` (typed
    `cmsg`), `SendHandles`/`RecvHandles` (decisions 47 and 48,
