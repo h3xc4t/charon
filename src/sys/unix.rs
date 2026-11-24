@@ -1914,14 +1914,36 @@ fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<us
     counted(result)
 }
 
+#[cfg(target_vendor = "apple")]
+fn fsync(fd: BorrowedFd<'_>, _data_only: bool) -> Result<(), Errno> {
+    // XNU fsync(2) flushes the host cache. F_FULLFSYNC also flushes the drive.
+    rustix::fs::fcntl_fullfsync(fd)
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
-    #[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
+    #[cfg(not(target_os = "dragonfly"))]
     if data_only {
         return rustix::fs::fdatasync(fd);
     }
-    #[cfg(any(target_vendor = "apple", target_os = "dragonfly"))]
+    #[cfg(target_os = "dragonfly")]
     let _ = data_only;
     rustix::fs::fsync(fd)
+}
+
+#[cfg(all(test, target_os = "macos", not(miri)))]
+#[test]
+fn a_sync_refuses_when_the_drive_flush_is_unavailable() {
+    use rustix::fd::AsFd as _;
+
+    let file = std::fs::File::open("/dev/null").expect("open null device");
+    // devfs accepts a host sync but cannot flush a drive cache.
+    assert_eq!(rustix::fs::fsync(&file), Ok(()));
+    let full_sync = rustix::fs::fcntl_fullfsync(&file);
+    assert!(full_sync.is_err());
+    for data_only in [false, true] {
+        assert_eq!(fsync(file.as_fd(), data_only), full_sync);
+    }
 }
 
 /// Performs a read or write on a descriptor a readiness poller reported

@@ -1089,11 +1089,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Its new name.
         to: KernelPath,
     },
-    /// Flush to stable storage.
+    /// Flush to stable storage. On Apple systems the backing filesystem
+    /// must support `F_FULLFSYNC`.
     FsSync {
         /// The file to flush.
         target: TargetDescriptor<'e, 'fd>,
-        /// Skip metadata that is not needed to read the data back.
+        /// Skip metadata that is not needed to read the data back where
+        /// the platform provides a data-only durable flush.
         data_only: bool,
     },
     /// Allocate, zero or free storage for `len` bytes of `target` from

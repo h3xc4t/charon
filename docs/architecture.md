@@ -246,6 +246,12 @@ position is priority. Drivers exist today for these:
 | `CpuBound` | `cpu.rs` (`CpuPool`) | copies between two buffers above `INLINE_COPY_MAX` | `rayon` feature only; rayon's global pool, shared by every engine; declines everything else to the next backend (step 7) |
 | `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix; file metadata on Linux and kqueue targets | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
 
+**Durability.** On Apple systems the pool uses `F_FULLFSYNC` for
+`FsSync`, including data-only syncs. Its error is a failed completion
+with uncertain effect. `file_write_sync_read` covers both sync modes,
+and `a_sync_refuses_when_the_drive_flush_is_unavailable` distinguishes
+the route from a host-only flush on macOS.
+
 **Sockets.** `Socket` and `Accept` create descriptors that are always
 non-blocking and close-on-exec (on macOS the flags are set right after the
 call, so a concurrent `exec` can leak one). The driver reports the new

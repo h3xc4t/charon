@@ -495,10 +495,13 @@ fn file_write_sync_read() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(11));
         core::assert_matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"hello, styx");
 
-        let _ticket = engine.submit(SyscallOp::FsSync { target, data_only: true }).expect("submit");
-        let done = only(engine);
-        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-        core::assert_matches!(done.done, Done::FsSync);
+        for data_only in [true, false] {
+            let ticket = engine.submit(SyscallOp::FsSync { target, data_only }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::FsSync);
+        }
 
         let _ticket = engine
             .submit(SyscallOp::Read { target, buf: IoBuf::new(Heap::new(64)), offset: Some(7) })

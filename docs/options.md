@@ -292,11 +292,12 @@ and `WriteDirect`.
 | On stable storage | `fsync`, `fdatasync` | same | `F_FULLFSYNC` | `FlushFileBuffers` | libc |
 | Ordered, not flushed | — | — | `F_BARRIERFSYNC` | — | libc |
 
-**Finding:** `Sync` promises "flush to stable storage", but on macOS
-`fsync(2)` does not flush the drive's cache; `F_FULLFSYNC` does. The
-pool's `fsync` (`src/sys/unix.rs`) calls `fsync` there today. To fix
-before the kqueue backend ships, with an opt-in for the cheaper call if
-users want it (a T1 quirk).
+The Apple pool issues `F_FULLFSYNC` for both values of `data_only`.
+On these systems `fsync` flushes to the drive, and `F_FULLFSYNC` also
+requests that the drive flush its cache. Filesystem errors from
+`F_FULLFSYNC` reach the caller as failed completions.
+[Apple's `fsync` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fsync.2),
+[Apple's `fcntl` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fcntl.2).
 
 ### Access advice and allocation
 
