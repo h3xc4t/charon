@@ -15,8 +15,10 @@ before running it.
 
 *Last checked against:* `claude` 2.1.330, `codex` 0.171.0, `agy` 1.5.15,
 `copilot` 1.0.114, `rtk` 1.2.1, `symposium` 0.7.0, `rust-analyzer` 1.100.0, on
-Linux. Steps marked **(unverified)** were taken from upstream documentation and
-were not run here.
+Linux; and `claude` 2.1.331, `codex` 0.172.0, `agy` 1.5.16, `serena-agent`
+2.1.0, `superlocalmemory` 4.2.34, `context-mode` 2.2.2, caveman 4.2.0,
+ponytail 5.3.3, on macOS (arm64). Steps marked **(unverified)** were taken from
+upstream documentation and were not run here.
 
 ---
 
@@ -55,7 +57,7 @@ schema cost and give the agent two sources of truth.
 | 3. Semantic navigation | **A:** a native LSP plugin where the CLI has one, otherwise an LSP-bridge MCP server | **B:** **Serena** MCP everywhere (multi-language) | A and B together |
 | 4. Project memory | **A:** **atlas** (`bloodfeast/atlas`; Markdown vaults, a plugin with hooks on Claude Code, MCP elsewhere) | **B:** **SuperLocalMemory** (`slm`, Mode A, local only) | A and B together; the CLI's own cloud memory as a second store |
 | 5. Tool output sandboxing | Skip | **Context Mode** (`mksglu/context-mode`, Node ≥ 24.15) | — |
-| 6. Prose and code minimalism | Skip | **Caveman** (terse prose), **Ponytail** (YAGNI code) | — |
+| 6. Prose and code minimalism | Skip | **Caveman** (`JuliusBrussee/caveman`, terse prose), **Ponytail** (`DietrichGebert/ponytail`, YAGNI code) | — |
 
 The layer choice can differ per CLI, for example LSP on Claude Code and Serena
 on Codex, as long as each CLI has only one per layer. Memory is the exception:
@@ -100,11 +102,28 @@ node -v 2>/dev/null
 | RTK | `brew install rtk`, or the `install.sh` from `rtk-ai/rtk`, or `winget install rtk-ai.rtk`. Do **not** run `cargo install rtk`: that is an unrelated crate. | `rtk --version`, `rtk gain` |
 | Symposium | `cargo binstall symposium`, or `cargo install symposium` | `symposium --version` |
 | rust-analyzer | `rustup component add rust-analyzer` | `rust-analyzer --version` |
-| Serena (option B) | `uv tool install serena` or `pipx install serena`, then `serena init` | `which serena` |
+| Serena (option B) | `uv tool install -p 3.14 serena-agent`, then `serena init`. The PyPI package named `serena` is unrelated and ships no executable. `serena-agent` needs Python 3.11–3.14; `-p` lets uv supply one when the system Python is newer. `pipx install serena-agent` **(unverified)**. | `~/.local/bin/serena --version` |
 | atlas (option A) | Installed as a Claude Code plugin (2.4). The other CLIs use its MCP binary. | MCP `list` in each CLI |
-| SuperLocalMemory (option B) | `npm install -g superlocalmemory`, then `slm init --auto` and `slm mode a` | `slm doctor` |
+| SuperLocalMemory (option B) | `npm install -g --allow-scripts=superlocalmemory superlocalmemory`, then `slm mode a`, `slm restart` and `slm warmup` (downloads the embedding model). Wire each CLI with its own command (Parts 3 to 5). | `slm doctor` |
 | Context Mode (layer 5) | `npm i -g context-mode` (Node ≥ 24.15) for every CLI but Claude Code, which uses the plugin (1.7) | `context-mode --version`, `context-mode doctor` |
 | Caveman, Ponytail (layer 6) | Per CLI, as plugins or through Caveman's installer (1.7) | Each CLI's plugin list |
+
+**Paths.** `uv tool` installs into `~/.local/bin`, which is not always on
+`PATH`. Register `serena` by absolute path in every MCP config, or run
+`uv tool update-shell` once.
+
+**SLM's runtime.** Recent npm (11.20 here) skips install scripts unless
+allowed, and SLM's `postinstall` builds its private Python runtime
+(`.slm-venv` inside the package, from PyPI). Without `--allow-scripts`, run
+`npm rebuild -g --allow-scripts=superlocalmemory superlocalmemory`. It needs
+Python 3.12–3.14 reachable as `python3.14`, `python3.13`, `python3.12` or
+`python3`.
+
+**Do not run `slm init` when another tool owns Claude Code's memory.** Both
+forms install SLM's hooks into Claude Code: `slm init --auto` whenever
+`~/.claude` exists, and the interactive form always (and it also connects every
+IDE it detects). With atlas on Claude Code, use `slm mode a` and the per-CLI
+commands instead.
 
 **Wiring by CLI.** The first column is the RTK flag (`rtk init --help` lists
 the current set). "native" means the CLI loads the layer as a plugin or LSP
@@ -112,7 +131,7 @@ rather than as an MCP server.
 
 | Tool | Claude Code | Codex | agy | Copilot |
 |---|---|---|---|---|
-| RTK | `rtk init -g` (hook) | `rtk init -g --codex` (hook) | `rtk init -g --agent antigravity` (rules) | `rtk init -g --copilot` |
+| RTK | `rtk init -g` (hook) | `rtk init -g --codex` (hook) | `rtk init -g --agent antigravity` (plugin: rule + `PreToolUse` hook) | `rtk init -g --copilot` |
 | Symposium | `--add-agent claude` | `--add-agent codex` **(unverified)** | `--add-agent antigravity` | `--add-agent copilot` |
 | Semantic navigation (A) | native LSP plugin | MCP bridge | MCP bridge | native LSP (`/lsp`) |
 | Serena (B) | MCP | MCP | MCP | MCP |
@@ -178,7 +197,10 @@ and Caveman makes every reply terse. Checked on 2026-11-24 with Context Mode
   context-mode setup --agents codex,copilot-cli -y --no-input
   ```
   Do not also add the Codex plugin from the README. It registers a second
-  MCP server for the same tool.
+  MCP server for the same tool. Name the agents with `--agents`: bare
+  `context-mode setup` configures every agent it detects, Gemini CLI
+  included. On Codex its `PreToolUse` hook also matches `Bash`, after RTK's
+  rewrite; the two coexist, being different layers.
 - **Verify:** restart the CLI, then run `/ctx-doctor` (`$ctx-doctor` on Codex)
   or `context-mode doctor`.
 - **Undo:** `claude plugin uninstall context-mode@context-mode`;
@@ -193,6 +215,10 @@ and Caveman makes every reply terse. Checked on 2026-11-24 with Context Mode
   export DO_NOT_TRACK=1 CAVEMAN_TELEMETRY=0 DISABLE_TELEMETRY=1
   ```
   The Claude Code plugin's hooks send nothing.
+- **Install the voice only.** Do not use `npx @caveman-ai/cli` or the
+  `install.sh` one-liner for this layer: they add a model-routing proxy and
+  tool-output compression that overlaps layers 1 and 5. Pin the tag
+  (`#v4.2.0`); a bare `github:` spec fetches the default branch.
 - **Claude Code:**
   ```bash
   claude plugin marketplace add JuliusBrussee/caveman
@@ -219,7 +245,8 @@ and Caveman makes every reply terse. Checked on 2026-11-24 with Context Mode
 
 **Ponytail** (`DietrichGebert/ponytail`, layer 6: minimal code). Use this
 repository. Copies such as `TheYan3/ponytail-skills` are archived early
-repackagings.
+repackagings. Never copy its `AGENTS.md` into a repository that already has
+one.
 
 - **Install:**
   ```bash
@@ -405,14 +432,22 @@ Codex has no native LSP plugin, so both options go through MCP.
   cargo install r3bl-rust-analyzer-mcp-server
   codex mcp add rust-analyzer -- r3bl-rust-analyzer-mcp-server
   ```
-- **Option B**, Serena: `serena setup codex`. Check that `config.toml` and
-  `hooks.json` gained entries with reasonable hook timeouts.
+- **Option B**, Serena: `serena setup codex`. It runs
+  `codex mcp add serena -- serena start-mcp-server --context=codex --project-from-cwd`
+  with the bare command `serena`. If `~/.local/bin` is not on Codex's `PATH`,
+  re-register it by absolute path:
+  ```bash
+  codex mcp remove serena
+  codex mcp add serena -- "$HOME/.local/bin/serena" start-mcp-server --context=codex --project-from-cwd
+  ```
 
 ### 3.4 Layer 4: Memory
 
 - **atlas:** `codex mcp add atlas -- ~/.local/bin/atlas-mcp` (1.6), and add the
   hygiene block from 1.6 to `~/.codex/AGENTS.md`.
-- **SuperLocalMemory:** `slm connect codex` and then `slm codex install`. The
+- **SuperLocalMemory:** `slm connect codex` (the MCP server in `config.toml`)
+  and then `slm codex install` (skills, subagents, and four hooks in
+  `hooks.json`; trust them once with `/hooks`). Both take `--dry-run`. The
   alternative is
   `codex plugin marketplace add qualixar/superlocalmemory --ref main` followed
   by `codex plugin add superlocalmemory-codex@qualixar`.
@@ -464,12 +499,15 @@ Older builds used `~/.gemini/antigravity/` or `~/.gemini/settings.json`.
 ### 4.2 Layers 1 and 2
 
 ```bash
-rtk init -g --agent antigravity          # writes rules for agy; it has no RTK hook
+rtk init -g --agent antigravity          # installs an `rtk` agy plugin: a rule and a PreToolUse hook
 symposium init --add-agent antigravity --hook-scope global
 ```
 
-agy gets RTK as an instruction, not a hook, so it follows it less reliably than
-a hook. Repeat it in `GEMINI.md` if you see uncompressed builds.
+RTK 1.2.1 installs a plugin with a `PreToolUse` hook (`rtk hook antigravity`)
+and a rule. Older RTK wrote the rule only, which agy follows less reliably than
+a hook; with those, repeat it in `GEMINI.md` if you see uncompressed builds.
+agy checks permissions after the hook rewrites a command, so a command
+allowlist must permit `rtk` commands (`command(rtk *)`).
 
 ### 4.3 Layer 3: Semantic navigation
 
@@ -480,8 +518,9 @@ a hook. Repeat it in `GEMINI.md` if you see uncompressed builds.
   ```
 - **Option B**, Serena:
   ```bash
-  agy mcp add serena -- serena start-mcp-server --context antigravity --open-web-dashboard false
+  agy mcp add serena "$HOME/.local/bin/serena" start-mcp-server --context antigravity --open-web-dashboard false
   ```
+  `agy mcp add` takes `<name> <command> [args...]`, with no `--`.
   agy may not pass the working directory to Serena. Add one line to
   `GEMINI.md`: "At session start, activate the current workspace directory in
   Serena before running symbol queries."
@@ -494,7 +533,8 @@ a hook. Repeat it in `GEMINI.md` if you see uncompressed builds.
 - **SuperLocalMemory:**
   `agy plugin install "$(npm root -g)/superlocalmemory/antigravity-plugin"`.
   For a Python install, clone the repository to a lasting location and install
-  its `antigravity-plugin` folder.
+  its `antigravity-plugin` folder. The plugin brings the MCP server and four
+  lifecycle hooks (5–15 s timeouts).
 
 ### 4.5 Tuning and habits
 
@@ -617,6 +657,19 @@ python3 -m json.tool ~/.copilot/mcp-config.json >/dev/null && echo mcp-ok
 
 - **`cargo install rtk`** installs a different crate. Use brew, the install
   script or winget.
+- **`uv tool install serena`** installs an unrelated PyPI package with no
+  executable, and uv removes it again. The MCP server is `serena-agent`
+  (Python 3.11–3.14).
+- **`slm init`** installs SLM's hooks into Claude Code even when atlas owns
+  memory there. Use `slm mode a` and the per-CLI commands.
+- **A skipped npm `postinstall`** leaves SLM without its Python runtime. Allow
+  it with `--allow-scripts=superlocalmemory`, after reading
+  `scripts/postinstall.js`.
+- **Caveman's CLI installer** (`npx @caveman-ai/cli`) is more than the voice: a
+  proxy, model routing and tool-output compression. Use the per-agent routes
+  for layer 6 (1.7).
+- **The Codex Context Mode plugin plus `context-mode setup`** registers its MCP
+  server twice. Use the setup tool only (1.7).
 - **agy's configuration directory** has moved between builds. Trust
   `agy mcp list`, not a hard-coded path.
 - **atlas into agy through `plugin import claude`** breaks agy's hook loader.
