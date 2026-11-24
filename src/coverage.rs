@@ -278,16 +278,10 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
     if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
-        set = set.union(KindSet::of(&[K::Statx]));
+        set = set.union(KindSet::of(&[K::Statx, K::MemAdvise]));
     }
     if matches!(os, Os::Linux) {
-        set = set.union(KindSet::of(&[
-            K::Fallocate,
-            K::CopyFileRange,
-            K::MemAdvise,
-            K::MemMap,
-            K::MemUnmap,
-        ]));
+        set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
     }
     if os.is_unix() {
         set = set.union(KindSet::of(&[

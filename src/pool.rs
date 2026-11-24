@@ -146,10 +146,10 @@ enum Work {
     /// `madvise(2)` on the operation's buffer. It touches only that memory:
     /// populating faults in the same pages a `Read` into the buffer would,
     /// and the other advice only marks or drops pages, so it ends.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     MemAdvise {
         buf: RawBuf,
-        advice: crate::op::Advice,
+        advice: rustix::mm::Advice,
     },
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
@@ -317,7 +317,7 @@ impl Work {
             Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
                 sys::os::copy_file_range(from.borrow(), from_offset, to.borrow(), to_offset, len)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemAdvise { buf, advice } => {
                 // SAFETY: the operation is in flight, so the engine keeps
                 // the buffer alive and to itself; it spans whole pages
@@ -427,12 +427,11 @@ impl Work {
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
-            Self::Statx { .. } => return Err(invalid()),
+            Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
-            Self::CopyFileRange { .. }
-            | Self::MemAdvise { .. }
-            | Self::MemMap { .. }
-            | Self::MemUnmap { .. } => return Err(invalid()),
+            Self::CopyFileRange { .. } | Self::MemMap { .. } | Self::MemUnmap { .. } => {
+                return Err(invalid());
+            }
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
@@ -894,7 +893,15 @@ impl Driver for Pool<'_> {
             Request::CopyFileRange { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::MemAdvise { buf, advice } => {
-                return self.enqueue(cookie, Work::MemAdvise { buf, advice });
+                return self
+                    .enqueue(cookie, Work::MemAdvise { buf, advice: sys::os::advice(advice) });
+            }
+            #[cfg(kqueue)]
+            Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
+                return self.enqueue(
+                    cookie,
+                    Work::MemAdvise { buf, advice: rustix::mm::Advice::WillNeed },
+                );
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,

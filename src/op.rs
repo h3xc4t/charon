@@ -1241,8 +1241,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// rejected with [`ErrorKind::InvalidInput`]; `DontNeed` on one drops
     /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
-    /// effect is `Uncertain`; every other advice changes no byte. Linux
-    /// only so far, on io_uring (`IORING_OP_MADVISE`) or the blocking pool.
+    /// effect is `Uncertain`; every other advice changes no byte. Linux uses
+    /// io_uring or the blocking pool. On kqueue systems the pool supports
+    /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,

@@ -1098,9 +1098,8 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
         (self.source.as_ptr(), self.source.capacity(), self.len)
     }
 
-    /// The pages mapping the memory ([`KernelSource::page_size`]); only
-    /// Linux advises memory.
-    #[cfg(target_os = "linux")]
+    /// The pages mapping the memory ([`KernelSource::page_size`]).
+    #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) fn page_size(&self) -> PageSize {
         self.source.page_size()
     }

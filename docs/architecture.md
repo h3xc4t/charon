@@ -434,6 +434,8 @@ Pinned by `transfer_lowers_by_kind_and_medium`,
 buffer's whole capacity (`madvise(2)`) and returns the buffer, `len`
 unchanged, completing with zero: through `IORING_OP_MADVISE` on io_uring,
 or a pool worker (the work touches only the buffer's pages, so it ends).
+On kqueue systems the pool accepts `WillNeed` for whole pages. Other advice
+returns `Unsupported` at submission with the original buffer intact.
 `Advice` is a closed set that never changes bytes after the completion
 (`WillNeed`, `DontNeed`, `Cold`, `PageOut`, `PopulateRead`,
 `PopulateWrite`, `HugePage`, `NoHugePage`); `MADV_FREE`, which lets the
@@ -1351,7 +1353,7 @@ Each phase unlocks the next without breaking earlier invariants:
       io_uring, absorbing `IORING_CQE_F_NOTIF` in the driver, *open
       there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`;
       `CopyFileRange` on the Linux pool, with `ErrorKind::CrossesDevices`,
-      *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
+      *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool, and `WillNeed` on the kqueue pools,
       *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
       io_uring, *open there:* a deadline for worker-only operations, timers
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue

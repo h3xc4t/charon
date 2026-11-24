@@ -803,13 +803,13 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,
     },

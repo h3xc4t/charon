@@ -8796,12 +8796,15 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
 /// length io_uring takes. `DontNeed` on a pinned slab is refused: the
 /// kernel would map fresh pages for the buffer while fixed transfers go on
 /// using the pinned ones.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
+    #[cfg_attr(kqueue, expect(unused_variables, reason = "only io_uring pins slabs"))]
     primary: &Primary<'_>,
 ) -> Result<RawBuf, Error> {
+    #[cfg(kqueue)]
+    matches!(advice, Advice::WillNeed).ok_or(Error::new(ErrorKind::Unsupported))?;
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let (address, capacity, _) = buf.raw_parts();
     let page = match buf.page_size() {
@@ -8817,14 +8820,15 @@ fn advised<S: KernelSource>(
         return Err(invalid());
     }
     let raw = RawBuf::new(address, capacity);
+    #[cfg(target_os = "linux")]
     if matches!(advice, Advice::DontNeed) && primary.pins(raw) {
         return Err(invalid());
     }
     Ok(raw)
 }
 
-/// Only Linux backends advise memory.
-#[cfg(not(target_os = "linux"))]
+/// No backend advises memory on this target.
+#[cfg(not(any(target_os = "linux", kqueue)))]
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,
@@ -10573,23 +10577,6 @@ mod tests {
         });
     }
 
-    /// Submits `MemAdvise` for `buf`, checks it ran on the expected
-    /// backend, and returns the buffer.
-    fn advise<S: KernelSource + core::fmt::Debug>(
-        engine: &mut Engine<'_, S>,
-        buf: IoBuf<S, Unsubmitted>,
-        advice: Advice,
-    ) -> IoBuf<S, crate::state::Completed> {
-        let uring = engine.active_backends().contains(BackendMask::LINUX_IO_URING);
-        let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
-        let expected = if uring { Backend::LinuxIoUring } else { Backend::BlockingPool };
-        assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
-        let done = only(engine);
-        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-        let buf = if let Done::MemAdvise(buf) = done.done { Some(buf) } else { None };
-        buf.expect("a MemAdvise completion")
-    }
-
     /// Whether the page holding `address` is mapped in this process: bit 63
     /// of its `/proc/self/pagemap` entry, which unprivileged readers see.
     fn resident(address: *const u8) -> bool {
@@ -10617,29 +10604,6 @@ mod tests {
         }
     }
 
-    /// Control for the one above: advice that keeps the contents does.
-    #[test]
-    fn mem_advise_keeps_the_bytes_for_other_advice() {
-        for &backends in &ALL {
-            let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
-                for advice in [
-                    Advice::WillNeed,
-                    Advice::Cold,
-                    Advice::PageOut,
-                    Advice::HugePage,
-                    Advice::NoHugePage,
-                ] {
-                    let mut buf = IoBuf::new(slab.take().expect("granule"));
-                    buf.fill_from(b"mnemosyne");
-                    let buf = advise(engine, buf, advice);
-                    assert_eq!(buf.as_slice(), b"mnemosyne", "{advice:?}");
-                }
-            })
-            .expect("engine");
-        }
-    }
-
     #[test]
     fn mem_advise_populates_pages() {
         for &backends in &ALL {
@@ -10656,49 +10620,6 @@ mod tests {
                 .expect("engine");
             }
         }
-    }
-
-    /// The kernel rounds an advised range out to whole pages, so a buffer
-    /// that does not span whole pages is rejected before its advice could
-    /// empty a neighbour.
-    #[test]
-    fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
-        use crate::slab::{GranuleOrder, PageSize};
-        for &backends in &ALL {
-            // Two half-page granules share one page.
-            let order = GranuleOrder::new(11).expect("order");
-            let slab = Slab::new(order, 2, PageSize::Base).expect("slab");
-            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
-                let mut first = IoBuf::new(slab.take().expect("granule"));
-                let mut second = IoBuf::new(slab.take().expect("granule"));
-                first.fill_from(b"charon");
-                second.fill_from(b"styx");
-                let rejected = engine
-                    .submit(SyscallOp::MemAdvise { buf: first, advice: Advice::DontNeed })
-                    .expect_err("half a page");
-                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-                let SyscallOp::MemAdvise { buf: first, .. } = rejected.op else {
-                    panic!("not the operation")
-                };
-                assert_eq!(first.as_slice(), b"charon", "returned intact");
-                // The second granule starts mid-page.
-                let rejected = engine
-                    .submit(SyscallOp::MemAdvise { buf: second, advice: Advice::DontNeed })
-                    .expect_err("starts mid-page");
-                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-                assert_eq!(first.as_slice(), b"charon", "the neighbour is untouched");
-                assert_eq!(engine.in_flight(), 0);
-            })
-            .expect("engine");
-        }
-        // Heap memory is not page-aligned whole pages either.
-        each(&ALL, |engine| {
-            let buf = filled(b"obol");
-            let rejected = engine
-                .submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
-                .expect_err("heap");
-            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-        });
     }
 
     /// `DontNeed` would give the buffer fresh pages while io_uring's
@@ -10738,8 +10659,13 @@ mod tests {
             let (address, capacity, _) = buf.raw_parts();
             // SAFETY: the buffer is not submitted, the test owns it alone,
             // and it is one whole page of the slab's mapping.
-            unsafe { crate::sys::os::madvise(RawBuf::new(address, capacity), Advice::DontNeed) }
-                .expect("madvise");
+            unsafe {
+                crate::sys::os::madvise(
+                    RawBuf::new(address, capacity),
+                    rustix::mm::Advice::LinuxDontNeed,
+                )
+            }
+            .expect("madvise");
             assert_eq!(buf.as_slice(), [0; 4], "the process sees a fresh page");
             buf.fill_from(b"obol");
             let file = memfd();

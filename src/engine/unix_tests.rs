@@ -2733,3 +2733,113 @@ fn force_fallback(engine: &mut Engine<'_, Heap>, kind: SyscallOpKind, emulated: 
 
 #[cfg(kqueue)]
 const fn force_fallback(_: &mut Engine<'_, Heap>, _: SyscallOpKind, _: bool) {}
+
+/// Submits `MemAdvise` for `buf`, checks it ran on the expected
+/// backend, and returns the buffer.
+pub(super) fn advise<S: KernelSource + core::fmt::Debug>(
+    engine: &mut Engine<'_, S>,
+    buf: IoBuf<S, Unsubmitted>,
+    advice: Advice,
+) -> IoBuf<S, crate::state::Completed> {
+    let uring = engine.active_backends().contains(BackendMask::LINUX_IO_URING);
+    let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice }).expect("submit");
+    let expected = if uring { Backend::LinuxIoUring } else { Backend::BlockingPool };
+    assert_eq!(engine.backend_of(ticket.cookie()), Some(expected));
+    let done = only(engine);
+    assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+    let buf = if let Done::MemAdvise(buf) = done.done { Some(buf) } else { None };
+    buf.expect("a MemAdvise completion")
+}
+
+/// Control for the one above: advice that keeps the contents does.
+#[test]
+fn mem_advise_keeps_the_bytes_for_other_advice() {
+    for &backends in &ALL {
+        let slab = advice_slab(rustix::param::page_size());
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let supported = core::cfg_select! { target_os = "linux" => [
+                Advice::WillNeed,
+                Advice::Cold,
+                Advice::PageOut,
+                Advice::HugePage,
+                Advice::NoHugePage,
+            ], _ => [Advice::WillNeed], };
+            for advice in supported {
+                let mut buf = IoBuf::new(slab.take().expect("granule"));
+                buf.fill_from(b"mnemosyne");
+                let buf = advise(engine, buf, advice);
+                assert_eq!(buf.as_slice(), b"mnemosyne", "{advice:?}");
+            }
+        })
+        .expect("engine");
+    }
+}
+
+/// The kernel rounds an advised range out to whole pages, so a buffer
+/// that does not span whole pages is rejected before its advice could
+/// empty a neighbour.
+#[test]
+fn mem_advise_rejects_buffers_that_are_not_whole_pages() {
+    for &backends in &ALL {
+        // Two half-page granules share one page.
+        let slab = advice_slab(rustix::param::page_size() / 2);
+        let advice = if cfg!(target_os = "linux") { Advice::DontNeed } else { Advice::WillNeed };
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let mut first = IoBuf::new(slab.take().expect("granule"));
+            let mut second = IoBuf::new(slab.take().expect("granule"));
+            first.fill_from(b"charon");
+            second.fill_from(b"styx");
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf: first, advice })
+                .expect_err("half a page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            let SyscallOp::MemAdvise { buf: first, .. } = rejected.op else {
+                panic!("not the operation")
+            };
+            assert_eq!(first.as_slice(), b"charon", "returned intact");
+            // The second granule starts mid-page.
+            let rejected = engine
+                .submit(SyscallOp::MemAdvise { buf: second, advice })
+                .expect_err("starts mid-page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(first.as_slice(), b"charon", "the neighbour is untouched");
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+    // Heap memory is not page-aligned whole pages either.
+    each(&ALL, |engine| {
+        let buf = filled(b"obol");
+        let rejected = engine
+            .submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+            .expect_err("heap");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+    });
+}
+
+fn advice_slab(bytes: usize) -> Slab {
+    use crate::slab::{GranuleOrder, PageSize};
+    let order = GranuleOrder::new(u8::try_from(bytes.trailing_zeros()).expect("page order"))
+        .expect("granule order");
+    Slab::new(order, 2, PageSize::Base).expect("advice slab")
+}
+
+#[cfg(kqueue)]
+#[test]
+fn unsupported_advice_returns_the_buffer_intact() {
+    for backends in ALL {
+        let slab = advice_slab(rustix::param::page_size());
+        Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let mut buf = IoBuf::new(slab.take().expect("granule"));
+            buf.fill_from(b"lethe");
+            let error = engine
+                .submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .expect_err("no zeroing advice");
+            assert_eq!(error.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::MemAdvise { buf, .. } = error.op else { panic!("operation changed") };
+            assert_eq!(buf.as_slice(), b"lethe");
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+    }
+}
