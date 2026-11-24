@@ -87,7 +87,7 @@ or each will miss the other's decisions.
 
 ```bash
 uname -a
-for c in claude codex agy copilot cargo rustup rust-analyzer node npm uv pipx brew git rtk symposium serena slm; do
+for c in claude codex agy copilot cargo rustup rust-analyzer node npm uv pipx brew git rtk symposium serena slm context-mode; do
   printf "%-14s %s\n" "$c" "$(command -v "$c" || echo MISSING)"
 done
 node -v 2>/dev/null
@@ -103,6 +103,8 @@ node -v 2>/dev/null
 | Serena (option B) | `uv tool install serena` or `pipx install serena`, then `serena init` | `which serena` |
 | atlas (option A) | Installed as a Claude Code plugin (2.4). The other CLIs use its MCP binary. | MCP `list` in each CLI |
 | SuperLocalMemory (option B) | `npm install -g superlocalmemory`, then `slm init --auto` and `slm mode a` | `slm doctor` |
+| Context Mode (layer 5) | `npm i -g context-mode` (Node ≥ 24.15) for every CLI but Claude Code, which uses the plugin (1.7) | `context-mode --version`, `context-mode doctor` |
+| Caveman, Ponytail (layer 6) | Per CLI, as plugins or through Caveman's installer (1.7) | Each CLI's plugin list |
 
 **Wiring by CLI.** The first column is the RTK flag (`rtk init --help` lists
 the current set). "native" means the CLI loads the layer as a plugin or LSP
@@ -115,6 +117,9 @@ rather than as an MCP server.
 | Semantic navigation (A) | native LSP plugin | MCP bridge | MCP bridge | native LSP (`/lsp`) |
 | Serena (B) | MCP | MCP | MCP | MCP |
 | atlas (A) | native plugin | MCP | MCP | MCP |
+| Context Mode | native plugin | `context-mode setup` | **not supported** | `context-mode setup` |
+| Caveman | native plugin | installer (skills + hook) | installer (agy plugin) | installer (skills + hook) |
+| Ponytail | native plugin | native plugin | native plugin | native plugin |
 
 Symposium is set up for several CLIs in one call:
 `symposium init --add-agent <a> --add-agent <b> --hook-scope global`. After
@@ -147,7 +152,101 @@ its MCP binary:
    - At task end, record durable decisions or a handoff note in `atlas`.
    ```
 
-### 1.7 Habits that save more than any tool
+### 1.7 Optional layers 5 and 6
+
+Both layers default to **Skip** (1.2). Install them only when asked. Both
+change every session: Context Mode keeps large tool output out of the context,
+and Caveman makes every reply terse. Checked on 2026-11-24 with Context Mode
+2.2.2, Caveman 4.2.0 and Ponytail 5.3.3. Run `--help` or `--dry-run` first
+(1.3, rule 4), because these tools move quickly.
+
+**Context Mode** (`mksglu/context-mode`, layer 5). agy is not supported.
+
+- **Claude Code:**
+  ```bash
+  claude plugin marketplace add mksglu/context-mode
+  claude plugin install context-mode@context-mode
+  ```
+- **Codex and Copilot** use the npm setup tool. It writes the MCP server,
+  hooks and skills, verifies them (an MCP handshake and one hook call), and
+  rolls back an agent whose check fails. On Codex it also records the hooks as
+  trusted, so no `/hooks` step is needed:
+  ```bash
+  npm i -g context-mode
+  context-mode setup --list                           # supported agents
+  context-mode setup --dry-run --agents codex,copilot-cli --no-input
+  context-mode setup --agents codex,copilot-cli -y --no-input
+  ```
+  Do not also add the Codex plugin from the README. It registers a second
+  MCP server for the same tool.
+- **Verify:** restart the CLI, then run `/ctx-doctor` (`$ctx-doctor` on Codex)
+  or `context-mode doctor`.
+- **Undo:** `claude plugin uninstall context-mode@context-mode`;
+  `context-mode setup --remove`, then `npm rm -g context-mode`.
+
+**Caveman** (`JuliusBrussee/caveman`, layer 6: terse prose).
+
+- **Telemetry is on by default** in Caveman's CLI and installer: content-free
+  usage events. Turn it off for the install, and for the `skills` helper the
+  installer calls:
+  ```bash
+  export DO_NOT_TRACK=1 CAVEMAN_TELEMETRY=0 DISABLE_TELEMETRY=1
+  ```
+  The Claude Code plugin's hooks send nothing.
+- **Claude Code:**
+  ```bash
+  claude plugin marketplace add JuliusBrussee/caveman
+  claude plugin install caveman@caveman
+  ```
+- **Codex, Copilot and agy** use the installer, pinned to a release tag:
+  ```bash
+  npx -y github:JuliusBrussee/caveman#v4.2.0 -- --dry-run --only codex --only copilot --only antigravity-cli
+  npx -y github:JuliusBrussee/caveman#v4.2.0 -- --only codex --only copilot --only antigravity-cli
+  ```
+  - **Codex:** skills plus a SessionStart hook in `~/.codex/hooks.json`.
+  - **Copilot:** skills plus `~/.copilot/hooks/caveman.json`.
+  - **agy:** a `caveman` plugin in `~/.gemini/config/plugins/`.
+  - It also copies its skills into `~/.agents/skills`, which several CLIs
+    read.
+  - **Codex** runs the hook only after you trust it: open `codex`, run
+    `/hooks`. If `codex features list` shows hooks off, set
+    `[features] hooks = true` in `config.toml`.
+- **Verify:** a new session starts in caveman mode. Say "stop caveman" to turn
+  it off for one session, or run `agy plugin disable caveman` on agy.
+- **Undo:** `claude plugin uninstall caveman@caveman`;
+  `npx -y github:JuliusBrussee/caveman -- --uninstall`. The uninstaller also
+  removes the Claude plugin.
+
+**Ponytail** (`DietrichGebert/ponytail`, layer 6: minimal code). Use this
+repository. Copies such as `TheYan3/ponytail-skills` are archived early
+repackagings.
+
+- **Install:**
+  ```bash
+  claude  plugin marketplace add DietrichGebert/ponytail && claude  plugin install ponytail@ponytail
+  codex   plugin marketplace add DietrichGebert/ponytail && codex   plugin add     ponytail@ponytail
+  copilot plugin marketplace add DietrichGebert/ponytail && copilot plugin install ponytail@ponytail
+  agy plugin install https://github.com/DietrichGebert/ponytail
+  ```
+- **Hooks and settings:**
+  - **Codex:** trust its two lifecycle hooks in `/hooks`.
+  - **Copilot and agy:** no lifecycle hooks, so the level does not persist
+    between sessions.
+  - **Claude Code:** four optional settings, shown by
+    `/plugin configure ponytail@ponytail`.
+  - **Default level:** `PONYTAIL_DEFAULT_MODE` (`lite`, `full`, `ultra` or
+    `off`), or `defaultMode` in `~/.config/ponytail/config.json`.
+- **Verify:** `/ponytail` with no argument reports the level
+  (`/ponytail:ponytail` on Copilot).
+- **Undo:**
+  - **Claude Code:** first run `node scripts/uninstall.js` from the plugin
+    folder (it removes the statusline entry and its state files), then
+    `claude plugin uninstall ponytail@ponytail`.
+  - **Codex:** `codex plugin remove ponytail@ponytail`.
+  - **Copilot:** `copilot plugin uninstall ponytail`.
+  - **agy:** `agy plugin uninstall ponytail`.
+
+### 1.8 Habits that save more than any tool
 
 - Start a fresh context for each unrelated task (`/clear` or a new session).
 - Compact with a focus before the window fills (`/compact <what matters>`),
@@ -160,7 +259,7 @@ its MCP binary:
 - Do not let a session ingest a full build or test log. Filter it (RTK) or
   ask for the failing lines only.
 
-### 1.8 Verification and rollback
+### 1.9 Verification and rollback
 
 Each Part ends with its own checks. These apply to every CLI:
 
