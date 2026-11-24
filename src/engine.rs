@@ -9144,7 +9144,7 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use crate::op::{Allocation, Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
-    use crate::options::{ReuseMode, SocketSetup};
+    use crate::options::SocketSetup;
     use crate::state::{KernelOnly, ReadOnly, Unsubmitted};
     use crate::sys::{Start, Wait};
 
@@ -9167,13 +9167,6 @@ mod tests {
         rustix::fs::memfd_create("charon-test", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd")
     }
 
-    /// Every Linux primary, with `Inline` beside it.
-    const WITH_INLINE: [BackendMask; 3] = [
-        URING.union(BackendMask::INLINE),
-        EPOLL.union(BackendMask::INLINE),
-        POOL.union(BackendMask::INLINE),
-    ];
-
     fn device(path: &str) -> File {
         File::options().read(true).write(true).open(path).expect(path)
     }
@@ -9188,7 +9181,7 @@ mod tests {
 
     #[test]
     fn proven_devices_run_inline() {
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             let null = registered_device(engine, "/dev/null");
             let ticket = engine
                 .submit(SyscallOp::Write {
@@ -9220,7 +9213,7 @@ mod tests {
 
     #[test]
     fn inline_failures_are_completions() {
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             let full = registered_device(engine, "/dev/full");
             let ticket = engine
                 .submit(SyscallOp::Write { target: full.into(), buf: filled(b"x"), offset: None })
@@ -9239,7 +9232,7 @@ mod tests {
     /// Negative controls: what is not proven bounded is offered onwards.
     #[test]
     fn unproven_work_is_not_inline() {
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             let not_inline = |engine: &Engine<'_, Heap>, ticket: &Ticket<'_, Running>| {
                 assert_ne!(engine.backend_of(ticket.cookie()), Some(Backend::Inline));
             };
@@ -9441,88 +9434,6 @@ mod tests {
                 let kinds = kinds.iter().copied().filter(names);
                 assert!(supported.iter().copied().eq(kinds), "{backends:?}: {supported:?}");
             });
-        }
-    }
-
-    /// Submits a lookup and waits for it alone.
-    #[expect(clippy::panic, reason = "test helper: another completion fails the test")]
-    fn resolve<'e>(
-        engine: &mut Engine<'e, Heap>,
-        op: SyscallOp<'e, 'static, Heap>,
-    ) -> (TerminalOutcome, KernelPath, AddrBuf) {
-        let ticket = engine.submit(op).expect("submit");
-        let done = only(engine);
-        assert_eq!(done.cookie, ticket.cookie());
-        let Done::ResolveDns { host, buf } = done.done else { panic!("a lookup") };
-        (done.outcome, host, buf)
-    }
-
-    /// A lookup of `host` for port 8080, into a fresh buffer.
-    fn lookup<'e>(
-        host: &core::ffi::CStr,
-        family: Option<SocketDomain>,
-    ) -> SyscallOp<'e, 'static, Heap> {
-        let host = KernelPath::from(alloc::ffi::CString::from(host));
-        SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::new() }
-    }
-
-    /// The resolver may wait without bound (Q5): without the opt-in no
-    /// backend takes a lookup, and it comes back intact.
-    #[test]
-    fn name_lookups_need_the_opt_in() {
-        each(&ALL, |engine| {
-            assert!(!engine.supports(SyscallOpKind::ResolveDns));
-            let rejected = engine.submit(lookup(c"127.0.0.1", None)).expect_err("no route");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let SyscallOp::ResolveDns { host, .. } = rejected.op else { panic!("returned intact") };
-            assert_eq!(host.as_c_str(), c"127.0.0.1");
-            assert!(engine.reap().is_none(), "nothing in flight");
-        });
-    }
-
-    /// With the opt-in the pool resolves: numeric addresses as they are,
-    /// `localhost` from the hosts file, never the network. A failed lookup
-    /// empties the buffer it reuses.
-    #[test]
-    fn name_lookups_fill_the_buffer() {
-        use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-        for backends in ALL {
-            let config = config(backends).with_quirks(Quirks::DNS_MAY_BLOCK);
-            Engine::scope(&PCB, &config, |engine| {
-                assert!(engine.supports(SyscallOpKind::ResolveDns));
-                let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
-                let (outcome, host, buf) = resolve(engine, lookup(c"127.0.0.1", None));
-                assert_eq!(outcome, TerminalOutcome::Completed(1), "{backends:?}");
-                assert_eq!((host.as_c_str(), buf.addresses()), (c"127.0.0.1", [v4].as_slice()));
-                assert!(!buf.truncated());
-
-                let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
-                let (outcome, _, buf) = resolve(engine, lookup(c"::1", Some(SocketDomain::Ipv6)));
-                assert_eq!(outcome, TerminalOutcome::Completed(1));
-                assert_eq!(buf.addresses(), [v6]);
-
-                // Reuse the filled buffer for a lookup that fails.
-                let op = SyscallOp::ResolveDns {
-                    host: KernelPath::from(alloc::ffi::CString::from(c"127.0.0.1")),
-                    port: 8080,
-                    family: Some(SocketDomain::Ipv6),
-                    buf,
-                };
-                let (outcome, _, buf) = resolve(engine, op);
-                let TerminalOutcome::Failed { error, .. } = outcome else { panic!("{outcome:?}") };
-                assert_eq!(error.kind(), ErrorKind::NotFound, "no IPv6 address");
-                assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0), "emptied");
-
-                let (outcome, _, buf) =
-                    resolve(engine, lookup(c"localhost", Some(SocketDomain::Ipv4)));
-                assert_eq!(
-                    outcome,
-                    TerminalOutcome::Completed(u32::try_from(buf.found()).expect("few"))
-                );
-                assert_ne!(buf.addresses(), []);
-                assert!(buf.addresses().iter().all(|a| a.ip().is_loopback() && a.port() == 8080));
-            })
-            .expect("engine");
         }
     }
 
@@ -9950,46 +9861,6 @@ mod tests {
                 );
             }
             assert_eq!(engine.in_flight(), 0);
-        });
-    }
-
-    fn transfer<'e>(
-        engine: &mut Engine<'e, Heap>,
-        from: Endpoint<'e, Heap>,
-        to: Endpoint<'e, Heap>,
-        len: u32,
-    ) -> Completion<Heap> {
-        let _ticket = engine.submit(SyscallOp::Transfer { from, to, len }).expect("transfer");
-        only(engine)
-    }
-
-    /// The bytes of a transfer's buffer end.
-    #[expect(clippy::panic, reason = "test helper: another completion fails the test")]
-    fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
-        let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
-        buf.as_slice().to_vec()
-    }
-
-    /// A buffer and a registered file trade bytes at the file's offset,
-    /// as `Write` and `Read`; `len` and the buffer bound the count.
-    #[test]
-    fn transfer_between_a_buffer_and_a_file() {
-        use crate::resource::Seekable;
-        each(&ALL, |engine| {
-            let file = memfd();
-            let kept = file.try_clone().expect("dup");
-            let id = engine.register_as::<Seekable>(file).expect("register");
-
-            let to = Endpoint::Seekable { file: id, offset: 2 };
-            let done = transfer(engine, Endpoint::Buffer(filled(b"charon")), to, 4);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "len bounds it");
-            assert_eq!(transferred_bytes(done.done), b"charon", "the source unchanged");
-            assert_eq!(file_contents(&kept, 6), b"\0\0char");
-
-            let from = Endpoint::Seekable { file: id, offset: 2 };
-            let done = transfer(engine, from, Endpoint::Buffer(IoBuf::new(Heap::new(8))), 64);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "end of file bounds it");
-            assert_eq!(transferred_bytes(done.done), b"char");
         });
     }
 
@@ -12868,45 +12739,6 @@ mod tests {
         });
     }
 
-    fn slab() -> Slab {
-        use crate::slab::{GranuleOrder, PageSize};
-        Slab::new(GranuleOrder::new(12).expect("order"), 4, PageSize::Base).expect("slab")
-    }
-
-    #[test]
-    fn slab_slices_transfer_on_every_primary() {
-        for &backends in &ALL {
-            let slab = slab();
-            Engine::<SlabSlice<'_>>::scope(&PCB, &config(backends), |engine| {
-                let uring = backends.contains(BackendMask::LINUX_IO_URING);
-                let pinning = engine.register_slab(&slab).expect("register");
-                assert_eq!(pinning, if uring { Pinning::Pinned } else { Pinning::Unpinned });
-                assert_eq!(engine.register_slab(&slab).expect("again"), pinning, "idempotent");
-
-                let file = memfd();
-                let mut buf = IoBuf::new(slab.take().expect("granule"));
-                buf.fill_from(b"obol");
-                let _ticket = engine
-                    .submit(SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) })
-                    .expect("submit");
-                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
-                let buf = IoBuf::new(slab.take().expect("granule"));
-                let _ticket = engine
-                    .submit(SyscallOp::Read { target: file.as_fd().into(), buf, offset: Some(0) })
-                    .expect("submit");
-                let done = only(engine);
-                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-                core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
-                drop(done);
-                assert_eq!(slab.available(), 4, "every granule came back");
-                if uring {
-                    assert_eq!(engine.fixed_transfers(), Some(2), "both went out fixed");
-                }
-            })
-            .expect("engine");
-        }
-    }
-
     /// Negative control: only memory inside a pinned slab is lowered, and
     /// its index comes from the slab that holds it.
     #[test]
@@ -13314,196 +13146,11 @@ mod tests {
         });
     }
 
-    fn bind(engine: &mut Engine<'_, Heap>, fd: &OwnedFd, address: &str) -> TerminalOutcome {
-        let address = address.parse().expect("address");
-        let _ticket =
-            engine.submit(SyscallOp::Bind { target: fd.as_fd().into(), address }).expect("bind");
-        let done = only(engine);
-        core::assert_matches!(done.done, Done::Bind);
-        done.outcome
-    }
-
-    fn listen(engine: &mut Engine<'_, Heap>, fd: &OwnedFd) -> TerminalOutcome {
-        let _ticket = engine
-            .submit(SyscallOp::Listen { target: fd.as_fd().into(), backlog: 16 })
-            .expect("listen");
-        let done = only(engine);
-        core::assert_matches!(done.done, Done::Listen);
-        done.outcome
-    }
-
-    /// `Socket`, `Bind` and `Listen` build a listener inside the engine,
-    /// which registers as one and accepts where the primary accepts.
-    #[test]
-    fn a_listener_is_built_inside_the_engine() {
-        use crate::resource::Listener;
-        each(&WITH_INLINE, |engine| {
-            let fd = new_socket(engine);
-            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
-            assert_eq!(listen(engine, &fd), TerminalOutcome::Completed(0));
-            let address = rustix::net::getsockname(&fd).expect("address");
-            let address = core::net::SocketAddr::try_from(address).expect("an IP address");
-            assert_ne!(address.port(), 0, "the system picked a port");
-            let accepts = engine.supports(SyscallOpKind::Accept);
-            let id = engine.register_as::<Listener>(fd).expect("a listener");
-            let client = std::net::TcpStream::connect(address).expect("connect");
-            if !accepts {
-                return;
-            }
-            let _accept = engine
-                .submit(SyscallOp::Accept { target: id.into(), setup: None })
-                .expect("accept");
-            let server = created(only(engine));
-            let peer = rustix::net::getpeername(&server).expect("peer").expect("named");
-            let peer = core::net::SocketAddr::try_from(peer).expect("an IP address");
-            assert_eq!(peer, client.local_addr().expect("client address"));
-        });
-    }
-
-    /// An address another socket holds, or no interface has, fails the
-    /// bind and leaves the socket unbound.
-    #[test]
-    fn a_taken_or_foreign_address_fails_the_bind() {
-        each(&WITH_INLINE, |engine| {
-            let (_holder, taken) = listener();
-            let fd = new_socket(engine);
-            let outcome = bind(engine, &fd, &taken.to_string());
-            core::assert_matches!(
-                    outcome,
-                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                        if error.kind() == ErrorKind::AddressInUse
-                ,
-                "{outcome:?}"
-            );
-            // TEST-NET-1 (RFC 5737): assigned to no interface.
-            let outcome = bind(engine, &fd, "192.0.2.1:0");
-            core::assert_matches!(
-                    outcome,
-                    TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                        if error.kind() == ErrorKind::AddressNotAvailable
-                ,
-                "{outcome:?}"
-            );
-            // Still unbound: a bind to a free address succeeds.
-            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
-        });
-    }
-
-    /// Only `Inline` binds and listens, and only on an IP socket:
-    /// anything else is rejected, the operation intact.
-    #[test]
-    fn bind_and_listen_have_no_other_route() {
-        each(&ALL, |engine| {
-            let fd = rustix::net::socket(
-                rustix::net::AddressFamily::INET,
-                rustix::net::SocketType::STREAM,
-                None,
-            )
-            .expect("socket");
-            let address = "127.0.0.1:0".parse().expect("address");
-            let rejected = engine
-                .submit(SyscallOp::Bind { target: fd.as_fd().into(), address })
-                .expect_err("no backend");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            core::assert_matches!(rejected.op, SyscallOp::Bind { address: a, .. } if a == address);
-        });
-        each(&WITH_INLINE, |engine| {
-            let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-            let rejected = engine
-                .submit(SyscallOp::Listen { target: left.as_fd().into(), backlog: 1 })
-                .expect_err("not an IP socket");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
-        });
-    }
-
-    /// A registered socket binds like a borrowed one.
-    #[test]
-    fn a_registered_socket_binds() {
-        use crate::resource::Sequential;
-        each(&WITH_INLINE, |engine| {
-            let fd = new_socket(engine);
-            let kept = fd.try_clone().expect("dup");
-            let id = engine.register_as::<Sequential>(fd).expect("register");
-            let address = "127.0.0.1:0".parse().expect("address");
-            let _ticket =
-                engine.submit(SyscallOp::Bind { target: id.into(), address }).expect("bind");
-            let done = only(engine);
-            core::assert_matches!(done.done, Done::Bind);
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-            let bound = rustix::net::getsockname(&kept).expect("address");
-            let bound = core::net::SocketAddr::try_from(bound).expect("an IP address");
-            assert_ne!(bound.port(), 0, "bound");
-        });
-    }
-
-    /// A registered socket keeps the kind it was registered as, so it is
-    /// refused `Listen`, intact; the same socket borrowed listens.
-    #[test]
-    fn listen_refuses_a_registered_socket() {
-        use crate::resource::Sequential;
-        each(&WITH_INLINE, |engine| {
-            let fd = new_socket(engine);
-            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
-            let kept = fd.try_clone().expect("dup");
-            let id = engine.register_as::<Sequential>(fd).expect("register");
-            let rejected = engine
-                .submit(SyscallOp::Listen { target: id.into(), backlog: 7 })
-                .expect_err("registered");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 7, .. });
-            // Control: the refusal is the registration's, not the socket's.
-            assert_eq!(listen(engine, &kept), TerminalOutcome::Completed(0));
-        });
-    }
-
-    fn set_up_socket(
-        engine: &mut Engine<'_, Heap>,
-        setup: &SocketSetup<'_>,
-    ) -> Result<OwnedFd, ErrorKind> {
-        let op = SyscallOp::Socket {
-            domain: SocketDomain::Ipv4,
-            kind: SocketType::Stream,
-            setup: Some(setup),
-        };
-        match engine.submit(op) {
-            Ok(_ticket) => Ok(created(only(engine))),
-            Err(rejected) => {
-                core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(s), .. }
-                        if core::ptr::eq(s, setup),
-                    "handed back intact"
-                );
-                Err(rejected.error.kind())
-            }
-        }
-    }
-
-    const fn shared_port() -> SocketSetup<'static> {
-        let mut setup = SocketSetup::new();
-        setup.common.reuse = Some(ReuseMode::SharedPort);
-        setup
-    }
-
-    /// A socket with a setup comes back with its options set, and the
-    /// rest of the listener follows.
-    #[test]
-    fn a_socket_comes_set_up() {
-        each(&WITH_INLINE, |engine| {
-            let mut setup = SocketSetup::new();
-            setup.common.reuse = Some(ReuseMode::RestartSafe);
-            let fd = set_up_socket(engine, &setup).expect("set up");
-            assert!(rustix::net::sockopt::socket_reuseaddr(&fd).expect("SO_REUSEADDR"));
-            assert!(!rustix::net::sockopt::socket_reuseport(&fd).expect("SO_REUSEPORT"));
-            assert_eq!(bind(engine, &fd, "127.0.0.1:0"), TerminalOutcome::Completed(0));
-            assert_eq!(listen(engine, &fd), TerminalOutcome::Completed(0));
-        });
-    }
-
     /// `SharedPort` lets every shard's listener bind the same port; without
     /// it the second bind fails.
     #[test]
     fn shared_port_lets_listeners_share_a_port() {
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             let setup = shared_port();
             let first = set_up_socket(engine, &setup).expect("set up");
             assert_eq!(bind(engine, &first, "127.0.0.1:0"), TerminalOutcome::Completed(0));
@@ -13529,7 +13176,7 @@ mod tests {
     #[test]
     fn a_failing_setup_rejects_the_socket() {
         use crate::options::linux::{EbpfSteering, Steering};
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             // An IPv6 option on an IPv4 socket.
             let mut setup = SocketSetup::new();
             setup.common.ipv6_v6only = Some(true);
@@ -13570,7 +13217,7 @@ mod tests {
                 setup: Some(setup),
             }
         }
-        each(&WITH_INLINE, |engine| {
+        each(&with_inline(), |engine| {
             let _ticket = engine.queue(socket(&SHARED)).expect("staged");
             engine.flush().expect("flush");
             let fd = created(only(engine));
@@ -13587,19 +13234,6 @@ mod tests {
                 if core::ptr::eq(s, &raw const REFUSED));
             engine.flush().expect("nothing staged");
             assert!(engine.reap().is_none(), "no completion for a rejection");
-        });
-    }
-
-    /// Only `Inline` sets a socket up; no other backend takes a setup.
-    #[test]
-    fn a_setup_needs_inline() {
-        each(&ALL, |engine| {
-            let setup = shared_port();
-            assert_eq!(
-                set_up_socket(engine, &setup).expect_err("no route"),
-                ErrorKind::Unsupported
-            );
-            drop(new_socket(engine));
         });
     }
 
@@ -13698,268 +13332,6 @@ mod tests {
             let _ = only(engine);
             engine.unregister(id).expect("unregister");
         });
-    }
-
-    /// A detached descriptor moves to an engine on another thread, of any
-    /// primary, keeps its kind, and works there; the blocking mode the
-    /// sender set stays counted on the way and is restored by the
-    /// receiver's last registration (decision 46, Q8).
-    #[test]
-    fn detached_descriptors_move_between_engines() {
-        use crate::resource::Listener;
-        use std::net::{TcpListener, TcpStream};
-        // Let go by `unregister`, or by the receiving scope's end.
-        for (from, to, unregister) in ALL
-            .into_iter()
-            .flat_map(|f| ALL.into_iter().flat_map(move |t| [(f, t, true), (f, t, false)]))
-        {
-            {
-                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-                let address = listener.local_addr().expect("address");
-                let listener: OwnedFd = listener.into();
-                let kept = listener.try_clone().expect("dup");
-                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
-                    let id = engine.register_as::<Listener>(listener).expect("register");
-                    engine.detach(&PCB, id).expect("detach")
-                })
-                .expect("engine");
-                // Detached, the mode is as the sender left it.
-                assert_eq!(nonblocking(&kept), from == EPOLL, "{from:?} -> {to:?}");
-                thread::scope(|threads| {
-                    threads
-                        .spawn(move || {
-                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
-                                let id = engine.adopt(parcel).expect("adopt");
-                                assert_eq!(
-                                    nonblocking(&kept),
-                                    from == EPOLL || to == EPOLL,
-                                    "{from:?} -> {to:?}"
-                                );
-                                if engine.supports(SyscallOpKind::Accept) {
-                                    let _ticket = engine
-                                        .submit(SyscallOp::Accept {
-                                            target: id.into(),
-                                            setup: None,
-                                        })
-                                        .expect("submit");
-                                    let _client = TcpStream::connect(address).expect("connect");
-                                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-                                }
-                                if unregister {
-                                    drop(engine.unregister(id).expect("unregister"));
-                                    assert!(!nonblocking(&kept), "{from:?} -> {to:?}: restored");
-                                }
-                            })
-                            .expect("engine");
-                            assert!(!nonblocking(&kept), "{from:?} -> {to:?}: the scope's end");
-                        })
-                        .join()
-                        .expect("thread");
-                });
-            }
-        }
-    }
-
-    /// An unsubmitted operation, its buffer with it, moves to an engine
-    /// on another thread, of any primary, and runs there; one naming a
-    /// registered descriptor stays, handed back intact (decision 46).
-    #[test]
-    fn detached_operations_move_between_engines() {
-        // A `'static` borrow, as a detached operation needs.
-        let file: &'static OwnedFd = {
-            static mut FILE: Option<OwnedFd> = None;
-            let pointer = &raw mut FILE;
-            // SAFETY: `pointer` is `FILE`'s, valid for `'static`, and the
-            // harness runs this test function once, so this is the only
-            // reference to `FILE` ever made.
-            let slot = unsafe { &mut *pointer };
-            slot.insert(memfd())
-        };
-        for from in ALL {
-            for to in ALL {
-                let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
-                    let mut buf = IoBuf::new(Heap::new(5));
-                    buf.fill_from(b"moved");
-                    let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
-                    let (reader, _writer) = std::io::pipe().expect("pipe");
-                    let id = engine.register(reader).expect("register");
-                    let named = read_op(id.into(), 8);
-                    let refused = engine.detach_op(named).expect_err("names a registration");
-                    assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
-                    let Some(TargetDescriptor::Registered(back)) = refused.op.target() else {
-                        panic!("handed back changed");
-                    };
-                    assert_eq!(back, id.id());
-                    engine.detach_op(op).expect("detach")
-                })
-                .expect("engine");
-                thread::scope(|threads| {
-                    threads
-                        .spawn(move || {
-                            Engine::<Heap>::scope(&PCB, &config(to), |engine| {
-                                let op = engine.adopt_op(parcel);
-                                let _ticket = engine.submit(op).expect("submit");
-                                let done = only(engine);
-                                assert_eq!(done.outcome, TerminalOutcome::Completed(5));
-                            })
-                            .expect("engine");
-                        })
-                        .join()
-                        .expect("thread");
-                });
-                let mut bytes = [0_u8; 5];
-                assert_eq!(rustix::io::pread(file, &mut bytes, 0).expect("pread"), 5);
-                assert_eq!(&bytes, b"moved", "{from:?} -> {to:?}");
-            }
-        }
-    }
-
-    /// Detach refuses what `unregister` refuses, and a block that is not
-    /// the engine's; the descriptor then stays registered.
-    #[test]
-    fn detach_refuses_and_leaves_the_registration() {
-        use crate::resource::{Seekable, Sequential};
-        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
-        for backends in ALL {
-            Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-                let (reader, _writer) = std::io::pipe().expect("pipe");
-                let id = engine.register_as::<Sequential>(reader).expect("register");
-                let wrong = engine.detach(&OTHER, id).expect_err("another block");
-                assert_eq!(wrong.kind(), ErrorKind::InvalidInput);
-                // Every primary refuses while an operation names it, also
-                // io_uring, whose operations hold the kernel's reference
-                // (which `unregister` does not wait for): running, ...
-                if backends != POOL {
-                    let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
-                    let busy = engine.detach(&PCB, id).expect_err("in flight");
-                    assert_eq!(busy.kind(), ErrorKind::Busy);
-                    let _canceling = engine.cancel(ticket);
-                    let _ = only(engine);
-                }
-                // ... or finished but not reaped. An operation on another
-                // registration does not count.
-                let file = engine.register_as::<Seekable>(memfd()).expect("register");
-                let _ticket = engine.submit(read_op(file.into(), 8)).expect("submit");
-                let busy = engine.detach(&PCB, file).expect_err("not reaped");
-                assert_eq!(busy.kind(), ErrorKind::Busy);
-                let _ = only(engine);
-                drop(engine.detach(&PCB, file).expect("reaped"));
-                let parcel = engine.detach(&PCB, id).expect("detach");
-                let stale = engine.detach(&PCB, id).expect_err("gone");
-                assert_eq!(stale.kind(), ErrorKind::BadDescriptor);
-                drop(parcel);
-            })
-            .expect("engine");
-        }
-    }
-
-    /// A refused adoption hands the parcel back intact, to be adopted
-    /// later: from an engine on another block, or with a full table.
-    #[test]
-    fn a_refused_adoption_hands_the_parcel_back() {
-        use crate::resource::Sequential;
-        static OTHER: ProcessControlBlock = ProcessControlBlock::new();
-        for backends in ALL {
-            let socket = stream_socket();
-            let kept = socket.try_clone().expect("dup");
-            let parcel = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-                let id = engine.register_as::<Sequential>(socket).expect("register");
-                engine.detach(&PCB, id).expect("detach")
-            })
-            .expect("engine");
-            let parcel = Engine::<Heap>::scope(&OTHER, &config(backends), |engine| {
-                let (error, parcel) = engine.adopt(parcel).expect_err("another block");
-                assert_eq!(error.kind(), ErrorKind::InvalidInput);
-                parcel
-            })
-            .expect("engine");
-            let full = config(backends).with_registered_files(1);
-            Engine::<Heap>::scope(&PCB, &full, |engine| {
-                let other = engine.register(memfd()).expect("register");
-                let (error, parcel) = engine.adopt(parcel).expect_err("full");
-                assert_eq!(error.kind(), ErrorKind::Busy);
-                assert_eq!(nonblocking(&kept), backends == EPOLL, "the count is still held");
-                drop(engine.unregister(other).expect("unregister"));
-                let id = engine.adopt(parcel).expect("adopt");
-                drop(engine.unregister(id).expect("unregister"));
-            })
-            .expect("engine");
-            assert!(!nonblocking(&kept), "{backends:?}");
-        }
-    }
-
-    /// A parcel dropped unadopted lets go of its count, restoring the
-    /// mode if no other registration needs it, and closes the descriptor.
-    #[test]
-    fn an_unadopted_parcel_restores_the_mode_and_closes() {
-        use crate::resource::Sequential;
-        Engine::<Heap>::scope(&PCB, &config(EPOLL), |engine| {
-            let socket = stream_socket();
-            let kept = socket.try_clone().expect("dup");
-            let first = engine.register(socket.try_clone().expect("dup")).expect("register");
-            let second = engine.register_as::<Sequential>(socket).expect("register");
-            let parcel = engine.detach(&PCB, second).expect("detach");
-            drop(engine.unregister(first).expect("unregister"));
-            assert!(nonblocking(&kept), "the parcel still counts");
-            drop(parcel);
-            assert!(!nonblocking(&kept), "its drop restores the mode");
-
-            let (ours, peer) = std::os::unix::net::UnixStream::pair().expect("pair");
-            let id = engine.register_as::<Sequential>(ours).expect("register");
-            drop(engine.detach(&PCB, id).expect("detach"));
-            let mut byte = [0_u8; 1];
-            assert_eq!(std::io::Read::read(&mut &peer, &mut byte).expect("read"), 0, "closed");
-        })
-        .expect("engine");
-    }
-
-    /// A pool result posted while the engine is about to sleep must still
-    /// wake it: many short pool jobs, each awaited with a blocking wait.
-    #[test]
-    fn pool_results_always_wake_the_engine() {
-        let rounds = 500;
-        each(&[EPOLL, URING, POOL], |engine| {
-            // Push reads to the pool even when io_uring could serve them.
-            engine.decline_on_uring(SyscallOpKind::Read);
-            let file = memfd();
-            for _ in 0..rounds {
-                let ticket = engine.submit(read_op(file.as_fd().into(), 8)).expect("submit");
-                assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
-                assert_eq!(only(engine).cookie, ticket.cookie());
-            }
-        });
-    }
-
-    /// Cancelling races workers picking jobs up: every job still completes
-    /// exactly once, either cancelled or done, with its buffer.
-    #[test]
-    fn pool_cancellation_races_workers() {
-        for backends in [EPOLL, POOL] {
-            let config = config(backends).with_capacity(64).with_workers(2);
-            Engine::<Heap>::scope(&PCB, &config, |engine| {
-                let file = memfd();
-                for _ in 0..20 {
-                    let tickets: Vec<_> = (0..engine.capacity())
-                        .map(|_| engine.submit(read_op(file.as_fd().into(), 8)).expect("submit"))
-                        .collect();
-                    for ticket in tickets {
-                        let _canceling = engine.cancel(ticket);
-                    }
-                    let mut completed = 0;
-                    while let Some(done) = engine.wait().expect("wait") {
-                        core::assert_matches!(
-                            done.outcome,
-                            TerminalOutcome::Completed(_)
-                                | TerminalOutcome::Canceled(CancelEffect::NoEffect)
-                        );
-                        core::assert_matches!(done.done, Done::Read(ref buf) if buf.capacity() == 8);
-                        completed += 1;
-                    }
-                    assert_eq!(completed, engine.capacity());
-                }
-            })
-            .expect("engine");
-        }
     }
 
     /// io_uring looks a path operation's directory up by number in a worker
@@ -14121,45 +13493,6 @@ mod tests {
                 .expect("submit");
             drop(created(only(engine)));
         });
-    }
-
-    /// A close the pool withdrew before running hands the descriptor back,
-    /// still open; one that ran closed it.
-    #[test]
-    fn a_cancelled_close_hands_the_descriptor_back() {
-        for backends in [EPOLL, POOL] {
-            let config = config(backends).with_capacity(64).with_workers(1);
-            Engine::<Heap>::scope(&PCB, &config, |engine| {
-                let file = memfd();
-                let mut returned = 0;
-                for _ in 0..10 {
-                    // Duplicated first, so each cancel follows its submit
-                    // more closely than the worker can wake up.
-                    let descriptors: Vec<_> =
-                        (0..engine.capacity()).map(|_| file.try_clone().expect("dup")).collect();
-                    for descriptor in descriptors {
-                        let ticket =
-                            engine.submit(SyscallOp::Close { descriptor }).expect("submit");
-                        let _canceling = engine.cancel(ticket);
-                    }
-                    while let Some(done) = engine.wait().expect("wait") {
-                        match (done.outcome, done.done) {
-                            (TerminalOutcome::Completed(0), Done::Close(None)) => {}
-                            (
-                                TerminalOutcome::Canceled(CancelEffect::NoEffect),
-                                Done::Close(Some(back)),
-                            ) => {
-                                rustix::io::fcntl_getfd(&back).expect("still open");
-                                returned += 1;
-                            }
-                            other => panic!("unexpected {other:?}"),
-                        }
-                    }
-                }
-                assert!(returned > 0, "the worker started every close before its cancel");
-            })
-            .expect("engine");
-        }
     }
 
     mod signals {
@@ -16610,79 +15943,6 @@ mod tests {
             assert_eq!(rbuf.as_slice(), vec![0x3c_u8; chunk]);
         })
         .expect("e2");
-    }
-
-    fn vectored_vec<S: KernelSource>(
-        items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
-    ) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
-        items.into_iter().collect()
-    }
-
-    #[test]
-    fn vectored_readv_writev_across_all_backends() {
-        each(&ALL, |engine| {
-            let file = memfd();
-            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
-            let wbufs = vectored_vec([filled(b"alpha-"), filled(b"beta-"), filled(b"gamma")]);
-            let ticket = engine
-                .submit(SyscallOp::Writev { target, bufs: wbufs, offset: Some(0) })
-                .expect("writev");
-            let wdone = only(engine);
-            assert_eq!(wdone.cookie, ticket.cookie());
-            assert_eq!(wdone.outcome, TerminalOutcome::Completed(16));
-            let Done::Writev(returned_w) = wdone.done else { panic!("not writev") };
-            assert_eq!(returned_w.len(), 3);
-            assert_eq!(file_contents(&file, 16), b"alpha-beta-gamma");
-
-            let rbufs = vectored_vec([
-                IoBuf::new(Heap::new(4)),
-                IoBuf::new(Heap::new(1)),
-                IoBuf::new(Heap::new(16)),
-            ]);
-            let _rticket = engine
-                .submit(SyscallOp::Readv { target, bufs: rbufs, offset: Some(6) })
-                .expect("readv");
-            let rdone = only(engine);
-            assert_eq!(rdone.outcome, TerminalOutcome::Completed(10));
-            let Done::Readv(returned_r) = rdone.done else { panic!("not readv") };
-            assert_eq!(returned_r[0].as_slice(), b"beta");
-            assert_eq!(returned_r[1].as_slice(), b"-");
-            assert_eq!(returned_r[2].as_slice(), b"gamma");
-        });
-
-        // Streaming pipes with offset: None and EOF zero-trailing segments.
-        each(&POLLERS, |engine| {
-            let (reader, writer) = std::io::pipe().expect("pipe");
-            let wbufs = vectored_vec([filled(b"hi-"), filled(b"pipe")]);
-            let _wt = engine
-                .submit(SyscallOp::Writev {
-                    target: writer.as_fd().into(),
-                    bufs: wbufs,
-                    offset: None,
-                })
-                .expect("pipe writev");
-            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
-            drop(writer);
-
-            let rbufs = vectored_vec([
-                IoBuf::new(Heap::new(3)),
-                IoBuf::new(Heap::new(10)),
-                IoBuf::new(Heap::new(4)),
-            ]);
-            let _rt = engine
-                .submit(SyscallOp::Readv {
-                    target: reader.as_fd().into(),
-                    bufs: rbufs,
-                    offset: None,
-                })
-                .expect("pipe readv");
-            let rdone = only(engine);
-            assert_eq!(rdone.outcome, TerminalOutcome::Completed(7));
-            let Done::Readv(returned) = rdone.done else { panic!("not readv") };
-            assert_eq!(returned[0].as_slice(), b"hi-");
-            assert_eq!(returned[1].as_slice(), b"pipe");
-            assert_eq!(returned[2].as_slice(), []);
-        });
     }
 
     #[test]
