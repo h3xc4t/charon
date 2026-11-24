@@ -189,13 +189,14 @@ impl BackendMask {
 
 /// The kinds a [`SyscallOp::Transfer`](crate::op::SyscallOp::Transfer)
 /// lowers to (decision 39): it is routed as the one its endpoints pick.
-pub const TRANSFER_ROUTES: [SyscallOpKind; 6] = [
+pub const TRANSFER_ROUTES: [SyscallOpKind; 7] = [
     SyscallOpKind::Read,
     SyscallOpKind::Write,
     SyscallOpKind::Recv,
     SyscallOpKind::Send,
     SyscallOpKind::Splice,
     SyscallOpKind::CopyFileRange,
+    SyscallOpKind::MemCopy,
 ];
 
 /// The backends structurally able to execute `kind`.
@@ -273,6 +274,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // io_uring has no opcode for it, and it only takes regular files,
         // so it never waits on a peer.
         K::CopyFileRange => B::BLOCKING_POOL,
+        // A CPU copy between two buffers: small ones during `submit`,
+        // larger ones on a thread, so the engine's own never stalls.
+        K::MemCopy => B::INLINE.union(B::BLOCKING_POOL),
         // Lowered to one of these at submit, and routed as that one.
         K::Transfer => {
             let mut mask = B::empty();
@@ -465,7 +469,7 @@ mod tests {
 
     /// With `io_uring` active, it serves everything except DNS, file-range
     /// copies and changing a reservation's protection, which it has no
-    /// opcode for.
+    /// opcode for, and copies between buffers, which the CPU makes.
     #[test]
     fn io_uring_only() {
         use SyscallOpKind as K;
@@ -474,6 +478,7 @@ mod tests {
                 kind,
                 K::ResolveDns
                     | K::CopyFileRange
+                    | K::MemCopy
                     | K::VmCommit
                     | K::VmDecommit
                     | K::MemMap

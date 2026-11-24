@@ -17,6 +17,7 @@ use alloc::collections::VecDeque;
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
+use crate::cpu::{INLINE_COPY_MAX, MemCopy};
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{SocketDomain, SocketType};
@@ -53,6 +54,7 @@ impl Inline {
                 buf.len <= MAX_BYTES
                     && matches!(target.registered, Some(registered) if registered.inline)
             }
+            Request::MemCopy { copy } => copy.len() <= INLINE_COPY_MAX,
             Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Socket { setup: Some(_), .. } => {
@@ -163,6 +165,18 @@ impl Inline {
     }
 }
 
+impl Inline {
+    /// A copy between two buffers, run now up to [`INLINE_COPY_MAX`]
+    /// bytes, a bounded `memcpy`, and declined above.
+    fn copy(&mut self, cookie: CompletionCookie, copy: MemCopy) -> Start {
+        if copy.len() > INLINE_COPY_MAX {
+            return Start::Declined;
+        }
+        self.ready.push_back(Event::new(cookie, Ok(copy.run())));
+        Start::Accepted
+    }
+}
+
 impl Driver for Inline {
     fn backend(&self) -> Backend {
         Backend::Inline
@@ -179,6 +193,7 @@ impl Driver for Inline {
                 return Start::Accepted;
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
+            Request::MemCopy { copy } => return self.copy(cookie, copy),
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);
             }

@@ -123,6 +123,10 @@ flat_enum! {
         Tee,
         /// Copy a range of one file into another inside the kernel.
         CopyFileRange,
+        /// Copy bytes from one buffer into another with the CPU: the
+        /// lowering of a [`Transfer`](Self::Transfer) between two buffers,
+        /// not submitted as such.
+        MemCopy,
         /// Move bytes between a buffer and registered descriptors, by
         /// whichever route their kinds allow (decision 39).
         Transfer,
@@ -1176,18 +1180,28 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     ///
     /// | From \\ To | Buffer | `Seekable` | `Sequential` |
     /// |---|---|---|---|
-    /// | Buffer | planned | `Write` | `Send` to a socket, else `Write` |
+    /// | Buffer | `MemCopy` | `Write` | `Send` to a socket, else `Write` |
     /// | `Seekable` | `Read` | `CopyFileRange` | `Splice` into a pipe |
     /// | `Sequential` | `Recv` from a socket, else `Read` | `Splice` from a pipe | `Splice` where either end is a pipe and neither a device |
     ///
     /// Completes with the bytes moved, zero at end of input, with the
     /// outcome, errors and limits of the operation it lowered to. A cell
-    /// with no single-operation route (between two buffers; between a
-    /// file or socket and a socket or file with no pipe between them;
-    /// splices that would involve a device) is rejected with
-    /// [`ErrorKind::Unsupported`] until the routes through a bounce buffer
-    /// or a pipe are built, as is a cell whose operation no active backend
-    /// runs. A buffer end comes back in [`Done::Transfer`].
+    /// with no single-operation route (between a file or socket and a
+    /// socket or file with no pipe between them; splices that would
+    /// involve a device) is rejected with [`ErrorKind::Unsupported`] until
+    /// the routes through a bounce buffer or a pipe are built, as is a
+    /// cell whose operation no active backend runs. A buffer end comes back
+    /// in [`Done::Transfer`].
+    ///
+    /// Between two buffers the CPU copies exactly `len` bytes: during
+    /// `submit` up to `INLINE_COPY_MAX` (4 KiB), else on the blocking pool.
+    /// It is rejected with [`ErrorKind::InvalidInput`] if `len` exceeds the
+    /// source's `len` or the destination's capacity, or if the source's
+    /// [`KernelSource::cpu_view`] does
+    /// not allow loads or the destination's stores. A started copy runs to
+    /// its end; one the pool has not started yet is cancelled with no
+    /// effect. Both buffers come back in
+    /// [`Done::TransferBuffers`], the destination's `len` set to `len`.
     ///
     /// Into a socket the transfer is a `Send`, which never raises
     /// `SIGPIPE`. Into a pipe it is a `Write` or a `Splice`, as the
@@ -1200,7 +1214,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         from: Endpoint<'e, S>,
         /// Where they go.
         to: Endpoint<'e, S>,
-        /// The most bytes to move; a buffer end may bound it further.
+        /// The most bytes to move; a buffer end may bound it further,
+        /// except between two buffers, which copy exactly this many.
         len: u32,
     },
     /// Tell the kernel how `buf`'s memory will be used (`madvise(2)`),
@@ -1955,6 +1970,15 @@ pub enum Done<S: KernelSource> {
     /// The buffer end, if there was one: a source unchanged, a
     /// destination with its `len` set to the bytes received.
     Transfer(Option<IoBuf<S, Completed>>),
+    /// Both ends of a [`SyscallOp::Transfer`] between two buffers: the
+    /// source unchanged, the destination with its `len` set to the bytes
+    /// copied.
+    TransferBuffers {
+        /// The buffer copied from.
+        from: IoBuf<S, Completed>,
+        /// The buffer copied into.
+        to: IoBuf<S, Completed>,
+    },
     /// A graph node whose buffer stayed inside the engine (decision 40):
     /// nothing to return; `outcome` carries the bytes moved.
     Handoff,

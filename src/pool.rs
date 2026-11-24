@@ -31,6 +31,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
+use crate::cpu;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(target_os = "linux")]
@@ -150,6 +151,9 @@ enum Work {
         buf: RawBuf,
         advice: crate::op::Advice,
     },
+    /// A CPU copy between two buffers the engine holds, checked at submit
+    /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
+    MemCopy(cpu::MemCopy),
     /// `mprotect(2)` and, by default, `MADV_POPULATE_WRITE` on Linux, or
     /// `VirtualAlloc`: they touch only the reservation's granules, which
     /// are changing, so nothing else refers to them; populating maps a
@@ -320,6 +324,7 @@ impl Work {
                 // (checked when the engine described it).
                 unsafe { sys::os::madvise(buf, advice) }
             }
+            Self::MemCopy(copy) => Ok(copy.run()),
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
@@ -427,6 +432,7 @@ impl Work {
             | Self::MemAdvise { .. }
             | Self::MemMap { .. }
             | Self::MemUnmap { .. } => return Err(invalid()),
+            Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", windows))]
@@ -575,6 +581,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
         | Request::MemMap { .. }
@@ -888,6 +895,7 @@ impl Driver for Pool<'_> {
             Request::Vm { range, change } => {
                 return self.offer(cookie, self.vm_work(range, change));
             }
+            Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
             Request::Socket { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
@@ -960,6 +968,7 @@ impl Driver for Pool<'_> {
             | Request::MemMap { .. }
             | Request::Tee { .. }
             | Request::CopyFileRange { .. }
+            | Request::MemCopy { .. }
             | Request::MemAdvise { .. }
             | Request::Vm { .. } => {
                 return Start::Declined;

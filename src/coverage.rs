@@ -189,7 +189,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     use SyscallOpKind as K;
     match (backend, os) {
         (Backend::Inline, _) => {
-            let set = KindSet::of(&[K::Read, K::Write, K::Timeout]);
+            let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
             // A socket with a setup, and `bind` and `listen` on IP sockets.
             if os.is_unix() {
                 set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]))
@@ -267,6 +267,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::ReadvDirect,
         K::WritevDirect,
         K::FsSync,
+        K::MemCopy,
         K::AsyncCancel,
     ]);
     // Commits that fail up front: populated on Linux, charged on

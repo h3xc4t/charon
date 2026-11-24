@@ -1133,8 +1133,9 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   (`AT_EMPTY_PATH` on it, ruled out by `DirectoryDescriptor`).
 - **The rest of `Transfer` (decision 39):** the routes through a bounce
   buffer (with its budget sized in `Engine::scope`) or a pipe pair, and
-  their partial-with-loss outcome; buffer to buffer (`CpuBound`);
-  transfers in chains. Data ports and planning (decisions 40, 41).
+  their partial-with-loss outcome; buffer to buffer on `CpuBound`
+  (step 7 stage 3; `Inline` and the pool copy today); transfers in
+  chains. Data ports and planning (decisions 40, 41).
 - **Bundled hand-over (decision 46):** an operation and the registered
   descriptors it names in one parcel, which adopt registers before it
   re-brands the operation. Descriptors and operations that name none
@@ -1447,7 +1448,7 @@ it needs:
 5. *(Done in part, branch `feature/transfer`, stacked on
    `feature/socket-setup`.)* `Transfer` (decision 39): the operands
    graph nodes need. The single-request cells run; the two-step cells
-   (bounce buffer, pipe pair) and buffer to buffer are `Unsupported`
+   (bounce buffer, pipe pair) and buffer to buffer were `Unsupported`
    until steps 6 and 7 (ruled "Single-step now", "Registered only",
    "Planned for now", journal `COMPLETION-ENGINE:0129`).
 6. *(Done.)* Executable `OpGraph` (items 10 and 11, decisions 40 and 41), kTLS
@@ -1590,9 +1591,27 @@ it needs:
    - *Unsafe.* The copy works on raw pointers from `KernelSource`
      buffers (a `KernelSource` never becomes a slice, §9), in a new
      boundary module `src/cpu.rs`, added to the §9 list with its reason.
+     *Deviation* (stage 2, journal `COMPLETION-ENGINE:0157`; overridable):
+     a `KernelSource` need not be mapped or readable, so a CPU copy from
+     any of them would fault or race where the kernel reports `EFAULT`.
+     The engine takes every source and cannot ask for `CpuAccessible` or
+     `CpuWritable`, so the source says it at run time:
+     `KernelSource::cpu_view` (`CpuView::Kernel`, `Read`, `ReadWrite`),
+     part of the trait's safety contract, `Kernel` by default. `Heap` and
+     `SlabSlice` answer `ReadWrite`, `VmSlice` by its access, a buffer set
+     by its member. `cpu::MemCopy::new` checks it with both lengths when
+     the copy is described, so `Inline` and the pool run a checked value.
+     A copy is exactly `len` bytes; `len` above the source's `len` or the
+     destination's capacity is `InvalidInput`, as ruled. Both buffers come
+     back in `Done::TransferBuffers`, since `Done::Transfer` holds one. A
+     copy the pool has not started is cancelled with no effect; a started
+     one runs to its end. A chain refuses a copy (`Unsupported`, no
+     kernel link takes it). A graph without the pool admits a copy above
+     `INLINE_COPY_MAX`, and the node fails when it starts, as any node no
+     backend takes does; `submit` refuses it at once.
    - *Stages, one commit each:* (1) *(done)* `HardwareCaps` in
      `Engine::scope` and `hardware_caps()`, the probe taken once per
-     process and kept by the `ProcessControlBlock` (`caps::Probed`); (2) buffer to buffer `Transfer`: `Inline`
+     process and kept by the `ProcessControlBlock` (`caps::Probed`); (2) *(done)* buffer to buffer `Transfer`: `Inline`
      up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
      row and `docs/coverage.md`; (3) `Backend::CpuBound` with the `rayon`
      feature, the global pool started from the `ProcessControlBlock`,

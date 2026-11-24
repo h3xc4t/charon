@@ -51,6 +51,7 @@ use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
+use crate::cpu::MemCopy;
 use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
@@ -403,6 +404,11 @@ enum Held<S: KernelSource, P: Phase> {
     TransferIn(IoBuf<S, InFlight<P>>),
     /// A `Transfer` out of its source buffer.
     TransferOut(IoBuf<S, InFlight<P>>),
+    /// A `Transfer` between two buffers, which the CPU copies.
+    TransferCopy {
+        from: IoBuf<S, InFlight<P>>,
+        to: IoBuf<S, InFlight<P>>,
+    },
     /// A `Transfer` between two descriptors, lowered to the kind named.
     Transfer(SyscallOpKind),
     /// A two-step `Transfer` through an engine-owned bounce buffer.
@@ -504,10 +510,13 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
-    /// A `Transfer`'s buffer end, moved in flight, or the kind its two
-    /// descriptors lowered to (`describe` refuses two buffers).
+    /// A `Transfer`'s buffer ends, moved in flight, or the kind its two
+    /// descriptors lowered to.
     fn transfer(from: Endpoint<'_, S>, to: Endpoint<'_, S>) -> Self {
         match (from, to) {
+            (Endpoint::Buffer(from), Endpoint::Buffer(to)) => {
+                Self::TransferCopy { from: from.submit(), to: to.submit() }
+            }
             (_, Endpoint::Buffer(buf)) => Self::TransferIn(buf.submit()),
             (Endpoint::Buffer(buf), _) => Self::TransferOut(buf.submit()),
             (Endpoint::Seekable { .. }, Endpoint::Seekable { .. }) => {
@@ -624,6 +633,9 @@ impl<S: KernelSource> Held<S, Running> {
             Self::CopyFileRange => Held::CopyFileRange,
             Self::TransferIn(buf) => Held::TransferIn(buf.cancel()),
             Self::TransferOut(buf) => Held::TransferOut(buf.cancel()),
+            Self::TransferCopy { from, to } => {
+                Held::TransferCopy { from: from.cancel(), to: to.cancel() }
+            }
             Self::Transfer(via) => Held::Transfer(via),
             Self::TransferBounce(bounce) => Held::TransferBounce(bounce.cancel()),
             Self::HandoffRead => Held::HandoffRead,
@@ -684,6 +696,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -732,6 +745,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_) => SyscallOpKind::Transfer,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
@@ -778,6 +792,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -809,6 +824,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -917,6 +933,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::CopyFileRange
             | Self::TransferIn(_)
             | Self::TransferOut(_)
+            | Self::TransferCopy { .. }
             | Self::Transfer(_)
             | Self::TransferBounce(_)
             | Self::HandoffRead
@@ -1029,6 +1046,12 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             }
             // SAFETY: forwarded from the caller.
             Self::TransferOut(buf) => Done::Transfer(Some(unsafe { buf.complete() })),
+            Self::TransferCopy { from, to } => Done::TransferBuffers {
+                // SAFETY: forwarded from the caller.
+                from: unsafe { from.complete() },
+                // SAFETY: forwarded from the caller.
+                to: unsafe { to.complete_with_len(usize_from(transferred)) },
+            },
             Self::Transfer(_) => Done::Transfer(None),
             Self::TransferBounce(bounce) => {
                 // SAFETY: forwarded from the caller.
@@ -1284,6 +1307,7 @@ impl Expect {
             | Request::ReadvDirect { bufs, .. }
             | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
+            Request::MemCopy { copy } => Self::Bytes(copy.len()),
             Request::Timeout { .. } => Self::Never,
             Request::Recv { .. }
             | Request::Send { .. }
@@ -1721,6 +1745,9 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Splice { .. } => Done::Splice,
         SyscallOp::Tee { .. } => Done::Tee,
         SyscallOp::CopyFileRange { .. } => Done::CopyFileRange,
+        SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. } => {
+            Done::TransferBuffers { from: from.unsent(), to: to.unread() }
+        }
         SyscallOp::Transfer { from, to, .. } => Done::Transfer(match (from, to) {
             (_, Endpoint::Buffer(buf)) => Some(buf.unread()),
             (Endpoint::Buffer(buf), _) => Some(buf.unsent()),
@@ -6118,6 +6145,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Tee
             | Done::CopyFileRange
             | Done::Transfer(_)
+            | Done::TransferBuffers { .. }
             | Done::Handoff
             | Done::MemAdvise(_)
             | Done::VmCommit
@@ -6724,6 +6752,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::MemAdvise { .. }
+        | Request::MemCopy { .. }
         | Request::Vm { .. } | Request::MemMap { .. }
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
@@ -6939,10 +6968,10 @@ const fn unbrand_id(id: ResourceId<'_>) -> ResourceId<'static> {
 ///
 /// # Errors
 ///
-/// [`ErrorKind::Unsupported`] for two buffers (planned until `CpuBound`);
-/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX` or a read-only
-/// destination buffer; [`ErrorKind::BadDescriptor`] for an id no longer
-/// registered.
+/// [`ErrorKind::InvalidInput`] for an offset past `i64::MAX`, a read-only
+/// destination buffer, or two buffers the CPU may not copy `len` bytes
+/// between ([`MemCopy::new`]); [`ErrorKind::BadDescriptor`] for an id no
+/// longer registered.
 fn transfer_route<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     from: &Endpoint<'_, S>,
@@ -6953,7 +6982,9 @@ fn transfer_route<'a, S: KernelSource>(
 ) -> Result<TransferRoute<'a>, Error> {
     let capped = |buf, flow| raw(buf, flow).map(|raw| RawBuf { len: raw.len.min(len), ..raw });
     match (from, to) {
-        (Endpoint::Buffer(_), Endpoint::Buffer(_)) => Err(Error::new(ErrorKind::Unsupported)),
+        (Endpoint::Buffer(from), Endpoint::Buffer(to)) => {
+            Ok(TransferRoute::Direct(Request::MemCopy { copy: MemCopy::new(from, to, len)? }))
+        }
         (Endpoint::Buffer(buf), Endpoint::Seekable { file, offset }) => {
             let target = resolve(files, (*file).into())?;
             reject_direct(target)?;
@@ -9325,6 +9356,7 @@ mod tests {
                     K::Splice,
                     K::Tee,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -9367,6 +9399,7 @@ mod tests {
                     K::Recv,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -9400,6 +9433,7 @@ mod tests {
                     K::Socket,
                     K::Shutdown,
                     K::CopyFileRange,
+                    K::MemCopy,
                     K::Transfer,
                     K::MemAdvise,
                     K::VmCommit,
@@ -10212,7 +10246,9 @@ mod tests {
                 (stream(socket), stream(peer), true, true, Ok(Err(BounceSource::Sequential))),
                 (stream(pipe_out), stream(device), true, true, Ok(Err(BounceSource::Sequential))),
                 (stream(device), stream(pipe_in), true, true, Ok(Err(BounceSource::Sequential))),
-                (buffer(), buffer(), true, true, Err(ErrorKind::Unsupported)),
+                (Endpoint::Buffer(filled(b"charon")), buffer(), true, true, Ok(Ok(K::MemCopy))),
+                // An empty source holds fewer than `len` bytes.
+                (buffer(), buffer(), true, true, Err(ErrorKind::InvalidInput)),
                 (at(file, 1 << 63_u32), buffer(), true, true, Err(ErrorKind::InvalidInput)),
             ];
             for (from, to, has_copy, has_splice, expected) in cells {
@@ -10343,23 +10379,32 @@ mod tests {
         });
     }
 
-    /// A transfer the engine cannot start comes back intact: no route,
-    /// an offset past `i64::MAX`, an id no longer registered.
+    /// A transfer the engine cannot start comes back intact: a copy
+    /// longer than either buffer, an offset past `i64::MAX`, an id no
+    /// longer registered.
     #[test]
     fn a_refused_transfer_comes_back_intact() {
         use crate::resource::Seekable;
         each(&ALL, |engine| {
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"lethe")),
-                to: Endpoint::Buffer(IoBuf::new(Heap::new(8))),
-                len: 5,
-            };
-            let rejected = engine.submit(op).expect_err("two buffers");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let SyscallOp::Transfer { from: Endpoint::Buffer(buf), .. } = rejected.op else {
-                panic!("changed")
-            };
-            assert_eq!(buf.as_slice(), b"lethe");
+            for (to, len) in [(8, 6), (4, 5)] {
+                let op = SyscallOp::Transfer {
+                    from: Endpoint::Buffer(filled(b"lethe")),
+                    to: Endpoint::Buffer(filled(&vec![b'.'; to])),
+                    len,
+                };
+                let rejected = engine.submit(op).expect_err("longer than a buffer");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                let SyscallOp::Transfer {
+                    from: Endpoint::Buffer(from),
+                    to: Endpoint::Buffer(sink),
+                    ..
+                } = rejected.op
+                else {
+                    panic!("changed")
+                };
+                assert_eq!(from.as_slice(), b"lethe");
+                assert_eq!(sink.as_slice(), vec![b'.'; to]);
+            }
 
             let file = engine.register_as::<Seekable>(memfd()).expect("file");
             let op = SyscallOp::Transfer {
@@ -10378,6 +10423,163 @@ mod tests {
             };
             let rejected = engine.submit(op).expect_err("stale");
             assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+            assert_eq!(engine.in_flight(), 0);
+        });
+    }
+
+    /// `len` bytes of a pattern, a buffer holding them and three more, and
+    /// a destination with room to spare, for a copy of `len`.
+    fn copy_op<'e>(len: usize) -> (Vec<u8>, SyscallOp<'e, 'static, Heap>) {
+        let pattern: Vec<u8> =
+            (0..len.saturating_add(3)).map(|i| u8::try_from(i % 251).expect("below 251")).collect();
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Buffer(filled(&pattern)),
+            to: Endpoint::Buffer(IoBuf::new(Heap::new(len.saturating_add(8)))),
+            len: u32::try_from(len).expect("small"),
+        };
+        (pattern, op)
+    }
+
+    /// What a copy of `len` from [`copy_op`] must come back as: exactly
+    /// `len` bytes copied, both buffers returned, the source unchanged.
+    fn copied(done: &Completion<Heap>, pattern: &[u8], len: usize) {
+        assert_eq!(done.outcome, TerminalOutcome::Completed(u32::try_from(len).expect("small")));
+        let within = pattern.get(..len).expect("within");
+        core::assert_matches!(
+            done.done,
+            Done::TransferBuffers { ref from, ref to }
+                if from.as_slice() == pattern && to.as_slice() == within
+        );
+    }
+
+    /// Between two buffers the CPU copies: during `submit` up to
+    /// `INLINE_COPY_MAX`, on the blocking pool above.
+    #[test]
+    fn transfer_copies_between_buffers() {
+        let max = usize_from(crate::cpu::INLINE_COPY_MAX);
+        each(&WITH_INLINE, |engine| {
+            for (len, backend) in
+                [(0, Backend::Inline), (max, Backend::Inline), (max + 1, Backend::BlockingPool)]
+            {
+                let (pattern, op) = copy_op(len);
+                let ticket = engine.submit(op).expect("submit");
+                assert_eq!(engine.backend_of(ticket.cookie()), Some(backend), "{len} bytes");
+                copied(&only(engine), &pattern, len);
+            }
+        });
+        // Without `Inline`, the pool takes every copy.
+        each(&ALL, |engine| {
+            let (pattern, op) = copy_op(16);
+            let ticket = engine.submit(op).expect("submit");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            copied(&only(engine), &pattern, 16);
+        });
+    }
+
+    /// A copy too large for `Inline` never spills into it: without the
+    /// pool it is refused, both buffers intact.
+    #[test]
+    fn a_large_copy_without_the_pool_is_refused() {
+        let backends = BackendMask::LINUX_EPOLL.union(BackendMask::INLINE);
+        Engine::scope(&PCB, &config(backends), |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            let (pattern, op) = copy_op(usize_from(crate::cpu::INLINE_COPY_MAX) + 1);
+            let rejected = engine.submit(op).expect_err("no backend takes it");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::Transfer { from: Endpoint::Buffer(from), .. } = rejected.op else {
+                panic!("changed")
+            };
+            assert_eq!(from.as_slice(), pattern);
+            let (pattern, op) = copy_op(8);
+            let _ticket = engine.submit(op).expect("small copies run inline");
+            copied(&only(engine), &pattern, 8);
+        })
+        .expect("engine");
+    }
+
+    /// Cancelling a copy changes nothing it did: it finished, or the
+    /// pool never started it; either way both buffers come back.
+    #[test]
+    fn a_cancelled_copy_returns_both_buffers() {
+        each(&ALL, |engine| {
+            let len = 1 << 20_u32;
+            let (pattern, op) = copy_op(len);
+            let ticket = engine.submit(op).expect("submit");
+            let _canceling = engine.cancel(ticket);
+            let done = only(engine);
+            match done.outcome {
+                TerminalOutcome::Completed(_) => copied(&done, &pattern, len),
+                TerminalOutcome::Canceled(effect) => {
+                    assert_eq!(effect, CancelEffect::NoEffect);
+                    let Done::TransferBuffers { from, to } = done.done else { panic!("both") };
+                    assert_eq!(from.as_slice(), pattern);
+                    assert_eq!(to.len(), 0);
+                }
+                TerminalOutcome::Failed { .. } => panic!("a copy cannot fail: {:?}", done.outcome),
+            }
+        });
+    }
+
+    /// A copy in a graph runs after its predecessor, and one whose
+    /// predecessor failed ends without effect, both buffers returned.
+    #[test]
+    fn a_copy_runs_as_a_graph_node() {
+        each(&ALL, |engine| {
+            let file = memfd();
+            let id = engine.register(file.try_clone().expect("dup")).expect("register");
+            let sealed = engine.register(reopened_read_only(&file)).expect("register");
+            let graph = OpGraph::build(|g| {
+                let writes = g.add(
+                    SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(copy_op(4).1, &[writes])?;
+                let fails = g.add(
+                    SyscallOp::Write { target: sealed.into(), buf: filled(b"x"), offset: Some(0) },
+                    &[],
+                )?;
+                g.add(copy_op(4).1, &[fails])?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("graph");
+            let tickets = engine.submit_graph(graph).expect("graph");
+            let mut done = graph_done(engine, &tickets).into_iter();
+            let (_, ran, _, skipped) = (
+                done.next().expect("write"),
+                done.next().expect("copy"),
+                done.next().expect("failed write"),
+                done.next().expect("skipped copy"),
+            );
+            copied(&ran, &copy_op(4).0, 4);
+            assert!(
+                !matches!(skipped.outcome, TerminalOutcome::Completed(_)),
+                "{:?}",
+                skipped.outcome
+            );
+            let Done::TransferBuffers { from, to } = skipped.done else { panic!("both buffers") };
+            assert_eq!(from.as_slice(), copy_op(4).0);
+            assert_eq!(to.len(), 0);
+        });
+    }
+
+    /// A copy is not a kernel operation, so no chain links it: refused,
+    /// both buffers intact (transfers in chains are later work).
+    #[test]
+    fn a_copy_in_a_chain_is_refused_intact() {
+        each(&ALL, |engine| {
+            let (pattern, op) = copy_op(8);
+            let rejected = engine.submit_chain([op]).expect_err("no link takes a copy");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let [
+                SyscallOp::Transfer {
+                    from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), ..
+                },
+            ] = rejected.ops
+            else {
+                panic!("changed")
+            };
+            assert_eq!(from.as_slice(), pattern);
+            assert_eq!(to.len(), 0);
             assert_eq!(engine.in_flight(), 0);
         });
     }
@@ -13073,6 +13275,7 @@ mod tests {
                     | Done::ReadDirect(_)
                     | Done::WriteDirect(_)
                     | Done::Transfer(_)
+                    | Done::TransferBuffers { .. }
                     | Done::Handoff
                     | Done::Write(_)
                     | Done::SendZeroCopy(_)
@@ -13174,6 +13377,7 @@ mod tests {
             | Done::ReadDirect(_)
             | Done::WriteDirect(_)
             | Done::Transfer(_)
+            | Done::TransferBuffers { .. }
             | Done::Handoff
             | Done::MemAdvise(_)
             | Done::VmCommit

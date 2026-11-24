@@ -867,8 +867,12 @@ pub(crate) fn perform_blocking(
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
             return Err(Errno::INVAL.into());
         }
-        // Advice names memory, not a descriptor (`madvise`).
-        Request::MemAdvise { .. } | Request::Vm { .. } | Request::MemMap { .. } => {
+        // Advice names memory, not a descriptor (`madvise`); a copy names
+        // two buffers.
+        Request::MemAdvise { .. }
+        | Request::MemCopy { .. }
+        | Request::Vm { .. }
+        | Request::MemMap { .. } => {
             return Err(Errno::INVAL.into());
         }
         Request::Shutdown { how, .. } => {
@@ -1932,6 +1936,7 @@ pub(crate) fn perform_ready(
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
         | Request::MemMap { .. }

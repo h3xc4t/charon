@@ -987,6 +987,7 @@ impl<'env> Driver<'env> {
             Request::ResolveDns { .. }
             | Request::Vm { .. }
             | Request::MemMap { .. }
+            | Request::MemCopy { .. }
             | Request::Bind { .. }
             | Request::Listen { .. } => {
                 return Err(Start::Declined);
@@ -1685,6 +1686,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Vm { .. } | Request::MemMap { .. }
         // Not io_uring work, or nothing to bound.
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
         | Request::LinkTimeout { .. }
@@ -1744,6 +1746,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::MemUnmap
         // No opcode; the pool copies.
         | K::CopyFileRange
+        // A CPU copy: `Inline` or the pool.
+        | K::MemCopy
         // Lowered at submit to one of the kinds above.
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
@@ -1838,6 +1842,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
         | Request::MemMap { .. }
@@ -1912,6 +1917,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
         | Request::MemMap { .. }

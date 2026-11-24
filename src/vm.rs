@@ -54,7 +54,7 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use crate::buf::{
-    CpuAccessible, CpuWritable, KernelSource, MemorySource, OpaqueSource, Protection,
+    CpuAccessible, CpuView, CpuWritable, KernelSource, MemorySource, OpaqueSource, Protection,
 };
 use crate::error::{Error, ErrorKind};
 use crate::op::{CancelEffect, FailureEffect, TerminalOutcome};
@@ -812,6 +812,22 @@ unsafe impl<A: Access> KernelSource for VmSlice<'_, A> {
             Backs::Anonymous | Backs::AnyFile => Protection::ReadWrite,
         }
     }
+
+    fn cpu_view(&self) -> CpuView {
+        cpu_view_of(A::BACKS)
+    }
+}
+
+/// What the CPU may do with a slice of a reservation backed as `backs`.
+/// Each backing is that of exactly one marker (`state.rs`): `ReadWrite`
+/// is `CpuWritable`, `ReadOnly` `CpuAccessible` (below), `KernelOnly`
+/// neither.
+const fn cpu_view_of(backs: Backs) -> CpuView {
+    match backs {
+        Backs::Anonymous => CpuView::ReadWrite,
+        Backs::SealedFile => CpuView::Read,
+        Backs::AnyFile => CpuView::Kernel,
+    }
 }
 
 // SAFETY: as for `KernelSource` above: the granule is the slice's alone.
@@ -924,6 +940,20 @@ mod tests {
         reservation.core().end(1, two, Change::Commit, Ended::Undone);
         assert!(!reservation.is_committed(1), "a failed commit leaves it reserved");
         reservation.core().check(1, two, Change::Commit).expect("reserved again");
+    }
+
+    /// Each access lets the CPU do what its markers' traits promise: a
+    /// copy may load `ReadOnly` and `ReadWrite` slices and store only to
+    /// `ReadWrite` ones; `KernelOnly` memory it never touches.
+    #[test]
+    fn slices_tell_the_cpu_what_their_access_allows() {
+        use crate::state::{KernelOnly, ReadOnly};
+        const fn view<A: Access>() -> CpuView {
+            cpu_view_of(A::BACKS)
+        }
+        assert_eq!(view::<KernelOnly>(), CpuView::Kernel);
+        assert_eq!(view::<ReadOnly>(), CpuView::Read);
+        assert_eq!(view::<ReadWrite>(), CpuView::ReadWrite);
     }
 
     /// A slice gives its granule back with the memory it had, and a

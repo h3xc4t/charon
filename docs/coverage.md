@@ -79,6 +79,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Splice` | – | – | N | P | P | – | – | P | – | P |
 | `Tee` | – | – | N | P | P | – | – | P | – | P |
 | `CopyFileRange` | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
+| `MemCopy` | N | N | – | – | N | – | – | N | – | N |
 | `Transfer` | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | N T2? | – | – | P T2? | – | P T2? |
 | `VmCommit` | – | – | – | – | N T1 | – | – | R T1 | – | N |
@@ -135,7 +136,9 @@ descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
 (`copy_file_range(2)`, the resolver, only with `Quirks::DNS_MAY_BLOCK`,
 Q5; `mprotect(2)` with `madvise(2)`, a commit on the kqueue systems only
 with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
-`mmap(2)` with `MAP_FIXED`, on Linux only so far).
+`mmap(2)` with `MAP_FIXED`, on Linux only so far); `MemCopy`, a copy
+between two buffers, is the CPU's, run `Inline` up to 4 KiB and on the
+pool above.
 
 <!-- uring:begin -->
 35 of 63 opcodes have a kind.

@@ -784,6 +784,11 @@ pub(crate) enum Request<'a> {
         )]
         len: u32,
     },
+    /// A copy by the CPU between two buffers the engine holds, checked
+    /// when it was described.
+    MemCopy {
+        copy: crate::cpu::MemCopy,
+    },
     MemAdvise {
         #[cfg_attr(
             not(target_os = "linux"),
@@ -913,6 +918,7 @@ impl<'a> Request<'a> {
             | Self::Splice { .. }
             | Self::Tee { .. }
             | Self::CopyFileRange { .. }
+            | Self::MemCopy { .. }
             | Self::MemAdvise { .. }
             | Self::Vm { .. }
             | Self::MemMap { .. }
@@ -959,6 +965,7 @@ impl<'a> Request<'a> {
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
             Self::CopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            Self::MemCopy { .. } => SyscallOpKind::MemCopy,
             Self::MemAdvise { .. } => SyscallOpKind::MemAdvise,
             Self::Vm { change: crate::vm::Change::Commit, .. } => SyscallOpKind::VmCommit,
             Self::Vm { change: crate::vm::Change::Decommit, .. } => SyscallOpKind::VmDecommit,

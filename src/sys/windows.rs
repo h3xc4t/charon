@@ -516,6 +516,7 @@ pub(crate) fn perform_blocking(
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
+        | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
         | Request::Vm { .. }
         | Request::MemMap { .. }
