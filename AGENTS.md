@@ -134,7 +134,8 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  CI runs native engine, task, kqueue and signal tests on macOS. FreeBSD and IOCP receive cross-target checks.
+  CI runs engine, task, kqueue and signal tests on Apple Silicon. Intel
+  macOS, FreeBSD and IOCP receive cross-target checks.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at
   the target baseline; set `-Ctarget-cpu` in your own cargo config.

@@ -284,8 +284,9 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 ### kqueue
 
-Filters from `libc` 0.2.191, for the systems charon has a kqueue driver
-for. Not checked by a test: no kqueue test runs here.
+Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
+the driver's readiness, timer and opted-in signal paths. This inventory
+also lists filters that charon has yet to use.
 
 | Filter | Apple | FreeBSD | DragonFly | Kind |
 |---|---|---|---|---|

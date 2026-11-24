@@ -180,11 +180,10 @@ engine from an event loop; a caller who knows no other thread takes the
 signals (the usual case: they are blocked everywhere, and nothing calls
 `sigwait`) gives up nothing by opting in, and says so with the flag.
 
-**Not pinned:** no test runs on macOS. The code is type-checked for
-`aarch64-apple-darwin`; neither side has run against the real kernel,
-including the claim that `EVFILT_SIGNAL` fires for a blocked signal and
-that `sigpending` reports a signal pending for the process as well as
-the thread.
+**Pinned on macOS** by `tests/sigterm.rs`. With `SIGTERM` blocked, the
+default refuses the wait. With the flag, kqueue reports a process-directed
+`SIGTERM`, `sigpending` sees it, and `sigwait` returns it without sender
+information.
 
 The other thread can be a second charon engine waiting for the same
 signal: both kqueues report it, both see it pending, and one engine's
@@ -487,8 +486,9 @@ and its default action ends the process.
   there leaves its bytes in the pipe (pinned). `Fallocate` relies on the
   file system: shmem (`mm/shmem.c`, `shmem_fallocate`) calls
   `inode_newsize_ok` (`fs/attr.c`) before allocating; tested on memfd
-  only, other file systems unverified. kqueue systems: type-checked, not
-  executed. Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
+  only, other file systems unverified. The macOS limit tests cover writes
+  on kqueue and on the pool. FreeBSD receives cross-target checks.
+  Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
 - **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
   per transfer without the call (killed or refused as above) and with it
   (refused, file length and pipe unchanged); in the main process, after
@@ -669,9 +669,10 @@ reported it, so the wait would never end (read in `sys/kern/kern_sig.c`,
 `tdsendsignal`); install a handler, even an empty one, to wait for it.
 Charon reads the action only at submit: setting `SIG_IGN` while a wait
 is in flight can leave it waiting until cancelled. Apple systems are
-assumed to discard the same way; not checked. Not pinned, since no kqueue test runs here: that
-`EVFILT_SIGNAL` fires for a blocked signal sent to the process or to a
-thread; that `sigtimedwait` takes either; and FreeBSD's range.
+assumed to discard the same way; not checked. The macOS test in
+`tests/sigterm.rs` pins process-directed delivery with Q2. Thread-directed
+delivery on macOS, both deliveries through FreeBSD's `sigtimedwait`, and
+FreeBSD's real-time range remain unverified.
 
 On Windows the signals are console control events (Q3 has the mapping).
 Charon installs one console handler for the process, the first time

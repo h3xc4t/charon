@@ -3157,6 +3157,7 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 }
 
 mod copies;
+mod handoffs;
 mod repeaters;
 
 #[cfg(kqueue)]
@@ -3574,4 +3575,12 @@ fn a_socket_to_file_bounce_reports_loss_and_returns_its_buffer() {
         assert_eq!(std::fs::read(path).expect("read original"), b"original");
     })
     .expect("engine");
+}
+
+pub(super) fn fill_nonblocking(fd: impl AsFd) {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let saved = fcntl_getfl(&fd).expect("getfl");
+    fcntl_setfl(&fd, saved | OFlags::NONBLOCK).expect("nonblock");
+    while rustix::io::write(&fd, &[0_u8; 4096]).is_ok() {}
+    fcntl_setfl(&fd, saved).expect("restore flags");
 }

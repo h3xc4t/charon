@@ -75,6 +75,18 @@ mod native {
         // Only this thread exists now; every later one inherits the mask.
         PCB.block_signals(SignalSet::of(Signal::Terminate)).expect("block SIGTERM");
 
+        #[cfg(target_os = "macos")]
+        Engine::scope(
+            &PCB,
+            &Config::default().with_capacity(4).with_backends(PRIMARIES[0].1),
+            |engine| {
+                let rejected = engine.submit(terminate()).expect_err("Apple signal wait needs Q2");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(rejected.op, SyscallOp::SignalWait { .. });
+            },
+        )
+        .expect("engine");
+
         for (name, backends) in PRIMARIES {
             Engine::scope(&PCB, &config(backends), |engine| {
                 assert_eq!(engine.active_backends(), backends, "{name} passed its probe");

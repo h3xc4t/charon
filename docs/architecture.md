@@ -300,7 +300,7 @@ umask, and is adopted like a created socket. Its failure is `Uncertain`
 when the disposition may create or empty a file; truncating without write
 access is rejected with `InvalidInput`.
 
-**Statx.** `Statx` asks for the basic fields (`STATX_BASIC_STATS`) into a
+**Statx.** On Linux, `Statx` asks for the basic fields (`STATX_BASIC_STATS`) into a
 caller-allocated `path::MetadataBuf` (a raw-pointer owner, like
 `KernelPath`), which comes back in `Done::Statx` for reuse. The engine
 decodes it in `Held::complete`, only after a success, into `op::Metadata`:
@@ -309,7 +309,8 @@ type goes through rustix's `FileType` (unknown types become
 `FileKind::Other`), and a nanosecond count of a billion or more is dropped
 (`decodes_only_fields_the_kernel_marked_valid`, which runs under Miri). An
 empty path with `AT_EMPTY_PATH` describes the directory descriptor itself.
-Linux only: other targets decline.
+On kqueue targets the pool fills the same metadata through `fstatat`, or
+`fstat` when an empty path names the descriptor.
 
 **Close.** `Close` takes an `OwnedDescriptor`; the engine keeps it in a
 `ManuallyDrop` while in flight, so an abandoned slot never closes a number
@@ -320,8 +321,9 @@ usually runs a close during submission, so its cancel path is not pinned);
 every other outcome counts as closed, since
 Linux releases the descriptor even when `close` fails (`Uncertain`). The
 pool reports `close`'s error through rustix's `try_close`.
-Windows declines path operations so far; macOS and the BSDs run them on
-the pool (type-checked only).
+macOS and the BSDs run these operations on the pool. Tests run natively
+on macOS and are cross-checked for FreeBSD. Windows path operations are
+planned.
 
 **Fallocate.** `Fallocate` takes an `op::Allocation` (`Reserve`,
 `ReserveKeepSize`, `PunchHole`, `ZeroRange`) instead of raw
@@ -1125,14 +1127,14 @@ allocator metadata from backing memory:
 | Engine and futures | File and pipe I/O, graph ordering and cancellation, socket registration and connection, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux and macOS |
 | Linux-specific engine operations | io_uring, epoll and pool-only | Linux |
 | System limits | Open rejection, retries and socket setup cleanup at `RLIMIT_NOFILE`. Short writes, refusal, retry and child signal disposition at `RLIMIT_FSIZE` | Linux and macOS |
-| Races | Stress loops for pool wakeups and cancel-versus-start | Linux |
-| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux |
-| Type-level rules | `compile_fail` doctests with error codes | Linux |
+| Races | Stress loops for pool wakeups and cancel-versus-start | Linux and macOS |
+| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux and macOS |
+| Type-level rules | `compile_fail` doctests with error codes | Linux and macOS |
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
-| `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux |
+| `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux and macOS |
 | Cookies, slot table, slab offsets, metadata buffer, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
 | kqueue timer cancellation and slot reuse | Native driver test | macOS |
-| FreeBSD kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
+| Intel macOS, FreeBSD kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet
 

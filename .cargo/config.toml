@@ -1,11 +1,12 @@
 [alias]
 # Type-check and lint every target with a driver. Needs the targets
-# installed: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
+# installed: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-freebsd
 check-targets = [
     "clippy", "--all-targets",
     "--target", "x86_64-unknown-linux-gnu",
     "--target", "x86_64-pc-windows-msvc",
     "--target", "aarch64-apple-darwin",
+    "--target", "x86_64-apple-darwin",
     "--target", "x86_64-unknown-freebsd",
 ]
 
