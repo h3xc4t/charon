@@ -3503,3 +3503,75 @@ fn lazy_commit_requires_the_opt_in_and_cannot_decommit() {
         .expect("engine");
     }
 }
+
+#[test]
+fn transfer_bounces_between_files_without_copy_file_range() {
+    use crate::resource::Seekable;
+    let (cfg, active) = core::cfg_select! {
+        target_os = "linux" => (config(URING).with_workers(0), BackendMask::LINUX_IO_URING),
+        _ => (config(POOL), POOL),
+    };
+    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+        assert_eq!(engine.active_backends(), active);
+        assert!(!engine.supports(SyscallOpKind::CopyFileRange));
+        let src = scratch_file();
+        put(&src, b"ferry");
+        let dst = scratch_file();
+        let dst_kept = dst.try_clone().expect("dup");
+        let src = engine.register_as::<Seekable>(src).expect("src");
+        let dst = engine.register_as::<Seekable>(dst).expect("dst");
+        let total = engine.handoff_pool.total();
+
+        let done = transfer(
+            engine,
+            Endpoint::Seekable { file: src, offset: 1 },
+            Endpoint::Seekable { file: dst, offset: 2 },
+            4,
+        );
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(done.done, Done::Transfer(None));
+        assert_eq!(file_contents(&dst_kept, 6), b"\0\0erry");
+        assert_eq!(engine.handoff_pool.available(), total);
+    })
+    .expect("engine");
+}
+
+#[cfg(kqueue)]
+#[test]
+fn a_socket_to_file_bounce_reports_loss_and_returns_its_buffer() {
+    use crate::resource::Sequential;
+
+    let cfg = config(KQUEUE).with_handoff_buffers(1).with_handoff_buffer_size(4);
+    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+        let scratch = Scratch::new("bounce");
+        let path = scratch.path.join("data");
+        std::fs::write(&path, b"original").expect("create");
+        let file = std::fs::File::open(&path).expect("open read-only");
+        let id = engine.register_as::<Seekable>(file).expect("register");
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let from = engine.register_as::<Sequential>(socket).expect("socket");
+
+        // An empty socket holds the only bounce buffer. Refusal must leave
+        // both registered endpoints available for the original transfer.
+        let op = || SyscallOp::Transfer {
+            from: Endpoint::Sequential(from),
+            to: Endpoint::Seekable { file: id, offset: 0 },
+            len: 8,
+        };
+        let _ticket = engine.submit(op()).expect("one bounce fits");
+        let refused = engine.submit(op()).expect_err("no second handoff buffer");
+        assert_eq!(refused.error.kind(), ErrorKind::Busy);
+        assert_eq!(engine.in_flight(), 1);
+        put(&peer, b"lost");
+        let done = only(engine);
+        let TerminalOutcome::Failed { error, .. } = done.outcome else {
+            panic!("read-only target: {:?}", done.outcome);
+        };
+        assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+        assert_eq!((done.outcome.transferred(), done.outcome.lost()), (0, 4));
+        core::assert_matches!(done.done, Done::Transfer(None));
+        assert_eq!(engine.handoff_pool.available(), 1);
+        assert_eq!(std::fs::read(path).expect("read original"), b"original");
+    })
+    .expect("engine");
+}

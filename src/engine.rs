@@ -13298,34 +13298,6 @@ mod tests {
     }
 
     #[test]
-    fn transfer_bounces_between_files_without_copy_file_range() {
-        use crate::resource::Seekable;
-        let cfg = config(URING).with_workers(0);
-        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
-            assert_eq!(engine.active_backends(), BackendMask::LINUX_IO_URING);
-            let src = memfd();
-            put(&src, b"ferry");
-            let dst = memfd();
-            let dst_kept = dst.try_clone().expect("dup");
-            let src = engine.register_as::<Seekable>(src).expect("src");
-            let dst = engine.register_as::<Seekable>(dst).expect("dst");
-            let total = engine.handoff_buffers_total();
-
-            let done = transfer(
-                engine,
-                Endpoint::Seekable { file: src, offset: 1 },
-                Endpoint::Seekable { file: dst, offset: 2 },
-                4,
-            );
-            assert_eq!(done.outcome, TerminalOutcome::Completed(4));
-            core::assert_matches!(done.done, Done::Transfer(None));
-            assert_eq!(file_contents(&dst_kept, 6), b"\0\0erry");
-            assert_eq!(engine.handoff_buffers_available(), total);
-        })
-        .expect("engine");
-    }
-
-    #[test]
     fn transfer_bounce_respects_budget_and_buffer_size() {
         use crate::resource::{Seekable, Sequential};
         use std::os::unix::net::UnixStream;
