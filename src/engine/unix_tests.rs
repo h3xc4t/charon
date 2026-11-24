@@ -3167,6 +3167,8 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 mod copies;
 mod handoffs;
 mod repeaters;
+#[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
+mod socket_sends;
 
 #[cfg(kqueue)]
 #[test]
@@ -3213,7 +3215,9 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (cfg!(target_vendor = "apple") && kind == K::Fallocate)
                     || (readiness && kqueue.contains(&kind))
                     || (readiness && buffers != 0 && kind == K::RecvMultishot)
-                    || (readiness && kind == K::Send && !cfg!(target_vendor = "apple"))
+                    || (readiness
+                        && kind == K::Send
+                        && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
@@ -3773,4 +3777,12 @@ fn punch_hole_preserves_length_and_neighbouring_blocks() {
         assert_eq!(hole, vec![0; bytes]);
         assert_eq!(right, vec![b'x'; bytes]);
     });
+}
+
+/// Reads what is waiting in a pipe, up to 64 bytes.
+#[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
+pub(super) fn take(fd: impl AsFd) -> Vec<u8> {
+    let mut buf = [0_u8; 64];
+    let read = rustix::io::read(fd, &mut buf).expect("read");
+    buf.get(..read).expect("in bounds").to_vec()
 }

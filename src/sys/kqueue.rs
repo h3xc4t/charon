@@ -2,8 +2,9 @@
 //!
 //! A reactor adapted to the completion contract, like the epoll driver.
 //! Reads and writes on pollable descriptors wait with a one-shot
-//! `EVFILT_READ`/`EVFILT_WRITE` registration and then transfer at most the
-//! amount the event reports available, so the call cannot block. Storage
+//! `EVFILT_READ`/`EVFILT_WRITE` registration. Pipe I/O is limited to the
+//! amount the event reports available. Socket I/O uses `MSG_DONTWAIT` so
+//! readiness byte estimates cannot cut datagrams short. Storage
 //! descriptors always report ready and would block on the disk instead, so
 //! they are declined and go to the blocking pool.
 //!
@@ -411,8 +412,12 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        // Apple's set leaves out `Send`, which could raise `SIGPIPE` there,
-        // and `SignalWait`, which there needs an opt-in.
+        // Older Apple deployment ABIs cannot suppress SIGPIPE on a send.
+        if kind == SyscallOpKind::Send
+            && cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))
+        {
+            return false;
+        }
         coverage::native(self.backend(), Os::CURRENT).contains(kind)
             || (kind == SyscallOpKind::SignalWait && self.waits_for_signals())
     }

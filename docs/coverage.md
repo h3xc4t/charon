@@ -36,6 +36,10 @@ every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
 
+Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
+`Engine::supports` reports it as unavailable on builds targeting an
+older macOS deployment or another Apple OS.
+
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
@@ -71,7 +75,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
 | `Bind` | N | P | P | – | – | – | – | – | – | – | – | – |
 | `Listen` | N | P | P | – | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1? | P | N | R T1? | R T1? | N | R T1? |
+| `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |

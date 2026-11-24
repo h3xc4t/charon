@@ -234,7 +234,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
         }
-        (Backend::DarwinKqueue, Os::Apple) => READINESS,
+        (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[K::Send])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which pends and cancels.
@@ -303,7 +303,8 @@ const fn lowered_pool(os: Os) -> KindSet {
 }
 
 /// What the Unix readiness drivers take on every system. `Send` is added
-/// where `MSG_NOSIGNAL` can suppress `SIGPIPE` across supported deployments.
+/// where `MSG_NOSIGNAL` suppresses `SIGPIPE`. The Darwin driver checks the
+/// build's deployment ABI before advertising this route.
 const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Read,
     SyscallOpKind::Write,

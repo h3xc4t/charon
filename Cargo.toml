@@ -84,6 +84,11 @@ loom = { version = "0.7.2", default-features = false }
 name = "sigterm"
 harness = false
 
+# Restores the process-default SIGPIPE disposition to test sends.
+[[test]]
+name = "sigpipe"
+harness = false
+
 # Lowers the process's address-space limit and fills its table of
 # mappings, which would fail tests running beside it.
 [[test]]

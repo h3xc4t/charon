@@ -62,6 +62,10 @@ jobs:
       - run: cargo check-targets --locked -- -D warnings
       - run: cargo check-targets --locked --features rayon -- -D warnings
 
+      - run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+
   # Engine tests run on every Linux primary and assert that exactly the
   # requested backends passed their probes, so a runner without io_uring
   # fails here instead of skipping it.
@@ -85,7 +89,7 @@ jobs:
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
       - if: matrix.profile == 'release'
         run: cargo build --locked --release
 

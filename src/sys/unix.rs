@@ -1992,8 +1992,10 @@ pub(crate) fn perform_ready(
         Request::Write { buf, offset, .. } => write_nowait(fd, buf.prefix(limit), offset)?,
         Request::Readv { ref bufs, offset, .. } => readv_nowait(fd, bufs, offset, limit)?,
         Request::Writev { ref bufs, offset, .. } => writev_nowait(fd, bufs, offset, limit)?,
-        Request::Recv { buf, .. } => recv_nowait(fd, buf.prefix(limit))?,
-        Request::Send { buf, .. } => send_nowait(fd, buf.prefix(limit))?,
+        // MSG_DONTWAIT makes the socket calls bounded. A readiness byte
+        // estimate must never shorten a datagram on either side.
+        Request::Recv { buf, .. } => recv_nowait(fd, buf)?,
+        Request::Send { buf, .. } => send_nowait(fd, buf)?,
         Request::FsSync { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
@@ -2045,7 +2047,7 @@ fn recv_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
 }
 
 /// Sends without waiting and without `SIGPIPE` (`MSG_NOSIGNAL`).
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     use std::os::fd::AsRawFd;
     let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
@@ -2058,7 +2060,11 @@ fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
 
 /// The readiness drivers decline `Send` where supported deployments can
 /// ignore `MSG_NOSIGNAL`, including older Darwin kernels.
-#[cfg(not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")))))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal
+)))]
 const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
     Err(Errno::NOTSUP)
 }
@@ -2481,4 +2487,30 @@ mod zero_read_tests {
         let (read, _write) = rustix::pipe::pipe().expect("pipe");
         assert_eq!(zero_read(read.as_fd()), ZeroRead::EndOfStream);
     }
+}
+
+#[cfg(all(test, kqueue, any(not(target_vendor = "apple"), darwin_msg_nosignal), not(miri)))]
+#[test]
+fn readiness_byte_estimates_do_not_shorten_datagrams() {
+    use rustix::fd::AsFd as _;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    let (tx, rx) = socketpair(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::empty(), None)
+        .expect("datagram pair");
+    let input = b"styx";
+    let mut output = [0; 4];
+    let tx = tx.as_fd();
+    let rx = rx.as_fd();
+    let send = Request::Send {
+        target: Target { descriptor: tx, registered: None },
+        buf: RawBuf::new(NonNull::from_ref(input).cast(), input.len()),
+    };
+    let recv = Request::Recv {
+        target: Target { descriptor: rx, registered: None },
+        buf: RawBuf::new(NonNull::from_mut(&mut output).cast(), output.len()),
+    };
+
+    assert_eq!(perform_ready(&send, tx, Some(1)), Ok(4));
+    assert_eq!(perform_ready(&recv, rx, Some(1)), Ok(4));
+    assert_eq!(&output, input);
 }

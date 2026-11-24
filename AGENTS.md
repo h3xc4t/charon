@@ -72,6 +72,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
 | `src/sys/fcntl.rs` | Closed per-system command table, argument shapes and engine-state guards for `RawFcntl` (decision 44), compiled on every target; unwired until `RawFcntl` lands (ruling 0096) |
 | `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors, and a failed `SocketSetup` closing its socket there; `VmCommit` past the data limit; writes, preallocations, copies and splices at the file-size limit (`RLIMIT_FSIZE`), in forked children with and without `ignore_file_size_signal`; on io_uring, `SendZeroCopy` and `register_slab` at the locked-memory limit |
+| `tests/sigpipe.rs` | Native socket sends with the default `SIGPIPE` disposition, in a standalone process (`harness = false`) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit`, plus `Inline::handles` predicate so graph link lowering preserves inline priority |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
