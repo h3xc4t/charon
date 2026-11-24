@@ -674,11 +674,8 @@ pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
 }
 
 /// What `fd` is, for registration (decision 38): `fstat`, then for a
-/// socket `SO_TYPE` and, outside Apple systems, `SO_ACCEPTCONN`.
-///
-/// Apple systems do not implement `SO_ACCEPTCONN`, so a stream socket is
-/// [`Sequential`](ResourceKind::Sequential) there unless
-/// [`accepts`] lets the caller name it a listener.
+/// socket `SO_TYPE` and the listener flag. macOS reads the flag through
+/// `proc_pidfdinfo` because it has no `SO_ACCEPTCONN` socket option.
 pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
     let stat = rustix::fs::fstat(fd)?;
     match FileType::from_raw_mode(stat.st_mode) {
@@ -733,16 +730,25 @@ fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
 }
 
-/// Apple systems do not implement `SO_ACCEPTCONN`: unknown, so no.
-#[cfg(target_vendor = "apple")]
+/// macOS exposes the kernel listener flag in its descriptor metadata.
+#[cfg(target_os = "macos")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(socket_info(fd).is_ok_and(|info| {
+        AppleSocketOptions::from_bits_retain(info.options).contains(AppleSocketOptions::ACCEPT_CONN)
+    }))
+}
+
+/// Other Apple systems have no listener query.
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
 const fn listening(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(false)
 }
 
 /// Whether `fd`, classified as `found`, may be registered as `wanted`:
-/// the same kind, or on Apple systems, which cannot tell, a stream socket
-/// with no peer named a listener.
+/// the same kind, or on Apple systems a stream socket with no peer
+/// explicitly named a listener.
 #[cfg_attr(
     not(target_vendor = "apple"),
     expect(clippy::unnecessary_wraps, reason = "Apple systems ask the socket")
@@ -1551,6 +1557,13 @@ fn socket_key(
     fd: BorrowedFd<'_>,
     _stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
+    let info = socket_info(fd)?;
+    (info.so != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+}
+
+#[cfg(target_os = "macos")]
+fn socket_info(fd: BorrowedFd<'_>) -> Result<SocketFdinfo, Error> {
     use std::os::fd::AsRawFd as _;
     let mut info = SocketFdinfo::new();
     // 792: fits.
@@ -1571,8 +1584,8 @@ fn socket_key(
         let code = std::io::Error::last_os_error().raw_os_error();
         return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
     }
-    (written == size && info.so != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
-    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+    (written == size).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(info)
 }
 
 /// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
@@ -1595,8 +1608,17 @@ fn socket_key(
 #[cfg(target_os = "macos")]
 const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
 
-/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the field
-/// read named: `libc` describes neither it nor `struct socket_info`.
+#[cfg(target_os = "macos")]
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct AppleSocketOptions: u16 {
+        // XNU bsd/sys/socket.h, SO_ACCEPTCONN in the kernel's so_options.
+        const ACCEPT_CONN = 0x0002;
+    }
+}
+
+/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the
+/// fields we read named. `libc` describes neither it nor `struct socket_info`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct SocketFdinfo {
@@ -1607,9 +1629,12 @@ struct SocketFdinfo {
     stat: libc::vinfo_stat,
     /// `psi.soi_so`: the socket's handle.
     so: u64,
-    /// The rest of `psi`, `soi_pcb` to the end of `soi_proto`, whose
-    /// largest member is `un_sockinfo` (two `SOCK_MAXADDRLEN` addresses).
-    tail: [u64; 78],
+    pcb: u64,
+    kind_protocol_family: [u32; 3],
+    /// `psi.soi_options`, including the kernel's listener flag.
+    options: u16,
+    /// Remaining bytes up to the end of `soi_proto`.
+    tail: [u16; 301],
 }
 
 #[cfg(target_os = "macos")]
@@ -1617,6 +1642,7 @@ const _: () = {
     // `struct vinfo_stat`, as the header lays it out.
     assert!(size_of::<libc::vinfo_stat>() == 136);
     assert!(core::mem::offset_of!(SocketFdinfo, so) == 160);
+    assert!(core::mem::offset_of!(SocketFdinfo, options) == 188);
     // `PROC_PIDFDSOCKETINFO_SIZE`: the kernel refuses a smaller buffer
     // (`ENOMEM`). 24 for the file, 768 for `socket_info`: 240 to the
     // union, 528 for `un_sockinfo` (16 + 2 × 255, aligned to 8).
@@ -1628,7 +1654,15 @@ impl SocketFdinfo {
     const fn new() -> Self {
         // SAFETY: `vinfo_stat` is integers only, for which zero is valid.
         let stat = unsafe { core::mem::zeroed::<libc::vinfo_stat>() };
-        Self { file: [0; 3], stat, so: 0, tail: [0; 78] }
+        Self {
+            file: [0; 3],
+            stat,
+            so: 0,
+            pcb: 0,
+            kind_protocol_family: [0; 3],
+            options: 0,
+            tail: [0; 301],
+        }
     }
 }
 

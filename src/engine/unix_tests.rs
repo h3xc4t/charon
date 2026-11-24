@@ -3786,3 +3786,215 @@ pub(super) fn take(fd: impl AsFd) -> Vec<u8> {
     let read = rustix::io::read(fd, &mut buf).expect("read");
     buf.get(..read).expect("in bounds").to_vec()
 }
+
+/// Registration classifies what it is handed (decision 38), on every
+/// primary: the kind comes from the descriptor, not from the backend.
+#[test]
+fn registration_classifies_descriptors() {
+    use std::net::{TcpListener, UdpSocket};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    use crate::resource::ResourceKind;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("classify");
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let (stream, _peer) = UnixStream::pair().expect("socket pair");
+        let cases = [
+            (scratch_file(), ResourceKind::Seekable),
+            (scratch.dir.try_clone().expect("dup"), ResourceKind::Directory),
+            (reader.into(), ResourceKind::Sequential),
+            (std::fs::File::open("/dev/null").expect("open null").into(), ResourceKind::Sequential),
+            (stream.into(), ResourceKind::Sequential),
+            (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
+            (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
+            (
+                UnixListener::bind(scratch.path.join("socket")).expect("Unix listener").into(),
+                ResourceKind::Listener,
+            ),
+        ];
+        let mut check = |descriptor: OwnedFd, kind| {
+            let resource = engine.register(descriptor).expect("register");
+            assert_eq!(resource.kind(), kind);
+            drop(engine.unregister(resource).expect("unregister"));
+        };
+        for (descriptor, kind) in cases {
+            check(descriptor, kind);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+            let (packets, _other) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("seqpacket pair");
+            let events =
+                rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
+            let interest = rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
+                .expect("epoll");
+            check(packets, ResourceKind::Datagram);
+            // Anonymous inodes: `fstat` names no file type.
+            check(events, ResourceKind::Sequential);
+            check(interest, ResourceKind::Sequential);
+        }
+    });
+}
+
+/// Readiness backends cannot accept on a blocking listener without
+/// risking a blocked thread; io_uring can.
+#[test]
+fn blocking_listeners_are_refused_by_readiness_only() {
+    let (listener, _) = listener();
+    listener.set_nonblocking(false).expect("blocking");
+    each(&[READINESS], |engine| {
+        let rejected = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
+            .expect_err("blocking listener");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(rejected.op, SyscallOp::Accept { .. }, "comes back intact");
+    });
+    #[cfg(target_os = "linux")]
+    each(&[URING], |engine| {
+        let _client =
+            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let _accept = engine
+            .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
+            .expect("accept");
+        drop(created(only(engine)));
+    });
+}
+
+#[test]
+fn vectored_multi_slab_fixed_and_fallback() {
+    use crate::slab::{GranuleOrder, PageSize};
+    type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
+
+    let order = GranuleOrder::new(3).expect("8-byte granules");
+    for &backends in &ALL {
+        let slab1 = Slab::new(order, 6, PageSize::Base).expect("slab1");
+        let slab2 = Slab::new(order, 4, PageSize::Base).expect("slab2");
+        Engine::<BufSet<'_>>::scope(&PCB, &config(backends), |engine| {
+            let pinning = engine.register_slab(&slab1).expect("register slab1");
+            assert_eq!(engine.register_slab(&slab2).expect("register slab2"), pinning);
+            #[cfg(target_os = "linux")]
+            let fixed = if let Primary::Uring(driver) = &engine.primary {
+                let enabled = driver.fixed_vectored_opcodes();
+                Some(enabled.into_iter().filter(|&op| op && pinning == Pinning::Pinned).count())
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
+            let fixed = fixed.map(|count| u32::try_from(count).expect("two opcodes"));
+            let file = scratch_file();
+            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+
+            // Single-slab segments trigger READV_FIXED / WRITEV_FIXED on io_uring.
+            let mut s1_a = IoBuf::new(slab1.take().expect("s1_a"));
+            s1_a.fill_from(b"slab1-a|");
+            let mut s1_b = IoBuf::new(slab1.take().expect("s1_b"));
+            s1_b.fill_from(b"slab1-b!");
+            let _tw = engine
+                .submit(SyscallOp::Writev {
+                    target,
+                    bufs: vectored_vec([s1_a.widen(), s1_b.widen()]),
+                    offset: Some(0),
+                })
+                .expect("single-slab writev");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+            let r1_a = IoBuf::new(slab1.take().expect("r1_a")).widen::<BufSet<'_>, _>();
+            let r1_b = IoBuf::new(slab1.take().expect("r1_b")).widen::<BufSet<'_>, _>();
+            let _tr = engine
+                .submit(SyscallOp::Readv {
+                    target,
+                    bufs: vectored_vec([r1_a, r1_b]),
+                    offset: Some(0),
+                })
+                .expect("single-slab readv");
+            let rdone = only(engine);
+            assert_eq!(rdone.outcome, TerminalOutcome::Completed(16));
+            let Done::Readv(ret) = rdone.done else { panic!("not readv") };
+            assert_eq!(ret[0].as_slice(), b"slab1-a|");
+            assert_eq!(ret[1].as_slice(), b"slab1-b!");
+            drop(ret);
+            #[cfg(target_os = "linux")]
+            assert_eq!(engine.fixed_vectored_transfers(), fixed);
+
+            // Multi-slab (`slab1` + `slab2`) and mixed (`SlabSlice` + `Heap`) fall back to plain READV/WRITEV.
+            let mut m_a = IoBuf::new(slab1.take().expect("m_a"));
+            m_a.fill_from(b"multi-1:");
+            let mut m_b = IoBuf::new(slab2.take().expect("m_b"));
+            m_b.fill_from(b"multi-2!");
+            let _mw = engine
+                .submit(SyscallOp::Writev {
+                    target,
+                    bufs: vectored_vec([m_a.widen(), m_b.widen()]),
+                    offset: Some(16),
+                })
+                .expect("multi-slab writev");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
+
+            let mix_a = IoBuf::new(slab2.take().expect("mix_a")).widen::<BufSet<'_>, _>();
+            let mix_b = IoBuf::new(Heap::new(8)).widen::<BufSet<'_>, _>();
+            let _mr = engine
+                .submit(SyscallOp::Readv {
+                    target,
+                    bufs: vectored_vec([mix_a, mix_b]),
+                    offset: Some(16),
+                })
+                .expect("mixed readv");
+            let mix_done = only(engine);
+            assert_eq!(mix_done.outcome, TerminalOutcome::Completed(16));
+            let Done::Readv(mut mret) = mix_done.done else { panic!("not readv") };
+            assert_eq!(mret.pop().expect("tail").as_slice(), b"multi-2!");
+            assert_eq!(mret.pop().expect("head").as_slice(), b"multi-1:");
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                engine.fixed_vectored_transfers(),
+                fixed,
+                "multi-slab and mixed must fall back to plain READV/WRITEV"
+            );
+        })
+        .expect("engine");
+    }
+}
+
+#[test]
+fn vectored_validation_returns_rejected_buffers() {
+    each(&ALL, |engine| {
+        let file = scratch_file();
+        let target: TargetDescriptor<'_, '_> = file.as_fd().into();
+
+        // Empty `bufs` rejected.
+        let empty_r = engine
+            .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .expect_err("empty readv");
+        assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
+        let empty_w = engine
+            .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
+            .expect_err("empty writev");
+        assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
+
+        // Zero-capacity segment in Readv rejected, both buffers returned.
+        let r_zero = vectored_vec([IoBuf::new(Heap::new(4)), IoBuf::new(Heap::new(0))]);
+        let rej_r = engine
+            .submit(SyscallOp::Readv { target, bufs: r_zero, offset: Some(0) })
+            .expect_err("zero seg readv");
+        assert_eq!(rej_r.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Readv { bufs, .. } = rej_r.op else { panic!("readv") };
+        assert_eq!(bufs.len(), 2);
+
+        // Zero-length filled buffer in Writev rejected, both returned.
+        let w_zero = vectored_vec([filled(b"ok"), IoBuf::new(Heap::new(4))]);
+        let rej_w = engine
+            .submit(SyscallOp::Writev { target, bufs: w_zero, offset: Some(0) })
+            .expect_err("zero seg writev");
+        assert_eq!(rej_w.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Writev { bufs, .. } = rej_w.op else { panic!("writev") };
+        assert_eq!(bufs.len(), 2);
+    });
+}

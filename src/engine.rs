@@ -2414,10 +2414,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// accepted: `std`'s files, sockets and pipes, and through them
     /// socket2, mio and tokio (`into_std`). Windows sockets cannot be
     /// registered yet: they have no route into `OwnedHandle`, and closing
-    /// one needs `closesocket`, not `CloseHandle`. Apple systems cannot
-    /// tell a listening socket from another stream socket; one is
-    /// `Sequential` here, and [`register_as`](Self::register_as) takes it
-    /// as a [`Listener`](crate::resource::Listener) if it has no peer.
+    /// one needs `closesocket`, not `CloseHandle`. macOS reads the listener
+    /// flag from the socket's process metadata. Where that query is
+    /// unavailable on Apple, a stream socket is classified as `Sequential`.
+    /// [`register_as`](Self::register_as) also accepts a stream socket with
+    /// no peer as a [`Listener`](crate::resource::Listener) on Apple systems.
     ///
     /// A readiness primary (epoll, kqueue) needs a socket non-blocking for
     /// `Accept` and `Connect`; registering one in blocking mode there sets
@@ -11855,53 +11856,6 @@ mod tests {
         });
     }
 
-    /// Registration classifies what it is handed (decision 38), on every
-    /// primary: the kind comes from the descriptor, not from the backend.
-    #[test]
-    fn registration_classifies_descriptors() {
-        use std::net::{TcpListener, UdpSocket};
-        use std::os::unix::net::UnixStream;
-
-        use rustix::net::{AddressFamily, SocketFlags, SocketType};
-
-        use crate::resource::ResourceKind;
-
-        each(&ALL, |engine| {
-            let scratch = Scratch::new("classify");
-            let (reader, _writer) = std::io::pipe().expect("pipe");
-            let (stream, _peer) = UnixStream::pair().expect("socket pair");
-            let (packets, _other) = rustix::net::socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("seqpacket pair");
-            let events =
-                rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
-            let interest = rustix::event::epoll::create(rustix::event::epoll::CreateFlags::CLOEXEC)
-                .expect("epoll");
-            let cases: [(OwnedFd, ResourceKind); 10] = [
-                (memfd(), ResourceKind::Seekable),
-                (scratch.dir.try_clone().expect("dup"), ResourceKind::Directory),
-                (reader.into(), ResourceKind::Sequential),
-                (device("/dev/null").into(), ResourceKind::Sequential),
-                (stream.into(), ResourceKind::Sequential),
-                (packets, ResourceKind::Datagram),
-                (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
-                (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
-                // Anonymous inodes: `fstat` names no file type.
-                (events, ResourceKind::Sequential),
-                (interest, ResourceKind::Sequential),
-            ];
-            for (descriptor, kind) in cases {
-                let resource = engine.register(descriptor).expect("register");
-                assert_eq!(resource.kind(), kind);
-                drop(engine.unregister(resource).expect("unregister"));
-            }
-        });
-    }
-
     /// Negative control: only memory inside a pinned slab is lowered, and
     /// its index comes from the slab that holds it.
     #[test]
@@ -12151,28 +12105,6 @@ mod tests {
                 .expect_err("only io_uring sends zero-copy");
             assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
             core::assert_matches!(rejected.op, SyscallOp::SendZeroCopy { .. }, "comes back intact");
-        });
-    }
-
-    /// Readiness backends cannot accept on a blocking listener without
-    /// risking a blocked thread; io_uring can.
-    #[test]
-    fn blocking_listeners_are_refused_by_readiness_only() {
-        let (listener, address) = listener();
-        listener.set_nonblocking(false).expect("blocking");
-        each(&[EPOLL], |engine| {
-            let rejected = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
-                .expect_err("blocking listener");
-            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-            core::assert_matches!(rejected.op, SyscallOp::Accept { .. }, "comes back intact");
-        });
-        each(&[URING], |engine| {
-            let _client = std::net::TcpStream::connect(address).expect("connect");
-            let _accept = engine
-                .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
-                .expect("accept");
-            drop(created(only(engine)));
         });
     }
 
@@ -13875,7 +13807,7 @@ mod tests {
     }
 
     #[test]
-    fn vectored_validation_rejects_and_returns_buffers() {
+    fn vectored_validation_rejects_read_only_and_oversized_ranges() {
         struct FakeSource {
             cap: usize,
             prot: Protection,
@@ -13896,39 +13828,6 @@ mod tests {
                 self.cap
             }
         }
-
-        each(&[URING], |engine| {
-            let file = memfd();
-            let target: TargetDescriptor<'_, '_> = file.as_fd().into();
-
-            // Empty `bufs` rejected.
-            let empty_r = engine
-                .submit(SyscallOp::Readv { target, bufs: heapless::Vec::new(), offset: Some(0) })
-                .expect_err("empty readv");
-            assert_eq!(empty_r.error.kind(), ErrorKind::InvalidInput);
-            let empty_w = engine
-                .submit(SyscallOp::Writev { target, bufs: heapless::Vec::new(), offset: Some(0) })
-                .expect_err("empty writev");
-            assert_eq!(empty_w.error.kind(), ErrorKind::InvalidInput);
-
-            // Zero-capacity segment in Readv rejected, both buffers returned.
-            let r_zero = vectored_vec([IoBuf::new(Heap::new(4)), IoBuf::new(Heap::new(0))]);
-            let rej_r = engine
-                .submit(SyscallOp::Readv { target, bufs: r_zero, offset: Some(0) })
-                .expect_err("zero seg readv");
-            assert_eq!(rej_r.error.kind(), ErrorKind::InvalidInput);
-            let SyscallOp::Readv { bufs, .. } = rej_r.op else { panic!("readv") };
-            assert_eq!(bufs.len(), 2);
-
-            // Zero-length filled buffer in Writev rejected, both returned.
-            let w_zero = vectored_vec([filled(b"ok"), IoBuf::new(Heap::new(4))]);
-            let rej_w = engine
-                .submit(SyscallOp::Writev { target, bufs: w_zero, offset: Some(0) })
-                .expect_err("zero seg writev");
-            assert_eq!(rej_w.error.kind(), ErrorKind::InvalidInput);
-            let SyscallOp::Writev { bufs, .. } = rej_w.op else { panic!("writev") };
-            assert_eq!(bufs.len(), 2);
-        });
 
         Engine::<FakeSource>::scope(&PCB, &config(URING), |engine| {
             let file = memfd();
@@ -13955,95 +13854,6 @@ mod tests {
             assert_eq!(rej_sum.error.kind(), ErrorKind::InvalidInput);
         })
         .expect("engine");
-    }
-
-    #[test]
-    fn vectored_multi_slab_fixed_and_fallback() {
-        use crate::slab::{GranuleOrder, PageSize};
-        type BufSet<'s> = crate::buffer_set![SlabSlice<'s>, Heap];
-
-        let order = GranuleOrder::new(3).expect("8-byte granules");
-        for &backends in &ALL {
-            let slab1 = Slab::new(order, 6, PageSize::Base).expect("slab1");
-            let slab2 = Slab::new(order, 4, PageSize::Base).expect("slab2");
-            Engine::<BufSet<'_>>::scope(&PCB, &config(backends), |engine| {
-                engine.register_slab(&slab1).expect("pin slab1");
-                engine.register_slab(&slab2).expect("pin slab2");
-                let file = memfd();
-                let target: TargetDescriptor<'_, '_> = file.as_fd().into();
-                let uring = matches!(backends, b if b == URING);
-
-                // Single-slab segments trigger READV_FIXED / WRITEV_FIXED on io_uring.
-                let mut s1_a = IoBuf::new(slab1.take().expect("s1_a"));
-                s1_a.fill_from(b"slab1-a|");
-                let mut s1_b = IoBuf::new(slab1.take().expect("s1_b"));
-                s1_b.fill_from(b"slab1-b!");
-                let _tw = engine
-                    .submit(SyscallOp::Writev {
-                        target,
-                        bufs: vectored_vec([s1_a.widen(), s1_b.widen()]),
-                        offset: Some(0),
-                    })
-                    .expect("single-slab writev");
-                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
-
-                let r1_a = IoBuf::new(slab1.take().expect("r1_a")).widen::<BufSet<'_>, _>();
-                let r1_b = IoBuf::new(slab1.take().expect("r1_b")).widen::<BufSet<'_>, _>();
-                let _tr = engine
-                    .submit(SyscallOp::Readv {
-                        target,
-                        bufs: vectored_vec([r1_a, r1_b]),
-                        offset: Some(0),
-                    })
-                    .expect("single-slab readv");
-                let rdone = only(engine);
-                assert_eq!(rdone.outcome, TerminalOutcome::Completed(16));
-                let Done::Readv(ret) = rdone.done else { panic!("not readv") };
-                assert_eq!(ret[0].as_slice(), b"slab1-a|");
-                assert_eq!(ret[1].as_slice(), b"slab1-b!");
-                drop(ret);
-                if uring {
-                    assert_eq!(engine.fixed_vectored_transfers(), Some(2));
-                }
-
-                // Multi-slab (`slab1` + `slab2`) and mixed (`SlabSlice` + `Heap`) fall back to plain READV/WRITEV.
-                let mut m_a = IoBuf::new(slab1.take().expect("m_a"));
-                m_a.fill_from(b"multi-1:");
-                let mut m_b = IoBuf::new(slab2.take().expect("m_b"));
-                m_b.fill_from(b"multi-2!");
-                let _mw = engine
-                    .submit(SyscallOp::Writev {
-                        target,
-                        bufs: vectored_vec([m_a.widen(), m_b.widen()]),
-                        offset: Some(16),
-                    })
-                    .expect("multi-slab writev");
-                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(16));
-
-                let mix_a = IoBuf::new(slab2.take().expect("mix_a")).widen::<BufSet<'_>, _>();
-                let mix_b = IoBuf::new(Heap::new(8)).widen::<BufSet<'_>, _>();
-                let _mr = engine
-                    .submit(SyscallOp::Readv {
-                        target,
-                        bufs: vectored_vec([mix_a, mix_b]),
-                        offset: Some(16),
-                    })
-                    .expect("mixed readv");
-                let mix_done = only(engine);
-                assert_eq!(mix_done.outcome, TerminalOutcome::Completed(16));
-                let Done::Readv(mut mret) = mix_done.done else { panic!("not readv") };
-                assert_eq!(mret.pop().expect("tail").as_slice(), b"multi-2!");
-                assert_eq!(mret.pop().expect("head").as_slice(), b"multi-1:");
-                if uring {
-                    assert_eq!(
-                        engine.fixed_vectored_transfers(),
-                        Some(2),
-                        "multi-slab and mixed must fall back to plain READV/WRITEV"
-                    );
-                }
-            })
-            .expect("engine");
-        }
     }
 
     /// Fusion keeps Windows' page-list rule when a page size is given:

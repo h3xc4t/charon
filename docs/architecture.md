@@ -2389,8 +2389,14 @@ The questions previously open here are settled by Design decisions 6,
     `register` returns `Resource<'e>`, an enum of the typed ids;
     `register_as::<K>` checks for one kind and hands the descriptor
     back with `InvalidInput` on a mismatch. Apple systems lack
-    `SO_ACCEPTCONN`: a stream socket is `Sequential` there, and
-    `register_as::<Listener>` takes one with no peer. Windows sockets
+    the `SO_ACCEPTCONN` socket option. macOS reads the listener flag from
+    `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`. On Apple systems a stream
+    socket is classified as `Sequential` when this query is unavailable.
+    `registration_classifies_descriptors` exercises TCP and Unix-domain
+    listeners against the native kernel.
+    [XNU socket metadata](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/proc_info.h).
+    `register_as::<Listener>` also accepts a stream socket with no peer
+    on Apple systems. Windows sockets
     have no route into `OwnedHandle` and close with `closesocket`,
     not `CloseHandle`, so they cannot be registered yet: that needs a
     descriptor type that owns a socket and closes it as one. Ruled by the user ("Both", "Fifth kind",
