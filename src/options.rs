@@ -3910,6 +3910,7 @@ map_flags:\t0x400\r\n";
 mod proofs {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[kani::proof]
     fn load_map_slot_offset_is_aligned_and_in_bounds() {
         let info = BpfMapInfo {
@@ -3933,6 +3934,7 @@ mod proofs {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[kani::proof]
     fn sockarray_validation_enforces_abi_and_bounds() {
         let info = BpfMapInfo {
