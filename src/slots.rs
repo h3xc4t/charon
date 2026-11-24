@@ -11,6 +11,12 @@
 //! allocation per operation.
 //!
 //! Both are allocated once, at full capacity.
+//!
+//! A [`Slots`] table can also hold vacant slots in reserve
+//! ([`Slots::reserve`]) for work admitted now that inserts later (a
+//! repeated stream subgraph, `docs/architecture.md` step 6): ordinary
+//! inserts leave the reserved slots alone, so the admitted work never
+//! finds the table full.
 
 use core::mem::ManuallyDrop;
 
@@ -29,6 +35,9 @@ pub(crate) struct Slots<T> {
     entries: Box<[Entry<T>]>,
     /// Vacant indices; popped from the end.
     free: Vec<u32>,
+    /// How many of the vacant slots are held in reserve; at most
+    /// `free.len()`.
+    reserved: usize,
 }
 
 impl<T> Slots<T> {
@@ -38,6 +47,7 @@ impl<T> Slots<T> {
         Self {
             entries: (0..capacity).map(|_| Entry { generation: 0, value: None }).collect(),
             free: (0..capacity).rev().collect(),
+            reserved: 0,
         }
     }
 
@@ -52,6 +62,36 @@ impl<T> Slots<T> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Vacant slots an ordinary insert may take: the vacant ones not held
+    /// in reserve.
+    pub(crate) const fn available(&self) -> usize {
+        self.free.len().saturating_sub(self.reserved)
+    }
+
+    /// Vacant slots held in reserve ([`reserve`](Self::reserve)).
+    pub(crate) const fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    /// Holds `count` vacant slots in reserve, so ordinary inserts leave
+    /// them alone. Returns whether that many were [`available`](Self::available);
+    /// nothing changes if not.
+    pub(crate) const fn reserve(&mut self, count: usize) -> bool {
+        if count > self.available() {
+            return false;
+        }
+        // `count <= free.len() - reserved`, so the sum stays within `free.len()`.
+        self.reserved = self.reserved.saturating_add(count);
+        true
+    }
+
+    /// Returns `count` reserved slots to ordinary inserts; at most what
+    /// is reserved.
+    pub(crate) fn release(&mut self, count: usize) {
+        debug_assert!(count <= self.reserved, "released more slots than were reserved");
+        self.reserved = self.reserved.saturating_sub(count);
     }
 
     fn entry(&self, index: u32, generation: u16) -> Option<&Entry<T>> {
@@ -74,11 +114,13 @@ impl<T> Slots<T> {
         self.entry_mut(index, generation)?.value.as_mut()
     }
 
-    /// The slot the next value will occupy, or `None` if the table is full.
-    /// Filling it cannot fail, so a value that must not be dropped (memory a
-    /// backend has just accepted) is never handed back.
+    /// The slot the next value will occupy, or `None` if no slot is
+    /// [`available`](Self::available) (the table is full, or every vacant
+    /// slot is reserved). Filling it cannot fail, so a value that must not
+    /// be dropped (memory a backend has just accepted) is never handed back.
     pub(crate) fn vacant(&mut self) -> Option<Vacant<'_, T>> {
-        let Self { entries, free } = self;
+        (self.available() > 0).then_some(())?;
+        let Self { entries, free, .. } = self;
         let index = *free.last()?;
         let entry = entries.get_mut(usize_from(index))?;
         Some(Vacant { entry, free, index })
@@ -86,9 +128,10 @@ impl<T> Slots<T> {
 
     /// The keys the next `N` values inserted through [`vacant`](Self::vacant)
     /// will get, in insertion order, or `None` if fewer than `N` slots are
-    /// free. Nothing is reserved: the keys hold as long as nothing else is
-    /// inserted or removed first.
+    /// [`available`](Self::available). Nothing is reserved: the keys hold as
+    /// long as nothing else is inserted or removed first.
     pub(crate) fn next_keys<const N: usize>(&self) -> Option<[(u32, u16); N]> {
+        self.available().checked_sub(N)?;
         let first = self.free.len().checked_sub(N)?;
         let mut keys = [(0, 0); N];
         // `free` pops from the end, so insertion order is its reverse.
@@ -284,6 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn reserved_slots_are_left_to_their_holder() {
+        let mut slots = Slots::new(4);
+        let first = slots.insert('a').unwrap();
+        assert!(!slots.reserve(4), "only three are vacant");
+        assert_eq!(
+            (slots.reserved(), slots.available()),
+            (0, 3),
+            "a refused reserve changes nothing"
+        );
+        assert!(slots.reserve(2));
+        assert_eq!((slots.reserved(), slots.available()), (2, 1));
+        assert!(slots.next_keys::<2>().is_none(), "reserved slots are not announced");
+        let predicted = slots.next_keys::<1>().unwrap();
+        assert_eq!(slots.insert('b'), Ok(predicted[0]));
+        assert_eq!(slots.insert('c'), Err('c'), "the rest is reserved");
+        assert_eq!(slots.len(), 2, "a reserve occupies nothing");
+        slots.remove(first.0, first.1).unwrap();
+        assert_eq!(slots.available(), 1, "a removal frees an ordinary slot");
+        slots.release(2);
+        assert_eq!((slots.reserved(), slots.available()), (0, 3));
+        assert!(slots.insert('d').is_ok());
+    }
+
+    #[test]
     fn full_table_returns_the_value() {
         let mut slots = Slots::new(1);
         slots.insert(1).unwrap();
@@ -344,8 +411,10 @@ mod proofs {
     /// the invariant holds after any number of operations (induction).
     const CAPACITY: usize = 3;
 
-    /// The free list names each vacant slot exactly once and no live one.
+    /// The free list names each vacant slot exactly once and no live one,
+    /// and the reserve fits within it.
     fn check_free_list<T>(slots: &Slots<T>) {
+        assert!(slots.reserved <= slots.free.len(), "more slots reserved than vacant");
         let mut seen = [false; CAPACITY];
         for &index in &slots.free {
             let index = usize_from(index);
@@ -378,7 +447,9 @@ mod proofs {
                 free.push(index);
             }
         }
-        let slots = Slots { entries, free };
+        let reserved: usize = kani::any();
+        kani::assume(reserved <= free.len());
+        let slots = Slots { entries, free, reserved };
         check_free_list(&slots);
         slots
     }
@@ -415,9 +486,10 @@ mod proofs {
     fn insert_takes_only_vacant_slots() {
         let mut slots = any_valid_table();
         let len = slots.len();
+        let reserved = slots.reserved;
         let value: u8 = kani::any();
         let Some(vacant) = slots.vacant() else {
-            assert_eq!(len, CAPACITY);
+            assert_eq!(len + reserved, CAPACITY, "refused while an unreserved slot was vacant");
             return;
         };
         let announced = vacant.key();
@@ -426,6 +498,29 @@ mod proofs {
         assert_eq!(key, announced);
         assert_eq!(slots.get(key.0, key.1), Some(&value));
         assert_eq!(slots.len(), len + 1);
+        assert_eq!(slots.reserved, reserved, "an insert took a reserved slot");
+        check_free_list(&slots);
+    }
+
+    /// A reserve holds exactly what was asked if that many were available,
+    /// and changes nothing otherwise; a release gives back what it names.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn reserves_fit_the_vacant_slots() {
+        let mut slots = any_valid_table();
+        let (len, reserved, available) = (slots.len(), slots.reserved, slots.available());
+        let count: usize = kani::any();
+        kani::assume(count <= CAPACITY + 1);
+        let held = slots.reserve(count);
+        assert_eq!(held, count <= available);
+        assert_eq!(slots.reserved, if held { reserved + count } else { reserved });
+        assert_eq!(slots.len(), len, "a reserve occupies nothing");
+        check_free_list(&slots);
+        let back: usize = kani::any();
+        kani::assume(back <= slots.reserved);
+        let before = slots.reserved;
+        slots.release(back);
+        assert_eq!(slots.reserved, before - back);
         check_free_list(&slots);
     }
 
@@ -479,7 +574,7 @@ mod proofs {
     fn next_keys_predict_inserts() {
         let mut slots = any_valid_table();
         let Some(predicted) = slots.next_keys::<2>() else {
-            assert!(slots.free.len() < 2);
+            assert!(slots.available() < 2);
             return;
         };
         for key in predicted {

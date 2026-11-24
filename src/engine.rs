@@ -51,10 +51,12 @@ use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
-    FusedRole, GraphOp, MAX_NODES, NodeOp, OpGraph, OutcomeTarget, PlanCaps, PlannedGraph,
-    VectoredLinks, map_fused_outcome,
+    FusedRole, GraphOp, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget, PlanCaps,
+    PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket, VectoredLinks,
+    map_fused_outcome,
 };
 use crate::inline::Inline;
 use crate::num::usize_from;
@@ -146,6 +148,13 @@ pub struct Config {
     /// Number of completion-queue entries reserved per active multishot stream
     /// when admitting new single-shot operations or streams.
     pub stream_cq_reserve: u32,
+    /// Most repeated stream subgraphs ([`RepeatGraph`]) running at once.
+    /// Each record takes about 8.6 KiB (8 840 bytes on 64-bit Linux: its
+    /// template, about 3 KiB, and a lane's state for each of
+    /// [`MAX_REPEAT_IN_FLIGHT`] lanes), allocated up front; the default 4
+    /// take about 35 KiB. Zero disables them (each is refused with
+    /// [`ErrorKind::Busy`]).
+    pub repeaters: u32,
 }
 
 impl Default for Config {
@@ -166,6 +175,7 @@ impl Default for Config {
             stream_buffers: 0,
             stream_buffer_size: 4096,
             stream_cq_reserve: 0,
+            repeaters: 4,
         }
     }
 }
@@ -273,6 +283,13 @@ impl Config {
     #[must_use]
     pub const fn with_stream_cq_reserve(mut self, reserve: u32) -> Self {
         self.stream_cq_reserve = reserve;
+        self
+    }
+
+    /// Sets [`repeaters`](Self::repeaters).
+    #[must_use]
+    pub const fn with_repeaters(mut self, repeaters: u32) -> Self {
+        self.repeaters = repeaters;
         self
     }
 }
@@ -1153,6 +1170,8 @@ struct Flight<'env, S: KernelSource> {
 struct Member {
     graph: (u32, u16),
     node: usize,
+    /// The repeater lane whose instance the graph is, if any.
+    repeat: Option<RepeatLane>,
 }
 
 /// Preallocated engine-owned buffers for graph intermediate handoffs
@@ -1233,6 +1252,8 @@ struct GraphRecord {
     /// unstarted two-step transfers).
     buffers: [Option<GraphBuf>; MAX_NODES],
     progress: Progress,
+    /// The repeater lane whose instance this graph is, if any.
+    repeat: Option<RepeatLane>,
 }
 
 /// What a graph node's completion must report to let its successors
@@ -1385,6 +1406,9 @@ enum StreamMode {
 #[derive(Debug)]
 struct StreamState {
     waiter: Option<CompletionCookie>,
+    /// The repeater that holds this stream's items: no other waiter may
+    /// take one, and the stream event API skips them.
+    claim: Option<RepeaterKey>,
     kind: StreamKind,
     mode: StreamMode,
     target: HeldDescriptor,
@@ -1786,6 +1810,158 @@ pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
     pub ops: [SyscallOp<'e, 'static, S>; N],
 }
 
+/// A repeater's key in [`Engine::repeaters`](Engine): index and generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RepeaterKey(u32, u16);
+
+/// The lane of a repeater an instance graph runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RepeatLane {
+    key: RepeaterKey,
+    lane: u8,
+}
+
+/// One running instance of a repeater's template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Instance {
+    /// Its graph's key in `Engine::graphs`.
+    graph: (u32, u16),
+    /// Its slots not yet removed; each goes back to the reserve.
+    slots: usize,
+    /// Every node ended and the graph record was given back.
+    done: bool,
+    /// Its stream node received an item: it reports an item event.
+    received: bool,
+    /// A started sink ended without succeeding.
+    failed: bool,
+    /// Sinks started in `Progress` but held back by the order gate.
+    held: u64,
+    /// The item's length.
+    item_len: u32,
+    /// Sinks that moved bytes.
+    moved: u8,
+    /// The first failed node's outcome, else the first cancelled one's.
+    worst: Option<TerminalOutcome>,
+}
+
+impl Instance {
+    /// How the item ended, as [`RepeatEvent::Item`] reports it.
+    const fn outcome(&self) -> TerminalOutcome {
+        let Some(worst) = self.worst else {
+            return TerminalOutcome::Completed(self.item_len);
+        };
+        let own = if worst.transferred() > 0 { 1 } else { 0 };
+        if self.moved <= own {
+            return worst;
+        }
+        // Another sink moved bytes: the item's effect is not the node's.
+        match worst {
+            TerminalOutcome::Failed { error, .. } => {
+                TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+            }
+            TerminalOutcome::Canceled(_) => TerminalOutcome::Canceled(CancelEffect::Uncertain),
+            TerminalOutcome::Completed(_) => worst,
+        }
+    }
+
+    /// Folds in one node's outcome; `succeeded` is whether it let its
+    /// successors start. A sink that sent fewer bytes than the item ranks
+    /// with failures, reported as its own `Completed` count.
+    const fn fold(&mut self, node: usize, outcome: TerminalOutcome, succeeded: bool) {
+        const fn rank(outcome: Option<TerminalOutcome>) -> u8 {
+            match outcome {
+                None => 0,
+                Some(TerminalOutcome::Canceled(_)) => 1,
+                Some(TerminalOutcome::Failed { .. } | TerminalOutcome::Completed(_)) => 2,
+            }
+        }
+        if node == 0 {
+            self.item_len = outcome.transferred();
+            return;
+        }
+        if outcome.transferred() > 0 {
+            self.moved = self.moved.saturating_add(1);
+        }
+        if succeeded {
+            return;
+        }
+        self.failed |= !matches!(outcome, TerminalOutcome::Canceled(_));
+        if rank(Some(outcome)) > rank(self.worst) {
+            self.worst = Some(outcome);
+        }
+    }
+}
+
+/// Where one lane of a repeater stands in the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LaneState {
+    Free,
+    Live(Instance),
+    /// The item ended; its event waits for the caller.
+    Reported(TerminalOutcome),
+}
+
+/// A repeated stream subgraph the engine admitted (`graph::repeat`).
+#[derive(Debug)]
+struct RepeatRecord<'e, S: KernelSource> {
+    graph: RepeatGraph<'e, S>,
+    /// Which items run, wait and end.
+    lanes: Repeat<MAX_REPEAT_IN_FLIGHT>,
+    /// What the engine owes the lanes, carried out by
+    /// `Engine::run_repeaters`; at admission, the first lane to arm.
+    owed: repeat::Lanes,
+    /// Whether `submit_repeat` started it; until then nothing owed is
+    /// carried out.
+    started: bool,
+    /// Slots and graph records reserved for it now; an instance takes its
+    /// share out and gives each back as it frees.
+    held_slots: usize,
+    held_graphs: usize,
+    instances: [LaneState; MAX_REPEAT_IN_FLIGHT],
+    /// Lanes whose item events wait, in the order the items ended.
+    reports: heapless::Deque<u8, MAX_REPEAT_IN_FLIGHT>,
+    /// The terminal event, reported once every instance is gone.
+    end: Option<RepeatEnd>,
+    /// The stream's error, if it failed.
+    stream_error: Option<Error>,
+}
+
+impl<S: KernelSource> RepeatRecord<'_, S> {
+    fn instance_mut(&mut self, lane: usize) -> Option<&mut Instance> {
+        match self.instances.get_mut(lane)? {
+            LaneState::Live(instance) => Some(instance),
+            LaneState::Free | LaneState::Reported(_) => None,
+        }
+    }
+
+    /// Slots its instances occupy.
+    fn live_slots(&self) -> usize {
+        self.instances.iter().fold(0, |sum, state| match state {
+            LaneState::Live(instance) => sum.saturating_add(instance.slots),
+            LaneState::Free | LaneState::Reported(_) => sum,
+        })
+    }
+
+    fn owe(&mut self, step: repeat::Lanes) {
+        let owed = &mut self.owed;
+        debug_assert!(owed.arm.is_none() || step.arm.is_none(), "two lanes armed at once");
+        owed.arm = owed.arm.or(step.arm);
+        owed.cancel |= step.cancel;
+        owed.release |= step.release;
+        owed.end = owed.end.or(step.end);
+    }
+}
+
+/// A repeated stream subgraph the engine did not admit, handed back intact.
+#[derive(Debug)]
+pub struct RejectedRepeat<'e, S: KernelSource> {
+    /// Why it was not admitted; see
+    /// [`submit_repeat`](Engine::submit_repeat).
+    pub error: Error,
+    /// The repeater, exactly as submitted.
+    pub graph: RepeatGraph<'e, S>,
+}
+
 /// An operation graph the engine did not accept, handed back intact.
 #[derive(Debug)]
 pub struct RejectedGraph<'e, S: KernelSource> {
@@ -1828,6 +2004,9 @@ pub struct Engine<'env, S: KernelSource> {
     stream_cq_reserve: u32,
     /// Number of currently live multishot stream slots in [`slots`](Self::slots).
     active_streams: u32,
+    /// Admitted repeated stream subgraphs; `None` if
+    /// [`Config::repeaters`] is zero.
+    repeaters: Option<Slots<RepeatRecord<'env, S>>>,
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
@@ -1997,6 +2176,7 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_buffers: config.stream_buffers,
             stream_buffer_size: config.stream_buffer_size,
             stream_cq_reserve: config.stream_cq_reserve,
+            repeaters: config.repeaters,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
             quirks: config.quirks,
             release_grace: config.release_grace,
@@ -2024,6 +2204,7 @@ struct Parts<'env> {
     stream_buffers: u16,
     stream_buffer_size: usize,
     stream_cq_reserve: u32,
+    repeaters: u32,
     workers: usize,
     quirks: Quirks,
     release_grace: Duration,
@@ -2069,6 +2250,7 @@ impl<'env> Parts<'env> {
             stream_buffer_size: self.stream_buffer_size,
             stream_cq_reserve: self.stream_cq_reserve,
             active_streams: 0,
+            repeaters: (self.repeaters > 0).then(|| Slots::new(self.repeaters)),
             active,
             inline,
             primary,
@@ -2162,7 +2344,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(cq_entries) = self.primary.cq_entries() else {
             return true;
         };
-        let Ok(in_flight_slots) = u32::try_from(self.slots.len()) else {
+        // Reserved slots will hold operations of an admitted repeater.
+        let Ok(in_flight_slots) =
+            u32::try_from(self.slots.len().saturating_add(self.slots.reserved()))
+        else {
             return false;
         };
         let current_single_shot = in_flight_slots.saturating_sub(self.active_streams);
@@ -2787,7 +2972,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Returns the graph back, untouched, if no active backend takes one
     /// of its operations ([`ErrorKind::Unsupported`]), one names a stale
     /// registration ([`ErrorKind::BadDescriptor`]), fewer slots are free
-    /// than it has operations or [`Config::graphs`] graphs run already
+    /// than it has operations, [`Config::graphs`] graphs run already or a
+    /// repeater holds a stream it takes an item from
     /// ([`ErrorKind::Busy`]), or an operation without a predecessor is
     /// refused before any backend sees it, for the reasons
     /// [`submit`](Self::submit) gives (a change of granules the
@@ -2815,11 +3001,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         );
         let preds = planned.preds();
         let sources = planned_sources(&planned);
-        let buffers_needed = match self.check_planned_graph(&graph, &planned, &preds, &sources) {
-            Ok(needed) => needed,
-            Err(error) => return Err(RejectedGraph { error, graph }),
-        };
-        let free = self.slots.capacity().saturating_sub(self.slots.len());
+        let buffers_needed =
+            match self.check_planned_graph(&graph, &planned, &preds, &sources, None) {
+                Ok(needed) => needed,
+                Err(error) => return Err(RejectedGraph { error, graph }),
+            };
+        let free = self.slots.available();
         let extra = u32::try_from(graph.len()).unwrap_or(u32::MAX);
         if free < graph.len()
             || self.handoff_pool.available() < buffers_needed
@@ -2846,7 +3033,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let (tickets, cookies) = insert_graph_slots(
             &mut self.slots,
             &mut self.files,
-            key,
+            (key, None),
             &planned,
             &orig_kinds,
             &mut planned_ops,
@@ -2858,9 +3045,627 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             expected: [Expect::Success; MAX_NODES],
             buffers,
             progress,
+            repeat: None,
         });
         self.advance(key, step);
         Ok(tickets)
+    }
+
+    /// Runs `graph` for each item of its stream, at most
+    /// [`in_flight`](RepeatGraph::in_flight) items at a time
+    /// (`docs/architecture.md`, "Order from here", step 6).
+    ///
+    /// Admission holds everything the run needs, so the repeater is never
+    /// [`ErrorKind::Busy`] mid-stream, and claims the stream: no other
+    /// graph node may wait on it, and
+    /// [`next_stream_event`](Self::next_stream_event) skips its events,
+    /// which wait in order for the repeater. Each item runs as a fresh
+    /// instance of the template. Item k's sinks to a descriptor start only
+    /// after every sink of item k − 1 to it ended, and are never linked in
+    /// the kernel, which would bypass that order.
+    ///
+    /// Events come from [`next_repeat_event`](Self::next_repeat_event) or
+    /// [`wait_repeat_event`](Self::wait_repeat_event): a
+    /// [`RepeatEvent::Item`] per item as it ends, then one
+    /// [`RepeatEvent::Ended`]. A lane frees for the next item only when its
+    /// item event is taken. A failed item stops the repeater and cancels
+    /// the items in flight; the stream stays armed, cancelling it is its
+    /// ticket's authority. The stream's end lets the items in flight drain.
+    /// A repeater's operations do not count for [`wait`](Self::wait), which
+    /// reports [`Wakeup::Idle`] while only repeaters run.
+    ///
+    /// # Errors
+    ///
+    /// Refusals come in phases, nothing changes on any of them, and the
+    /// repeater comes back whole in [`RejectedRepeat`]:
+    ///
+    /// 1. [`ErrorKind::InvalidInput`] for more lanes than
+    ///    [`Config::stream_buffers`]: each item in flight holds one.
+    /// 2. The template's own, as [`submit_graph`](Self::submit_graph)
+    ///    checks a graph: [`ErrorKind::Unsupported`], or
+    ///    [`ErrorKind::BadDescriptor`] for a stale stream or descriptor,
+    ///    [`ErrorKind::InvalidInput`] for a stream being cancelled,
+    ///    [`ErrorKind::Busy`] if a repeater claims the stream already. The
+    ///    stream item is the template's first node, so a claim is found
+    ///    before a stale sink.
+    /// 3. [`ErrorKind::Busy`] if a graph node waits on the stream.
+    /// 4. [`ErrorKind::Busy`] if fewer slots, graph records,
+    ///    completion-queue entries or repeater records
+    ///    ([`Config::repeaters`]) are free than it holds.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the repeater comes back whole, as a rejected graph does, without allocating"
+    )]
+    pub fn submit_repeat(
+        &mut self,
+        graph: RepeatGraph<'env, S>,
+    ) -> Result<RepeatTicket<'env>, RejectedRepeat<'env, S>> {
+        let key = self.admit_repeat(graph)?;
+        if let Some(record) = self.repeater_mut(key) {
+            record.started = true;
+        }
+        self.run_repeaters();
+        Ok(RepeatTicket::new(RepeatId::new(key.0, key.1)))
+    }
+
+    /// Cancels the repeater `ticket` names: it stops claiming items and
+    /// its items in flight are cancelled; the stream stays armed. Its
+    /// [`RepeatEvent::Ended`] still follows, after every item event.
+    pub fn cancel_repeat(&mut self, ticket: RepeatTicket<'env>) {
+        let id = ticket.into_id();
+        if let Some(record) = self.repeater_mut(RepeaterKey(id.index(), id.generation())) {
+            let step = record.lanes.cancel();
+            record.owe(step);
+        }
+        self.run_repeaters();
+    }
+
+    /// Returns the next event of any running repeater without blocking,
+    /// or `None` if none is ready.
+    pub fn next_repeat_event(&mut self) -> Option<RepeatEvent> {
+        if self.repeaters.as_ref().is_none_or(Slots::is_empty) {
+            return None;
+        }
+        loop {
+            self.run_repeaters();
+            if let Some(event) = self.take_repeat_event() {
+                self.run_repeaters();
+                return Some(event);
+            }
+            self.collect();
+            self.progress_stream_graphs();
+            if !self.finish_repeat_events() {
+                self.run_repeaters();
+                let event = self.take_repeat_event();
+                self.run_repeaters();
+                return event;
+            }
+        }
+    }
+
+    /// Blocks until a repeater event is ready, returning `Ok(None)` when
+    /// no repeater runs.
+    ///
+    /// # Errors
+    ///
+    /// If waiting in the kernel fails.
+    pub fn wait_repeat_event(&mut self) -> Result<Option<RepeatEvent>, Error> {
+        loop {
+            if let Some(event) = self.next_repeat_event() {
+                return Ok(Some(event));
+            }
+            let running = self
+                .repeaters
+                .as_ref()
+                .is_some_and(|table| table.iter().any(|(_, _, record)| record.started));
+            if !running {
+                return Ok(None);
+            }
+            match (self.primary.backend(), &mut self.pool) {
+                (Some(_), _) => {
+                    self.primary.poll(&mut self.incoming, Wait::Yes)?;
+                    self.sort_incoming();
+                }
+                (None, Some(pool)) => {
+                    pool.wait(&mut self.incoming, &self.wake)?;
+                    self.sort_incoming();
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    fn repeater_mut(&mut self, key: RepeaterKey) -> Option<&mut RepeatRecord<'env, S>> {
+        self.repeaters.as_mut()?.get_mut(key.0, key.1)
+    }
+
+    /// Slots the instances of live repeaters occupy.
+    fn repeat_slots(&self) -> usize {
+        self.repeaters.as_ref().map_or(0, |table| {
+            table.iter().fold(0, |sum, (_, _, record)| sum.saturating_add(record.live_slots()))
+        })
+    }
+
+    /// Carries out what the repeaters' lanes asked for, until nothing is
+    /// owed.
+    fn run_repeaters(&mut self) {
+        loop {
+            let Some(key) = self.owing_repeater() else {
+                return;
+            };
+            let Some(record) = self.repeater_mut(key) else {
+                return;
+            };
+            let step = core::mem::take(&mut record.owed);
+            for lane in steps::nodes(step.cancel) {
+                self.cancel_lane(key, lane);
+            }
+            for lane in steps::nodes(step.release) {
+                self.release_lane(key, lane);
+            }
+            if let Some(lane) = step.arm {
+                self.arm_lane(key, lane);
+            }
+            if let Some(end) = step.end
+                && let Some(record) = self.repeater_mut(key)
+            {
+                record.end = Some(end);
+            }
+        }
+    }
+
+    /// A started repeater with something owed.
+    fn owing_repeater(&self) -> Option<RepeaterKey> {
+        let owing = |record: &RepeatRecord<'env, S>| {
+            record.started && record.owed != repeat::Lanes::default()
+        };
+        self.repeaters.as_ref()?.iter().find_map(|(index, generation, record)| {
+            owing(record).then_some(RepeaterKey(index, generation))
+        })
+    }
+
+    /// Takes the next ready item event, or a terminal event once every
+    /// instance is gone, retiring the repeater.
+    fn take_repeat_event(&mut self) -> Option<RepeatEvent> {
+        let table = self.repeaters.as_mut()?;
+        let key = table.iter().find_map(|(index, generation, record)| {
+            let gone = !record.instances.iter().any(|state| matches!(state, LaneState::Live(_)));
+            (record.started && (!record.reports.is_empty() || (record.end.is_some() && gone)))
+                .then_some(RepeaterKey(index, generation))
+        })?;
+        let record = table.get_mut(key.0, key.1)?;
+        let repeat = RepeatId::new(key.0, key.1);
+        if let Some(lane) = record.reports.pop_front() {
+            let lane = usize::from(lane);
+            let state = record.instances.get_mut(lane)?;
+            let LaneState::Reported(outcome) = *state else {
+                return None;
+            };
+            *state = LaneState::Free;
+            let (seq, step) = record.lanes.take_event(lane)?;
+            record.owe(step);
+            return Some(RepeatEvent::Item { repeat, seq, outcome });
+        }
+        let (end, error) = (record.end?, record.stream_error);
+        self.retire_repeat(key);
+        Some(RepeatEvent::Ended { repeat, end, error })
+    }
+
+    /// Finishes the ready events of repeaters' instances, leaving every
+    /// other event in order. Returns whether there was one.
+    fn finish_repeat_events(&mut self) -> bool {
+        let mut any = false;
+        let mut at = 0;
+        while let Some(event) = self.ready.get(at) {
+            let mine = self
+                .slots
+                .get(event.cookie.slot().value(), event.cookie.generation())
+                .and_then(|flight| flight.graph)
+                .is_some_and(|member| member.repeat.is_some());
+            if !mine {
+                at = at.saturating_add(1);
+                continue;
+            }
+            let Some(event) = self.ready.remove(at) else {
+                break;
+            };
+            any = true;
+            let completion = self.finish(event);
+            debug_assert!(completion.is_none(), "an instance's completion was reported");
+        }
+        any
+    }
+
+    /// Plans one instance of a template, as `submit_graph` plans a graph,
+    /// and checks it; `claimant` is the repeater it runs for, exempt from
+    /// its own claim on the stream. The instance's nodes must be the
+    /// template's, one for one, for the order gate to name them.
+    fn plan_instance(
+        &self,
+        graph: &OpGraph<'env, S>,
+        claimant: Option<RepeaterKey>,
+    ) -> Result<(PlannedGraph, heapless::Vec<u64, MAX_NODES>, PlanSources), Error> {
+        let (pipe_nodes, splice_peers) = self.graph_splice_masks(graph);
+        let vectored = graph_vectored_mask(graph, scatter_page());
+        let planned =
+            graph.shape().plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers, vectored);
+        let preds = planned.preds();
+        let sources = planned_sources(&planned);
+        let buffers = self.check_planned_graph(graph, &planned, &preds, &sources, claimant)?;
+        // The item holds a receive buffer and the sinks send from it, so a
+        // template leases no handoff buffer, which could not be reserved.
+        (buffers == 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let one_for_one = planned.len() == graph.len()
+            && sources.iter().take(planned.len()).enumerate().all(|(node, source)| {
+                matches!(source, PlanSource::Direct(orig) if usize::from(*orig) == node)
+            });
+        one_for_one.ok_or(Error::new(ErrorKind::Unsupported))?;
+        Ok((planned, preds, sources))
+    }
+
+    /// Admits a repeated stream subgraph: phases 1 to 4 of
+    /// [`submit_repeat`](Self::submit_repeat), then holds what it needs and
+    /// claims its stream. Its first lane is armed only once it is started.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the graph comes back whole, as a rejected graph does, without allocating"
+    )]
+    fn admit_repeat(
+        &mut self,
+        graph: RepeatGraph<'env, S>,
+    ) -> Result<RepeaterKey, RejectedRepeat<'env, S>> {
+        let refuse = |error: Error, graph| Err(RejectedRepeat { error, graph });
+        let need = match self.check_repeat(&graph) {
+            Ok(need) => need,
+            Err(error) => return refuse(error, graph),
+        };
+        let begun = Repeat::begin(graph.in_flight().get(), graph.target_mask());
+        let stream = graph.stream();
+        let (Some((lanes, owed)), Some(repeaters)) = (begun, self.repeaters.as_mut()) else {
+            return refuse(Error::new(ErrorKind::InvalidInput), graph);
+        };
+        let Some(vacant) = repeaters.vacant() else {
+            return refuse(Error::new(ErrorKind::Busy), graph);
+        };
+        let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+            self.slots.get_mut(stream.slot(), stream.generation())
+        else {
+            return refuse(Error::new(ErrorKind::BadDescriptor), graph);
+        };
+        let (index, generation) = vacant.key();
+        let key = RepeaterKey(index, generation);
+        state.claim = Some(key);
+        // `check_repeat` found this much available, and nothing ran since.
+        let held = self.slots.reserve(need.slots) && self.graphs.reserve(need.graphs);
+        debug_assert!(held, "admission found room it could not reserve");
+        vacant.insert(RepeatRecord {
+            graph,
+            lanes,
+            owed,
+            started: false,
+            held_slots: need.slots,
+            held_graphs: need.graphs,
+            instances: [LaneState::Free; MAX_REPEAT_IN_FLIGHT],
+            reports: heapless::Deque::new(),
+            end: None,
+            stream_error: None,
+        });
+        Ok(key)
+    }
+
+    /// Phases 1 to 4 of [`submit_repeat`](Self::submit_repeat), without
+    /// changing anything; what the repeater would hold.
+    fn check_repeat(&self, graph: &RepeatGraph<'env, S>) -> Result<Need, Error> {
+        let template = graph.instance();
+        let need = repeat::need(graph.in_flight().get(), template.len(), self.stream_buffers)
+            .map_err(Error::new)?;
+        self.plan_instance(&template, None)?;
+        let stream = graph.stream();
+        let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+            self.slots.get(stream.slot(), stream.generation())
+        else {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        };
+        (state.claim.is_none() && state.waiter.is_none()).ok_or(Error::new(ErrorKind::Busy))?;
+        let entries = u32::try_from(need.slots).unwrap_or(u32::MAX);
+        let room = self.slots.available() >= need.slots
+            && self.graphs.available() >= need.graphs
+            && self.has_cq_headroom(entries, 0)
+            && self.repeaters.as_ref().is_some_and(|repeaters| repeaters.available() > 0);
+        room.ok_or(Error::new(ErrorKind::Busy))?;
+        Ok(need)
+    }
+
+    /// Starts a fresh instance of `key`'s template in `lane`, out of what
+    /// admission reserved. If the template no longer passes its checks (a
+    /// sink was unregistered), the lane's waiter fails, which stops the
+    /// repeater.
+    fn arm_lane(&mut self, key: RepeaterKey, lane: usize) {
+        let Some(record) = self.repeaters.as_ref().and_then(|table| table.get(key.0, key.1)) else {
+            return;
+        };
+        let graph = record.graph.instance();
+        let len = graph.len();
+        let held = record.held_slots.checked_sub(len).zip(record.held_graphs.checked_sub(1));
+        let free = matches!(record.instances.get(lane), Some(LaneState::Free));
+        let planned = self.plan_instance(&graph, Some(key));
+        let (Ok(at), Some((slots_left, graphs_left)), Ok((planned, preds, sources)), true) =
+            (u8::try_from(lane), held, planned, free)
+        else {
+            debug_assert!(held.is_some() && free, "a lane armed without its share");
+            if let Some(record) = self.repeater_mut(key) {
+                let step = record.lanes.waiter_ended(lane, StreamEnd::Failed);
+                record.owe(step);
+            }
+            return;
+        };
+        self.slots.release(len);
+        self.graphs.release(1);
+        let has_copy = self.supports(SyscallOpKind::CopyFileRange);
+        let has_splice = self.supports(SyscallOpKind::Splice);
+        let Some(vacant) = self.graphs.vacant() else {
+            // Released just now, so a record is free.
+            return;
+        };
+        let graph_key = vacant.key();
+        let repeat = Some(RepeatLane { key, lane: at });
+        let (mut planned_ops, orig_kinds) = build_planned_ops(graph, &planned, &sources);
+        let buffers = lease_graph_buffers(
+            &self.files,
+            &mut self.handoff_pool,
+            &planned_ops,
+            planned.len(),
+            has_copy,
+            has_splice,
+        );
+        let (tickets, cookies) = insert_graph_slots(
+            &mut self.slots,
+            &mut self.files,
+            (graph_key, repeat),
+            &planned,
+            &orig_kinds,
+            &mut planned_ops,
+        );
+        // An instance's nodes report through its repeater.
+        drop(tickets);
+        let (progress, step) = Progress::begin(&preds);
+        vacant.insert(GraphRecord {
+            preds,
+            cookies,
+            expected: [Expect::Success; MAX_NODES],
+            buffers,
+            progress,
+            repeat,
+        });
+        if let Some(record) = self.repeater_mut(key) {
+            record.held_slots = slots_left;
+            record.held_graphs = graphs_left;
+            if let Some(state) = record.instances.get_mut(lane) {
+                *state = LaneState::Live(Instance {
+                    graph: graph_key,
+                    slots: len,
+                    done: false,
+                    received: false,
+                    failed: false,
+                    held: 0,
+                    item_len: 0,
+                    moved: 0,
+                    worst: None,
+                });
+            }
+        }
+        self.advance(graph_key, step);
+    }
+
+    /// Cancels the instance in `lane`: its held-back sinks end now, every
+    /// other node gets a cancel request.
+    fn cancel_lane(&mut self, key: RepeaterKey, lane: usize) {
+        let Some(instance) = self.repeater_mut(key).and_then(|record| record.instance_mut(lane))
+        else {
+            return;
+        };
+        let graph_key = instance.graph;
+        let held = core::mem::take(&mut instance.held);
+        for node in steps::nodes(held) {
+            self.end_held(graph_key, node);
+        }
+        let cookies = self
+            .graphs
+            .get(graph_key.0, graph_key.1)
+            .map_or_default(|record| record.cookies.clone());
+        for (node, &cookie) in cookies.iter().enumerate() {
+            if held & steps::bit(node) == 0 {
+                self.request_cancel(cookie);
+            }
+        }
+    }
+
+    /// Ends a sink the order gate held back: it started in `Progress` but
+    /// no backend has it, so no event would come; it ends cancelled
+    /// without effect.
+    fn end_held(&mut self, graph_key: (u32, u16), node: usize) {
+        let Some(cookie) = self.node_cookie(graph_key, node) else {
+            return;
+        };
+        self.ready.push_back(Event::canceled(cookie));
+        let Some(record) = self.graphs.get_mut(graph_key.0, graph_key.1) else {
+            return;
+        };
+        let step = record.progress.finish(&record.preds, node, Ending::Failed);
+        self.advance(graph_key, step);
+    }
+
+    /// Offers the sinks the order gate held back in `lane` again.
+    fn release_lane(&mut self, key: RepeaterKey, lane: usize) {
+        let Some(instance) = self.repeater_mut(key).and_then(|record| record.instance_mut(lane))
+        else {
+            return;
+        };
+        let graph_key = instance.graph;
+        let held = core::mem::take(&mut instance.held);
+        for node in steps::nodes(held) {
+            let step = self.start_member(graph_key, node);
+            self.advance(graph_key, step);
+        }
+    }
+
+    /// The order gate for sink `node` of an instance in `at`: whether it
+    /// may start now; if not, it is held back until its lane is released.
+    fn gate_open(&mut self, at: RepeatLane, node: usize) -> bool {
+        let Some(record) = self.repeater_mut(at.key) else {
+            return true;
+        };
+        let lane = usize::from(at.lane);
+        let Some(target) = record.graph.sink_target(node) else {
+            return true;
+        };
+        if record.lanes.request_send(lane, target) {
+            return true;
+        }
+        if let Some(instance) = record.instance_mut(lane) {
+            instance.held |= steps::bit(node);
+        }
+        false
+    }
+
+    /// An instance's node ended and its slot was removed: tells the lanes
+    /// what its stream node received, folds the outcome into the item and
+    /// gives the slot back to the reserve.
+    fn repeat_node_ended(
+        &mut self,
+        at: RepeatLane,
+        member: Member,
+        started: bool,
+        outcome: TerminalOutcome,
+    ) {
+        let succeeded = started
+            && self
+                .graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.expected.get(member.node))
+                .is_some_and(|expect| expect.ending(outcome) == Ending::Succeeded);
+        let Some(record) =
+            self.repeaters.as_mut().and_then(|table| table.get_mut(at.key.0, at.key.1))
+        else {
+            return;
+        };
+        let lane = usize::from(at.lane);
+        if member.node == 0 {
+            if succeeded && let Some(instance) = record.instance_mut(lane) {
+                instance.received = true;
+            }
+            let step = match outcome {
+                _ if succeeded => record.lanes.received(lane),
+                TerminalOutcome::Failed { error, .. } => {
+                    record.stream_error = record.stream_error.or(Some(error));
+                    record.lanes.waiter_ended(lane, StreamEnd::Failed)
+                }
+                TerminalOutcome::Completed(_) | TerminalOutcome::Canceled(_) => {
+                    record.lanes.waiter_ended(lane, StreamEnd::Closed)
+                }
+            };
+            record.owe(step);
+        }
+        if let Some(instance) = record.instance_mut(lane) {
+            instance.fold(member.node, outcome, succeeded);
+            instance.slots = instance.slots.saturating_sub(1);
+        }
+        let back = self.slots.reserve(1);
+        debug_assert!(back, "a freed instance slot could not go back to the reserve");
+        record.held_slots = record.held_slots.saturating_add(usize::from(back));
+    }
+
+    /// An instance's graph progressed: every target whose sinks all ended
+    /// is done for younger items; a graph that ended gives its record back.
+    fn repeat_graph_progressed(&mut self, at: RepeatLane, ended: u64, done: bool) {
+        let Some(record) =
+            self.repeaters.as_mut().and_then(|table| table.get_mut(at.key.0, at.key.1))
+        else {
+            return;
+        };
+        let lane = usize::from(at.lane);
+        for target in 0..record.graph.target_count() {
+            if record.graph.sinks_to(target) & !ended == 0 {
+                let step = record.lanes.target_done(lane, target);
+                record.owe(step);
+            }
+        }
+        if !done {
+            return;
+        }
+        if let Some(instance) = record.instance_mut(lane) {
+            instance.done = true;
+        }
+        let back = self.graphs.reserve(1);
+        debug_assert!(back, "a freed instance record could not go back to the reserve");
+        record.held_graphs = record.held_graphs.saturating_add(usize::from(back));
+    }
+
+    /// Reports the item of `at`'s instance once every node ended and every
+    /// slot was given back; an instance that received no item just frees.
+    fn settle_instance(&mut self, at: RepeatLane) {
+        let Some(record) = self.repeater_mut(at.key) else {
+            return;
+        };
+        let lane = usize::from(at.lane);
+        let Some(&mut instance) = record.instance_mut(lane) else {
+            return;
+        };
+        if !instance.done || instance.slots > 0 {
+            return;
+        }
+        let Some(state) = record.instances.get_mut(lane) else {
+            return;
+        };
+        if !instance.received {
+            *state = LaneState::Free;
+            return;
+        }
+        *state = LaneState::Reported(instance.outcome());
+        // At most one report per lane is queued.
+        record.reports.push_back(at.lane).ok();
+        let ending = if instance.failed { Ending::Failed } else { Ending::Succeeded };
+        let step = record.lanes.item_ended(lane, ending);
+        record.owe(step);
+    }
+
+    /// Ends the repeater `key` names: gives back what it holds reserved
+    /// and lifts its claim on the stream. Returns whether it was live.
+    fn retire_repeat(&mut self, key: RepeaterKey) -> bool {
+        let Some(record) = self.repeaters.as_mut().and_then(|table| table.remove(key.0, key.1))
+        else {
+            return false;
+        };
+        self.slots.release(record.held_slots);
+        self.graphs.release(record.held_graphs);
+        let stream = record.graph.stream();
+        if let Some(Flight { phase: FlightPhase::Stream(state), .. }) =
+            self.slots.get_mut(stream.slot(), stream.generation())
+            && state.claim == Some(key)
+        {
+            state.claim = None;
+        }
+        true
+    }
+
+    /// Stops every repeater and retires it, at teardown: its instances are
+    /// cancelled through its lanes (held-back sinks included), and the
+    /// claimed streams' events are then drained like any other.
+    fn retire_repeaters(&mut self) {
+        let keys: Vec<RepeaterKey> = self.repeaters.as_ref().map_or_else(Vec::new, |table| {
+            table.iter().map(|(index, generation, _)| RepeaterKey(index, generation)).collect()
+        });
+        for &key in &keys {
+            if let Some(record) = self.repeater_mut(key) {
+                let step = record.lanes.cancel();
+                record.owe(step);
+                record.started = true;
+            }
+        }
+        self.run_repeaters();
+        for key in keys {
+            self.retire_repeat(key);
+        }
     }
 
     fn graph_splice_masks(&self, graph: &OpGraph<'env, S>) -> (u64, u64) {
@@ -2889,6 +3694,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         planned: &PlannedGraph,
         preds: &[u64],
         sources: &PlanSources,
+        claimant: Option<RepeaterKey>,
     ) -> Result<usize, Error> {
         let mut buffers_needed = 0_usize;
         for ((p_node, &pred), source) in
@@ -2900,7 +3706,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                         .ops()
                         .get(usize::from(*orig))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-                    self.check_unfused_node(graph, op, pred, &mut buffers_needed)?;
+                    self.check_unfused_node(graph, op, pred, &mut buffers_needed, claimant)?;
                 }
                 PlanSource::Fused(Some(prod), Some(cons)) => {
                     let prod_op = graph
@@ -2971,6 +3777,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         op: &GraphOp<'env, S>,
         pred: u64,
         buffers_needed: &mut usize,
+        claimant: Option<RepeaterKey>,
     ) -> Result<(), Error> {
         match op {
             GraphOp::StreamItem { stream } => {
@@ -2982,6 +3789,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 if state.kind != StreamKind::Recv || state.canceling {
                     return Err(Error::new(ErrorKind::InvalidInput));
                 }
+                // A repeater holds the stream's items, for its own instances.
+                (state.claim.is_none() || state.claim == claimant)
+                    .ok_or(Error::new(ErrorKind::Busy))?;
             }
             GraphOp::Syscall(sys_op) => {
                 self.check_syscall_node(sys_op, pred, buffers_needed)?;
@@ -3463,8 +4273,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .graphs
             .get(key.0, key.1)
             .is_some_and(|record| record.progress.is_done(record.preds.len()));
+        let repeat = self
+            .graphs
+            .get(key.0, key.1)
+            .and_then(|record| record.repeat.map(|at| (at, record.progress.ended())));
         if done && let Some(record) = self.graphs.remove(key.0, key.1) {
             debug_assert!(record.buffers.iter().all(Option::is_none));
+        }
+        if let Some((at, ended)) = repeat {
+            self.repeat_graph_progressed(at, ended, done);
+            self.settle_instance(at);
         }
     }
 
@@ -3497,7 +4315,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn start_from(&mut self, key: (u32, u16), head: usize) -> Step {
-        if !self.primary.links() || self.primary.max_chain_len() < 2 {
+        // A repeater's sinks pass its order gate one by one: a kernel link
+        // would start them past it.
+        let repeated = self.graphs.get(key.0, key.1).is_some_and(|record| record.repeat.is_some());
+        if repeated || !self.primary.links() || self.primary.max_chain_len() < 2 {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
@@ -3621,6 +4442,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(cookie) = self.node_cookie(key, node) else {
             return Step::default();
         };
+        if node != 0
+            && let Some(at) = self.graphs.get(key.0, key.1).and_then(|record| record.repeat)
+            && !self.gate_open(at, node)
+        {
+            return Step::default();
+        }
         let started = self.start_node(cookie);
         let Some(record) = self.graphs.get_mut(key.0, key.1) else {
             return Step::default();
@@ -3683,7 +4510,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             else {
                 return Err(Error::new(ErrorKind::BadDescriptor));
             };
-            state.waiter.is_none().ok_or(Error::new(ErrorKind::Busy))?;
+            let own = member.and_then(|member| member.repeat).map(|at| at.key);
+            let claimed_by_other = state.claim.is_some() && state.claim != own;
+            (!claimed_by_other && state.waiter.is_none()).ok_or(Error::new(ErrorKind::Busy))?;
             state.waiter = Some(cookie);
             self.slots.update(index, generation, |flight| Flight {
                 phase: FlightPhase::Running(Held::HandoffRecv),
@@ -3811,6 +4640,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Takes one finished operation, without blocking.
     pub fn reap(&mut self) -> Option<Completion<S>> {
         loop {
+            self.run_repeaters();
             if let Some(event) = self.ready.pop_front() {
                 match self.finish(event) {
                     Some(completion) => return Some(completion),
@@ -3977,7 +4807,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if self.remote.requested.swap(false, Ordering::Acquire) {
                 return Ok(Wakeup::Remote);
             }
-            if self.slots.len() <= usize_from(self.active_streams) {
+            let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
+            if self.slots.len() <= background {
                 return Ok(Wakeup::Idle);
             }
             match (self.primary.backend(), &mut self.pool) {
@@ -4211,6 +5042,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let on = [reg_id, None];
         let phase = FlightPhase::Stream(StreamState {
             waiter: None,
+            claim: None,
             kind,
             mode,
             target: held,
@@ -4271,7 +5103,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if let Some(output) = self.next_stream_output() {
                 return Ok(Some(output));
             }
-            if self.active_streams == 0 && self.stream_ready.is_empty() {
+            if !self.has_deliverable_stream_event() && !self.has_unclaimed_stream() {
                 return Ok(None);
             }
             if self.primary.backend().is_none() {
@@ -4290,19 +5122,54 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return out;
             }
             self.collect();
-            if self.stream_ready.is_empty() {
+            if !self.has_deliverable_stream_event() {
                 return None;
             }
         }
     }
 
+    /// Takes the first ready event of a stream no repeater claims; a
+    /// claimed stream's events wait, in order, for its repeater.
     fn drain_stream_ready(&mut self) -> Option<PendingStreamOutput> {
-        while let Some(event) = self.stream_ready.pop_front() {
+        let mut at = 0;
+        while let Some(event) = self.stream_ready.get(at) {
+            if self.stream_claimed(event.cookie) {
+                at = at.saturating_add(1);
+                continue;
+            }
+            let event = self.stream_ready.remove(at)?;
             if let Some(output) = self.step_stream_event(event) {
                 return Some(output);
             }
         }
         None
+    }
+
+    /// Whether a repeater holds the items of the stream `cookie` names.
+    fn stream_claimed(&self, cookie: CompletionCookie) -> bool {
+        matches!(
+            self.slots.get(cookie.slot().value(), cookie.generation()),
+            Some(Flight { phase: FlightPhase::Stream(state), .. }) if state.claim.is_some()
+        )
+    }
+
+    /// Whether a ready event belongs to a stream no repeater claims.
+    fn has_deliverable_stream_event(&self) -> bool {
+        self.stream_ready.iter().any(|event| !self.stream_claimed(event.cookie))
+    }
+
+    /// Whether a live stream is not claimed by a repeater, so waiting for
+    /// a stream event can end.
+    fn has_unclaimed_stream(&self) -> bool {
+        if self.active_streams == 0 {
+            return false;
+        }
+        if self.repeaters.as_ref().is_none_or(Slots::is_empty) {
+            return true;
+        }
+        self.slots.iter().any(|(_, _, flight)| {
+            matches!(&flight.phase, FlightPhase::Stream(state) if state.claim.is_none())
+        })
     }
 
     fn materialize_stream_event(&self, output: PendingStreamOutput) -> StreamEvent<'_, 'env> {
@@ -5138,8 +6005,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             self.record_apple_direct(fd);
         }
         self.end_change(change, outcome);
+        let repeat = member.and_then(|member| member.repeat.map(|at| (member, at)));
+        if let Some((member, at)) = repeat {
+            self.repeat_node_ended(at, member, started, outcome);
+        }
         if started && let Some(member) = member {
             self.node_ended(member, outcome);
+        }
+        if let Some((_, at)) = repeat {
+            // An instance's node reports through its repeater's item.
+            drop(done);
+            self.settle_instance(at);
+            return None;
         }
         if let Some(carrier) = vectored_carrier {
             let (carrier_outcome, carrier_done) =
@@ -5328,6 +6205,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// one the kernel holds no matter what ([`Quirks::LEAK_UNRELEASED_ZERO_COPY`]).
     /// Either way the caller leaks what is left.
     fn drain(&mut self) -> Result<(), Error> {
+        self.retire_repeaters();
         let running: Vec<CompletionCookie> = self
             .slots
             .iter()
@@ -6609,7 +7487,7 @@ fn push_vectored_partner(
 fn insert_graph_slots<'env, S: KernelSource>(
     slots: &mut Slots<Flight<'env, S>>,
     files: &mut Slots<RegisteredFile>,
-    key: (u32, u16),
+    (key, repeat): ((u32, u16), Option<RepeatLane>),
     planned: &PlannedGraph,
     orig_kinds: &[SyscallOpKind; MAX_NODES],
     planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
@@ -6630,7 +7508,7 @@ fn insert_graph_slots<'env, S: KernelSource>(
             OutcomeTarget::FromFused { planned_node, role: FusedRole::Consumer } => {
                 let p = usize::from(planned_node);
                 let partner = partner_cookies.get(p).copied().flatten();
-                let c = insert_planned_slot(slots, files, key, p, planned_ops, partner);
+                let c = insert_planned_slot(slots, files, (key, repeat), p, planned_ops, partner);
                 store_cookie(&mut planned_cookies, p, c);
                 c
             }
@@ -6645,14 +7523,14 @@ fn insert_graph_slots<'env, S: KernelSource>(
                 } else {
                     let partners = vectored_partners.get_mut(p).map(core::mem::take);
                     attach_vectored_partners(planned_ops, p, partners);
-                    let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                    let c = insert_planned_slot(slots, files, (key, repeat), p, planned_ops, None);
                     store_cookie(&mut planned_cookies, p, c);
                     c
                 }
             }
             OutcomeTarget::Direct(planned_node) => {
                 let p = usize::from(planned_node);
-                let c = insert_planned_slot(slots, files, key, p, planned_ops, None);
+                let c = insert_planned_slot(slots, files, (key, repeat), p, planned_ops, None);
                 store_cookie(&mut planned_cookies, p, c);
                 c
             }
@@ -6744,7 +7622,7 @@ fn insert_fused_partner_slot<S: KernelSource>(
 fn insert_planned_slot<'env, S: KernelSource>(
     slots: &mut Slots<Flight<'env, S>>,
     files: &mut Slots<RegisteredFile>,
-    key: (u32, u16),
+    (key, repeat): ((u32, u16), Option<RepeatLane>),
     planned_node: usize,
     planned_ops: &mut [Option<PlannedOp<'env, S>>; MAX_NODES],
     partner: Option<CompletionCookie>,
@@ -6778,7 +7656,7 @@ fn insert_planned_slot<'env, S: KernelSource>(
         phase: FlightPhase::Pending(op),
         hold,
         on,
-        graph: Some(Member { graph: key, node: planned_node }),
+        graph: Some(Member { graph: key, node: planned_node, repeat }),
     });
     if let Some(partner_cookie) = partner {
         slots.update(partner_cookie.slot().value(), partner_cookie.generation(), |flight| Flight {
@@ -17649,6 +18527,258 @@ mod tests {
         }
     }
 
+    /// What admitting a repeater holds and claims on `stream`: occupied
+    /// slots, reserved slots, reserved graph records, repeater records,
+    /// the claim and the waiter.
+    fn repeat_holds(
+        engine: &Engine<'_, Heap>,
+        stream: StreamId,
+    ) -> (usize, usize, usize, usize, Option<RepeaterKey>, Option<CompletionCookie>) {
+        let state = engine
+            .slots
+            .get(stream.slot(), stream.generation())
+            .and_then(|flight| {
+                if let FlightPhase::Stream(state) = &flight.phase { Some(state) } else { None }
+            })
+            .expect("the stream is live");
+        (
+            engine.slots.len(),
+            engine.slots.reserved(),
+            engine.graphs.reserved(),
+            engine.repeaters.as_ref().map_or(0, Slots::len),
+            state.claim,
+            state.waiter,
+        )
+    }
+
+    #[test]
+    fn repeat_admission_refuses_in_phases_and_changes_nothing() {
+        use core::num::NonZero;
+
+        use crate::graph::RepeatGraph;
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary)
+                .with_stream_buffers(4)
+                .with_stream_buffer_size(32)
+                .with_graphs(2)
+                .with_repeaters(1);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (_tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (_reader, writer) = std::io::pipe().expect("pipe");
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("pipe");
+                let lanes = |n| NonZero::new(n).expect("nonzero");
+                let repeat = |n| {
+                    RepeatGraph::build(&stream, lanes(n), |item, t| {
+                        t.send_sequential(pipe, item, &[])?;
+                        Ok::<_, Error>(())
+                    })
+                    .expect("template")
+                };
+                let id = stream.id();
+                let before = repeat_holds(engine, id);
+                macro_rules! refused {
+                    ($graph:expr) => {{
+                        let graph = $graph;
+                        let nodes = graph.len();
+                        let rejected = engine.admit_repeat(graph).expect_err("refused");
+                        assert_eq!(rejected.graph.len(), nodes, "handed back whole");
+                        assert_eq!(repeat_holds(engine, id), before, "a refusal changes nothing");
+                        rejected.error.kind()
+                    }};
+                }
+                // 1. More lanes than stream buffers could never all run.
+                assert_eq!(refused!(repeat(5)), ErrorKind::InvalidInput);
+                // 4. Three lanes need three graph records; two are configured.
+                assert_eq!(refused!(repeat(3)), ErrorKind::Busy);
+
+                let key = engine.admit_repeat(repeat(2)).expect("admitted");
+                assert_eq!(
+                    repeat_holds(engine, stream.id()),
+                    (1, 4, 2, 1, Some(key), None),
+                    "two lanes of two nodes: four slots and two records held, the stream claimed"
+                );
+                let held = repeat_holds(engine, stream.id());
+                // 3. The stream is claimed: refused before capacity is looked at.
+                let again = engine.admit_repeat(repeat(1)).expect_err("claimed");
+                assert_eq!(again.error.kind(), ErrorKind::Busy);
+                assert_eq!(repeat_holds(engine, stream.id()), held);
+                // The claim is found at the stream item, before a stale sink.
+                let (_r3, w3) = std::io::pipe().expect("pipe");
+                let gone = engine.register_as::<Sequential>(OwnedFd::from(w3)).expect("pipe");
+                let stale_sink = RepeatGraph::build(&stream, lanes(1), |item, t| {
+                    t.send_sequential(gone, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                drop(engine.unregister(gone.id()).expect("unregister"));
+                let claimed = engine.admit_repeat(stale_sink).expect_err("claimed first");
+                assert_eq!(claimed.error.kind(), ErrorKind::Busy);
+                assert_eq!(repeat_holds(engine, stream.id()), held);
+                // A graph that waits on a claimed stream is handed back.
+                let waiter = OpGraph::build(|g| {
+                    let data = g.recv_stream_item(&stream, &[])?;
+                    g.send_sequential(pipe, data, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("graph");
+                let rejected = engine.submit_graph(waiter).expect_err("claimed");
+                assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+
+                assert!(engine.retire_repeat(key));
+                assert!(!engine.retire_repeat(key), "a retired key is stale");
+                assert_eq!(repeat_holds(engine, stream.id()), before, "retiring gives all back");
+
+                // 2. The template's own refusals: a stale descriptor, then a
+                // stream being cancelled.
+                let stale = repeat(1);
+                drop(engine.unregister(pipe.id()).expect("unregister"));
+                assert_eq!(refused!(stale), ErrorKind::BadDescriptor);
+                let (_reader2, writer2) = std::io::pipe().expect("pipe");
+                let pipe2 = engine.register_as::<Sequential>(OwnedFd::from(writer2)).expect("pipe");
+                let canceled = RepeatGraph::build(&stream, lanes(1), |item, t| {
+                    t.send_sequential(pipe2, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let _canceling = engine.cancel_stream(stream);
+                assert_eq!(refused!(canceled), ErrorKind::InvalidInput);
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_claimed_stream_keeps_its_items_and_its_room() {
+        use core::num::NonZero;
+        use std::io::Write as _;
+
+        use crate::graph::RepeatGraph;
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (_reader, writer) = std::io::pipe().expect("pipe");
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("pipe");
+                // A waiter behind a read has not started when the repeater
+                // claims the stream; when it starts, it is refused.
+                let (gate_reader, mut gate) = std::io::pipe().expect("pipe");
+                let gate_reader =
+                    engine.register_as::<Sequential>(OwnedFd::from(gate_reader)).expect("reg");
+                let late = OpGraph::build(|g| {
+                    let wait = read_op(gate_reader.id().into(), 1);
+                    let first = g.add(wait, &[]).map_err(|rejected| rejected.error)?;
+                    let data = g.recv_stream_item(&stream, &[first])?;
+                    g.send_sequential(pipe, data, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("graph");
+                let late_tickets = engine.submit_graph(late).expect("submit");
+                let graph = RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let key = engine.admit_repeat(graph).expect("admitted");
+                gate.write_all(b"!").expect("open the gate");
+                let done = graph_done(engine, &late_tickets);
+                let TerminalOutcome::Failed { error, .. } = done[1].outcome else {
+                    panic!("the waiter is refused: {:?}", outcomes_of(&done));
+                };
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                assert_eq!(done[2].outcome, SKIPPED);
+
+                // Of eight slots, the stream holds one and two lanes of two
+                // nodes hold four: three are left to everything else.
+                assert_eq!((engine.slots.len(), engine.slots.reserved()), (1, 4));
+                let long = || SyscallOp::Timeout { duration: Duration::from_secs(3600) };
+                let pending: Vec<_> =
+                    (0..3).map(|_| engine.submit(long()).expect("an unreserved slot")).collect();
+                assert_eq!(
+                    engine.submit(long()).expect_err("reserved").error.kind(),
+                    ErrorKind::Busy
+                );
+                let one = OpGraph::build(|g| {
+                    g.add(long(), &[])?;
+                    Ok::<_, Rejected<'_, '_, Heap>>(())
+                })
+                .expect("one");
+                let rejected = engine.submit_graph(one).expect_err("reserved");
+                assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+                for ticket in pending {
+                    drop(engine.cancel(ticket));
+                }
+                for _ in 0..3 {
+                    assert_eq!(
+                        only(engine).outcome,
+                        TerminalOutcome::Canceled(CancelEffect::NoEffect)
+                    );
+                }
+
+                // The claimed stream's item waits for its repeater.
+                tx.write_all(b"held").expect("send");
+                for _ in 0..50 {
+                    assert!(
+                        engine.next_stream_event().is_none(),
+                        "a claimed item is not handed out"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(engine.wait_stream_event().expect("wait").is_none(), "no unclaimed stream");
+                assert!(engine.retire_repeat(key));
+                let event =
+                    engine.wait_stream_event().expect("wait").expect("the item, once released");
+                let StreamItem::Recv(buffer) = &event.item else {
+                    panic!("expected the received bytes");
+                };
+                assert_eq!(buffer.as_slice(), b"held");
+                drop(event);
+
+                // A repeater still admitted at teardown does not hold it up.
+                let graph = RepeatGraph::build(&stream, NonZero::new(1).expect("1"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                engine.admit_repeat(graph).expect("admitted");
+                tx.write_all(b"left").expect("send");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn no_repeaters_configured_refuses_every_repeater() {
+        use core::num::NonZero;
+
+        use crate::graph::RepeatGraph;
+
+        let cfg =
+            config(EPOLL).with_stream_buffers(4).with_stream_buffer_size(32).with_repeaters(0);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let (_tx, rx) = tcp_pair();
+            let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+            let graph =
+                RepeatGraph::build(&stream, NonZero::new(1).expect("1"), |_, _| Ok::<_, Error>(()))
+                    .expect("template");
+            let rejected = engine.admit_repeat(graph).expect_err("disabled");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            assert!(engine.repeaters.is_none());
+        })
+        .expect("engine");
+    }
+
     #[test]
     fn received_buffer_survives_graph_progress_and_stream_cancellation() {
         use std::io::Write as _;
@@ -17920,6 +19050,41 @@ mod tests {
         })
         .expect("engine drains active accept stream on drop");
 
+        // Reserved slots count as in flight. 32 entries, 14 for the stream,
+        // two for wakeups, three per single-shot operation: the repeater's
+        // four reserved slots take 12, leaving room for one operation; not
+        // counting them would leave room for five.
+        let cfg = Config::default()
+            .with_capacity(8)
+            .with_ring_entries(8)
+            .with_backends(URING)
+            .with_stream_buffers(4)
+            .with_stream_buffer_size(64)
+            .with_stream_cq_reserve(14);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            use crate::graph::RepeatGraph;
+            use crate::resource::Sequential;
+
+            let (_tx, rx) = tcp_pair();
+            let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+            let (_reader, writer) = std::io::pipe().expect("pipe");
+            let pipe = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("pipe");
+            let timeout = || SyscallOp::Timeout { duration: Duration::from_secs(3600) };
+            let graph =
+                RepeatGraph::build(&stream, core::num::NonZero::new(2).expect("2"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+            engine.admit_repeat(graph).expect("four slots reserved");
+            assert_eq!(engine.slots.available(), 3, "slots alone would take three more");
+            let pending = engine.submit(timeout()).expect("room for one");
+            let full = engine.submit(timeout()).expect_err("reserved entries count");
+            assert_eq!(full.error.kind(), ErrorKind::Busy);
+            drop(engine.cancel(pending));
+        })
+        .expect("engine");
+
         // Also verify teardown drains an uncancelled active recv stream on EPOLL and URING.
         for backends in [URING, EPOLL] {
             let cfg2 = config(backends).with_stream_buffers(4).with_stream_buffer_size(64);
@@ -17931,6 +19096,374 @@ mod tests {
                 let _r = engine.submit_recv_stream(rx.as_fd().into()).expect("recv");
             })
             .expect("teardown drains active streams cleanly");
+        }
+    }
+
+    /// The next event of a running repeater.
+    fn next_repeat(engine: &mut Engine<'_, Heap>) -> RepeatEvent {
+        engine.wait_repeat_event().expect("wait").expect("a repeater runs")
+    }
+
+    /// Whether an item of a repeater ended and its event waits.
+    fn item_waiting(engine: &Engine<'_, Heap>) -> bool {
+        engine
+            .repeaters
+            .as_ref()
+            .is_some_and(|table| table.iter().any(|(_, _, record)| !record.reports.is_empty()))
+    }
+
+    /// Whether an instance has a sink the order gate holds back.
+    fn sink_held(engine: &Engine<'_, Heap>) -> bool {
+        engine.repeaters.as_ref().is_some_and(|table| {
+            table.iter().any(|(_, _, record)| {
+                record
+                    .instances
+                    .iter()
+                    .any(|state| matches!(state, LaneState::Live(i) if i.held != 0))
+            })
+        })
+    }
+
+    /// Instances running.
+    fn live_instances(engine: &Engine<'_, Heap>) -> usize {
+        engine.repeaters.as_ref().map_or(0, |table| {
+            table.iter().fold(0, |sum, (_, _, record)| {
+                let live =
+                    record.instances.iter().filter(|s| matches!(s, LaneState::Live(_))).count();
+                sum.saturating_add(live)
+            })
+        })
+    }
+
+    /// Reaps (nothing is reported) until `ready` holds, or panics.
+    fn pump_until(engine: &mut Engine<'_, Heap>, ready: impl Fn(&Engine<'_, Heap>) -> bool) {
+        for _ in 0..5000 {
+            if ready(engine) {
+                return;
+            }
+            assert!(engine.reap().is_none(), "an instance's completion was reported");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ready(engine), "the repeater did not get there");
+    }
+
+    /// The next received bytes of `stream` on the public stream API.
+    fn stream_bytes(engine: &mut Engine<'_, Heap>) -> Vec<u8> {
+        let event = engine.wait_stream_event().expect("wait").expect("a stream event");
+        // Anything else compares unequal to the bytes expected.
+        if let StreamItem::Recv(buffer) = &event.item {
+            buffer.as_slice().to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_repeater_sends_each_item_in_order_and_reports_it() {
+        use core::num::NonZero;
+        use std::io::{Read as _, Write as _};
+
+        use crate::graph::{RepeatEnd, RepeatEvent, RepeatGraph};
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (mut first_out, first) = std::io::pipe().expect("pipe");
+                let (mut second_out, second) = std::io::pipe().expect("pipe");
+                let first = engine.register_as::<Sequential>(OwnedFd::from(first)).expect("reg");
+                let second = engine.register_as::<Sequential>(OwnedFd::from(second)).expect("reg");
+                let chains = engine.linked_chains();
+                let graph = RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {
+                    let sent = t.send_sequential(first, item, &[])?;
+                    t.send_sequential(second, item, &[sent])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let ticket = engine.submit_repeat(graph).expect("admitted");
+                // One lane's instance waits on the stream; the other lane's
+                // share stays reserved: occupied and reserved make what
+                // admission held.
+                assert_eq!((engine.slots.len(), engine.slots.reserved()), (4, 3));
+                assert_eq!((engine.graphs.len(), engine.graphs.reserved()), (1, 1));
+                assert_eq!(engine.wait().expect("wait").map(|c| c.cookie), None, "idle");
+                let mut seq_next = 0_u64;
+                for chunk in [b"one".as_slice(), b"two", b"three"] {
+                    tx.write_all(chunk).expect("send");
+                    let mut got = 0_usize;
+                    while got < chunk.len() {
+                        let RepeatEvent::Item { repeat, seq, outcome } = next_repeat(engine) else {
+                            panic!("an item event");
+                        };
+                        assert_eq!((repeat, seq), (ticket.id(), seq_next), "receive order");
+                        seq_next = seq_next.saturating_add(1);
+                        let TerminalOutcome::Completed(len) = outcome else {
+                            panic!("the item completed: {outcome:?}");
+                        };
+                        got = got.saturating_add(usize_from(len));
+                    }
+                }
+                for out in [&mut first_out, &mut second_out] {
+                    let mut sent = [0_u8; 11];
+                    out.read_exact(&mut sent).expect("read");
+                    assert_eq!(&sent, b"onetwothree", "each target in receive order");
+                }
+                drop(tx);
+                let event = next_repeat(engine);
+                assert_eq!(
+                    event,
+                    RepeatEvent::Ended {
+                        repeat: ticket.id(),
+                        end: RepeatEnd::Completed { items: seq_next },
+                        error: None,
+                    }
+                );
+                assert_eq!(engine.next_repeat_event(), None, "nothing follows the end");
+                assert_eq!(engine.linked_chains(), chains, "no sink was linked in the kernel");
+                assert_eq!(
+                    (engine.slots.reserved(), engine.graphs.reserved(), engine.graphs.len()),
+                    (0, 0, 0),
+                    "retiring gives everything back"
+                );
+                // The repeater took the stream's end.
+                assert!(engine.wait_stream_event().expect("wait").is_none());
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_lane_frees_only_when_its_event_is_taken() {
+        use core::num::NonZero;
+        use std::io::{Read as _, Write as _};
+
+        use crate::graph::{RepeatEnd, RepeatEvent, RepeatGraph};
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (mut out, pipe) = std::io::pipe().expect("pipe");
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(pipe)).expect("reg");
+                let graph = RepeatGraph::build(&stream, NonZero::new(1).expect("1"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let ticket = engine.submit_repeat(graph).expect("admitted");
+                tx.write_all(b"first").expect("send");
+                pump_until(engine, item_waiting);
+                tx.write_all(b"second").expect("send");
+                for _ in 0..50 {
+                    assert!(engine.reap().is_none());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(repeat_holds(engine, stream.id()).5, None, "no lane waits");
+                let mut sent = [0_u8; 5];
+                out.read_exact(&mut sent).expect("read");
+                assert_eq!(&sent, b"first");
+                let item = |seq, len| RepeatEvent::Item {
+                    repeat: ticket.id(),
+                    seq,
+                    outcome: TerminalOutcome::Completed(len),
+                };
+                assert_eq!(next_repeat(engine), item(0, 5));
+                assert_eq!(next_repeat(engine), item(1, 6), "taking it freed the lane");
+                let id = ticket.id();
+                engine.cancel_repeat(ticket);
+                let ended =
+                    RepeatEvent::Ended { repeat: id, end: RepeatEnd::Canceled, error: None };
+                assert_eq!(next_repeat(engine), ended);
+                // The stream stays armed, its items its ticket holder's again.
+                tx.write_all(b"third").expect("send");
+                assert_eq!(stream_bytes(engine), b"third");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_failed_sink_stops_the_repeater_and_leaves_the_stream_armed() {
+        use core::num::NonZero;
+        use std::io::Write as _;
+
+        use crate::graph::{RepeatEnd, RepeatEvent, RepeatGraph};
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (reader, pipe) = std::io::pipe().expect("pipe");
+                drop(reader);
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(pipe)).expect("reg");
+                let graph = RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let ticket = engine.submit_repeat(graph).expect("admitted");
+                tx.write_all(b"lost").expect("send");
+                let RepeatEvent::Item { seq: 0, outcome, .. } = next_repeat(engine) else {
+                    panic!("the first item");
+                };
+                let TerminalOutcome::Failed { error, .. } = outcome else {
+                    panic!("the item failed: {outcome:?}");
+                };
+                assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+                let ended =
+                    RepeatEvent::Ended { repeat: ticket.id(), end: RepeatEnd::Failed, error: None };
+                assert_eq!(next_repeat(engine), ended);
+                assert_eq!(engine.slots.reserved(), 0);
+                tx.write_all(b"after").expect("send");
+                assert_eq!(stream_bytes(engine), b"after", "the stream stays armed");
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn a_sink_unregistered_between_items_fails_the_repeater() {
+        use core::num::NonZero;
+        use std::io::Write as _;
+
+        use crate::graph::{RepeatEnd, RepeatEvent, RepeatGraph};
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (mut tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (_out, pipe) = std::io::pipe().expect("pipe");
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(pipe)).expect("reg");
+                let graph = RepeatGraph::build(&stream, NonZero::new(1).expect("1"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let ticket = engine.submit_repeat(graph).expect("admitted");
+                tx.write_all(b"a").expect("send");
+                pump_until(engine, item_waiting);
+                // Between items nothing holds the sink's registration.
+                drop(engine.unregister(pipe).expect("unregistered"));
+                let item = RepeatEvent::Item {
+                    repeat: ticket.id(),
+                    seq: 0,
+                    outcome: TerminalOutcome::Completed(1),
+                };
+                assert_eq!(next_repeat(engine), item);
+                let ended =
+                    RepeatEvent::Ended { repeat: ticket.id(), end: RepeatEnd::Failed, error: None };
+                assert_eq!(next_repeat(engine), ended, "the next instance could not arm");
+                assert_eq!((engine.slots.reserved(), engine.graphs.reserved()), (0, 0));
+            })
+            .expect("engine");
+        }
+    }
+
+    #[test]
+    fn teardown_ends_a_repeater_with_held_sinks() {
+        use core::num::NonZero;
+        use std::io::Write as _;
+
+        use rustix::fs::{OFlags, fcntl_setfl};
+
+        use crate::graph::RepeatGraph;
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            for panics in [false, true] {
+                let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+                let (_reader, writer) = std::io::pipe().expect("pipe");
+                // A full pipe: the first item's sink waits, the second's
+                // is held back behind it.
+                fcntl_setfl(&writer, OFlags::NONBLOCK).expect("non-blocking");
+                while rustix::io::write(&writer, &[0_u8; 4096]).is_ok() {}
+                fcntl_setfl(&writer, OFlags::empty()).expect("blocking");
+                let run = || {
+                    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                        if fallback {
+                            engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                        }
+                        let (mut tx, rx) = tcp_pair();
+                        let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                        let pipe =
+                            engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
+                        let graph =
+                            RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {
+                                t.send_sequential(pipe, item, &[])?;
+                                Ok::<_, Error>(())
+                            })
+                            .expect("template");
+                        let _ticket = engine.submit_repeat(graph).expect("admitted");
+                        tx.write_all(b"a").expect("send");
+                        pump_until(engine, |engine| live_instances(engine) == 2);
+                        tx.write_all(b"b").expect("send");
+                        pump_until(engine, sink_held);
+                        assert!(!panics, "inside the scope with a held sink");
+                    })
+                };
+                if panics {
+                    let unwound = std::panic::catch_unwind(run);
+                    assert!(unwound.is_err(), "{primary:?}");
+                } else {
+                    run().expect("teardown ends the repeater");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_stream_ends_the_repeater_with_its_error() {
+        use core::num::NonZero;
+
+        use crate::graph::{RepeatEnd, RepeatEvent, RepeatGraph};
+        use crate::resource::Sequential;
+
+        for (primary, fallback) in [(URING, false), (URING, true), (EPOLL, false)] {
+            let cfg = config(primary).with_stream_buffers(4).with_stream_buffer_size(32);
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                if fallback {
+                    engine.decline_on_uring(SyscallOpKind::RecvMultishot);
+                }
+                let (tx, rx) = tcp_pair();
+                let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
+                let (_out, pipe) = std::io::pipe().expect("pipe");
+                let pipe = engine.register_as::<Sequential>(OwnedFd::from(pipe)).expect("reg");
+                let graph = RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {
+                    t.send_sequential(pipe, item, &[])?;
+                    Ok::<_, Error>(())
+                })
+                .expect("template");
+                let ticket = engine.submit_repeat(graph).expect("admitted");
+                // Closing with a zero linger resets the connection.
+                rustix::net::sockopt::set_socket_linger(&tx, Some(Duration::ZERO)).expect("linger");
+                drop(tx);
+                let RepeatEvent::Ended { repeat, end, error } = next_repeat(engine) else {
+                    panic!("the end");
+                };
+                assert_eq!((repeat, end), (ticket.id(), RepeatEnd::Failed));
+                assert_eq!(error.map(|error| error.kind()), Some(ErrorKind::ConnectionReset));
+            })
+            .expect("engine");
         }
     }
 }
