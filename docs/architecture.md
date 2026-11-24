@@ -1147,12 +1147,13 @@ so in its `dead_code` reasons and its row in `AGENTS.md`.
   unbounded-runtime work (large `buf -> buf` copies, SIMD transforms, hashing,
   userspace AEAD/TLS/QUIC), falling back to `BlockingPool` for
   unparallelizable copies or when Rayon is disabled.
-- **Hardware & offload probing (`HardwareCaps`):** the probe exists
-  (`src/caps.rs`, unwired): CPU SIMD/crypto ISAs, Linux kTLS (a
-  `TCP_ULP "tls"` attempt), DMA heaps (a heap opens) and RDMA. Still to
-  come: calling it from `Engine::scope` with its first consumer
-  (build order, "Order from here", step 7). Hardware kTLS offload is
-  per socket and has no start-up flag.
+- **Hardware & offload probing (`HardwareCaps`):** the probe
+  (`src/caps.rs`): CPU SIMD/crypto ISAs, Linux kTLS (a `TCP_ULP "tls"`
+  attempt), DMA heaps (a heap opens) and RDMA. The first `Engine::scope`
+  of a process takes it and the `ProcessControlBlock` keeps the result,
+  which every engine reports (`Engine::hardware_caps`); nothing inside
+  charon reads it yet (build order, "Order from here", step 7). Hardware
+  kTLS offload is per socket and has no start-up flag.
 - **Graph / DAG execution layer:** the planning model exists
   (`src/graph.rs`, unwired): branded builder, sealed ports, the `const`
   rewrite table with Kani proofs, kTLS per descriptor, fused outcomes per
@@ -1358,8 +1359,9 @@ Each phase unlocks the next without breaking earlier invariants:
       systems: `RecvZeroCopy`.
 3. **Compute backend & hardware probing:**
    8. Add `HardwareCaps` startup probing (SIMD/crypto ISAs, kTLS,
-      DMA heaps, RDMA). *Probe written, unwired:* `Engine::scope` calls it
-      with its first consumer (9 or 12).
+      DMA heaps, RDMA). *Done:* taken once per process in `Engine::scope`,
+      kept by the `ProcessControlBlock`, reported by
+      `Engine::hardware_caps` (step 7, stage 1).
    9. Add `Backend::CpuBound` (scoped/barriered Rayon pool + `BlockingPool`
       fallback for unparallelizable work) and size-threshold routing between
       `Inline` and `CpuBound`.
@@ -1581,14 +1583,16 @@ it needs:
      the blocking pool runs the large copy: a memory copy always
      terminates, so §11 holds. `plan_caps().cpu_bound` stays `false`
      (graph compute fusion is later work).
-   - *`HardwareCaps`.* `Engine::scope` probes once and stores the result;
-     `Engine::hardware_caps()` reports it. No internal consumer yet: a
+   - *`HardwareCaps`.* The first `Engine::scope` of a process probes and
+     the `ProcessControlBlock` keeps the result, so later engines open no
+     probe socket or file; `Engine::hardware_caps()` reports it. No internal consumer yet: a
      copy needs no ISA choice; kTLS and crypto read it later.
    - *Unsafe.* The copy works on raw pointers from `KernelSource`
      buffers (a `KernelSource` never becomes a slice, §9), in a new
      boundary module `src/cpu.rs`, added to the §9 list with its reason.
-   - *Stages, one commit each:* (1) `HardwareCaps` in `Engine::scope`
-     and `hardware_caps()`; (2) buffer to buffer `Transfer`: `Inline`
+   - *Stages, one commit each:* (1) *(done)* `HardwareCaps` in
+     `Engine::scope` and `hardware_caps()`, the probe taken once per
+     process and kept by the `ProcessControlBlock` (`caps::Probed`); (2) buffer to buffer `Transfer`: `Inline`
      up to `INLINE_COPY_MAX`, the blocking pool above, with the coverage
      row and `docs/coverage.md`; (3) `Backend::CpuBound` with the `rayon`
      feature, the global pool started from the `ProcessControlBlock`,

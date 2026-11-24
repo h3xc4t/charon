@@ -49,6 +49,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
+use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
@@ -2028,6 +2029,8 @@ pub struct Engine<'env, S: KernelSource> {
     /// From [`Config::release_grace`].
     release_grace: Duration,
     /// The process's state, shared with every other engine.
+    /// The process's hardware capabilities, probed once (`caps`).
+    caps: HardwareCaps,
     pcb: &'env ProcessControlBlock,
     /// Apple `F_NOCACHE` opens recorded at `OpenAt` completion until `register`
     /// consumes them (XNU `F_GETFL` cannot report `F_NOCACHE`).
@@ -2262,6 +2265,7 @@ impl<'env> Parts<'env> {
             wake,
             quirks: self.quirks,
             release_grace: self.release_grace,
+            caps: self.pcb.hardware_caps(),
             pcb: self.pcb,
             #[cfg(target_vendor = "apple")]
             opened_direct: Vec::new(),
@@ -2294,6 +2298,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
+    }
+
+    /// The CPU instruction sets and kernel offloads of this process,
+    /// probed when its first engine started ([`HardwareCaps::probe`]) and
+    /// kept by the [`ProcessControlBlock`]: every engine on it reports the
+    /// same, and none probes again.
+    #[must_use]
+    pub const fn hardware_caps(&self) -> HardwareCaps {
+        self.caps
     }
 
     /// Number of operations not yet completed, including those in limbo.
@@ -19465,5 +19478,14 @@ mod tests {
             })
             .expect("engine");
         }
+    }
+
+    #[test]
+    fn every_engine_reports_the_process_probe() {
+        let probed = HardwareCaps::probe();
+        each(&ALL, |engine| {
+            assert_eq!(engine.hardware_caps(), probed);
+            assert_eq!(engine.hardware_caps(), PCB.hardware_caps(), "kept by the block");
+        });
     }
 }

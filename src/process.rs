@@ -39,11 +39,9 @@ use crate::op::SignalSet;
 /// assert!(capacity > 0);
 /// ```
 #[derive(Debug)]
-#[cfg_attr(
-    not(any(windows, target_os = "linux", kqueue)),
-    expect(missing_copy_implementations, reason = "holds state elsewhere; not a value to copy")
-)]
 pub struct ProcessControlBlock {
+    /// The hardware probe, taken once for every engine (`caps`).
+    caps: crate::caps::Probed,
     /// The console handler's state (`sys::console`).
     #[cfg(windows)]
     console: crate::sys::console::Block,
@@ -77,6 +75,7 @@ impl ProcessControlBlock {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            caps: crate::caps::Probed::new(),
             #[cfg(windows)]
             console: crate::sys::console::Block::new(),
             #[cfg(windows)]
@@ -158,6 +157,11 @@ impl ProcessControlBlock {
 
     /// The sockets registration made non-blocking, for readiness
     /// primaries.
+    /// The process's hardware capabilities, probed by the first caller.
+    pub(crate) fn hardware_caps(&self) -> crate::caps::HardwareCaps {
+        self.caps.get()
+    }
+
     #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const fn modes(&self) -> &crate::sys::modes::Lock {
         &self.modes

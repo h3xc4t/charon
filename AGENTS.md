@@ -40,7 +40,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/quirks.rs` | `Quirks`: the user's choice for each operating-system quirk (`docs/quirks.md`) |
 | `src/path.rs` | `KernelPath`, `MetadataBuf`, `SignalBuf` and `AddrBuf`: a path (or host name) the kernel reads, and metadata, a signal record or resolved addresses written, after `submit`, owned through raw pointers |
 | `src/backend.rs` | `Backend`, `BackendMask`, `OP_BACKEND_TABLE`, `candidates`, `select`; `TRANSFER_ROUTES`, the kinds a `Transfer` lowers to |
-| `src/caps.rs` | `HardwareCaps`: CPU ISA and kernel offload capabilities attempted, never inferred (`KTLS` by a `TCP_ULP` attempt); unwired: `Engine::scope` does not call it yet (build order 8, ruling 0096) |
+| `src/caps.rs` | `HardwareCaps`: CPU ISA and kernel offload capabilities attempted, never inferred (`KTLS` by a `TCP_ULP` attempt); `Probed`, the result the `ProcessControlBlock` keeps: the first `Engine::scope` probes, every engine reports it (`Engine::hardware_caps`) |
 | `src/coverage.rs` | `COVERAGE`: per kind and backend, the route without an opt-in and the worst opt-in tier (`docs/coverage.md`); `native`, which the drivers' `supports` read |
 | `src/cookie.rs` | 64-bit `CompletionCookie` bit field |
 | `src/error.rs` | `Error`, `ErrorKind`, OS error mapping |
@@ -614,8 +614,9 @@ message or wakeup mechanism, not shared mutable state.
 - **No implicit global state** (guide §10). What belongs to the whole
   process, not to one engine (today: the Windows console handler's
   blocked and pending signals, armed waits and ports, whether
-  Winsock is started, and the sockets registration made non-blocking
-  with how many registrations need them so), lives in a
+  Winsock is started, the sockets registration made non-blocking
+  with how many registrations need them so, and the hardware probe's
+  result), lives in a
   `ProcessControlBlock`: private interior-mutable fields, `const fn
   new()`, allocated by the user (a `static`, or the stack) and passed to
   every engine by shared reference (`Engine::scope`). Its documentation
