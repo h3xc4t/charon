@@ -9393,12 +9393,6 @@ mod tests {
         SyscallOp::Splice { from, from_offset, to, to_offset, len: 16 }
     }
 
-    /// Fills a pipe or file at its position.
-    fn put(fd: impl AsFd, bytes: &[u8]) {
-        let written = rustix::io::write(fd, bytes).expect("write");
-        assert_eq!(written, bytes.len());
-    }
-
     /// Reads what is waiting in a pipe, up to 64 bytes.
     fn take(fd: impl AsFd) -> Vec<u8> {
         let mut buf = [0_u8; 64];
@@ -10026,55 +10020,6 @@ mod tests {
         });
     }
 
-    /// A transfer in flight counts in its descriptor's registration, so
-    /// `detach` waits for it.
-    #[test]
-    fn detach_waits_for_a_transfer() {
-        use crate::resource::Sequential;
-        each(&POLLERS, |engine| {
-            let (reader, writer) = std::io::pipe().expect("pipe");
-            let reader = engine.register_as::<Sequential>(OwnedFd::from(reader)).expect("reg");
-            let into = Endpoint::Buffer(IoBuf::new(Heap::new(8)));
-            let op = SyscallOp::Transfer { from: Endpoint::Sequential(reader), to: into, len: 8 };
-            let _ticket = engine.submit(op).expect("waits on an empty pipe");
-            let error = engine.detach(&PCB, reader).expect_err("in flight");
-            assert_eq!(error.kind(), ErrorKind::Busy);
-            put(&writer, b"nyx");
-            assert_eq!(transferred_bytes(only(engine).done), b"nyx");
-            drop(engine.detach(&PCB, reader).expect("idle"));
-        });
-    }
-
-    /// The destination counts too: a write waiting on a full pipe keeps
-    /// `detach` of its write end waiting.
-    #[test]
-    fn detach_waits_for_a_transfer_into_its_end() {
-        use crate::resource::Sequential;
-        use rustix::fs::{OFlags, fcntl_setfl};
-        each(&POLLERS, |engine| {
-            let (reader, writer) = std::io::pipe().expect("pipe");
-            // Fill the pipe without blocking, whatever its capacity, then
-            // hand the engine the write end as it came.
-            fcntl_setfl(&writer, OFlags::NONBLOCK).expect("non-blocking");
-            while rustix::io::write(&writer, &[0_u8; 4096]).is_ok() {}
-            fcntl_setfl(&writer, OFlags::empty()).expect("blocking");
-            let writer = engine.register_as::<Sequential>(OwnedFd::from(writer)).expect("reg");
-            let op = SyscallOp::Transfer {
-                from: Endpoint::Buffer(filled(b"nyx")),
-                to: Endpoint::Sequential(writer),
-                len: 3,
-            };
-            let _ticket = engine.submit(op).expect("waits on a full pipe");
-            let error = engine.detach(&PCB, writer).expect_err("in flight");
-            assert_eq!(error.kind(), ErrorKind::Busy);
-            let mut drain = vec![0_u8; 1 << 20_u32];
-            let drained = rustix::io::read(&reader, &mut drain).expect("drain");
-            assert!(drained > 0);
-            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
-            drop(engine.detach(&PCB, writer).expect("idle"));
-        });
-    }
-
     /// A transfer fails as the operation it lowered to: a copy between
     /// files is `Uncertain`, as `CopyFileRange` is.
     #[test]
@@ -10671,42 +10616,6 @@ mod tests {
 
     use core::num::NonZeroU32;
 
-    /// A reservation of four 64 KiB granules.
-    fn reservation() -> Reservation {
-        Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4).expect("reserve")
-    }
-
-    const fn granules(region: VmId, first: u32, count: u32) -> VmRange {
-        VmRange { region, first, count: NonZeroU32::new(count).expect("count") }
-    }
-
-    /// Submits a commit, decommit or unmap of `range` and returns its
-    /// outcome.
-    fn change<'e, A: crate::state::Access>(
-        engine: &mut Engine<'e, VmSlice<'_, A>>,
-        range: VmRange<'e>,
-        change: Change,
-    ) -> TerminalOutcome {
-        let op = match change {
-            Change::Commit => SyscallOp::VmCommit { range },
-            Change::Decommit => SyscallOp::VmDecommit { range },
-            Change::Unmap => SyscallOp::MemUnmap { range },
-            // A map names its file: `map` submits it.
-            Change::Map => {
-                let error = Error::new(ErrorKind::InvalidInput);
-                return TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect };
-            }
-        };
-        let _ticket = engine.submit(op).expect("submit");
-        let done = only(engine);
-        core::assert_matches!(
-            done.done,
-            Done::VmCommit | Done::VmDecommit | Done::MemUnmap,
-            "a change of granules completes as one"
-        );
-        done.outcome
-    }
-
     #[test]
     fn reservations_commit_and_decommit_granules() {
         for &backends in &ALL {
@@ -10806,20 +10715,6 @@ mod tests {
         .expect("engine");
     }
 
-    #[test]
-    fn reservation_tables_fill_up() {
-        for &backends in &ALL {
-            let (first, second) = (reservation(), reservation());
-            let config = config(backends).with_registered_reservations(1);
-            Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
-                engine.register_reservation(&first).expect("room for one");
-                let full = engine.register_reservation(&second).expect_err("full");
-                assert_eq!(full.kind(), ErrorKind::Busy);
-            })
-            .expect("engine");
-        }
-    }
-
     /// Q6, both sides against the kernel: by default a commit maps every
     /// page before it completes; with `LAZY_COMMIT` it only allows access.
     #[test]
@@ -10840,46 +10735,6 @@ mod tests {
                         let address = slice.raw_parts().0.as_ptr().cast_const();
                         assert_eq!(resident(address), populated, "{quirks:?}");
                     }
-                })
-                .expect("engine");
-            }
-        }
-    }
-
-    /// Committed granules carry real transfers, committed both ways: a
-    /// write from one granule and a read back into another.
-    #[test]
-    fn committed_granules_carry_transfers() {
-        let pattern: Vec<u8> = (0..1_u32 << 16).map(|i| (i % 251).to_le_bytes()[0]).collect();
-        for quirks in [Quirks::empty(), Quirks::LAZY_COMMIT] {
-            for &backends in &ALL {
-                let reservation = reservation();
-                let file = memfd();
-                let config = config(backends).with_quirks(quirks);
-                Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
-                    let id = engine.register_reservation(&reservation).expect("register");
-                    let outcome = change(engine, granules(id, 0, 2), Change::Commit);
-                    assert_eq!(outcome, TerminalOutcome::Completed(0));
-                    let mut source = IoBuf::new(reservation.take(0).expect("committed"));
-                    source.fill_from(&pattern);
-                    let write = SyscallOp::Write {
-                        target: file.as_fd().into(),
-                        buf: source,
-                        offset: Some(0),
-                    };
-                    let _ticket = engine.submit(write).expect("submit");
-                    let done = only(engine);
-                    assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16), "{quirks:?}");
-                    drop(done);
-
-                    let sink = IoBuf::new(reservation.take(1).expect("committed"));
-                    let read =
-                        SyscallOp::Read { target: file.as_fd().into(), buf: sink, offset: Some(0) };
-                    let _ticket = engine.submit(read).expect("submit");
-                    let done = only(engine);
-                    assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16), "{quirks:?}");
-                    let Done::Read(sink) = done.done else { panic!("not a read") };
-                    assert!(sink.as_slice() == pattern.as_slice(), "{quirks:?} {backends:?}");
                 })
                 .expect("engine");
             }
@@ -11615,30 +11470,6 @@ mod tests {
             })
             .expect("engine");
         }
-    }
-
-    #[test]
-    fn kernel_errors_are_normalised() {
-        each(&ALL, |engine| {
-            // A regular file opened read-only: every backend reaches the
-            // kernel (io_uring itself, epoll through the pool).
-            let file = File::open("/proc/self/exe").expect("open");
-            let _ticket = engine
-                .submit(SyscallOp::Write {
-                    target: file.as_fd().into(),
-                    buf: filled(b"x"),
-                    offset: Some(0),
-                })
-                .expect("submit");
-            let done = only(engine);
-            let TerminalOutcome::Failed { error, effect } = done.outcome else {
-                panic!("not writable, yet {:?}", done.outcome)
-            };
-            assert_eq!(effect, FailureEffect::NoEffect);
-            assert_eq!(error.kind(), ErrorKind::BadDescriptor);
-            assert_eq!(error.os_code(), rustix::io::Errno::BADF.raw_os_error());
-            core::assert_matches!(done.done, Done::Write(ref buf) if buf.as_slice() == b"x");
-        });
     }
 
     #[test]
@@ -12803,37 +12634,6 @@ mod tests {
         });
     }
 
-    /// Assumes the kernel drops a fixed-file entry's reference before the
-    /// update returns, as it does here; older kernels may defer it.
-    #[test]
-    fn unregistering_releases_the_kernels_reference() {
-        each(&ALL, |engine| {
-            let (reader, writer) = std::io::pipe().expect("pipe");
-            rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).expect("nonblocking");
-            let id = engine.register(writer).expect("register");
-            let mut byte = [0_u8; 1];
-            let open = rustix::io::read(&reader, &mut byte).expect_err("a writer is open");
-            assert_eq!(open, rustix::io::Errno::AGAIN);
-            // If a fixed-file entry still held the file, this would not be
-            // the last writer and the read would not see end of file.
-            drop(engine.unregister(id).expect("unregister"));
-            assert_eq!(rustix::io::read(&reader, &mut byte), Ok(0));
-        });
-    }
-
-    #[test]
-    fn unregister_waits_for_operations_holding_the_descriptor() {
-        each(&[EPOLL], |engine| {
-            let (reader, _writer) = std::io::pipe().expect("pipe");
-            let id = engine.register(reader).expect("register");
-            let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
-            assert_eq!(engine.unregister(id).expect_err("in use").kind(), ErrorKind::Busy);
-            let _canceling = engine.cancel(ticket);
-            let _ = only(engine);
-            engine.unregister(id).expect("unregister");
-        });
-    }
-
     #[test]
     fn path_operations_link() {
         each(&[URING], |engine| {
@@ -12867,29 +12667,6 @@ mod tests {
             assert_failed(outcomes[2], ErrorKind::IsADirectory);
             assert!(scratch.has("mnemosyne") && !scratch.has("lethe"));
             drop(engine.unregister(id).expect("unregister"));
-        });
-    }
-
-    /// Opening is non-blocking, so a FIFO without a writer never holds a
-    /// pool worker (the open would wait forever otherwise).
-    #[test]
-    fn opening_a_fifo_never_waits() {
-        each(&ALL, |engine| {
-            let scratch = Scratch::new("fifo");
-            rustix::fs::mknodat(
-                &scratch.dir,
-                "styx",
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("mkfifo");
-            let fifo = scratch.path.join("styx");
-            let fifo = fifo.to_str().expect("UTF-8 temporary directory");
-            let _ticket = engine
-                .submit(open(fifo, FileAccess::Read, Disposition::OpenExisting))
-                .expect("submit");
-            drop(created(only(engine)));
         });
     }
 
@@ -13251,51 +13028,6 @@ mod tests {
             let Done::Write(buf) = &done[1].done else { panic!("a write") };
             assert_eq!(buf.as_slice(), b"a");
             assert_eq!(file_contents(&file, 4), b"\0\0c", "only the independent write ran");
-        });
-    }
-
-    #[test]
-    fn cancelling_a_running_node_ends_its_descendants() {
-        each(&POLLERS, |engine| {
-            let graph = OpGraph::build(|g| {
-                let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
-                g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[wait])?;
-                Ok::<_, Rejected<'_, '_, Heap>>(())
-            })
-            .expect("graph");
-            let mut tickets = engine.submit_graph(graph).expect("graph");
-            let root_cookie = tickets[0].cookie();
-            let dep_cookie = tickets[1].cookie();
-            let started = Instant::now();
-            let _canceling = engine.cancel(tickets.remove(0));
-            if engine.linked_chains().is_none() {
-                let first = only(engine);
-                // The dependent ends at once, before the backend reports.
-                assert_eq!((first.cookie, first.outcome), (dep_cookie, SKIPPED));
-                let root = only(engine);
-                assert_eq!(root.cookie, root_cookie);
-                core::assert_matches!(
-                    root.outcome,
-                    TerminalOutcome::Canceled(_),
-                    "{:?}",
-                    root.outcome
-                );
-            } else {
-                let first = only(engine);
-                let second = only(engine);
-                let (root, dep) =
-                    if first.cookie == root_cookie { (first, second) } else { (second, first) };
-                assert_eq!((root.cookie, dep.cookie), (root_cookie, dep_cookie));
-                assert_eq!(dep.outcome, SKIPPED);
-                core::assert_matches!(
-                    root.outcome,
-                    TerminalOutcome::Canceled(_),
-                    "{:?}",
-                    root.outcome
-                );
-            }
-            assert!(started.elapsed() < Duration::from_secs(30));
-            assert!(engine.wait().expect("wait").is_none());
         });
     }
 

@@ -403,9 +403,13 @@ default commit and not after a lazy one, on every Linux primary,
 through `/proc/self/pagemap`; controls: a pool that ignores the flag,
 and a commit that skips populating, each fail it), and
 `zero_length_advice_is_still_checked` (the start-up probe's claim;
-control: an unknown advice for zero bytes is refused). **Not pinned:** a
-commit that runs out of memory (no test can exhaust memory safely), and
-the kqueue targets (type-checked only). **Unverified,** read from the
+control: an unknown advice for zero bytes is refused). On macOS,
+`lazy_commit_requires_the_opt_in_and_cannot_decommit` checks the default
+refusal, the successful opt-in and preservation of the committed granule
+after a rejected decommit. `committed_granules_carry_transfers` writes and
+reads back a pattern through lazily committed buffers on Linux and macOS.
+A commit that runs out of memory is untested because exhausting memory is
+unsafe. FreeBSD receives cross-target checks. **Unverified,** read from the
 kernel source (`mm/mprotect.c`, `mprotect_fixup`) and not tested, since
 no test here can switch the system to strict overcommit: that
 `mprotect` charges the memory under strict overcommit, and that a
