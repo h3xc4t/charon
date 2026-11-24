@@ -1114,8 +1114,9 @@ allocator metadata from backing memory:
 
 | What | How | Where it runs |
 |---|---|---|
-| Engine and futures | Pipe I/O, cancellation, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux and macOS |
+| Engine and futures | File and pipe I/O, graph ordering and cancellation, socket registration and connection, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux and macOS |
 | Linux-specific engine operations | io_uring, epoll and pool-only | Linux |
+| Descriptor limits | Open rejection, retries and socket setup cleanup at `RLIMIT_NOFILE` | Linux and macOS |
 | Races | Stress loops for pool wakeups and cancel-versus-start | Linux |
 | Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux |
 | Type-level rules | `compile_fail` doctests with error codes | Linux |

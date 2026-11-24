@@ -12,6 +12,9 @@
 //! `ProcessControlBlock::ignore_file_size_signal` was called; without it,
 //! forked children show which of them `SIGXFSZ` ends.
 //!
+//! The descriptor limit and failed socket setup cases also run on the kqueue
+//! and pool-only primaries on Apple and BSD.
+//!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
 //! space (`RLIMIT_AS`), descriptors (`RLIMIT_NOFILE`), data
@@ -23,7 +26,7 @@
     reason = "sets process limits and makes a memfd and mappings through libc, which have no safe wrapper here"
 )]
 #![cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", kqueue),
     expect(clippy::print_stdout, reason = "reports what it checked, as the harness would")
 )]
 
@@ -32,6 +35,8 @@ extern crate alloc;
 fn main() {
     #[cfg(target_os = "linux")]
     linux::run();
+    #[cfg(kqueue)]
+    unix::run_kqueue();
 }
 
 #[cfg(target_os = "linux")]
@@ -41,29 +46,21 @@ fn main() {
     reason = "test arithmetic on page counts and sizes far from overflow; checks run inside the engine's closures"
 )]
 mod linux {
-    use alloc::ffi::CString;
     use core::num::NonZeroU64;
     use std::fs::File;
     use std::io::{Read as _, Write as _};
     use std::os::fd::{AsFd, FromRawFd};
 
+    use super::unix::{PCB, descriptors, failed_setups, limited, set_limit};
     use charon::backend::BackendMask;
     use charon::buf::{Heap, IoBuf, KernelSource};
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
-    use charon::op::{
-        Allocation, Disposition, Done, FailureEffect, FileAccess, SocketDomain, SocketType,
-        SyscallOp, SyscallOpKind, TerminalOutcome,
-    };
-    use charon::options::SocketSetup;
-    use charon::path::KernelPath;
-    use charon::process::ProcessControlBlock;
+    use charon::op::{Allocation, Done, SyscallOp, SyscallOpKind, TerminalOutcome};
     use charon::quirks::Quirks;
     use charon::slab::{GranuleOrder, PageSize, Pinning, Slab, SlabSlice};
     use charon::state::KernelOnly;
     use charon::vm::{Reservation, VmRange, VmSlice};
-
-    static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
     const PRIMARIES: [(&str, BackendMask); 3] = [
         ("io_uring", BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL)),
@@ -450,14 +447,6 @@ mod linux {
         assert_eq!(done.outcome, TerminalOutcome::Completed(0), "unmapped");
     }
 
-    fn limited(outcome: TerminalOutcome) -> bool {
-        matches!(
-            outcome,
-            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
-                if error.kind() == ErrorKind::LimitReached
-        )
-    }
-
     /// Bytes of address space in use: `VmSize` in `/proc/self/status`.
     fn address_space_in_use() -> u64 {
         status("VmSize:")
@@ -543,125 +532,6 @@ mod linux {
 
     fn set_address_space_limit(limit: libc::rlim_t) {
         set_limit(libc::RLIMIT_AS, limit);
-    }
-
-    /// Sets the soft `resource` limit to `limit`, returning the old one.
-    fn set_limit(resource: libc::__rlimit_resource_t, limit: libc::rlim_t) -> libc::rlim_t {
-        let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: `old` is a valid out-structure for the call.
-        assert_eq!(unsafe { libc::getrlimit(resource, &raw mut old) }, 0);
-        let new = libc::rlimit { rlim_cur: limit, rlim_max: old.rlim_max };
-        // SAFETY: `new` is a valid structure for the call.
-        assert_eq!(unsafe { libc::setrlimit(resource, &raw const new) }, 0, "setrlimit");
-        old.rlim_cur
-    }
-
-    /// The number the next descriptor would get.
-    fn lowest_free_descriptor() -> libc::rlim_t {
-        // SAFETY: duplicates standard input, closed below.
-        let fd = unsafe { libc::dup(0) };
-        assert!(fd > 3, "descriptors 0 to 3 in use");
-        // SAFETY: the duplicate just made, owned by nothing else.
-        unsafe { libc::close(fd) };
-        fd.try_into().expect("non-negative")
-    }
-
-    fn path(text: &str) -> KernelPath {
-        KernelPath::from(CString::new(text).expect("no nul"))
-    }
-
-    /// With no descriptor to spare (`RLIMIT_NOFILE` at the lowest free
-    /// number, above 3, where `std`'s duplicates start: at or below it
-    /// `fcntl(F_DUPFD)` fails with `EINVAL` instead): an open
-    /// relative to a directory needs the directory duplicated at `submit`
-    /// on every primary (io_uring holds it for the entry, the pool for
-    /// the job), so it comes back rejected, intact; an open by absolute
-    /// path reaches the kernel, which refuses before it creates the file.
-    /// Both work once the limit allows.
-    fn descriptors(name: &str, backends: BackendMask) {
-        let dir = std::env::temp_dir().join(format!("charon-limits-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("directory");
-        let held = File::open(&dir).expect("open directory");
-        let absolute = dir.join("styx");
-        let absolute = absolute.to_str().expect("UTF-8 temporary directory");
-        Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
-            let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor());
-            let relative = |dir| SyscallOp::OpenAt {
-                dir: Some(dir),
-                path: path("acheron"),
-                access: FileAccess::Write,
-                disposition: Disposition::CreateNew,
-                setup: charon::options::OpenSetup::cached(),
-            };
-            let rejected = engine.submit(relative(held.as_fd().into()));
-            let open = SyscallOp::OpenAt {
-                dir: None,
-                path: path(absolute),
-                access: FileAccess::Write,
-                disposition: Disposition::CreateNew,
-                setup: charon::options::OpenSetup::cached(),
-            };
-            let _ticket = engine.submit(open).expect("submit");
-            let done = engine.wait().expect("wait").expect("in flight");
-            set_limit(libc::RLIMIT_NOFILE, old);
-
-            let rejected = rejected.expect_err("{name}: no duplicate to take");
-            assert_eq!(rejected.error.kind(), ErrorKind::LimitReached, "{name}");
-            let SyscallOp::OpenAt { path: back, .. } = rejected.op else {
-                panic!("{name}: changed")
-            };
-            assert_eq!(back.as_c_str(), c"acheron", "{name}");
-            assert_eq!(engine.in_flight(), 0, "{name}");
-            assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
-            core::assert_matches!(done.done, Done::OpenAt { file: None, .. }, "{name}");
-            assert!(!std::fs::exists(dir.join("styx")).expect("look"), "{name}: not created");
-
-            let _ticket = engine.submit(relative(held.as_fd().into())).expect("submit");
-            let done = engine.wait().expect("wait").expect("in flight");
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}: opens once allowed");
-        })
-        .expect("engine");
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    /// With one descriptor to spare, a setup the socket refuses is
-    /// rejected again and again: each rejection closed the socket it made,
-    /// or the next would find no descriptor and complete as a failure.
-    /// The spare is still there afterwards for a socket without a setup.
-    fn failed_setups(name: &str, backends: BackendMask) {
-        fn socket<'e, 'f>(setup: Option<&'f SocketSetup<'f>>) -> SyscallOp<'e, 'f, Heap> {
-            SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream, setup }
-        }
-        let mut refused = SocketSetup::new();
-        // An IPv6 option on an IPv4 socket.
-        refused.common.ipv6_v6only = Some(true);
-        // Keeps the lowest free number above 3 (`lowest_free_descriptor`).
-        let _held = memfd();
-        let inline = config(backends.union(BackendMask::INLINE));
-        Engine::<Heap>::scope(&PCB, &inline, |engine| {
-            let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor() + 1);
-            let rejections: Vec<_> = (0..4)
-                .map(|_| {
-                    engine.submit(socket(Some(&refused))).map(drop).map_err(|r| r.error.kind())
-                })
-                .collect();
-            let spare = engine.submit(socket(None)).map(drop);
-            let done = spare.is_ok().then(|| engine.wait().expect("wait").expect("in flight"));
-            set_limit(libc::RLIMIT_NOFILE, old);
-
-            for rejection in rejections {
-                let kind = rejection.expect_err(name);
-                core::assert_matches!(
-                    kind,
-                    ErrorKind::Unsupported | ErrorKind::InvalidInput,
-                    "{name}: {kind:?}"
-                );
-            }
-            let done = done.expect("the spare descriptor is free");
-            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}");
-            core::assert_matches!(done.done, Done::Socket(Some(_)), "{name}");
-        })
-        .expect("engine");
     }
 
     /// Mapping the file where the kernel chooses needs 64 MiB of address
@@ -842,5 +712,180 @@ mod linux {
     /// Mappings of the process: lines of `/proc/self/maps`.
     fn count() -> usize {
         std::fs::read_to_string("/proc/self/maps").expect("maps").lines().count()
+    }
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+mod unix {
+    use alloc::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::AsFd;
+
+    use charon::backend::BackendMask;
+    use charon::buf::Heap;
+    use charon::engine::{Config, Engine};
+    use charon::error::ErrorKind;
+    use charon::op::{
+        Disposition, Done, FailureEffect, FileAccess, SocketDomain, SocketType, SyscallOp,
+        TerminalOutcome,
+    };
+    use charon::options::SocketSetup;
+    use charon::path::KernelPath;
+    use charon::process::ProcessControlBlock;
+
+    #[cfg(target_os = "linux")]
+    type Resource = libc::__rlimit_resource_t;
+    #[cfg(kqueue)]
+    type Resource = libc::c_int;
+    pub(super) static PCB: ProcessControlBlock = ProcessControlBlock::new();
+
+    #[cfg(kqueue)]
+    pub(super) fn run_kqueue() {
+        let primary = if cfg!(target_vendor = "apple") {
+            BackendMask::DARWIN_KQUEUE
+        } else {
+            BackendMask::BSD_KQUEUE
+        };
+        for (name, backends) in
+            [("kqueue", primary | BackendMask::BLOCKING_POOL), ("pool", BackendMask::BLOCKING_POOL)]
+        {
+            descriptors(name, backends);
+            failed_setups(name, backends);
+            println!("limits: descriptor exhaustion and socket setup cleanup on {name} ... ok");
+        }
+    }
+
+    fn config(backends: BackendMask) -> Config {
+        Config::default().with_capacity(4).with_backends(backends)
+    }
+    pub(super) fn limited(outcome: TerminalOutcome) -> bool {
+        matches!(
+            outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::LimitReached
+        )
+    }
+
+    /// Sets the soft `resource` limit to `limit`, returning the old one.
+    pub(super) fn set_limit(resource: Resource, limit: libc::rlim_t) -> libc::rlim_t {
+        let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `old` is a valid out-structure for the call.
+        assert_eq!(unsafe { libc::getrlimit(resource, &raw mut old) }, 0);
+        let new = libc::rlimit { rlim_cur: limit, rlim_max: old.rlim_max };
+        // SAFETY: `new` is a valid structure for the call.
+        assert_eq!(unsafe { libc::setrlimit(resource, &raw const new) }, 0, "setrlimit");
+        old.rlim_cur
+    }
+
+    /// The number the next descriptor would get.
+    fn lowest_free_descriptor() -> libc::rlim_t {
+        // SAFETY: duplicates standard input, closed below.
+        let fd = unsafe { libc::dup(0) };
+        assert!(fd > 3, "descriptors 0 to 3 in use");
+        // SAFETY: the duplicate just made, owned by nothing else.
+        unsafe { libc::close(fd) };
+        libc::rlim_t::from(u32::try_from(fd).expect("non-negative"))
+    }
+
+    fn path(text: &str) -> KernelPath {
+        KernelPath::from(CString::new(text).expect("no nul"))
+    }
+
+    /// With no descriptor to spare (`RLIMIT_NOFILE` at the lowest free
+    /// number, above 3, where `std`'s duplicates start: at or below it
+    /// `fcntl(F_DUPFD)` fails with `EINVAL` instead): an open
+    /// relative to a directory needs the directory duplicated at `submit`
+    /// on every primary (io_uring holds it for the entry, the pool for
+    /// the job), so it comes back rejected, intact; an open by absolute
+    /// path reaches the kernel, which refuses before it creates the file.
+    /// Both work once the limit allows.
+    pub(super) fn descriptors(name: &str, backends: BackendMask) {
+        let dir = std::env::temp_dir().join(format!("charon-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let held = File::open(&dir).expect("open directory");
+        let absolute = dir.join("styx");
+        let absolute = absolute.to_str().expect("UTF-8 temporary directory");
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+            let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor());
+            let relative = |dir| SyscallOp::OpenAt {
+                dir: Some(dir),
+                path: path("acheron"),
+                access: FileAccess::Write,
+                disposition: Disposition::CreateNew,
+                setup: charon::options::OpenSetup::cached(),
+            };
+            let rejected = engine.submit(relative(held.as_fd().into()));
+            let open = SyscallOp::OpenAt {
+                dir: None,
+                path: path(absolute),
+                access: FileAccess::Write,
+                disposition: Disposition::CreateNew,
+                setup: charon::options::OpenSetup::cached(),
+            };
+            let _ticket = engine.submit(open).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            set_limit(libc::RLIMIT_NOFILE, old);
+
+            let rejected = rejected.expect_err("{name}: no duplicate to take");
+            assert_eq!(rejected.error.kind(), ErrorKind::LimitReached, "{name}");
+            let SyscallOp::OpenAt { path: back, .. } = rejected.op else {
+                panic!("{name}: changed")
+            };
+            assert_eq!(back.as_c_str(), c"acheron", "{name}");
+            assert_eq!(engine.in_flight(), 0, "{name}");
+            assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
+            core::assert_matches!(done.done, Done::OpenAt { file: None, .. }, "{name}");
+            assert!(!std::fs::exists(dir.join("styx")).expect("look"), "{name}: not created");
+
+            let _ticket = engine.submit(relative(held.as_fd().into())).expect("submit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}: opens once allowed");
+        })
+        .expect("engine");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// With one descriptor to spare, a setup the socket refuses is
+    /// rejected again and again: each rejection closed the socket it made,
+    /// or the next would find no descriptor and complete as a failure.
+    /// The spare is still there afterwards for a socket without a setup.
+    pub(super) fn failed_setups(name: &str, backends: BackendMask) {
+        fn socket<'e, 'f>(setup: Option<&'f SocketSetup<'f>>) -> SyscallOp<'e, 'f, Heap> {
+            SyscallOp::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Stream, setup }
+        }
+        let mut refused = SocketSetup::new();
+        // An IPv6 option on an IPv4 socket.
+        refused.common.ipv6_v6only = Some(true);
+        // Keeps the lowest free number above 3 (`lowest_free_descriptor`).
+        let _held = File::open("/dev/null").expect("descriptor");
+        let inline = config(backends.union(BackendMask::INLINE));
+        Engine::<Heap>::scope(&PCB, &inline, |engine| {
+            let old = set_limit(
+                libc::RLIMIT_NOFILE,
+                lowest_free_descriptor().checked_add(1).expect("one spare"),
+            );
+            let rejections: Vec<_> = (0..4)
+                .map(|_| {
+                    engine.submit(socket(Some(&refused))).map(drop).map_err(|r| r.error.kind())
+                })
+                .collect();
+            let spare = engine.submit(socket(None)).map(drop);
+            let done = spare.is_ok().then(|| engine.wait().expect("wait").expect("in flight"));
+            set_limit(libc::RLIMIT_NOFILE, old);
+
+            for rejection in rejections {
+                let kind = rejection.expect_err(name);
+                core::assert_matches!(
+                    kind,
+                    ErrorKind::Unsupported | ErrorKind::InvalidInput,
+                    "{name}: {kind:?}"
+                );
+            }
+            let done = done.expect("the spare descriptor is free");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{name}");
+            core::assert_matches!(done.done, Done::Socket(Some(_)), "{name}");
+        })
+        .expect("engine");
     }
 }
