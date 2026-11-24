@@ -1459,20 +1459,41 @@ it needs:
    and per-stream ordering (ruled, journal `COMPLETION-ENGINE:0145`;
    defaults within it, `COMPLETION-ENGINE:0146`; branch
    `feature/stream-graph-repeat`):
-   - *API.* `OpBuilder::for_each_stream_item(stream, max_in_flight,
-     |item, b| ..)` records a per-item template; the engine runs it for
-     each item until the stream ends. The template holds the stream item,
-     `send_sequential` sinks to registered `Sequential` targets and
-     ordering edges without data. The template builder exposes only those
-     nodes, so no caller buffer and no `write_seekable` (a fixed offset
-     would be overwritten by every item) can enter it.
+   - *API.* `RepeatGraph::build(&stream, in_flight, |item, b| ..)`
+     records a per-item template; the engine runs it for each item until
+     the stream ends. `in_flight` is a `NonZero<usize>` of at most
+     `MAX_REPEAT_IN_FLIGHT` (64, a bit per lane). The template holds the
+     stream item, `RepeatBuilder::send_sequential` sinks to registered
+     `Sequential` targets and ordering through their `after` edges. The
+     builder exposes only those nodes, so no caller buffer and no
+     `write_seekable` (a fixed offset would be overwritten by every item)
+     can enter it; a template without sinks consumes and drops each item.
+     *Deviation from ruling `0145` item 1* (stage 2, journal
+     `COMPLETION-ENGINE:0151`; overridable): a repeater is its own
+     submission, not an `OpBuilder` node, because `submit_graph` returns
+     one ticket per node, each ending once, while a repeater has one
+     ticket with many item events; mixing it into a larger graph raises
+     questions no ruling answers. The behaviour ruled is unchanged.
    - *Instances.* Each claimed item gets a fresh graph record built from
      the template; no node ever runs twice, so the `Progress` proofs hold
      unchanged.
-   - *Admission.* `submit_graph` reserves `max_in_flight` × template size
-     slots, `max_in_flight` graph records and their completion-queue room,
-     or returns `Busy` with the graph intact; never `Busy` mid-stream.
-     `max_in_flight` above the stream's buffer count is `InvalidInput`.
+   - *Admission.* *(done, crate-private)* Admitting reserves `in_flight` ×
+     template size slots and `in_flight` graph records (`Slots::reserve`:
+     ordinary inserts leave reserved slots alone, and the completion-queue
+     check counts them as in flight) and one repeater record
+     (`Config::repeaters`, default 4, about 5 KiB each allocated up front: the template is kept as its shape and sink descriptors; zero disables repeaters), so a running repeater
+     is never `Busy`. It claims its stream: no other graph node may wait
+     on it (refused at submit, and at start for a node submitted earlier)
+     and the stream event API skips its events, which wait in order for
+     the repeater. Refusals leave everything unchanged and come in phases:
+     `InvalidInput` for more lanes than `Config::stream_buffers` (each item
+     in flight holds one); then the template's own checks, as for
+     `submit_graph` (`Unsupported`, `BadDescriptor` for a stale stream or
+     descriptor, `InvalidInput` for a stream being cancelled, `Busy` for a
+     stream already claimed, found at the stream item before any sink);
+     then `Busy` for a stream a graph node waits on; then `Busy` for too few
+     slots, records or completion-queue entries. The graph comes back
+     whole. Teardown retires every repeater first, so claimed events drain.
    - *Reporting.* One `RepeatTicket<'e>` (not `Clone`, one cancel). Each
      item reports `RepeatEvent::Item { seq, outcome }` as it ends, then one
      terminal `Ended`. An item's lane frees only when its event is taken,
@@ -1488,8 +1509,12 @@ it needs:
    - *Stages, one commit each:* (1) *(done)* a pure model `src/graph/repeat.rs`
      (lanes, one waiter, the per-target order gate, phases) with Kani
      proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
-     stranded; (2) the template builder and admission; (3) engine wiring,
-     tested on every Linux primary.
+     stranded; (2) *(done)* the template builder and admission, with slot
+     reservation in `Slots` and the proven admission arithmetic
+     (`repeat::need`); (3) engine wiring (`submit_repeat`, `RepeatTicket`,
+     `RepeatEvent`, the repeater's own instances exempt from its claim),
+     tested on every Linux primary. Stage 3 must not lower a gated sink
+     into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9).
 8. `RawFcntl`, `RawIoctl` and `RawUringCmd` (decision 44).

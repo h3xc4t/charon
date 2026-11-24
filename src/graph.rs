@@ -188,6 +188,7 @@
 //! ```
 
 use core::marker::PhantomData;
+use core::num::NonZero;
 
 pub(crate) mod repeat;
 pub(crate) mod steps;
@@ -1655,6 +1656,232 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
     #[must_use]
     pub fn into_ops(self) -> heapless::Vec<GraphOp<'e, S>, MAX_NODES> {
         self.ops
+    }
+}
+
+/// Most items a [`RepeatGraph`] runs at once: each in-flight item is a
+/// bit of the repeater's lane masks.
+pub const MAX_REPEAT_IN_FLIGHT: usize = 64;
+
+/// A template run once for each item of a receive stream, at most
+/// [`in_flight`](Self::in_flight) items at a time (`docs/architecture.md`,
+/// "Order from here", step 6).
+///
+/// [`RepeatGraph::build`] records one item's graph: the stream item, and
+/// the [`RepeatBuilder::send_sequential`] sinks that send it on to
+/// registered [`Sequential`] descriptors, ordered by `after` edges. The
+/// builder offers no other node, so no caller buffer and no write at a
+/// fixed offset (which every item would overwrite) can enter the
+/// template. A template without sinks consumes each item and drops it.
+///
+/// Running one is not wired into the engine yet (stage 3 of the repeat
+/// slice); until then a `RepeatGraph` can be built and inspected only.
+#[derive(Debug)]
+pub struct RepeatGraph<'e, S: KernelSource> {
+    /// One item's nodes and edges; node 0 is the stream item, every other
+    /// node a send of it.
+    shape: Shape,
+    /// The descriptor node `n` sends to, at `n - 1`. A template is kept
+    /// this compact (no full [`GraphOp`] per node), since the engine holds
+    /// one per running repeater; [`instance`](Self::instance) rebuilds it.
+    sinks: heapless::Vec<Registered<'e, Sequential>, MAX_NODES>,
+    stream: crate::stream::StreamId,
+    in_flight: NonZero<usize>,
+    /// For each node of `template`, the index in `targets` of the
+    /// descriptor its sink sends to; `None` for the stream item.
+    sink_targets: [Option<u8>; MAX_NODES],
+    /// The distinct descriptors the sinks send to, in first-use order.
+    targets: heapless::Vec<ResourceId<'e>, MAX_NODES>,
+    source: PhantomData<fn() -> S>,
+}
+
+/// Branded builder passed to the closure of [`RepeatGraph::build`].
+///
+/// It offers only [`send_sequential`](Self::send_sequential); an
+/// operation of the caller's own cannot enter a template:
+///
+/// ```compile_fail,E0599
+/// # use charon::buf::Heap;
+/// # use charon::graph::{BufferPort, NodeId, RepeatBuilder};
+/// # use charon::op::SyscallOp;
+/// # use core::time::Duration;
+/// fn template<'g>(b: &mut RepeatBuilder<'g, '_, Heap>, _item: NodeId<'g, BufferPort>) {
+///     b.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[]);
+/// }
+/// ```
+///
+/// nor can a write at a fixed offset:
+///
+/// ```compile_fail,E0599
+/// # use charon::buf::Heap;
+/// # use charon::graph::{BufferPort, NodeId, RepeatBuilder};
+/// # use charon::resource::{Registered, Seekable};
+/// fn template<'g, 'e>(
+///     b: &mut RepeatBuilder<'g, 'e, Heap>,
+///     item: NodeId<'g, BufferPort>,
+///     out: Registered<'e, Seekable>,
+/// ) {
+///     b.write_seekable(out, 0, item, &[]);
+/// }
+/// ```
+///
+/// A send of the item to a registered sequential descriptor is what it
+/// takes:
+///
+/// ```
+/// # use charon::buf::Heap;
+/// # use charon::error::Error;
+/// # use charon::graph::{BufferPort, NodeId, RepeatBuilder};
+/// # use charon::resource::{Registered, Sequential};
+/// fn template<'g, 'e>(
+///     b: &mut RepeatBuilder<'g, 'e, Heap>,
+///     item: NodeId<'g, BufferPort>,
+///     out: Registered<'e, Sequential>,
+/// ) -> Result<(), Error> {
+///     b.send_sequential(out, item, &[])?;
+///     Ok(())
+/// }
+/// ```
+#[derive(Debug)]
+pub struct RepeatBuilder<'g, 'e, S: KernelSource> {
+    inner: OpBuilder<'g, 'e, S>,
+    sink_targets: [Option<u8>; MAX_NODES],
+    targets: heapless::Vec<ResourceId<'e>, MAX_NODES>,
+}
+
+impl<'g, 'e, S: KernelSource> RepeatBuilder<'g, 'e, S> {
+    /// Sends the item's bytes to registered `stream` once every node in
+    /// `after` has succeeded. Item k's sends to a descriptor start only
+    /// after item k − 1's sends to it ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would
+    /// exceed [`MAX_NODES`] or [`MAX_EDGES`]. Nothing changes on error.
+    pub fn send_sequential(
+        &mut self,
+        stream: Registered<'e, Sequential>,
+        item: NodeId<'g, BufferPort>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, Error> {
+        let id = stream.id();
+        let known = self.targets.iter().position(|&target| target == id);
+        let target = known.unwrap_or(self.targets.len());
+        // Fewer targets than nodes, so this holds while the node fits.
+        let index = u8::try_from(target).map_err(|_| Error::new(ErrorKind::Busy))?;
+        if known.is_none() && self.targets.is_full() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let node = self.inner.send_sequential(stream, item, after)?;
+        if known.is_none() {
+            // Checked not full above.
+            self.targets.push(id).ok();
+        }
+        if let Some(slot) = self.sink_targets.get_mut(usize::from(node.index)) {
+            *slot = Some(index);
+        }
+        Ok(node)
+    }
+}
+
+impl<'e, S: KernelSource> RepeatGraph<'e, S> {
+    /// Records the template run for each item of `stream`, at most
+    /// `in_flight` items at a time. `f` gets the item, a [`BufferPort`]
+    /// node, and a builder for its sinks.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for an accept stream or `in_flight`
+    /// above [`MAX_REPEAT_IN_FLIGHT`]; otherwise whatever `f` returns. The
+    /// nodes it had added are dropped.
+    pub fn build<E, F>(
+        stream: &crate::stream::StreamTicket<'e, crate::stream::StreamRunning>,
+        in_flight: NonZero<usize>,
+        f: F,
+    ) -> Result<Self, E>
+    where
+        E: From<Error>,
+        F: for<'g> FnOnce(NodeId<'g, BufferPort>, &mut RepeatBuilder<'g, 'e, S>) -> Result<(), E>,
+    {
+        (in_flight.get() <= MAX_REPEAT_IN_FLIGHT).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let mut inner = OpBuilder { shape: GraphBuilder::new(), ops: heapless::Vec::new() };
+        let item = inner.recv_stream_item(stream, &[])?;
+        let mut builder =
+            RepeatBuilder { inner, sink_targets: [None; MAX_NODES], targets: heapless::Vec::new() };
+        f(item, &mut builder)?;
+        let RepeatBuilder { inner: OpBuilder { shape, ops }, sink_targets, targets } = builder;
+        let mut sinks = heapless::Vec::new();
+        for op in &ops {
+            if let GraphOp::SendSequential { stream: sink, .. } = *op {
+                // One sink per node after the item, so it fits.
+                sinks.push(sink).ok();
+            }
+        }
+        Ok(Self {
+            shape: Shape { nodes: shape.nodes, edges: shape.edges },
+            sinks,
+            stream: stream.id(),
+            in_flight,
+            sink_targets,
+            targets,
+            source: PhantomData,
+        })
+    }
+
+    /// One item's nodes and edges; node 0 is the stream item.
+    #[must_use]
+    pub const fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Nodes in one item's graph: the stream item and its sinks.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sinks.len().saturating_add(1)
+    }
+
+    /// Always `false`: a template holds at least the stream item.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// One item's graph, as the engine checks and runs it.
+    pub(crate) fn instance(&self) -> OpGraph<'e, S> {
+        let mut ops = heapless::Vec::new();
+        // At most `MAX_NODES` nodes: the item and one per sink.
+        ops.push(GraphOp::StreamItem { stream: self.stream }).ok();
+        for &sink in &self.sinks {
+            ops.push(GraphOp::SendSequential { stream: sink, source: 0 }).ok();
+        }
+        OpGraph { shape: self.shape.clone(), ops }
+    }
+
+    /// The stream whose items the template runs on.
+    #[must_use]
+    pub const fn stream(&self) -> crate::stream::StreamId {
+        self.stream
+    }
+
+    /// Most items in flight at once.
+    #[must_use]
+    pub const fn in_flight(&self) -> NonZero<usize> {
+        self.in_flight
+    }
+
+    /// The bit set of the targets the template's sinks send to, as the
+    /// repeater's order gate counts them (`graph::repeat`).
+    pub(crate) fn target_mask(&self) -> u64 {
+        (0..self.targets.len()).fold(0, |mask, target| mask | steps::bit(target))
+    }
+
+    /// The index of the target node `node`'s sink sends to.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the engine from stage 3 of the repeat slice")
+    )]
+    pub(crate) fn sink_target(&self, node: usize) -> Option<usize> {
+        self.sink_targets.get(node).copied().flatten().map(usize::from)
     }
 }
 
@@ -3209,6 +3436,67 @@ mod tests {
             effect: FailureEffect::NoEffect,
         };
         assert_eq!(planned.resolve_outcomes(&[failed]).expect("ok").as_slice(), &[failed, failed]);
+    }
+
+    #[test]
+    fn repeat_template_records_its_targets_and_refuses_what_cannot_run() {
+        use crate::stream::{StreamKind, StreamRunning, StreamTicket};
+
+        let recv = StreamTicket::<StreamRunning>::new(3, 1, StreamKind::Recv);
+        let accept = StreamTicket::<StreamRunning>::new(4, 1, StreamKind::Accept);
+        let a = Registered::<Sequential>::new(ResourceId::new(0, 1));
+        let b = Registered::<Sequential>::new(ResourceId::new(1, 1));
+        let two = NonZero::new(2).expect("nonzero");
+
+        let graph = RepeatGraph::<Heap>::build(&recv, two, |item, t| {
+            let first = t.send_sequential(a, item, &[])?;
+            t.send_sequential(b, item, &[])?;
+            t.send_sequential(a, item, &[first])?;
+            Ok::<_, Error>(())
+        })
+        .expect("build");
+        assert_eq!(graph.len(), 4);
+        let instance = graph.instance();
+        assert_eq!(instance.ops()[0].cookie_kind(), SyscallOpKind::Recv);
+        assert!(
+            matches!(instance.ops()[3], GraphOp::SendSequential { stream, source: 0 } if stream == a)
+        );
+        assert!(
+            matches!(instance.ops()[2], GraphOp::SendSequential { stream, source: 0 } if stream == b)
+        );
+        assert_eq!(graph.stream(), recv.id());
+        assert_eq!(graph.in_flight(), two);
+        assert_eq!(graph.target_mask(), 0b11, "two distinct descriptors");
+        let targets: Vec<_> = (0..5).map(|node| graph.sink_target(node)).collect();
+        assert_eq!(targets, [None, Some(0), Some(1), Some(0), None], "a's sinks share one target");
+        assert_eq!(graph.shape().edges().len(), 4, "three data edges, one order edge");
+        assert_eq!(instance.shape(), graph.shape());
+
+        let drain =
+            RepeatGraph::<Heap>::build(&recv, two, |_, _| Ok::<_, Error>(())).expect("drain");
+        assert_eq!((drain.len(), drain.target_mask()), (1, 0), "a template without sinks");
+
+        let refused = |stream, in_flight| {
+            RepeatGraph::<Heap>::build(stream, in_flight, |_, _| Ok::<_, Error>(())).map(|_| ())
+        };
+        let invalid = Err(Error::new(ErrorKind::InvalidInput));
+        assert_eq!(refused(&accept, two), invalid, "an accept stream has no bytes to send");
+        let above = NonZero::new(MAX_REPEAT_IN_FLIGHT + 1).expect("nonzero");
+        assert_eq!(refused(&recv, above), invalid);
+        let most = NonZero::new(MAX_REPEAT_IN_FLIGHT).expect("nonzero");
+        assert_eq!(refused(&recv, most), Ok(()));
+
+        let full = RepeatGraph::<Heap>::build(&recv, two, |item, t| {
+            for _ in 1..MAX_NODES {
+                t.send_sequential(a, item, &[])?;
+            }
+            assert_eq!(t.send_sequential(b, item, &[]), Err(Error::new(ErrorKind::Busy)));
+            assert_eq!(t.targets.len(), 1, "a refused sink adds no target");
+            Ok::<_, Error>(())
+        })
+        .expect("full");
+        assert_eq!(full.len(), MAX_NODES);
+        assert_eq!(full.instance().len(), MAX_NODES);
     }
 
     #[test]

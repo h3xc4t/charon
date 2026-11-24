@@ -103,11 +103,11 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 73 harnesses on the development machine
+Run with `cargo kani --lib`: 75 harnesses on the development machine
 (x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
-covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, eleven in `graph/repeat.rs`,
+covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, twelve in `graph/repeat.rs`,
 one in `direct.rs`, two in `stream.rs`,
-and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
+and 46 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
 
@@ -122,11 +122,12 @@ and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | | `round_up_to_millis_never_fires_early` | Never shorter, less than 1 ms longer, whole milliseconds unless saturated at `Duration::MAX` |
 | | `element_index_is_exact_for_*`, `element_index_rejects_zero_sizes` | `Some(i)` exactly for the address of element `i`, for element sizes 3, 32 (`OVERLAPPED`) and 4096 |
 | `slots.rs` | `new_tables_are_valid` | A new table is empty, its free list complete |
-| | `insert_takes_only_vacant_slots` | From any valid table: an insert takes a vacant slot under the key it announced |
+| | `insert_takes_only_vacant_slots` | From any valid table: an insert takes a vacant slot under the key it announced, never a reserved one, and is refused only when every vacant slot is reserved. Negative control: `vacant` ignoring the reserve |
+| | `reserves_fit_the_vacant_slots` | From any valid table: a reserve holds exactly what was asked when that many slots are available and changes nothing otherwise; a release gives back what it names; the reserve never exceeds the vacant slots. Negative control: `reserve` not checking `available` |
 | | `remove_hits_only_the_live_key` | From any valid table: a removal hits exactly the live key, which misses afterwards |
 | | `a_removed_key_never_names_the_next_occupant` | Including when the generation wraps from 65 535 to 0 |
 | | `update_changes_only_the_live_value` | From any valid table: an update changes only the live key's value |
-| | `next_keys_predict_inserts` | The predicted keys are the keys inserts get |
+| | `next_keys_predict_inserts` | The predicted keys are the keys inserts get, and none is announced past the reserve. Negative control: `next_keys` ignoring the reserve |
 | | `by_slot_answers_only_its_cookie` | Driver state answers only to the exact cookie stored |
 | `path.rs` | `metadata_buffers_hold_what_was_written` | A `MetadataBuf` written through its raw address reads back what was written; every access is in bounds and aligned, and the allocation is freed once (Linux) |
 | `path.rs` | `addresses_are_kept_in_order_and_all_counted` | For up to `CAPACITY + 1` addresses, `Addrs::collect` counts every one and keeps the first `CAPACITY` in order, so an `AddrBuf` reports truncation; a worker's write reads back through the buffer |
@@ -165,11 +166,14 @@ and 45 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 | | `the_oldest_holder_may_send` | The oldest running item that holds a target is always allowed to send to it, so the gate never holds every item back. Negative control: the gate counting the item itself as older |
 | | `nothing_is_stranded` | A valid repeater that has not ended has a lane waiting, running or reporting. Negative control: dropping "stopped means some lane is not idle" from `valid` |
 | | `ended_is_final` | Once ended, no transition changes the state or reports anything. Negative control: `cancel` accepted after the end |
+| | `need_is_exact_and_refuses_only_what_cannot_run` | For any lane count, template size and stream buffer count, admission holds exactly lanes × nodes slots and one graph record per lane, and refuses (`InvalidInput`) just a lane count of zero, above `MAX_REPEAT_IN_FLIGHT` or above the stream buffers. Negative control: dropping the stream-buffer bound |
 
 The `slots.rs` proofs explore every valid table of three slots (any
 generations, any values, any free-list order) and every key, one index
-past the table included. A new table satisfies the free-list invariant,
-and `insert`, `remove` and `update` each preserve it (`get`, `get_mut`,
+past the table included, with any reserve up to the vacant slots. A new
+table satisfies the free-list invariant (which includes the reserve
+fitting within the free list), and `insert`, `remove`, `update`,
+`reserve` and `release` each preserve it (`get`, `get_mut`,
 `next_keys` and `iter` do not change the table's structure), so by
 induction it holds after any sequence of those operations. `leak` breaks
 it on purpose: it empties every slot without freeing it, and is called

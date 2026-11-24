@@ -46,7 +46,9 @@
     )
 )]
 
+use super::MAX_REPEAT_IN_FLIGHT;
 use super::steps::{Ending, bit};
+use crate::error::ErrorKind;
 
 /// How the stream's waiting instance ended without an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -432,9 +434,38 @@ impl<const L: usize> Repeat<L> {
     }
 }
 
+/// What admitting a repeater holds for its whole run, so that it is never
+/// `Busy` once it runs: a slot per node of every lane's instance, and a
+/// graph record per lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Need {
+    /// Operation slots: `cap` × the template's nodes.
+    pub(crate) slots: usize,
+    /// Graph records: one per lane.
+    pub(crate) graphs: usize,
+}
+
+/// What a repeater of `cap` lanes over a template of `nodes` nodes holds,
+/// on an engine with `stream_buffers` receive buffers.
+///
+/// # Errors
+///
+/// [`ErrorKind::InvalidInput`] if `cap` is zero or above
+/// [`MAX_REPEAT_IN_FLIGHT`] or `stream_buffers`: an item in flight holds a
+/// receive buffer, so more lanes than buffers could never all run.
+pub(crate) fn need(cap: usize, nodes: usize, stream_buffers: u16) -> Result<Need, ErrorKind> {
+    let fits = (1..=MAX_REPEAT_IN_FLIGHT).contains(&cap) && cap <= usize::from(stream_buffers);
+    fits.ok_or(ErrorKind::InvalidInput)?;
+    // `cap <= 64` and `nodes <= MAX_NODES` in every caller; a product that
+    // still overflows is a template no table could hold.
+    let slots = cap.checked_mul(nodes).ok_or(ErrorKind::InvalidInput)?;
+    Ok(Need { slots, graphs: cap })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{End, Lane, Lanes, Phase, Repeat, StreamEnd};
+    use super::{End, Lane, Lanes, Need, Phase, Repeat, StreamEnd, need};
+    use crate::error::ErrorKind;
     use crate::graph::steps::{Ending, bit};
 
     /// Two targets, 0 and 1.
@@ -442,6 +473,18 @@ mod tests {
 
     fn armed(step: Lanes) -> usize {
         step.arm.unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn need_holds_every_lane_and_refuses_what_could_never_run() {
+        assert_eq!(need(4, 3, 8), Ok(Need { slots: 12, graphs: 4 }));
+        assert_eq!(need(8, 1, 8), Ok(Need { slots: 8, graphs: 8 }), "as many lanes as buffers");
+        assert_eq!(need(1, 1, 1), Ok(Need { slots: 1, graphs: 1 }));
+        assert_eq!(need(0, 3, 8), Err(ErrorKind::InvalidInput));
+        assert_eq!(need(9, 3, 8), Err(ErrorKind::InvalidInput), "more lanes than buffers");
+        assert_eq!(need(65, 1, 1024), Err(ErrorKind::InvalidInput), "more lanes than bits");
+        assert_eq!(need(64, 1, 1024), Ok(Need { slots: 64, graphs: 64 }));
+        assert_eq!(need(2, 1, 0), Err(ErrorKind::InvalidInput), "no receive buffers");
     }
 
     #[test]
@@ -673,7 +716,8 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{End, Lane, Lanes, Phase, Repeat, Stop, StreamEnd};
+    use super::{End, Lane, Lanes, MAX_REPEAT_IN_FLIGHT, Phase, Repeat, Stop, StreamEnd, need};
+    use crate::error::ErrorKind;
     use crate::graph::steps::{Ending, bit};
 
     /// Lanes explored: three hold an old item, a young one and a waiter,
@@ -921,5 +965,29 @@ mod proofs {
         };
         assert_eq!(step, Lanes::default());
         assert_eq!(after, before);
+    }
+
+    /// Admission holds a slot for every node of every lane's instance and
+    /// a record per lane, exactly, and refuses just the lane counts that
+    /// could never all run.
+    #[kani::proof]
+    fn need_is_exact_and_refuses_only_what_cannot_run() {
+        let (cap, nodes, buffers): (usize, usize, u16) = (kani::any(), kani::any(), kani::any());
+        let runnable = (1..=MAX_REPEAT_IN_FLIGHT).contains(&cap) && cap <= usize::from(buffers);
+        match need(cap, nodes, buffers) {
+            Ok(held) => {
+                assert!(runnable);
+                assert_eq!(
+                    u128::try_from(held.slots),
+                    Ok(u128::try_from(cap).unwrap_or(0) * u128::try_from(nodes).unwrap_or(0))
+                );
+                assert_eq!(held.graphs, cap);
+            }
+            Err(kind) => {
+                assert_eq!(kind, ErrorKind::InvalidInput);
+                let product = cap.checked_mul(nodes);
+                assert!(!runnable || product.is_none());
+            }
+        }
     }
 }
