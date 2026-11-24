@@ -286,7 +286,7 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
     }
 }
 
-#[cfg(all(test, target_os = "linux", not(miri)))]
+#[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[expect(
     clippy::expect_used,
     clippy::excessive_nesting,
@@ -307,9 +307,14 @@ mod tests {
     /// Shared by every test engine (`ProcessControlBlock`).
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
-    /// Runs `test` once with each Linux primary backend.
+    /// Runs `test` once with each native kernel primary backend.
     fn each_primary(test: impl Fn(&Driver<'_, '_, Heap>)) {
-        for primary in [BackendMask::LINUX_IO_URING, BackendMask::LINUX_EPOLL] {
+        let primaries = core::cfg_select! {
+            target_os = "linux" => [BackendMask::LINUX_IO_URING, BackendMask::LINUX_EPOLL],
+            target_vendor = "apple" => [BackendMask::DARWIN_KQUEUE],
+            _ => [BackendMask::BSD_KQUEUE],
+        };
+        for primary in primaries {
             let config = Config::default()
                 .with_capacity(8)
                 .with_backends(primary | BackendMask::BLOCKING_POOL);

@@ -1,5 +1,5 @@
 //! A signal sent to the whole process, the way a service manager stops a
-//! service (`kill -TERM <pid>`), ends a `SignalWait` on each Linux primary.
+//! service (`kill -TERM <pid>`), ends a `SignalWait` on each native primary.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): the kernel hands a process-directed signal to any thread
@@ -11,17 +11,17 @@
 //! Failing is panicking: a `SIGTERM` delivered the usual way would end the
 //! process instead, which fails the test too.
 #![cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     expect(clippy::print_stdout, reason = "reports what it checked, as the harness would")
 )]
 
 fn main() {
-    #[cfg(target_os = "linux")]
-    linux::run();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    native::run();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native {
     use core::time::Duration;
     use std::process::Command;
 
@@ -36,16 +36,25 @@ mod linux {
     /// The process's state, shared by every engine here.
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
+    #[cfg(target_os = "linux")]
     const PRIMARIES: [(&str, BackendMask); 2] = [
         ("io_uring", BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL)),
         ("epoll", BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL)),
     ];
 
+    #[cfg(target_os = "macos")]
+    const PRIMARIES: [(&str, BackendMask); 1] =
+        [("kqueue", BackendMask::DARWIN_KQUEUE.union(BackendMask::BLOCKING_POOL))];
+
     /// `si_code` for a signal `kill(2)` sent.
+    #[cfg(target_os = "linux")]
     const SI_USER: i32 = 0;
 
     fn config(backends: BackendMask) -> Config {
-        Config::default().with_capacity(4).with_backends(backends)
+        let config = Config::default().with_capacity(4).with_backends(backends);
+        #[cfg(target_os = "macos")]
+        let config = config.with_quirks(charon::quirks::Quirks::SIGNAL_WAIT_MAY_BLOCK);
+        config
     }
 
     fn terminate<'e>() -> SyscallOp<'e, 'static, Heap> {
@@ -88,17 +97,28 @@ mod linux {
             .args(["-TERM", &std::process::id().to_string()])
             .spawn()
             .expect("spawn kill");
+        #[cfg(target_os = "linux")]
         let sender = kill.id();
         let done = engine.wait().expect("wait").expect("in flight");
         assert!(kill.wait().expect("kill").success(), "kill succeeded");
         assert_eq!(done.cookie, wait.cookie(), "{name}: the signal came before the watchdog");
-        assert_eq!(done.outcome, TerminalOutcome::Completed(128));
+        #[cfg(target_os = "linux")]
+        let record_len = 128;
+        #[cfg(target_os = "macos")]
+        let record_len =
+            u32::try_from(size_of::<charon::op::SignalInfo>()).expect("signal record size");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(record_len));
         let Done::SignalWait { info, .. } = done.done else { panic!("{name}: not a signal wait") };
         let info = info.expect("a signal");
         assert_eq!(info.signal, Signal::Terminate.into());
-        let origin = info.origin.expect("signalfd reports the sender");
-        assert_eq!(origin.code, SI_USER, "{name}: sent with kill(2)");
-        assert_eq!(origin.sender_pid, sender, "{name}: from the kill process");
+        #[cfg(target_os = "macos")]
+        assert!(info.origin.is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let origin = info.origin.expect("signalfd reports the sender");
+            assert_eq!(origin.code, SI_USER, "{name}: sent with kill(2)");
+            assert_eq!(origin.sender_pid, sender, "{name}: from the kill process");
+        }
         let _canceling = engine.cancel(watchdog);
         while engine.wait().expect("wait").is_some() {}
     }

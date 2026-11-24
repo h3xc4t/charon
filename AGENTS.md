@@ -126,8 +126,7 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
   evaluated by `build`, `clippy` and `test` (guide §4.2).
-- Engine and task tests issue real syscalls and are compiled out under Miri
-  (`#[cfg(all(test, target_os = "linux", not(miri)))]`). Everything else must
+- Engine and task tests issue real syscalls and are compiled out under Miri. Everything else must
   pass Miri.
 - Engine and task tests run once per Linux primary (io_uring, epoll,
   pool-only). A new engine behaviour is tested on every primary it applies
@@ -136,7 +135,7 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  CI runs native kqueue timer tests on macOS. FreeBSD and IOCP receive cross-target checks.
+  CI runs native engine, task, kqueue and signal tests on macOS. FreeBSD and IOCP receive cross-target checks.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at
   the target baseline; set `-Ctarget-cpu` in your own cargo config.

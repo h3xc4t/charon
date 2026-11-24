@@ -1114,7 +1114,8 @@ allocator metadata from backing memory:
 
 | What | How | Where it runs |
 |---|---|---|
-| Engine and futures | Every test once per Linux primary: io_uring, epoll, pool-only | Linux |
+| Engine and futures | Pipe I/O, cancellation, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux and macOS |
+| Linux-specific engine operations | io_uring, epoll and pool-only | Linux |
 | Races | Stress loops for pool wakeups and cancel-versus-start | Linux |
 | Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux |
 | Type-level rules | `compile_fail` doctests with error codes | Linux |
