@@ -12,7 +12,7 @@
 //! `ProcessControlBlock::ignore_file_size_signal` was called; without it,
 //! forked children show which of them `SIGXFSZ` ends.
 //!
-//! The descriptor limit and failed socket setup cases also run on the kqueue
+//! The descriptor limit, file-size write limit and failed socket setup cases run on the kqueue
 //! and pool-only primaries on Apple and BSD.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
@@ -291,10 +291,6 @@ mod linux {
     /// limit completes short at the limit, and a transfer starting at or
     /// past it fails with `LimitReached` and `NoEffect` instead of killing
     /// the process.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks Fallocate, Write, CopyFileRange and Splice against RLIMIT_FSIZE"
-    )]
     fn file_size(name: &str, backends: BackendMask) {
         let mut src = memfd_with_len(0);
         src.write_all(b"abcdefgh").expect("seed source");
@@ -318,24 +314,7 @@ mod linux {
             assert!(limited(done.outcome), "{name} fallocate: {:?}", done.outcome);
             assert_eq!(target.metadata().expect("meta").len(), 0, "{name} fallocate");
 
-            let mut buf = IoBuf::new(Heap::new(8));
-            buf.fill_from(b"abcdefgh");
-            let _ticket = engine
-                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })
-                .expect("submit crossing write");
-            let done = engine.wait().expect("wait").expect("in flight");
-            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing write");
-            assert_eq!(target.metadata().expect("meta").len(), 4, "{name} crossing write len");
-            let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
-            let mut buf = buf.reset();
-            buf.fill_from(b"abcdefgh");
-            let _ticket = engine
-                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
-                .expect("submit limited write");
-            let done = engine.wait().expect("wait").expect("in flight");
-            assert!(limited(done.outcome), "{name} write at limit: {:?}", done.outcome);
-            assert_eq!(target.metadata().expect("meta").len(), 4, "{name} limited write len");
-            let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+            let buf = super::unix::write_at_limit(engine, &target, name);
 
             let _ticket = engine
                 .submit(SyscallOp::CopyFileRange {
@@ -404,14 +383,7 @@ mod linux {
             }
 
             set_limit(libc::RLIMIT_FSIZE, old);
-            let mut buf = buf.reset();
-            buf.fill_from(b"abcdefgh");
-            let _ticket = engine
-                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
-                .expect("submit raised write");
-            let done = engine.wait().expect("wait").expect("in flight");
-            assert_eq!(done.outcome, TerminalOutcome::Completed(8), "{name} write once allowed");
-            assert_eq!(target.metadata().expect("meta").len(), 12, "{name} final size");
+            super::unix::write_after_limit(engine, &target, name, buf);
         })
         .expect("engine");
     }
@@ -722,7 +694,7 @@ mod unix {
     use std::os::fd::AsFd;
 
     use charon::backend::BackendMask;
-    use charon::buf::Heap;
+    use charon::buf::{Heap, IoBuf};
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
     use charon::op::{
@@ -732,6 +704,7 @@ mod unix {
     use charon::options::SocketSetup;
     use charon::path::KernelPath;
     use charon::process::ProcessControlBlock;
+    use charon::state::Completed;
 
     #[cfg(target_os = "linux")]
     type Resource = libc::__rlimit_resource_t;
@@ -741,23 +714,103 @@ mod unix {
 
     #[cfg(kqueue)]
     pub(super) fn run_kqueue() {
+        use std::os::unix::process::ExitStatusExt as _;
         let primary = if cfg!(target_vendor = "apple") {
             BackendMask::DARWIN_KQUEUE
         } else {
             BackendMask::BSD_KQUEUE
         };
-        for (name, backends) in
-            [("kqueue", primary | BackendMask::BLOCKING_POOL), ("pool", BackendMask::BLOCKING_POOL)]
-        {
+        let primaries = [
+            ("kqueue", primary | BackendMask::BLOCKING_POOL),
+            ("pool", BackendMask::BLOCKING_POOL),
+        ];
+        if let Ok(arg) = std::env::var("CHARON_TEST_FSIZE_PRIMARY") {
+            let (name, backends) =
+                primaries.into_iter().find(|(name, _)| *name == arg).expect("child primary");
+            file_size(name, backends);
+            return;
+        }
+        let child = |name| {
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .env("CHARON_TEST_FSIZE_PRIMARY", name)
+                .status()
+                .expect("file-size child")
+        };
+        for (name, _) in primaries {
+            assert_eq!(child(name).signal(), Some(libc::SIGXFSZ), "{name}: default disposition");
+        }
+        PCB.ignore_file_size_signal().expect("ignore SIGXFSZ");
+        for (name, backends) in primaries {
+            assert!(child(name).success(), "{name}: inherited ignored disposition");
+            println!(
+                "limits: writes at the file-size limit with both signal dispositions on {name} ... ok"
+            );
             descriptors(name, backends);
             failed_setups(name, backends);
             println!("limits: descriptor exhaustion and socket setup cleanup on {name} ... ok");
         }
     }
 
+    #[cfg(kqueue)]
+    fn file_size(name: &str, backends: BackendMask) {
+        let path = std::env::temp_dir().join(format!("charon-fsize-{}", std::process::id()));
+        let target = File::create_new(&path).expect("scratch file");
+        std::fs::remove_file(&path).expect("unlink scratch file");
+        Engine::scope(&PCB, &config(backends), |engine| {
+            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+            let old = set_limit(libc::RLIMIT_FSIZE, 4);
+            let buf = write_at_limit(engine, &target, name);
+            set_limit(libc::RLIMIT_FSIZE, old);
+            write_after_limit(engine, &target, name, buf);
+        })
+        .expect("engine");
+    }
+
     fn config(backends: BackendMask) -> Config {
         Config::default().with_capacity(4).with_backends(backends)
     }
+    pub(super) fn write_at_limit(
+        engine: &mut Engine<'_, Heap>,
+        target: &File,
+        name: &str,
+    ) -> IoBuf<Heap, Completed> {
+        let mut buf = IoBuf::new(Heap::new(8));
+        buf.fill_from(b"abcdefgh");
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })
+            .expect("submit crossing write");
+        let done = engine.wait().expect("wait").expect("in flight");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing write");
+        assert_eq!(target.metadata().expect("meta").len(), 4, "{name} crossing write len");
+        let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+        let mut buf = buf.reset();
+        buf.fill_from(b"abcdefgh");
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
+            .expect("submit limited write");
+        let done = engine.wait().expect("wait").expect("in flight");
+        assert!(limited(done.outcome), "{name} write at limit: {:?}", done.outcome);
+        assert_eq!(target.metadata().expect("meta").len(), 4, "{name} limited write len");
+        let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+        buf
+    }
+
+    pub(super) fn write_after_limit(
+        engine: &mut Engine<'_, Heap>,
+        target: &File,
+        name: &str,
+        buf: IoBuf<Heap, Completed>,
+    ) {
+        let mut buf = buf.reset();
+        buf.fill_from(b"abcdefgh");
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(4) })
+            .expect("submit raised write");
+        let done = engine.wait().expect("wait").expect("in flight");
+        assert_eq!(done.outcome, TerminalOutcome::Completed(8), "{name} write once allowed");
+        assert_eq!(target.metadata().expect("meta").len(), 12, "{name} final size");
+    }
+
     pub(super) fn limited(outcome: TerminalOutcome) -> bool {
         matches!(
             outcome,
