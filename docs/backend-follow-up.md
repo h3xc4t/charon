@@ -49,6 +49,11 @@ This plan covers the remaining core and macOS/BSD work. The
   and pool admission under the blocking opt-in where applicable. Include
   the engine-local and shared-pool paths where the suite exercises them.
   Run the applicable hazmat cases with `cfg(charon_hazmat)`.
+- [ ] Reconcile the macOS pool `RawFcntl` support assertion in
+  `supported_kinds_follow_the_kqueue_configuration` with the guarded
+  admission contract. PR #19 reproduced the mismatch on its unchanged
+  baseline. Pin default and opt-in cases against both the support query
+  and actual submission.
 
 ### 2. Probe FreeBSD file-range copy
 
