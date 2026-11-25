@@ -201,15 +201,21 @@ fn a_unix_datagram_connects_and_sends() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_abstract_name_binds_inline() {
-    let name = format!("charon-abstract-{}", std::process::id());
-    let address = UnixAddress::abstract_name(name.as_bytes()).expect("name");
+    // A name per engine: the kernel may release the last one's socket
+    // after `close` returns (a deferred `fput`), so it can still be bound.
+    let round = core::cell::Cell::new(0_u32);
     each(&with_inline(), |engine| {
+        round.set(round.get().wrapping_add(1));
+        let name = format!("charon-abstract-{}-{}", std::process::id(), round.get());
+        let address = UnixAddress::abstract_name(name.as_bytes()).expect("name");
         let fd = unix_socket(engine, SocketType::Stream);
         assert_eq!(bind_unix(engine, &fd, &address), TerminalOutcome::Completed(0));
         let bound = rustix::net::getsockname(&fd).expect("getsockname");
         let bound = rustix::net::SocketAddrUnix::try_from(bound).expect("a Unix address");
         assert_eq!(bound.abstract_name(), Some(name.as_bytes()));
     });
+    let name = format!("charon-abstract-{}", std::process::id());
+    let address = UnixAddress::abstract_name(name.as_bytes()).expect("name");
     each(&ALL, |engine| {
         let fd = unix_socket(engine, SocketType::Stream);
         let rejected = engine
