@@ -32,7 +32,7 @@ pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
 /// `closesocket`).
 ///
 /// `std`'s files, pipes, child streams and sockets convert into it.
-/// [`Engine::unregister`](crate::Engine::unregister) hands back the
+/// [`Engine::unregister`](crate::engine::Engine::unregister) hands back the
 /// variant that was registered.
 #[cfg(windows)]
 #[derive(Debug)]
