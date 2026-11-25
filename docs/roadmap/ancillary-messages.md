@@ -12,16 +12,16 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
 ## Native UDP baseline
 
 Use loopback IPv4 and IPv6 with the packet-info socket option enabled.
-The first typed receive records can cover the destination address and an
-interface index where the kernel supplies one. An empty datagram still
-has a sender address and packet info. With a four-byte datagram and two
-buffers totalling three bytes, `recvmsg` returned three bytes and
-`MSG_TRUNC` on both tested kernels.
+Both tested kernels delivered the destination address and interface
+index, including on empty datagrams. Both accepted IPv4 and IPv6 send
+packet info with the loopback source address and interface. With a
+four-byte datagram and two buffers totalling three bytes, `recvmsg`
+returned three bytes and `MSG_TRUNC` on both kernels.
 
 | Kernel | IPv4 receive record | IPv6 receive record | Control truncation |
 |---|---|---|---|
 | Linux 6.8 ARM64 | `IP_PKTINFO`, 12 bytes, includes interface index | `IPV6_PKTINFO`, 20 bytes, includes interface index | `MSG_CTRUNC` with a one-byte control buffer or no control buffer |
-| macOS 27.2.1 ARM64 | `IP_RECVDSTADDR`, four address bytes | `IPV6_PKTINFO`, 20 bytes, includes interface index | `MSG_CTRUNC` with a one-byte control buffer. Omitting the control buffer suppresses the flag |
+| macOS 27.2.1 ARM64 | `IP_PKTINFO`, 12 bytes, includes interface index | `IPV6_PKTINFO`, 20 bytes, includes interface index | `MSG_CTRUNC` with a one-byte control buffer. Omitting the control buffer suppresses the flag |
 
 When the caller requests no control data, report it as unrequested. For
 a requested control buffer, surface the kernel's truncation flag
