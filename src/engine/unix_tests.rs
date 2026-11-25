@@ -6,9 +6,8 @@
     reason = "test helpers panic and per-backend graph builders propagate rejected operations intact"
 )]
 
+pub(super) use super::shared_tests::*;
 use super::*;
-
-pub(super) const SKIPPED: TerminalOutcome = TerminalOutcome::Canceled(CancelEffect::NoEffect);
 
 /// The scratch directory unlinks the file on return; the open descriptor keeps it alive.
 fn scratch_file() -> OwnedFd {
@@ -40,114 +39,6 @@ use crate::path::MetadataBuf;
 use crate::resource::Directory;
 use crate::state::Unsubmitted;
 use std::os::fd::{AsFd, OwnedFd};
-
-/// The process's state, shared by every test engine as the
-/// documentation asks (`ProcessControlBlock`); a `static`, since
-/// blocking signals needs `&'static`.
-pub(super) static PCB: ProcessControlBlock = ProcessControlBlock::new();
-
-#[cfg(target_os = "linux")]
-pub(super) const URING: BackendMask = BackendMask::LINUX_IO_URING.union(BackendMask::BLOCKING_POOL);
-#[cfg(target_os = "linux")]
-pub(super) const EPOLL: BackendMask = BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL);
-pub(super) const POOL: BackendMask = BackendMask::BLOCKING_POOL;
-#[cfg(target_os = "linux")]
-pub(super) const ALL: [BackendMask; 3] = [URING, EPOLL, POOL];
-#[cfg(target_os = "linux")]
-pub(super) const POLLERS: [BackendMask; 2] = [URING, EPOLL];
-
-pub(super) fn config(backends: BackendMask) -> Config {
-    // Run every open disposition here. The default refusal is pinned in limits.rs.
-    let quirks = if cfg!(target_os = "freebsd") {
-        Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT
-    } else {
-        Quirks::empty()
-    };
-    Config::default().with_capacity(8).with_backends(backends).with_quirks(quirks)
-}
-
-/// Runs `test` with an engine on each of `backends`, checking that
-/// exactly those backends passed their probes.
-pub(super) fn each(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
-    for &backends in backends {
-        Engine::scope(&PCB, &config(backends), |engine| {
-            assert_eq!(engine.active_backends(), backends);
-            test(engine);
-        })
-        .expect("engine");
-    }
-}
-
-pub(super) fn filled(bytes: &[u8]) -> IoBuf<Heap, Unsubmitted> {
-    let mut buf = IoBuf::new(Heap::new(bytes.len()));
-    buf.fill_from(bytes);
-    buf
-}
-
-pub(super) fn only<S: KernelSource>(engine: &mut Engine<'_, S>) -> Completion<S> {
-    engine.wait().expect("wait").expect("an operation is in flight")
-}
-
-pub(super) fn read_op<'e, 'fd>(
-    target: TargetDescriptor<'e, 'fd>,
-    len: usize,
-) -> SyscallOp<'e, 'fd, Heap> {
-    SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
-}
-
-#[cfg(kqueue)]
-const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
-    BackendMask::DARWIN_KQUEUE.union(POOL)
-} else {
-    BackendMask::BSD_KQUEUE.union(POOL)
-};
-#[cfg(kqueue)]
-const POLLERS: [BackendMask; 1] = [KQUEUE];
-#[cfg(kqueue)]
-const ALL: [BackendMask; 2] = [KQUEUE, POOL];
-#[test]
-fn pending_wakeup_comes_before_idle() {
-    each(&ALL, |engine| {
-        // Negative control: nothing in flight and nobody woke it.
-        core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle);
-        let remote = engine.remote();
-        remote.wake();
-        remote.wake(); // wakeups do not queue
-        core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
-        core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle);
-    });
-}
-
-#[test]
-fn plain_wait_ignores_wakeups() {
-    each(&ALL, |engine| {
-        engine.remote().wake();
-        assert!(engine.wait().expect("wait").is_none());
-        core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Idle, "consumed");
-    });
-}
-
-#[test]
-fn remote_interrupts_a_blocked_wait() {
-    each(&POLLERS, |engine| {
-        let ticket = engine
-            .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
-            .expect("submit");
-        let remote = engine.remote();
-        let started = Instant::now();
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                remote.wake();
-            });
-            core::assert_matches!(engine.wait_or_wake().expect("wait"), Wakeup::Remote);
-        });
-        assert!(started.elapsed() < Duration::from_secs(60));
-        assert_eq!(engine.in_flight(), 1, "the timeout is still running");
-        let _canceling = engine.cancel(ticket);
-        assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-    });
-}
 
 #[test]
 fn pipe_round_trip() {
@@ -197,21 +88,6 @@ fn large_pipe_write_completes_short() {
 }
 
 #[test]
-fn timeout_completes_without_a_descriptor() {
-    each(&POLLERS, |engine| {
-        let started = Instant::now();
-        let ticket = engine
-            .submit(SyscallOp::Timeout { duration: Duration::from_millis(30) })
-            .expect("submit");
-        assert!(engine.reap().is_none());
-        let done = only(engine);
-        assert_eq!(done.cookie, ticket.cookie());
-        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
-        assert!(started.elapsed() >= Duration::from_millis(30));
-    });
-}
-
-#[test]
 fn cancelled_read_returns_its_buffer() {
     each(&POLLERS, |engine| {
         let (reader, _writer) = std::io::pipe().expect("pipe");
@@ -228,18 +104,6 @@ fn cancelled_read_returns_its_buffer() {
         assert!(buf.is_empty());
         assert_eq!(buf.capacity(), 32);
         assert_eq!((engine.in_flight(), engine.in_limbo()), (0, 0));
-    });
-}
-
-#[test]
-fn cancelled_timeout_completes_cancelled() {
-    each(&POLLERS, |engine| {
-        let ticket = engine
-            .submit(SyscallOp::Timeout { duration: Duration::from_secs(3600) })
-            .expect("submit");
-        let _canceling = engine.cancel(ticket);
-        let done = only(engine);
-        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
     });
 }
 
@@ -2250,13 +2114,6 @@ fn slab_slices_transfer_on_every_primary() {
     }
 }
 
-/// The bytes of a transfer's buffer end.
-#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
-pub(super) fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
-    let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
-    buf.as_slice().to_vec()
-}
-
 /// A buffer and a registered file trade bytes at the file's offset,
 /// as `Write` and `Read`; `len` and the buffer bound the count.
 #[test]
@@ -2278,12 +2135,6 @@ fn transfer_between_a_buffer_and_a_file() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(4), "end of file bounds it");
         assert_eq!(transferred_bytes(done.done), b"char");
     });
-}
-
-pub(super) fn vectored_vec<S: KernelSource>(
-    items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
-) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
-    items.into_iter().collect()
 }
 
 #[test]
@@ -2349,16 +2200,6 @@ fn vectored_readv_writev_across_all_backends() {
 const READINESS: BackendMask = EPOLL;
 #[cfg(kqueue)]
 const READINESS: BackendMask = KQUEUE;
-
-pub(super) fn transfer<'e>(
-    engine: &mut Engine<'e, Heap>,
-    from: Endpoint<'e, Heap>,
-    to: Endpoint<'e, Heap>,
-    len: u32,
-) -> Completion<Heap> {
-    let _ticket = engine.submit(SyscallOp::Transfer { from, to, len }).expect("transfer");
-    only(engine)
-}
 
 pub(super) fn bind(engine: &mut Engine<'_, Heap>, fd: &OwnedFd, address: &str) -> TerminalOutcome {
     let address = address.parse::<core::net::SocketAddr>().expect("address").into();
@@ -3628,45 +3469,6 @@ fn opening_a_fifo_never_waits() {
         let _ticket =
             engine.submit(open(fifo, FileAccess::Read, Disposition::OpenExisting)).expect("submit");
         drop(created(only(engine)));
-    });
-}
-
-#[test]
-fn cancelling_a_running_node_ends_its_descendants() {
-    each(&POLLERS, |engine| {
-        let graph = OpGraph::build(|g| {
-            let wait = g.add(SyscallOp::Timeout { duration: Duration::from_secs(60) }, &[])?;
-            g.add(SyscallOp::Timeout { duration: Duration::ZERO }, &[wait])?;
-            Ok::<_, Rejected<'_, '_, Heap>>(())
-        })
-        .expect("graph");
-        let mut tickets = engine.submit_graph(graph).expect("graph");
-        let root_cookie = tickets[0].cookie();
-        let dep_cookie = tickets[1].cookie();
-        let started = Instant::now();
-        let _canceling = engine.cancel(tickets.remove(0));
-        let chains: Option<u64> = core::cfg_select! {
-            target_os = "linux" => engine.linked_chains(),
-            _ => None,
-        };
-        if chains.is_none() {
-            let first = only(engine);
-            // The dependent ends at once, before the backend reports.
-            assert_eq!((first.cookie, first.outcome), (dep_cookie, SKIPPED));
-            let root = only(engine);
-            assert_eq!(root.cookie, root_cookie);
-            core::assert_matches!(root.outcome, TerminalOutcome::Canceled(_), "{:?}", root.outcome);
-        } else {
-            let first = only(engine);
-            let second = only(engine);
-            let (root, dep) =
-                if first.cookie == root_cookie { (first, second) } else { (second, first) };
-            assert_eq!((root.cookie, dep.cookie), (root_cookie, dep_cookie));
-            assert_eq!(dep.outcome, SKIPPED);
-            core::assert_matches!(root.outcome, TerminalOutcome::Canceled(_), "{:?}", root.outcome);
-        }
-        assert!(started.elapsed() < Duration::from_secs(30));
-        assert!(engine.wait().expect("wait").is_none());
     });
 }
 

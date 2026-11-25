@@ -121,7 +121,12 @@ On Unix the system resolver runs synchronously on a worker and may wait
 indefinitely. Cancellation can prevent a queued lookup from starting.
 Windows IOCP uses `GetAddrInfoExW` with a 30-second provider wait.
 A lookup the provider aborts without an engine cancellation fails with
-`TimedOut`, keeping Winsock's code. Cancellation of a pending lookup discards its result when the completion
+`TimedOut`, keeping Winsock's code. A resolver that never answers does not
+reach that wait: on Windows Server 2025 (26100) x64 the DNS client gives up
+after about 12 seconds with `WSAHOST_NOT_FOUND`, which completes as
+`NotFound` (`engine::windows_tests::an_unanswered_lookup_fails_before_the_provider_wait`).
+The code Winsock delivers when the provider wait itself expires is
+unobserved. Cancellation of a pending lookup discards its result when the completion
 packet arrives. Teardown drains that packet before releasing the lookup record.
 Winsock's optional cancellation handle expires at callback entry, so Charon
 leaves it unset.

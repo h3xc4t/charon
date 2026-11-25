@@ -483,8 +483,8 @@ impl<'env> Driver<'env> {
 
         // SAFETY: the reserved slot's OVERLAPPED is idle and in the array.
         unsafe {
-            entry.write(OVERLAPPED { hEvent: event.as_raw_handle(), ..OVERLAPPED::default() })
-        };
+            entry.write(OVERLAPPED { hEvent: event.as_raw_handle(), ..OVERLAPPED::default() });
+        }
         if let Err(code) = issue(entry)
             && code != ERROR_IO_PENDING
         {
