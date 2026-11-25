@@ -112,7 +112,7 @@ impl Error {
 
     /// An error of `kind`, keeping the operating system's `code` where
     /// charon classifies it differently from the usual mapping.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) const fn with_os_code(kind: ErrorKind, code: i32) -> Self {
         Self { kind, os_code: code }
     }

@@ -1599,7 +1599,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `port`, once per address (not once per socket type).
     ///
     /// On Windows' completion port the lookup is the system's own
-    /// asynchronous one (`GetAddrInfoExW`), with a 30-second provider wait.
+    /// asynchronous one (`GetAddrInfoExW`), with a 30-second provider wait;
+    /// a lookup the provider aborts fails with `TimedOut`.
     /// Cancellation discards a pending lookup's result when Winsock finishes.
     /// The host must be UTF-8 of at most 255 UTF-16
     /// units, and the same address may come back more than once (every

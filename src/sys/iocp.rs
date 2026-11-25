@@ -660,7 +660,15 @@ impl<'env> Driver<'env> {
             return Some(Event::canceled(cookie));
         }
         if error != 0 {
-            return Some(Event::new(cookie, Err(Error::from_win32(error))));
+            let error = Error::from_win32(error);
+            // No cancellation handle is kept, so a provider cancellation of a
+            // lookup the engine did not cancel is its own 30-second wait.
+            let error = if error.kind() == ErrorKind::Canceled {
+                Error::with_os_code(ErrorKind::TimedOut, error.os_code())
+            } else {
+                error
+            };
+            return Some(Event::new(cookie, Err(error)));
         }
         // A success with no list is no address, as on Unix.
         let Some(list) = list else {
@@ -942,7 +950,7 @@ mod tests {
         );
         lookup.port = Arc::into_raw(driver.routine_port().expect("lookup port"));
         let record = driver.lookups.get(usize_from(cookie.slot().value())).expect("lookup slot");
-        // SAFETY: this is the first use of the slot and no provider is accessing it.
+        // SAFETY: the slot has no lookup in flight, so no provider is accessing it.
         unsafe { record.write(lookup) };
         record.cast::<OVERLAPPED>()
     }
@@ -983,6 +991,110 @@ mod tests {
         assert_eq!(second.addresses().first(), Some(&SocketAddr::from(([127, 0, 0, 2], 443))));
         driver.poll(&mut events, Wait::No).expect("poll after reap");
         assert!(events.is_empty());
+    }
+
+    /// A callback already queued when cancellation arrives is still
+    /// discarded, and the slot's next lookup completes with its own result.
+    #[test]
+    fn queued_callback_is_discarded_and_its_slot_reused() {
+        use std::os::windows::io::AsHandle as _;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        // SAFETY: the record is initialized and has yet to run its callback.
+        unsafe { resolved(0, 0, callback) };
+        driver.cancel(cookie);
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll");
+        let canceled = events.pop_front().expect("canceled completion");
+        assert_eq!(canceled.cookie, cookie);
+        assert_eq!(canceled.result.expect_err("canceled").kind(), ErrorKind::Canceled);
+        assert_eq!(canceled.moved, Moved::Nothing);
+        core::assert_matches!(out.addresses(), []);
+        assert!(events.is_empty());
+
+        let reused = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 1);
+        let callback = pending_lookup(&mut driver, reused, &out, "127.0.0.2");
+        // SAFETY: as above, for the slot's next lookup.
+        unsafe { resolved(0, 0, callback) };
+        driver.poll(&mut events, Wait::No).expect("poll reused slot");
+        let completed = events.pop_front().expect("successful completion");
+        assert_eq!(completed.cookie, reused);
+        core::assert_matches!(completed.result, Ok(count) if count > 0);
+        assert_eq!(out.addresses().first(), Some(&SocketAddr::from(([127, 0, 0, 2], 443))));
+        assert!(events.is_empty());
+    }
+
+    /// A provider abort the engine did not request is the lookup's own
+    /// timeout: it fails as `TimedOut` with Winsock's code and no addresses.
+    #[test]
+    fn provider_abort_fails_as_a_timeout() {
+        use std::os::windows::io::AsHandle as _;
+        use windows_sys::Win32::Networking::WinSock::WSA_E_CANCELLED;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        // SAFETY: the record is initialized and has yet to run its callback.
+        unsafe { resolved(WSA_E_CANCELLED.cast_unsigned(), 0, callback) };
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll");
+        let failed = events.pop_front().expect("failed completion");
+        assert_eq!(failed.cookie, cookie);
+        let error = failed.result.expect_err("timed out");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.os_code(), WSA_E_CANCELLED);
+        core::assert_matches!(out.addresses(), []);
+        assert!(events.is_empty());
+    }
+
+    /// Teardown with a lookup pending keeps its record and the routine's
+    /// port, so a callback after the driver is gone still posts its packet.
+    #[test]
+    fn teardown_leaves_a_pending_lookup_its_record_and_port() {
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        drop(driver);
+        // SAFETY: the driver leaked the record because its lookup was in
+        // flight; the callback has yet to run.
+        unsafe { resolved(0, 0, callback) };
+        let mut entries = [OVERLAPPED_ENTRY::default()];
+        let mut removed = 0;
+        // SAFETY: the port is open and the array holds one entry.
+        let ok = unsafe {
+            GetQueuedCompletionStatusEx(
+                port.as_raw_handle(),
+                entries.as_mut_ptr(),
+                1,
+                &raw mut removed,
+                0,
+                0,
+            )
+        };
+        assert_ne!(ok, 0, "the routine posted its packet");
+        assert_eq!(removed, 1);
+        let [entry] = entries;
+        assert_eq!(entry.lpCompletionKey, RESOLVE_KEY);
+        assert_eq!(entry.lpOverlapped.cast_const(), callback);
     }
 
     #[test]

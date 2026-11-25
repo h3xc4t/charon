@@ -118,7 +118,8 @@ the suppression cases remains open.
 On Unix the system resolver runs synchronously on a worker and may wait
 indefinitely. Cancellation can prevent a queued lookup from starting.
 Windows IOCP uses `GetAddrInfoExW` with a 30-second provider wait.
-Cancellation of a pending lookup discards its result when the completion
+A lookup the provider aborts without an engine cancellation fails with
+`TimedOut`, keeping Winsock's code. Cancellation of a pending lookup discards its result when the completion
 packet arrives. Teardown drains that packet before releasing the lookup record.
 Winsock's optional cancellation handle expires at callback entry, so Charon
 leaves it unset.
