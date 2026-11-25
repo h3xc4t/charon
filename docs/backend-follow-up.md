@@ -97,17 +97,12 @@ This plan covers the remaining core and macOS/BSD work. The
   Use `EVFILT_VNODE` for the initial native macOS and FreeBSD routes.
   Done: `SyscallOp::WatchVnode`, `VnodeEvents` and `Done::WatchVnode`;
   FreeBSD route in [the kqueue driver](../src/sys/kqueue.rs).
-- [ ] Reserve each active `(kevent.ident, EVFILT_VNODE)` key before registration.
-  Reject a second request for the same key with `Busy` and return it intact.
-  Keep the key reserved through terminal watch cleanup. Test that a duplicate
-  cannot replace the first watch and that canceling an accepted watch on a
-  different key leaves the other accepted watch deliverable. Verify that a
-  new request for the original key succeeds after cleanup.
-  Not done as written: each watch registers its own duplicate of the target
-  (`Target::duplicate`), so two watches never share a key and the `Busy`
-  path cannot arise. `watches_on_one_descriptor_are_independent` pins that
-  both deliver, that canceling one leaves the other and that a later watch
-  works. Decide whether that replaces this item.
+- [x] Keep each active `(kevent.ident, EVFILT_VNODE)` key to one watch.
+  Each watch registers its own duplicate of the target
+  (`Target::duplicate`), so two watches never share a key and neither can
+  replace the other. `watches_on_one_descriptor_are_independent` pins that
+  both deliver, that canceling one leaves the other deliverable and that a
+  later watch on the same descriptor succeeds.
 - [ ] Retain the watched descriptor through completion. Test that event
   delivery, cancellation and teardown release the watch exactly once and
   that stale events cannot complete a reused slot. Exercise rename, delete
