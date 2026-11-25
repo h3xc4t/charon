@@ -152,6 +152,16 @@ bitflags! {
         /// with [`FailureEffect::Uncertain`](crate::op::FailureEffect::Uncertain)
         /// (P10). No effect on other systems.
         const OPEN_MAY_MODIFY_AT_FD_LIMIT = 1 << 7;
+
+        /// Q10: FreeBSD can back part of a sparse range before a reservation
+        /// fails with `EFBIG`. By default the pool refuses
+        /// [`Fallocate(Reserve)`](crate::op::SyscallOp::Fallocate).
+        ///
+        /// With this flag the pool attempts the reservation and reports
+        /// [`Uncertain`](crate::op::FailureEffect::Uncertain) on `EFBIG`
+        /// (P10). The flag has no effect on other systems and leaves the
+        /// process's signal disposition alone.
+        const RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT = 1 << 8;
     }
 }
 

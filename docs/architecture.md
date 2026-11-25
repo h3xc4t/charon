@@ -151,8 +151,13 @@ decodes only fields marked valid by the kernel.
 
 **Fallocate.** Linux io_uring and the pool support `Reserve`, `ReserveKeepSize`,
 `PunchHole` and `ZeroRange`. Apple supports `PunchHole` through `F_PUNCHHOLE`.
-Reject a range ending beyond `i64::MAX` before submission. A filesystem failure
-can affect part of the range.
+FreeBSD accepts `Reserve` on writable regular files through the blocking
+pool with `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`. The worker retains the
+descriptor and calls `posix_fallocate` through rustix. Success completes with
+`Completed(0)`. Without the opt-in or for the other modes, FreeBSD returns
+`Unsupported` at submission. A range ending beyond `i64::MAX` is rejected
+before submission. Filesystem errors preserve the OS code and may reflect
+partial allocation. See [FreeBSD reservation limits](quirks.md#file-size).
 
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
