@@ -44,6 +44,9 @@ requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD.
 
+The `Connect` T1 on io_uring, epoll and kqueue is Q12 and covers only a
+Unix-domain path; IP addresses and abstract names connect without it.
+
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
@@ -76,8 +79,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Socket` | N | P | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
-| `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
-| `Bind` | N | P | P | – | – | – | – | – | – | – | – | – |
+| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | P | R T1? |
+| `Bind` | N | P | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | P | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |

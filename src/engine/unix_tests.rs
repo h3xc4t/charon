@@ -32,7 +32,8 @@ fn scratch_read_only() -> OwnedFd {
 
 use crate::buf::Heap;
 use crate::op::{
-    Disposition, FileAccess, FileKind, Metadata, SocketDomain, SocketType, Symlinks, UnlinkKind,
+    Disposition, FileAccess, FileKind, IpFamily, Metadata, SocketDomain, SocketType, Symlinks,
+    UnlinkKind,
 };
 use crate::options::{ReuseMode, SocketSetup};
 use crate::path::MetadataBuf;
@@ -1374,7 +1375,7 @@ fn registration_sets_and_restores_the_blocking_mode() {
             if engine.supports(SyscallOpKind::Connect) {
                 let address = server.local_addr().expect("address");
                 let _ticket = engine
-                    .submit(SyscallOp::Connect { target: id.into(), address })
+                    .submit(SyscallOp::Connect { target: id.into(), address: address.into() })
                     .expect("submit");
                 assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
             }
@@ -1482,7 +1483,7 @@ fn a_refused_connect_fails() {
         let address = listener().1;
         let client = new_socket(engine);
         let _connect = engine
-            .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+            .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
             .expect("connect");
         let outcome = only(engine).outcome;
         core::assert_matches!(
@@ -1505,8 +1506,9 @@ fn staged_connects_on_registered_sockets() {
         let listening = engine.register(listener).expect("register listener");
         let client = new_socket(engine);
         let client = engine.register(client).expect("register client");
-        let _connect =
-            engine.queue(SyscallOp::Connect { target: client.into(), address }).expect("queue");
+        let _connect = engine
+            .queue(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("queue");
         let accept = engine
             .submit(SyscallOp::Accept { target: listening.into(), setup: None })
             .expect("accept");
@@ -1542,7 +1544,11 @@ fn registered_connect_applies_setup_before_completion() {
         setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
 
         let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect("connect");
         assert_eq!(engine.unregister(id).expect_err("setup still pending").kind(), ErrorKind::Busy);
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
@@ -1566,7 +1572,11 @@ fn connect_setup_refuses_unsupported_options_before_connect() {
         setup.common.flags = ConnectFlags::TCP_FASTOPEN;
 
         let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect_err("preflight");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         assert_eq!(
@@ -1576,7 +1586,11 @@ fn connect_setup_refuses_unsupported_options_before_connect() {
 
         let setup = ConnectSetup::new();
         let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect("empty setup");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         drop(listener.accept().expect("peer connected"));
@@ -1609,7 +1623,11 @@ fn connect_setup_refuses_raw_tcp_before_connect() {
         setup.common.flags = ConnectFlags::NODELAY;
 
         let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect_err("raw TCP socket must be rejected before connect");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         assert_eq!(getpeername(&retained), before);
@@ -1631,7 +1649,11 @@ fn connect_setup_failure_reports_the_live_connection() {
         setup.common.keepalive =
             Some(KeepAlive { count: core::num::NonZeroU32::new(128), ..KeepAlive::default() });
         let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect("submit");
         core::assert_matches!(
             only(engine).outcome,
@@ -1656,7 +1678,11 @@ fn canceled_connect_setup_only_applies_on_success() {
         let mut setup = ConnectSetup::new();
         setup.common.flags = ConnectFlags::NODELAY;
         let ticket = engine
-            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
             .expect("connect");
         let cookie = ticket.cookie();
         let _canceling = engine.cancel(ticket);
@@ -1696,7 +1722,11 @@ fn graph_waits_for_connect_setup_before_starting_dependents() {
         let id = engine.register(socket).expect("register");
         let graph = OpGraph::build(|graph| {
             let connect = graph.add(
-                SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &SETUP },
+                SyscallOp::ConnectWithSetup {
+                    target: id.into(),
+                    address: address.into(),
+                    setup: &SETUP,
+                },
                 &[],
             )?;
             graph.add(
@@ -1729,7 +1759,7 @@ fn an_immediately_failing_connect_completes() {
         let client = new_socket(engine);
         let address = core::net::SocketAddr::from((core::net::Ipv6Addr::LOCALHOST, 9));
         let _connect = engine
-            .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+            .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
             .expect("accepted, then failed");
         let outcome = only(engine).outcome;
         core::assert_matches!(outcome, TerminalOutcome::Failed { .. }, "{outcome:?}");
@@ -1809,7 +1839,7 @@ pub(super) fn resolve<'e>(
 /// A lookup of `host` for port 8080, into a fresh buffer.
 pub(super) fn lookup<'e>(
     host: &core::ffi::CStr,
-    family: Option<SocketDomain>,
+    family: Option<IpFamily>,
 ) -> SyscallOp<'e, 'static, Heap> {
     let host = KernelPath::from(alloc::ffi::CString::from(host));
     SyscallOp::ResolveDns { host, port: 8080, family, buf: AddrBuf::new() }
@@ -1846,7 +1876,7 @@ fn name_lookups_fill_the_buffer() {
             assert!(!buf.truncated());
 
             let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 8080));
-            let (outcome, _, buf) = resolve(engine, lookup(c"::1", Some(SocketDomain::Ipv6)));
+            let (outcome, _, buf) = resolve(engine, lookup(c"::1", Some(IpFamily::Ipv6)));
             assert_eq!(outcome, TerminalOutcome::Completed(1));
             assert_eq!(buf.addresses(), [v6]);
 
@@ -1854,7 +1884,7 @@ fn name_lookups_fill_the_buffer() {
             let op = SyscallOp::ResolveDns {
                 host: KernelPath::from(alloc::ffi::CString::from(c"::1")),
                 port: 8080,
-                family: Some(SocketDomain::Ipv4),
+                family: Some(IpFamily::Ipv4),
                 buf,
             };
             let (outcome, _, buf) = resolve(engine, op);
@@ -1862,7 +1892,7 @@ fn name_lookups_fill_the_buffer() {
             assert_eq!(error.kind(), ErrorKind::NotFound, "no IPv4 address");
             assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0), "emptied");
 
-            let (outcome, _, buf) = resolve(engine, lookup(c"localhost", Some(SocketDomain::Ipv4)));
+            let (outcome, _, buf) = resolve(engine, lookup(c"localhost", Some(IpFamily::Ipv4)));
             assert_eq!(
                 outcome,
                 TerminalOutcome::Completed(u32::try_from(buf.found()).expect("few"))
@@ -2331,7 +2361,7 @@ pub(super) fn transfer<'e>(
 }
 
 pub(super) fn bind(engine: &mut Engine<'_, Heap>, fd: &OwnedFd, address: &str) -> TerminalOutcome {
-    let address = address.parse().expect("address");
+    let address = address.parse::<core::net::SocketAddr>().expect("address").into();
     let _ticket =
         engine.submit(SyscallOp::Bind { target: fd.as_fd().into(), address }).expect("bind");
     let done = only(engine);
@@ -2404,8 +2434,9 @@ fn a_taken_or_foreign_address_fails_the_bind() {
     });
 }
 
-/// Only `Inline` binds and listens, and only on an IP socket:
-/// anything else is rejected, the operation intact.
+/// Only `Inline` binds and listens, and only on an IP or Unix-domain
+/// socket (the pool binds Unix-domain paths only): anything else is
+/// rejected, the operation intact.
 #[test]
 fn bind_and_listen_have_no_other_route() {
     each(&ALL, |engine| {
@@ -2415,7 +2446,7 @@ fn bind_and_listen_have_no_other_route() {
             None,
         )
         .expect("socket");
-        let address = "127.0.0.1:0".parse().expect("address");
+        let address = "127.0.0.1:0".parse::<core::net::SocketAddr>().expect("address").into();
         let rejected = engine
             .submit(SyscallOp::Bind { target: fd.as_fd().into(), address })
             .expect_err("no backend");
@@ -2423,10 +2454,10 @@ fn bind_and_listen_have_no_other_route() {
         core::assert_matches!(rejected.op, SyscallOp::Bind { address: a, .. } if a == address);
     });
     each(&with_inline(), |engine| {
-        let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let (left, _right) = rustix::pipe::pipe().expect("pipe");
         let rejected = engine
             .submit(SyscallOp::Listen { target: left.as_fd().into(), backlog: 1 })
-            .expect_err("not an IP socket");
+            .expect_err("not a socket");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
     });
@@ -2440,7 +2471,7 @@ fn a_registered_socket_binds() {
         let fd = new_socket(engine);
         let kept = fd.try_clone().expect("dup");
         let id = engine.register_as::<Sequential>(fd).expect("register");
-        let address = "127.0.0.1:0".parse().expect("address");
+        let address = "127.0.0.1:0".parse::<core::net::SocketAddr>().expect("address").into();
         let _ticket = engine.submit(SyscallOp::Bind { target: id.into(), address }).expect("bind");
         let done = only(engine);
         core::assert_matches!(done.done, Done::Bind);
@@ -3404,6 +3435,7 @@ mod repeaters;
 mod signals;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;
+mod unix_domain;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod vnode;
 
@@ -3429,6 +3461,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::RenameAt,
         K::MkdirAt,
         K::Socket,
+        K::Bind,
         K::Shutdown,
         K::MemCopy,
         K::Transfer,

@@ -77,7 +77,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{SignalInfo, SignalSet, SocketDomain, SyscallOpKind};
+use crate::op::{IpFamily, SignalInfo, SignalSet, SyscallOpKind};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -637,7 +637,7 @@ impl<'env> Driver<'env> {
         cookie: CompletionCookie,
         host: RawPath,
         port: u16,
-        family: Option<SocketDomain>,
+        family: Option<IpFamily>,
         out: RawAddrs,
     ) -> Start {
         // SAFETY: the engine keeps the host alive and unchanged while the
@@ -669,8 +669,8 @@ impl<'env> Driver<'env> {
         let mut lookup = Lookup::default();
         lookup.hints.ai_family = match family {
             None => 0,
-            Some(SocketDomain::Ipv4) => lookup::AF_INET,
-            Some(SocketDomain::Ipv6) => lookup::AF_INET6,
+            Some(IpFamily::Ipv4) => lookup::AF_INET,
+            Some(IpFamily::Ipv6) => lookup::AF_INET6,
         };
         // One socket type, so each address comes back once rather than once
         // per type, as on Unix (`sys::resolve`).
@@ -1001,7 +1001,7 @@ mod tests {
     use crate::backend::BackendMask;
     use crate::buf::Heap;
     use crate::engine::{Config, Engine};
-    use crate::op::{CancelEffect, Done, SocketDomain, SyscallOp, TerminalOutcome};
+    use crate::op::{CancelEffect, Done, IpFamily, SyscallOp, TerminalOutcome};
     use crate::path::AddrBuf;
     use crate::process::ProcessControlBlock;
 
@@ -1114,7 +1114,7 @@ mod tests {
         SyscallOp::ResolveDns {
             host: CString::new(host).expect("host").into(),
             port: 443,
-            family: Some(SocketDomain::Ipv4),
+            family: Some(IpFamily::Ipv4),
             buf: AddrBuf::new(),
         }
     }

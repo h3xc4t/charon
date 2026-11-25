@@ -23,6 +23,11 @@ pushed (docs/releasing.md).
 - Operations for files, sockets, memory (slabs, reservations, mappings),
   signals, timers, name lookups and `Transfer` between endpoints; the
   per-backend coverage is in docs/coverage.md.
+- Unix-domain stream and datagram sockets (`SocketDomain::Unix`) with
+  `net::SocketAddress` and `net::UnixAddress` (paths, and abstract names
+  on Linux and Android) for `Bind` and `Connect`; `ResolveDns` takes the
+  IP-only `IpFamily`. A connect to a path needs
+  `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12).
 - Operation graphs: `OpGraph` holds up to 64 operations with
   dependencies, and `Engine::submit_graph` runs them on every primary.
   Each operation starts once its predecessors succeeded. A failed,

@@ -331,7 +331,7 @@ impl<'env> Driver<'env> {
 
     /// Starts the connect of an accepted, registered `Connect`. Its result
     /// is known at once unless the connect is in progress.
-    fn connect(&mut self, cookie: CompletionCookie, address: &core::net::SocketAddr) {
+    fn connect(&mut self, cookie: CompletionCookie, address: &crate::net::SocketAddress<'_>) {
         let Some(pending) = self.pending.get(cookie) else {
             return;
         };

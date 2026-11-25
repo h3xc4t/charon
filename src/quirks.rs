@@ -181,6 +181,26 @@ bitflags! {
         /// it, and the engine's teardown waits for it to return. No effect
         /// on Windows, which has neither call.
         const RAW_CONTROL_MAY_BLOCK = 1 << 9;
+
+        /// Q12: a Unix-domain connect to a path may resolve the path
+        /// during `submit` (`docs/quirks.md`).
+        ///
+        /// io_uring, epoll and kqueue make a connect's first attempt on
+        /// the engine thread, and for a
+        /// [`UnixAddress`](crate::net::UnixAddress) path the kernel looks
+        /// the path up there. A path on a stalled network file system can
+        /// hold that lookup without bound, and the engine thread promises
+        /// bounded work (P6), so by default a
+        /// [`Connect`](crate::op::SyscallOp::Connect) to a path is refused
+        /// with [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+        /// and returned intact. An abstract name has no path and connects
+        /// without the flag.
+        ///
+        /// With this flag the primary connects to paths too, and a stalled
+        /// lookup holds the engine thread inside the call that started
+        /// it. No effect on Windows, which connects no Unix-domain socket
+        /// yet.
+        const UNIX_PATH_CONNECT_MAY_BLOCK = 1 << 10;
     }
 }
 

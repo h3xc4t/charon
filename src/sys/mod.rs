@@ -592,13 +592,12 @@ pub(crate) enum Request<'a> {
     },
     Connect {
         target: Target<'a>,
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend connects yet"))]
-        address: core::net::SocketAddr,
+        address: crate::net::SocketAddress<'a>,
     },
     Bind {
         target: Target<'a>,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend binds yet"))]
-        address: core::net::SocketAddr,
+        address: crate::net::SocketAddress<'a>,
     },
     Listen {
         target: Target<'a>,
@@ -904,7 +903,7 @@ pub(crate) enum Request<'a> {
     ResolveDns {
         host: RawPath,
         port: u16,
-        family: Option<SocketDomain>,
+        family: Option<crate::op::IpFamily>,
         out: crate::path::RawAddrs,
     },
 }
