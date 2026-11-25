@@ -113,10 +113,14 @@ impl ProcessControlBlock {
     ///   [`ErrorKind::Busy`](crate::error::ErrorKind::Busy), also when the
     ///   engine has free slots: the other engines' jobs fill it too.
     /// - Jobs of one engine wait behind those of the others.
-    /// - Work that may wait without bound is declined, also under
+    /// - The shared workers never run work that may wait without bound,
+    ///   even under
     ///   [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
-    ///   and [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK):
+    ///   or [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK):
     ///   it would hold a thread the engines that did not opt in rely on.
+    ///   An engine can keep threads of its own for it beside the shared
+    ///   ones ([`Config::local_workers`](crate::engine::Config::local_workers));
+    ///   without them it declines such work.
     ///
     /// The threads keep the signal mask of the thread that started them,
     /// for as long as they run: start the first engine after

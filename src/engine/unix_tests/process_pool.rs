@@ -60,11 +60,11 @@ fn engines_share_the_workers() {
 
 /// Lookups (Q5) and raw controls that may wait (Q11) can hold a worker
 /// without bound: on the process's workers the pool declines them even
-/// with the opt-ins; an engine's own pool, with them, takes them
-/// (negative control).
+/// with the opt-ins; the engine's own workers beside them, or an engine's
+/// own pool, with the opt-ins, take them (negative control).
 #[cfg(any(target_os = "linux", kqueue))]
 #[test]
-fn work_that_may_wait_is_declined() {
+fn work_that_may_wait_needs_local_workers() {
     let quirks = Quirks::DNS_MAY_BLOCK | Quirks::RAW_CONTROL_MAY_BLOCK;
     let config = config(POOL).with_quirks(quirks);
     let process = shared(1, 4);
@@ -73,6 +73,14 @@ fn work_that_may_wait_is_declined() {
         assert!(!engine.supports(SyscallOpKind::RawIoctl));
         let rejected = engine.submit(lookup(c"127.0.0.1", None)).expect_err("declined");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    })
+    .expect("engine");
+    Engine::<Heap>::scope(&process, &config.clone().with_local_workers(1), |engine| {
+        assert!(engine.supports(SyscallOpKind::RawIoctl));
+        let _ticket = engine.submit(lookup(c"127.0.0.1", None)).expect("local workers");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        // Bounded work still goes to the process's queue.
+        round_trip(engine, b"local");
     })
     .expect("engine");
     Engine::<Heap>::scope(&PCB, &config, |engine| {

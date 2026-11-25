@@ -115,6 +115,15 @@ pub struct Config {
     /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), any
     /// other number turns on the process's pool instead.
     pub workers: usize,
+    /// On a block built
+    /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), threads
+    /// this engine starts for itself besides the process's (default zero).
+    /// They take the work the process's workers decline, which may wait
+    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
+    /// and raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11). All
+    /// other pool work still goes to the process's queue. Ignored on other
+    /// blocks, where [`workers`](Self::workers) are the engine's own.
+    pub local_workers: usize,
     /// Backends the engine may use. Each one is used only if this build has
     /// a driver for it and its runtime probe passes.
     pub backends: BackendMask,
@@ -170,6 +179,7 @@ impl Default for Config {
             capacity: 256,
             ring_entries: 256,
             workers: 4,
+            local_workers: 0,
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
@@ -206,6 +216,13 @@ impl Config {
     #[must_use]
     pub const fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers;
+        self
+    }
+
+    /// Sets [`local_workers`](Self::local_workers).
+    #[must_use]
+    pub const fn with_local_workers(mut self, workers: usize) -> Self {
+        self.local_workers = workers;
         self
     }
 
@@ -2226,6 +2243,7 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            local_workers: config.local_workers,
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
             quirks: config.quirks,
@@ -2256,6 +2274,7 @@ struct Parts<'env> {
     stream_cq_reserve: u32,
     repeaters: u32,
     workers: usize,
+    local_workers: usize,
     /// Whether `CpuBound` is allowed.
     #[cfg(feature = "rayon")]
     cpu: bool,
@@ -2283,7 +2302,8 @@ impl<'env> Parts<'env> {
         let pool = if self.workers > 0 {
             let remote = Arc::clone(&remote);
             let process = self.pcb.blocking_pool();
-            Some(Pool::start(scope, process, self.workers, cap_usize, remote, self.quirks)?)
+            let workers = (self.workers, self.local_workers);
+            Some(Pool::start(scope, process, workers, cap_usize, remote, self.quirks)?)
         } else {
             None
         };

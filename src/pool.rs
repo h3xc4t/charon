@@ -288,6 +288,17 @@ enum Work {
 }
 
 impl Work {
+    /// Whether the work may wait without bound (Q5, Q11).
+    const fn may_wait(&self) -> bool {
+        match *self {
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::ResolveDns { .. } => true,
+            Self::RawFcntl { may_block, .. } => may_block,
+            Self::RawIoctl { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
         #[cfg(target_os = "linux")]
@@ -808,8 +819,10 @@ pub(crate) struct Pool {
     route: Arc<Route>,
     /// Jobs queued whose result this side has not received.
     outstanding: usize,
-    /// Whether the workers are the process's, shared with other engines.
-    process: bool,
+    /// The engine's own workers' queue, for work that may wait without
+    /// bound: the same as `jobs` without the process's workers, and `None`
+    /// with them but no [`Config::local_workers`](crate::engine::Config::local_workers).
+    local: Option<Sender<Job>>,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
     /// Whether a commit can map its pages so that a shortage fails it:
@@ -823,8 +836,9 @@ pub(crate) struct Pool {
 
 impl Pool {
     /// The engine's pool for `capacity` slots: the process's workers if
-    /// `process` was built with them, else `workers` threads of its own in
-    /// `scope`, with a queue of one job per slot.
+    /// `process` was built with them, plus `local` threads of its own in
+    /// `scope` for the work those decline; else `workers` threads of its
+    /// own. An engine's own queue holds one job per slot.
     ///
     /// # Errors
     ///
@@ -832,19 +846,27 @@ impl Pool {
     pub(crate) fn start<'scope>(
         scope: &'scope Scope<'scope, '_>,
         process: &ProcessPool,
-        workers: usize,
+        (workers, local): (usize, usize),
         capacity: usize,
         remote: Arc<RemoteShared>,
         quirks: Quirks,
     ) -> Result<Self, Error> {
-        let (jobs, shared) = if let Some(jobs) = process.jobs() {
-            (jobs?, true)
-        } else {
+        let own = |count| -> Result<Option<Sender<Job>>, Error> {
+            if count == 0 {
+                return Ok(None);
+            }
             let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
-            start_workers(workers, &queue, |builder, worker| {
+            start_workers(count, &queue, |builder, worker| {
                 builder.spawn_scoped(scope, move || worker.run()).map(drop)
             })?;
-            (jobs, false)
+            Ok(Some(jobs))
+        };
+        let (jobs, local) = if let Some(shared) = process.jobs() {
+            (shared?, own(local)?)
+        } else {
+            // The engine starts no pool without workers.
+            let jobs = own(workers)?.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+            (jobs.clone(), Some(jobs))
         };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
         let states = (0..capacity).map(|_| AtomicU8::new(QUEUED)).collect();
@@ -859,7 +881,7 @@ impl Pool {
             results,
             route: Arc::new(Route { states, done, remote }),
             outstanding: 0,
-            process: shared,
+            local,
             quirks,
             populates,
             names,
@@ -868,12 +890,12 @@ impl Pool {
 
     /// Whether the pool takes name lookups: where it can run one, and
     /// only with [`Quirks::DNS_MAY_BLOCK`] (Q5), since a lookup may wait
-    /// without bound; never on the process's workers, whose other engines
-    /// did not opt in to waiting behind it.
+    /// without bound; only on the engine's own workers, never on the
+    /// process's, whose other engines did not opt in to waiting behind it.
     const fn resolves(&self) -> bool {
         cfg!(any(target_os = "linux", kqueue))
             && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
-            && !self.process
+            && self.local.is_some()
     }
 
     /// FreeBSD reservations can allocate part of the range before failing at a limit.
@@ -941,9 +963,9 @@ impl Pool {
 
     /// Whether the pool takes raw controls that may wait: on Unix, with
     /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11, P8), and, as for
-    /// [`resolves`](Self::resolves), not on the process's workers.
+    /// [`resolves`](Self::resolves), only on the engine's own workers.
     const fn raw_may_block(&self) -> bool {
-        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && !self.process
+        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && self.local.is_some()
     }
 
     /// The descriptor for a raw control (`fcntl(2)`, `ioctl(2)`), or `None`
@@ -981,8 +1003,14 @@ impl Pool {
         // An engine's own queue holds a job per slot, so it is never full
         // and fails only if every worker is gone; the process's is full
         // when the engines on it have queued that many jobs.
+        // Work that may wait goes to the engine's own workers, which the
+        // pool accepts it only with (`resolves`, `raw_may_block`).
+        let queue = match (work.may_wait(), &self.local) {
+            (true, Some(local)) => local,
+            _ => &self.jobs,
+        };
         let job = Job { cookie, work, route: Arc::clone(&self.route) };
-        match self.jobs.try_send(job) {
+        match queue.try_send(job) {
             Ok(()) => {
                 self.outstanding = self.outstanding.saturating_add(1);
                 Start::Accepted
@@ -1313,7 +1341,7 @@ mod tests {
             // An idle worker and no jobs: only the wakeup can arrive. (The
             // engine never starts a pool without workers.)
             let mut pool =
-                Pool::start(scope, &process, 1, 1, remote, Quirks::empty()).expect("pool");
+                Pool::start(scope, &process, (1, 0), 1, remote, Quirks::empty()).expect("pool");
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(20));
                 wake.send(()).expect("waiter alive");
@@ -1344,8 +1372,8 @@ mod tests {
             Some(Running { jobs, threads: Vec::new() });
         thread::scope(|scope| {
             let mut pool =
-                Pool::start(scope, &process, 0, 2, remote, Quirks::empty()).expect("pool");
-            assert!(pool.process);
+                Pool::start(scope, &process, (0, 0), 2, remote, Quirks::empty()).expect("pool");
+            assert!(pool.local.is_none());
             let socket = || Work::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Datagram };
             let cookie =
                 |slot| CompletionCookie::for_slot(SyscallOpKind::Socket, u24::new(slot), 0);
@@ -1368,5 +1396,39 @@ mod tests {
             drop(pool);
             drop(process);
         });
+    }
+
+    /// Dropping the engine's side waits for a job a worker has not yet
+    /// reported: without that barrier the queue would still hold it.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_waits_for_outstanding_jobs() {
+        use arbitrary_int::u24;
+        let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+        let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
+        let mut process = ProcessPool::new();
+        process.share(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+        *process.running.get_mut().expect("unpoisoned") =
+            Some(Running { jobs, threads: Vec::new() });
+        thread::scope(|scope| {
+            let mut pool =
+                Pool::start(scope, &process, (0, 0), 1, remote, Quirks::empty()).expect("pool");
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Socket, u24::new(0), 0);
+            let work = Work::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Datagram };
+            assert!(matches!(pool.enqueue(cookie, work), Start::Accepted));
+            pool.cancel(cookie);
+            let delayed = queue.clone();
+            let spawn = |builder: thread::Builder, worker: Worker| {
+                builder.spawn(move || worker.run()).map(drop)
+            };
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                start_workers(1, &delayed, spawn).expect("worker");
+            });
+            drop(pool);
+            assert!(queue.is_empty(), "the job ran before the drop returned");
+        });
+        drop(process);
     }
 }

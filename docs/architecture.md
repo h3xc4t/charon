@@ -84,8 +84,10 @@ bounded job queue, for every engine on it, when the first such engine
 starts, and joins them when it drops. Each job carries its engine's route:
 slot states, results channel and wakeup. An engine's `Pool` waits in `Drop`
 for every result it has not received, so buffers outlive the job either way.
-A full shared queue rejects with `Busy`. The shared workers decline work
-that may wait without bound (Q5, Q11). Hardware capability probes
+A full shared queue rejects with `Busy`. The shared workers never run work
+that may wait without bound (Q5, Q11). `Config::local_workers` gives an
+engine scoped threads of its own beside them, which take that work; all
+other pool work still uses the shared queue. Hardware capability probes
 record actual support. Protocol offloads also require per-descriptor checks.
 
 ## Ownership and memory
