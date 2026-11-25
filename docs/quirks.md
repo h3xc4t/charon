@@ -43,7 +43,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q11) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
 | `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q11, on a registered target; tested on every Linux primary (`hazmat`) |
 | `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | `charon::hazmat::ioctl` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawIoctl`; pool only behind Q11, on a registered target; built on Unix, tested on every Linux primary (`hazmat`); Windows (`DeviceIoControl`) planned |
-| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: the 16 command bytes of a 64-byte entry (128-byte entries not offered), an optional writable buffer in `addr` and `len`, held by the engine until the terminal completion; io_uring only, `Unsupported` elsewhere; tested on io_uring (`uring_commands_reach_the_driver`, `SOCKET_URING_OP_SIOCINQ`) |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` or `uring_cmd128` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: 16 or 80 command bytes, plus an optional writable buffer held until terminal completion. Wide commands require probed mixed-width io_uring support. Both are exercised by native `SOCKET_URING_OP_SIOCINQ` test fixtures. |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
 does not own, which may be a live Rust value. The pinned-slab case is T2
@@ -117,7 +117,12 @@ the suppression cases remains open.
 
 On Unix the system resolver runs synchronously on a worker and may wait
 indefinitely. Cancellation can prevent a queued lookup from starting.
-Windows IOCP uses `GetAddrInfoExW`.
+Windows IOCP uses `GetAddrInfoExW` with a 30-second provider wait.
+A lookup the provider aborts without an engine cancellation fails with
+`TimedOut`, keeping Winsock's code. Cancellation of a pending lookup discards its result when the completion
+packet arrives. Teardown drains that packet before releasing the lookup record.
+Winsock's optional cancellation handle expires at callback entry, so Charon
+leaves it unset.
 
 | Choice | Behaviour | Cost |
 |---|---|---|

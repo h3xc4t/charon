@@ -88,6 +88,7 @@ struct Prepared {
     /// (`OP_READV_FIXED`, `OP_WRITEV_FIXED`), written directly to mmap'd ring
     /// memory without forming an invalid `IoringOp` enum value.
     raw_opcode: Option<u8>,
+    extra: Option<[u8; 64]>,
     dirs: Dirs,
     #[cfg(test)]
     fixed_vectored: bool,
@@ -99,11 +100,17 @@ const OP_READV_FIXED: u8 = 60;
 /// `IORING_OP_WRITEV_FIXED` (Linux 6.15).
 const OP_WRITEV_FIXED: u8 = 61;
 
+/// Mixed-width SQE constants from Linux's `include/uapi/linux/io_uring.h`.
+const SQE_MIXED: IoringSetupFlags = IoringSetupFlags::from_bits_retain(1 << 19);
+const OP_URING_CMD128: u8 = 64;
+
 /// Buffer group identifier used for the driver's single multishot provided
 /// buffer ring.
 const STREAM_BGID: u16 = 0;
 
 const _: () = assert!(core::mem::offset_of!(io_uring_sqe, opcode) == 0);
+const _: () = assert!(size_of::<io_uring_sqe>() == 64);
+const _: () = assert!(core::mem::offset_of!(io_uring_sqe, addr3_or_cmd) == 48);
 
 impl core::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -177,6 +184,7 @@ struct Ring {
     /// Whether `io_uring_enter` takes a timeout (`IORING_FEAT_EXT_ARG`,
     /// Linux 5.11).
     ext_arg: bool,
+    mixed_sqe: bool,
     sqes: *mut io_uring_sqe,
     cq_head: *const AtomicU32,
     cq_tail: *const AtomicU32,
@@ -189,13 +197,13 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(entries: u32) -> Result<Self, Errno> {
+    fn new(entries: u32, extra_flags: IoringSetupFlags) -> Result<Self, Errno> {
         let mut params = io_uring_params::default();
         // A completion queue four times the submission queue, so that
         // `capacity` (three entries per operation) does not fall below it,
         // up to the kernel's limit. No `CLAMP`: an oversized ring fails
         // instead of quietly shrinking (the engine rejects one first).
-        params.flags = IoringSetupFlags::CQSIZE;
+        params.flags = IoringSetupFlags::CQSIZE | extra_flags;
         params.cq_entries = entries.saturating_mul(4).min(MAX_CQ_ENTRIES);
         // SAFETY: `params` is a valid parameter block asking only for the
         // queue sizes, so the call has no effect beyond creating the ring.
@@ -223,6 +231,8 @@ impl Ring {
             sq_entries: params.sq_entries,
             cq_entries: params.cq_entries,
             ext_arg: params.features.contains(IoringFeatureFlags::EXT_ARG),
+            mixed_sqe: params.flags.contains(SQE_MIXED)
+                && params.features.contains(IoringFeatureFlags::CQE_SKIP),
             sqes: entries_map.at(0),
             cq_head: cq_map.at(params.cq_off.head),
             cq_tail: cq_map.at(params.cq_off.tail),
@@ -473,26 +483,64 @@ impl Ring {
     ///
     /// Memory the SQE points at must stay valid until the operation's CQE
     /// has been popped.
-    unsafe fn stage_raw(&mut self, sqe: io_uring_sqe, raw_opcode: Option<u8>) -> Result<(), Errno> {
-        self.make_room(1).ok_or(Errno::BUSY)?;
+    unsafe fn stage_raw(
+        &mut self,
+        sqe: io_uring_sqe,
+        raw_opcode: Option<u8>,
+        extra: Option<[u8; 64]>,
+    ) -> Result<(u32, u32), Errno> {
         let start = self.sq_tail().load(Ordering::Relaxed);
-        let index = start & self.sq_mask;
+        let width: u32 = if extra.is_some() { 2 } else { 1 };
+        let pad = width == 2 && start & self.sq_mask == self.sq_mask;
+        self.make_room(width.saturating_add(u32::from(pad))).ok_or(Errno::BUSY)?;
+        if pad {
+            let nop = io_uring_sqe {
+                opcode: IoringOp::Nop,
+                flags: IoringSqeFlags::CQE_SKIP_SUCCESS,
+                // A failed NOP can still produce a CQE.
+                user_data: io_uring_user_data::from_u64(
+                    CompletionCookie::internal(PADDING).raw_value(),
+                ),
+                ..io_uring_sqe::default()
+            };
+            // SAFETY: the reserved slot is free, and the NOP holds no pointers.
+            unsafe { self.write_entry(start, nop, None) };
+        }
+        let command = start.wrapping_add(u32::from(pad));
+        // SAFETY: the command slots are reserved and the caller keeps SQE pointers live.
+        unsafe { self.write_entry(command, sqe, raw_opcode) };
+        if let Some(extra) = extra {
+            let index = command.wrapping_add(1) & self.sq_mask;
+            let slot = usize_from(index);
+            let entry = self.sqes.wrapping_add(slot).cast::<[u8; 64]>();
+            // SAFETY: the second contiguous slot is reserved and the tail has not published it.
+            unsafe { entry.write(extra) };
+            // SAFETY: the matching SQ array position is in range and still unpublished.
+            unsafe { self.sq_array.wrapping_add(slot).write(index) };
+        }
+        // Release publishes the whole command and any padding to the kernel.
+        self.sq_tail().store(command.wrapping_add(width), Ordering::Release);
+        Ok((command, width))
+    }
+
+    /// Writes an unpublished SQE into a reserved submission slot.
+    ///
+    /// # Safety
+    ///
+    /// The slot must be free, and any pointers must meet the contract of
+    /// [`Self::stage_raw`].
+    const unsafe fn write_entry(&self, position: u32, sqe: io_uring_sqe, raw_opcode: Option<u8>) {
+        let index = position & self.sq_mask;
         let slot = usize_from(index);
         let entry = self.sqes.wrapping_add(slot);
-        // SAFETY: `index` is below the entry count of the SQE array, and the
-        // kernel does not read the slot before the tail moves past it.
+        // SAFETY: the masked index is in range and the caller reserved this slot.
         unsafe { entry.write(sqe) };
         if let Some(opcode) = raw_opcode {
-            // SAFETY: `offset_of!(io_uring_sqe, opcode) == 0` is verified at
-            // compile time, and the mmap slot is written before `sq_tail`
-            // publishes it; Rust never reads back `sqe.opcode` afterwards.
+            // SAFETY: the opcode lives at byte zero, which Rust will not read as an enum.
             unsafe { entry.cast::<u8>().write(opcode) };
         }
-        // SAFETY: as above, for the index array.
+        // SAFETY: the matching index array entry is still unpublished.
         unsafe { self.sq_array.wrapping_add(slot).write(index) };
-        // Release publishes the entry to the kernel.
-        self.sq_tail().store(start.wrapping_add(1), Ordering::Release);
-        Ok(())
     }
 
     /// Hands every staged entry to the kernel.
@@ -536,7 +584,7 @@ impl Ring {
     /// has been popped (or, on `Err`, until this call returns).
     unsafe fn push(&mut self, sqe: io_uring_sqe) -> Result<(), Errno> {
         // SAFETY: forwarded from the caller; no raw opcode override.
-        unsafe { self.push_raw(sqe, None) }
+        unsafe { self.push_raw(sqe, None, None) }
     }
 
     /// Like `push`, supporting a raw byte `opcode` override.
@@ -544,15 +592,22 @@ impl Ring {
     /// # Safety
     ///
     /// Same as `push`.
-    unsafe fn push_raw(&mut self, sqe: io_uring_sqe, raw_opcode: Option<u8>) -> Result<(), Errno> {
+    unsafe fn push_raw(
+        &mut self,
+        sqe: io_uring_sqe,
+        raw_opcode: Option<u8>,
+        extra: Option<[u8; 64]>,
+    ) -> Result<(), Errno> {
         let start = self.sq_tail().load(Ordering::Relaxed);
         // SAFETY: forwarded from the caller.
-        unsafe { self.stage_raw(sqe, raw_opcode) }?;
+        let (command, width) = unsafe { self.stage_raw(sqe, raw_opcode, extra) }?;
         let entered = self.enter(self.pending(), 0);
-        if !self.consumed(start, 1) {
-            // Not consumed: take the entry back so it is never submitted
-            // behind the caller's back.
-            self.unstage(start);
+        if !self.consumed(command, width) {
+            // The kernel may have consumed just the padding. Withdraw only
+            // the suffix it did not see, so the caller can reclaim its pointers.
+            let rollback =
+                if command != start && self.consumed(start, 1) { command } else { start };
+            self.unstage(rollback);
             return Err(entered.err().unwrap_or(Errno::AGAIN));
         }
         Ok(())
@@ -577,6 +632,7 @@ impl Ring {
 /// Tags of the driver's own operations.
 const CANCEL: u8 = 0;
 const WAKE: u8 = 1;
+const PADDING: u8 = 2;
 
 /// Most buffers the kernel lets one ring register (`IORING_MAX_REG_BUFFERS`).
 const MAX_BUFFERS: u32 = 1 << 14;
@@ -682,7 +738,13 @@ impl<'env> Driver<'env> {
         stream_buffer_size: usize,
         eventfd: BorrowedFd<'env>,
     ) -> Result<Self, Error> {
-        let ring = Ring::new(entries.max(4))?;
+        let entries = entries.max(4);
+        let ring = if cfg!(charon_hazmat) {
+            Ring::new(entries, SQE_MIXED)
+                .or_else(|_| Ring::new(entries, IoringSetupFlags::empty()))?
+        } else {
+            Ring::new(entries, IoringSetupFlags::empty())?
+        };
         let opcodes = ring.supported_opcodes()?;
         let files = files.max(1);
         // Without a table the descriptor itself serves, so a refusal only
@@ -806,6 +868,12 @@ impl<'env> Driver<'env> {
         self.opcodes.get(usize::from(op as u8)).copied().unwrap_or(false)
     }
 
+    /// Whether an 80-byte command can be submitted without widening short commands.
+    pub(crate) fn wide_commands(&self) -> bool {
+        self.ring.mixed_sqe
+            && self.opcodes.get(usize::from(OP_URING_CMD128)).copied().unwrap_or(false)
+    }
+
     /// Builds the entry for `request`, or says why there is none.
     #[expect(
         clippy::too_many_lines,
@@ -818,6 +886,7 @@ impl<'env> Driver<'env> {
         let mut sqe = io_uring_sqe::default();
         let mut dirs: Dirs = [None, None];
         let mut raw_opcode = None;
+        let mut extra = None;
         #[cfg(test)]
         let mut fixed_vectored = false;
         match *request {
@@ -983,7 +1052,23 @@ impl<'env> Driver<'env> {
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
             Request::RawUringCmd { target, cmd_op, cmd, buf } => {
-                set_uring_cmd(&mut sqe, target, cmd_op, cmd, buf);
+                use crate::sys::fcntl::UringPayload;
+
+                let first = match cmd {
+                    UringPayload::Short(bytes) => bytes,
+                    UringPayload::Wide(bytes) => {
+                        self.wide_commands().ok_or(Start::Declined)?;
+                        let (first, tail) = bytes
+                            .split_first_chunk::<16>()
+                            .ok_or(Start::Rejected(Errno::INVAL.into()))?;
+                        raw_opcode = Some(OP_URING_CMD128);
+                        let tail =
+                            tail.as_array::<64>().ok_or(Start::Rejected(Errno::INVAL.into()))?;
+                        extra = Some(*tail);
+                        *first
+                    }
+                };
+                set_uring_cmd(&mut sqe, target, cmd_op, first, buf);
             }
             // No opcode: the resolver runs in user space; none maps.
             // `Bind` and `Listen` run `Inline` (their opcodes are planned).
@@ -1014,6 +1099,7 @@ impl<'env> Driver<'env> {
         Ok(Prepared {
             sqe,
             raw_opcode,
+            extra,
             dirs,
             #[cfg(test)]
             fixed_vectored,
@@ -1277,8 +1363,8 @@ impl<'env> Driver<'env> {
         }
         // SAFETY: as in `start`; the engine only stages operations whose
         // targets outlive the staging (`'static` borrows or registered).
-        match unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode) } {
-            Ok(()) => {
+        match unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode, prepared.extra) } {
+            Ok(_) => {
                 #[cfg(test)]
                 if prepared.fixed_vectored {
                     let next = self.fixed_vectored_transfers.get().saturating_add(1);
@@ -1313,7 +1399,7 @@ impl<'env> Driver<'env> {
             _ => { false }
         };
         // SAFETY: as in `stage`. Room was made above.
-        unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode) }
+        unsafe { self.ring.stage_raw(prepared.sqe, prepared.raw_opcode, prepared.extra) }
             .map_err(|errno| Start::Rejected(errno.into()))?;
         Ok(is_fixed)
     }
@@ -1339,11 +1425,14 @@ impl<'env> Driver<'env> {
         #[cfg(test)]
         let fixed_before = self.fixed_transfers.get();
         for (cookie, request) in chain.clone() {
-            if let Err(start) = self.prepare(cookie, request) {
-                #[cfg(test)]
-                self.fixed_transfers.set(fixed_before);
-                return start;
-            }
+            let status = match self.prepare(cookie, request) {
+                Ok(prepared) if prepared.extra.is_none() => continue,
+                Ok(_) => Start::Declined,
+                Err(start) => start,
+            };
+            #[cfg(test)]
+            self.fixed_transfers.set(fixed_before);
+            return status;
         }
         #[cfg(test)]
         self.fixed_transfers.set(fixed_before);
@@ -1447,7 +1536,7 @@ impl DriverTrait for Driver<'_> {
         }
         // SAFETY: buffers, paths, iovecs and the timespec the SQE points at
         // belong to the operation's engine slot until its CQE is reported.
-        match unsafe { self.ring.push_raw(prepared.sqe, prepared.raw_opcode) } {
+        match unsafe { self.ring.push_raw(prepared.sqe, prepared.raw_opcode, prepared.extra) } {
             Ok(()) => {
                 #[cfg(test)]
                 if prepared.fixed_vectored {
@@ -1531,15 +1620,25 @@ impl Driver<'_> {
     /// Moves every completion entry into `out` and re-arms the wakeup.
     fn collect(&mut self, out: &mut VecDeque<Event>) {
         while let Some((user_data, res, flags)) = self.ring.pop() {
-            let cookie = CompletionCookie::new_with_raw_value(user_data);
-            if !cookie.is_internal() {
-                out.extend(self.terminal(cookie, res, flags));
-            } else if cookie.kind_index() == WAKE {
-                self.wake_armed = false;
-                self.drain_wake();
-            }
+            self.on_cqe(out, user_data, res, flags);
         }
         self.arm_wake();
+    }
+
+    fn on_cqe(
+        &mut self,
+        out: &mut VecDeque<Event>,
+        user_data: u64,
+        res: i32,
+        flags: IoringCqeFlags,
+    ) {
+        let cookie = CompletionCookie::new_with_raw_value(user_data);
+        if !cookie.is_internal() {
+            out.extend(self.terminal(cookie, res, flags));
+        } else if cookie.kind_index() == WAKE {
+            self.wake_armed = false;
+            self.drain_wake();
+        }
     }
 
     /// The event for an operation's completion entry, if it is the last
@@ -2039,6 +2138,95 @@ fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[cfg(charon_hazmat)]
+    #[test]
+    fn mixed_width_staging_keeps_all_bytes_and_filters_failed_padding() {
+        use arbitrary_int::u24;
+        use rustix::event::{EventfdFlags, eventfd};
+
+        let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
+        let Ok(mut driver) = Driver::new(4, 0, 0, 0, 0, wake.as_fd()) else {
+            return;
+        };
+        // Exercise staging on older kernels too. This ring has no SQPOLL
+        // and the test withdraws each wide command before the next enter.
+        driver.ring.mixed_sqe = true;
+        *driver.opcodes.get_mut(usize::from(OP_URING_CMD128)).expect("opcode index") = true;
+        let target = Target { descriptor: wake.as_fd(), registered: None };
+        let cmd: [u8; 80] =
+            core::array::from_fn(|i| u8::try_from(i).expect("payload offset").wrapping_add(1));
+        let request = Request::RawUringCmd {
+            target,
+            cmd_op: 0,
+            cmd: crate::sys::fcntl::UringPayload::Wide(cmd),
+            buf: None,
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::RawUringCmd, u24::new(1), 0);
+        let start = driver.ring.sq_tail().load(Ordering::Relaxed);
+        assert_ne!(start & driver.ring.sq_mask, driver.ring.sq_mask);
+        assert_wide_staging(&mut driver, &request, cookie, &cmd, false);
+
+        // Advance the producer with pointer-free NOPs until the next
+        // wide entry needs padding. Neither test command enters the kernel.
+        while driver.ring.sq_tail().load(Ordering::Relaxed) & driver.ring.sq_mask
+            != driver.ring.sq_mask
+        {
+            let nop = io_uring_sqe { opcode: IoringOp::Nop, ..io_uring_sqe::default() };
+            // SAFETY: the SQE has no pointers.
+            unsafe { driver.ring.push(nop) }.expect("advance SQ");
+        }
+        assert_wide_staging(&mut driver, &request, cookie, &cmd, true);
+    }
+
+    #[cfg(charon_hazmat)]
+    fn assert_wide_staging(
+        driver: &mut Driver<'_>,
+        request: &Request<'_>,
+        cookie: CompletionCookie,
+        cmd: &[u8; 80],
+        padded: bool,
+    ) {
+        let start = driver.ring.sq_tail().load(Ordering::Relaxed);
+        core::assert_matches!(driver.stage(cookie, request), Start::Accepted);
+        let ring = &driver.ring;
+        let command = start.wrapping_add(u32::from(padded));
+        assert_eq!(ring.sq_tail().load(Ordering::Relaxed), command.wrapping_add(2));
+        let first = ring.sqes.wrapping_add(usize_from(command & ring.sq_mask)).cast::<u8>();
+        let second = ring.sqes.wrapping_add(usize_from(command.wrapping_add(1) & ring.sq_mask));
+        // SAFETY: these bytes were initialized by stage. The command has
+        // not been submitted and its opcode must be read as a raw byte.
+        let opcode = unsafe { first.read() };
+        // SAFETY: the first slot's 16 command bytes are initialized.
+        let first_cmd = unsafe {
+            first
+                .wrapping_add(core::mem::offset_of!(io_uring_sqe, addr3_or_cmd))
+                .cast::<[u8; 16]>()
+                .read()
+        };
+        // SAFETY: stage initialized the entire second slot as bytes.
+        let second_cmd = unsafe { second.cast::<[u8; 64]>().read() };
+        let (expected_first, expected_second) = cmd.split_first_chunk::<16>().expect("payload");
+        assert_eq!(opcode, OP_URING_CMD128);
+        assert_eq!(&first_cmd, expected_first);
+        assert_eq!(&second_cmd, expected_second);
+
+        ring.unstage(start);
+        if padded {
+            let padding = ring.sqes.wrapping_add(usize_from(start & ring.sq_mask));
+            // SAFETY: stage initialized the padding as an ordinary NOP SQE.
+            let padding = unsafe { padding.read() };
+            let mut events = VecDeque::new();
+            driver.on_cqe(
+                &mut events,
+                padding.user_data.u64_(),
+                Errno::ACCESS.raw_os_error().saturating_neg(),
+                IoringCqeFlags::empty(),
+            );
+            assert!(events.is_empty(), "padding failure reached the engine");
+            assert_eq!(padding.user_data.u64_(), CompletionCookie::internal(PADDING).raw_value());
+        }
+    }
 
     /// The command number goes in `cmd_op`, the 16 command bytes in the
     /// kernel's `cmd` area (`addr3` and the pad after it) in order, and the

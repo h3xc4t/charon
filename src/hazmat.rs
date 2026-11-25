@@ -49,8 +49,7 @@ pub const unsafe fn ioctl(request: IoctlRequest, arg: RawArg) -> IoctlCall {
 /// One `IORING_OP_URING_CMD` command for
 /// [`SyscallOp::RawUringCmd`](crate::op::SyscallOp::RawUringCmd):
 /// `cmd_op` and the 16 command bytes of a submission entry, in the
-/// layout the target's driver defines. Commands that need the 80 bytes of
-/// a 128-byte entry are not offered.
+/// layout the target's driver defines.
 ///
 /// # Safety
 ///
@@ -63,5 +62,18 @@ pub const unsafe fn ioctl(request: IoctlRequest, arg: RawArg) -> IoctlCall {
 /// then.
 #[must_use]
 pub const unsafe fn uring_cmd(cmd_op: u32, cmd: [u8; 16]) -> UringCmd {
-    UringCmd { cmd_op, cmd }
+    UringCmd { cmd_op, cmd: crate::sys::fcntl::UringPayload::Short(cmd) }
+}
+
+/// One 80-byte command for a mixed-width io_uring submission queue.
+///
+/// Submission returns the operation intact with `Unsupported` if the kernel
+/// lacks the mixed-width mode or opcode, or for a directly submitted chain.
+///
+/// # Safety
+///
+/// The obligations of [`uring_cmd`] apply to the entire payload.
+#[must_use]
+pub const unsafe fn uring_cmd128(cmd_op: u32, cmd: [u8; 80]) -> UringCmd {
+    UringCmd { cmd_op, cmd: crate::sys::fcntl::UringPayload::Wide(cmd) }
 }

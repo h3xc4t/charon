@@ -747,7 +747,7 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
         cmd_op: u32,
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
-        cmd: [u8; 16],
+        cmd: fcntl::UringPayload,
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
         buf: Option<RawBuf>,
     },

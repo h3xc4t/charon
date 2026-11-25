@@ -36,20 +36,19 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::cell::Cell;
 use core::mem::offset_of;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 
-use portable_atomic::{AtomicBool, Ordering};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExCancel, GetAddrInfoExW, NS_ALL, SOCK_STREAM,
-    WSA_IO_PENDING,
+    ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExW, NS_ALL, SOCK_STREAM, TIMEVAL, WSA_IO_PENDING,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_SEGMENT_ELEMENT, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{
@@ -200,16 +199,8 @@ struct Lookup {
     port: *const OwnedHandle,
     /// Where Windows puts the list of results.
     result: *mut ADDRINFOEXW,
-    /// The handle `GetAddrInfoExCancel` takes, valid until the routine
-    /// runs or a cancel is asked for.
-    cancel: HANDLE,
-    /// Whether `cancel` is spent: the routine ran, or a cancel was asked
-    /// for. A cancel calls `GetAddrInfoExCancel` at most once, and never
-    /// once the flag is seen set. The routine can still run between the
-    /// check and the call; Windows documents `WSA_INVALID_HANDLE` for a
-    /// lookup already completed, and says nothing of the handle's value
-    /// being reused meanwhile.
-    spent: AtomicBool,
+    /// Bounds the provider wait when cancellation only discards the result.
+    timeout: TIMEVAL,
     /// The hints and the host, kept until the lookup ends: the
     /// documentation does not say Windows copies them.
     hints: ADDRINFOEXW,
@@ -222,8 +213,7 @@ impl Default for Lookup {
             overlapped: OVERLAPPED::default(),
             port: ptr::null(),
             result: ptr::null_mut(),
-            cancel: ptr::null_mut(),
-            spent: AtomicBool::new(false),
+            timeout: TIMEVAL { tv_sec: 30, tv_usec: 0 },
             hints: ADDRINFOEXW::default(),
             host: [0; lookup::HOST_UNITS],
         }
@@ -242,13 +232,6 @@ const fn field<T>(record: *mut Lookup, offset: usize) -> *mut T {
 /// the post, after which the driver may reuse it, and cannot unwind.
 unsafe extern "system" fn resolved(error: u32, _bytes: u32, overlapped: *const OVERLAPPED) {
     let record = overlapped.cast_mut().cast::<Lookup>();
-    {
-        // SAFETY: the record is live until the driver takes the packet
-        // posted below, and the flag is only ever shared.
-        let spent = unsafe { &*field::<AtomicBool>(record, offset_of!(Lookup, spent)) };
-        // Release: pairs with the Acquire in `Driver::cancel`.
-        spent.store(true, Ordering::Release);
-    }
     // SAFETY: written by `start_lookup` before the lookup began, and not
     // written again until the packet below is taken.
     let port = unsafe { field::<*const OwnedHandle>(record, offset_of!(Lookup, port)).read() };
@@ -297,11 +280,12 @@ fn address(entry: &ADDRINFOEXW, port: u16) -> Option<SocketAddr> {
 }
 
 /// A lookup in flight, by engine slot: where its addresses go, and the
-/// port number they get.
+/// port number they get. Only the engine thread can mark it discarded.
 #[derive(Debug)]
 struct Resolving {
     out: RawAddrs,
     port: u16,
+    discard: Cell<bool>,
 }
 
 struct SegmentList([FILE_SEGMENT_ELEMENT; MAX_SCATTER_PAGES + 1]);
@@ -596,7 +580,11 @@ impl<'env> Driver<'env> {
         let Some(record) = self.lookups.get(index) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
-        if self.resolving.insert(cookie, Resolving { out, port }).is_err() {
+        if self
+            .resolving
+            .insert(cookie, Resolving { out, port, discard: Cell::new(false) })
+            .is_err()
+        {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
 
@@ -629,10 +617,10 @@ impl<'env> Driver<'env> {
                 ptr::null(),
                 field::<ADDRINFOEXW>(record, offset_of!(Lookup, hints)),
                 field::<*mut ADDRINFOEXW>(record, offset_of!(Lookup, result)),
-                ptr::null(),
+                field::<TIMEVAL>(record, offset_of!(Lookup, timeout)),
                 record.cast::<OVERLAPPED>(),
                 Some(resolved),
-                field::<HANDLE>(record, offset_of!(Lookup, cancel)),
+                ptr::null_mut(),
             )
         };
         if code == WSA_IO_PENDING {
@@ -662,14 +650,25 @@ impl<'env> Driver<'env> {
     /// success): stores its addresses and frees Windows' list.
     fn finish_lookup(&mut self, index: usize, error: u32) -> Option<Event> {
         let record = self.lookups.get(index)?;
-        let (cookie, Resolving { out, port }) = self.resolving.remove_slot(index)?;
+        let (cookie, Resolving { out, port, discard }) = self.resolving.remove_slot(index)?;
         // SAFETY: the lookup has ended, so Windows and the routine are done
         // with the record; Windows set the field or left it null.
         let list = unsafe { field::<*mut ADDRINFOEXW>(record, offset_of!(Lookup, result)).read() };
         // Freed whatever the outcome (the routine's documentation).
         let list = NonNull::new(list).map(List);
+        if discard.get() {
+            return Some(Event::canceled(cookie));
+        }
         if error != 0 {
-            return Some(Event::new(cookie, Err(Error::from_win32(error))));
+            let error = Error::from_win32(error);
+            // No cancellation handle is kept, so a provider cancellation of a
+            // lookup the engine did not cancel is its own 30-second wait.
+            let error = if error.kind() == ErrorKind::Canceled {
+                Error::with_os_code(ErrorKind::TimedOut, error.os_code())
+            } else {
+                error
+            };
+            return Some(Event::new(cookie, Err(error)));
         }
         // A success with no list is no address, as on Unix.
         let Some(list) = list else {
@@ -681,26 +680,6 @@ impl<'env> Driver<'env> {
         // has been reported.
         unsafe { out.write(addrs) };
         Some(Event::new(cookie, Ok(found)))
-    }
-
-    /// Asks Windows to end the lookup `cookie` early, once; it then runs
-    /// the routine with `WSA_E_CANCELLED`.
-    fn cancel_lookup(&self, cookie: CompletionCookie) {
-        let index = usize_from(cookie.slot().value());
-        let Some(record) = self.lookups.get(index) else {
-            return;
-        };
-        // SAFETY: the record is live while the lookup is in flight, and the
-        // flag is only ever shared.
-        let spent = unsafe { &*field::<AtomicBool>(record, offset_of!(Lookup, spent)) };
-        // Acquire: pairs with the routine's Release.
-        if spent.swap(true, Ordering::Acquire) {
-            return;
-        }
-        // SAFETY: the handle is the lookup's, and its routine had not run
-        // when the flag was checked. Should it have run since, Windows
-        // reports `WSA_INVALID_HANDLE`, ignored: its packet is on the way.
-        unsafe { GetAddrInfoExCancel(field::<HANDLE>(record, offset_of!(Lookup, cancel))) };
     }
 
     /// Turns one dequeued packet into an event, if it is one of ours.
@@ -864,8 +843,10 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(waiter) = self.waiters.remove(cookie) {
             self.release(waiter.signals);
             self.ready.push_back(Event::canceled(cookie));
-        } else if self.resolving.get(cookie).is_some() {
-            self.cancel_lookup(cookie);
+        } else if let Some(lookup) = self.resolving.get(cookie) {
+            // Winsock's handle lifetime ends at callback entry, which
+            // can race cancellation. Keep the record and discard on reap.
+            lookup.discard.set(true);
         }
     }
 
@@ -903,5 +884,259 @@ impl DriverTrait for Driver<'_> {
         }
         self.timers.expire(out);
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    #![expect(clippy::expect_used, clippy::excessive_nesting, reason = "native IOCP test fixture")]
+
+    use alloc::ffi::CString;
+    use arbitrary_int::u24;
+
+    use super::*;
+
+    use crate::backend::BackendMask;
+    use crate::buf::Heap;
+    use crate::engine::{Config, Engine};
+    use crate::op::{CancelEffect, Done, SocketDomain, SyscallOp, TerminalOutcome};
+    use crate::path::AddrBuf;
+    use crate::process::ProcessControlBlock;
+
+    fn lookup<'e>(host: &str) -> SyscallOp<'e, 'static, Heap> {
+        SyscallOp::ResolveDns {
+            host: CString::new(host).expect("host").into(),
+            port: 443,
+            family: Some(SocketDomain::Ipv4),
+            buf: AddrBuf::new(),
+        }
+    }
+
+    /// Store a real Winsock result and hold its callback until the test releases it.
+    fn pending_lookup(
+        driver: &mut Driver<'_>,
+        cookie: CompletionCookie,
+        out: &AddrBuf,
+        host: &str,
+    ) -> *const OVERLAPPED {
+        let host = CString::new(host).expect("numeric host");
+        let host = lookup::wide_host(&host).expect("UTF-16 host");
+        let mut lookup = Lookup::default();
+        lookup.hints.ai_family = lookup::AF_INET;
+        lookup.hints.ai_socktype = SOCK_STREAM;
+        // SAFETY: a synchronous numeric lookup. The terminated host, hints and
+        // output are valid through the call. Winsock owns the returned list.
+        let result = unsafe {
+            GetAddrInfoExW(
+                host.as_ptr(),
+                ptr::null(),
+                NS_ALL,
+                ptr::null(),
+                &raw const lookup.hints,
+                &raw mut lookup.result,
+                ptr::null(),
+                ptr::null_mut(),
+                None,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert!(!lookup.result.is_null());
+        assert!(
+            driver
+                .resolving
+                .insert(cookie, Resolving { out: out.raw(), port: 443, discard: Cell::new(false) },)
+                .is_ok()
+        );
+        lookup.port = Arc::into_raw(driver.routine_port().expect("lookup port"));
+        let record = driver.lookups.get(usize_from(cookie.slot().value())).expect("lookup slot");
+        // SAFETY: the slot has no lookup in flight, so no provider is accessing it.
+        unsafe { record.write(lookup) };
+        record.cast::<OVERLAPPED>()
+    }
+
+    #[test]
+    fn pending_lookup_cancellation_discards_only_its_own_result() {
+        use std::os::windows::io::AsHandle as _;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let first = AddrBuf::new();
+        let second = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 2, Quirks::empty(), pcb.console(), pcb.winsock());
+        let first_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let second_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(1), 0);
+        let first_callback = pending_lookup(&mut driver, first_cookie, &first, "127.0.0.1");
+        let second_callback = pending_lookup(&mut driver, second_cookie, &second, "127.0.0.2");
+
+        driver.cancel(first_cookie);
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll before callback");
+        assert!(events.is_empty());
+        // SAFETY: both records are initialized and have yet to run their callback.
+        unsafe { resolved(0, 0, first_callback) };
+        // SAFETY: as above, for the other slot.
+        unsafe { resolved(0, 0, second_callback) };
+        driver.poll(&mut events, Wait::No).expect("poll after callbacks");
+        let canceled = events.pop_front().expect("canceled completion");
+        assert_eq!(canceled.cookie, first_cookie);
+        assert_eq!(canceled.result.expect_err("canceled").kind(), ErrorKind::Canceled);
+        assert_eq!(canceled.moved, Moved::Nothing);
+        core::assert_matches!(first.addresses(), []);
+        let completed = events.pop_front().expect("successful completion");
+        assert_eq!(completed.cookie, second_cookie);
+        core::assert_matches!(completed.result, Ok(count) if count > 0);
+        assert_eq!(second.addresses().first(), Some(&SocketAddr::from(([127, 0, 0, 2], 443))));
+        driver.poll(&mut events, Wait::No).expect("poll after reap");
+        assert!(events.is_empty());
+    }
+
+    /// A callback already queued when cancellation arrives is still
+    /// discarded, and the slot's next lookup completes with its own result.
+    #[test]
+    fn queued_callback_is_discarded_and_its_slot_reused() {
+        use std::os::windows::io::AsHandle as _;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        // SAFETY: the record is initialized and has yet to run its callback.
+        unsafe { resolved(0, 0, callback) };
+        driver.cancel(cookie);
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll");
+        let canceled = events.pop_front().expect("canceled completion");
+        assert_eq!(canceled.cookie, cookie);
+        assert_eq!(canceled.result.expect_err("canceled").kind(), ErrorKind::Canceled);
+        assert_eq!(canceled.moved, Moved::Nothing);
+        core::assert_matches!(out.addresses(), []);
+        assert!(events.is_empty());
+
+        let reused = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 1);
+        let callback = pending_lookup(&mut driver, reused, &out, "127.0.0.2");
+        // SAFETY: as above, for the slot's next lookup.
+        unsafe { resolved(0, 0, callback) };
+        driver.poll(&mut events, Wait::No).expect("poll reused slot");
+        let completed = events.pop_front().expect("successful completion");
+        assert_eq!(completed.cookie, reused);
+        core::assert_matches!(completed.result, Ok(count) if count > 0);
+        assert_eq!(out.addresses().first(), Some(&SocketAddr::from(([127, 0, 0, 2], 443))));
+        assert!(events.is_empty());
+    }
+
+    /// A provider abort the engine did not request is the lookup's own
+    /// timeout: it fails as `TimedOut` with Winsock's code and no addresses.
+    #[test]
+    fn provider_abort_fails_as_a_timeout() {
+        use std::os::windows::io::AsHandle as _;
+        use windows_sys::Win32::Networking::WinSock::WSA_E_CANCELLED;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        // SAFETY: the record is initialized and has yet to run its callback.
+        unsafe { resolved(WSA_E_CANCELLED.cast_unsigned(), 0, callback) };
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll");
+        let failed = events.pop_front().expect("failed completion");
+        assert_eq!(failed.cookie, cookie);
+        let error = failed.result.expect_err("timed out");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.os_code(), WSA_E_CANCELLED);
+        core::assert_matches!(out.addresses(), []);
+        assert!(events.is_empty());
+    }
+
+    /// Teardown with a lookup pending keeps its record and the routine's
+    /// port, so a callback after the driver is gone still posts its packet.
+    #[test]
+    fn teardown_leaves_a_pending_lookup_its_record_and_port() {
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let out = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let callback = pending_lookup(&mut driver, cookie, &out, "127.0.0.1");
+        drop(driver);
+        // SAFETY: the driver leaked the record because its lookup was in
+        // flight; the callback has yet to run.
+        unsafe { resolved(0, 0, callback) };
+        let mut entries = [OVERLAPPED_ENTRY::default()];
+        let mut removed = 0;
+        // SAFETY: the port is open and the array holds one entry.
+        let ok = unsafe {
+            GetQueuedCompletionStatusEx(
+                port.as_raw_handle(),
+                entries.as_mut_ptr(),
+                1,
+                &raw mut removed,
+                0,
+                0,
+            )
+        };
+        assert_ne!(ok, 0, "the routine posted its packet");
+        assert_eq!(removed, 1);
+        let [entry] = entries;
+        assert_eq!(entry.lpCompletionKey, RESOLVE_KEY);
+        assert_eq!(entry.lpOverlapped.cast_const(), callback);
+    }
+
+    #[test]
+    fn canceled_lookup_cannot_discard_another_slots_result() {
+        let pcb = ProcessControlBlock::new();
+        let config = Config::default().with_backends(BackendMask::WIN_IOCP).with_capacity(2);
+        Engine::<Heap>::scope(&pcb, &config, |engine| {
+            for _ in 0..16 {
+                let first = engine.submit(lookup("localhost")).expect("first lookup");
+                let second = engine.submit(lookup("127.0.0.2")).expect("second lookup");
+                let first_cookie = first.cookie();
+                let second_cookie = second.cookie();
+                let _canceling = engine.cancel(first);
+                let mut seen = [false; 2];
+                for _ in 0..2 {
+                    let done = engine.wait().expect("wait").expect("lookup completion");
+                    let Done::ResolveDns { buf, .. } = done.done else {
+                        core::assert_matches!(done.done, Done::ResolveDns { .. });
+                        return;
+                    };
+                    if done.cookie == first_cookie {
+                        let [first_seen, _] = &mut seen;
+                        assert!(!*first_seen);
+                        *first_seen = true;
+                        assert!(match done.outcome {
+                            TerminalOutcome::Canceled(CancelEffect::NoEffect) => buf.addresses().is_empty(),
+                            TerminalOutcome::Completed(count) => count > 0,
+                            TerminalOutcome::Canceled(_) | TerminalOutcome::Failed { .. } => false
+                        }, "{:?}", done.outcome);
+                    } else {
+                        let [_, second_seen] = &mut seen;
+                        assert!(!*second_seen);
+                        *second_seen = true;
+                        assert_eq!(done.cookie, second_cookie);
+                        core::assert_matches!(done.outcome, TerminalOutcome::Completed(count) if count > 0);
+                        assert!(buf.addresses().iter().all(|addr| addr.ip() == core::net::Ipv4Addr::new(127, 0, 0, 2)));
+                    }
+                }
+                assert_eq!(seen, [true; 2]);
+                assert!(engine.wait().expect("wait").is_none());
+            }
+            let _drained_on_drop = engine.submit(lookup("localhost")).expect("lookup for teardown");
+        }).expect("IOCP engine");
     }
 }

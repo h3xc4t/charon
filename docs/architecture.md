@@ -191,7 +191,8 @@ signal. Windows console events use the shared process block and a registered
 handler. Signal coalescing and which events reach the default handler depend
 on platform policy. The Unix pool can run blocking name resolution only with
 the relevant opt-in. IOCP uses asynchronous Winsock lookup and posts the
-result to its completion port. See [signal and lookup quirks](quirks.md).
+result to its completion port. Cancellation marks a pending result for discard
+and retains the lookup until the packet arrives. See [signal and lookup quirks](quirks.md).
 
 ## Graphs and streams
 
@@ -235,17 +236,17 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 The [backend follow-up](backend-follow-up.md) records the macOS and FreeBSD
 routes and links to the remaining native verification.
+The [Linux and Windows verification plan](core-linux-windows-plan.md)
+covers typed connect setup, IOCP DNS cancellation and mixed-width io_uring
+commands.
 
-- Offer `RawUringCmd` commands that need 128-byte entries
-  (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
-  Windows (`DeviceIoControl`); see [raw controls](options.md#raw-controls).
+- Offer `RawIoctl` on Windows (`DeviceIoControl`).
+  See [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated
   ancillary data. Verify kqueue identity keys for non-IP families beyond the
   tested Unix-domain sockets.
-- Verify whether IOCP DNS cancellation can target a recycled lookup handle,
-  then settle the required opt-in tier. Current coverage records it as native.
 - Complete typed offsets for descriptor operations, bundled operation/resource
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and

@@ -69,7 +69,7 @@ use crate::op::{
     Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
     SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
 };
-use crate::options::AcceptSetup;
+use crate::options::{AcceptSetup, ConnectSetup};
 use crate::parcel;
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, RawPath, SignalBuf};
 use crate::pool::{self, Pool};
@@ -394,7 +394,7 @@ enum Held<S: KernelSource, P: Phase> {
     Accept {
         setup: Option<AcceptSetup>,
     },
-    Connect,
+    Connect(Option<ConnectSetup>),
     Bind,
     Listen,
     Shutdown,
@@ -498,7 +498,10 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
-            SyscallOp::Connect { .. } => Self::Connect,
+            SyscallOp::Connect { .. } => Self::Connect(None),
+            SyscallOp::ConnectWithSetup { setup, .. } => {
+                Self::Connect(nonempty_connect_setup(setup))
+            }
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
@@ -576,6 +579,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
+            | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
             | SyscallOp::Shutdown { .. }
@@ -630,7 +634,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
             Self::Socket => Held::Socket,
             Self::Accept { setup } => Held::Accept { setup },
-            Self::Connect => Held::Connect,
+            Self::Connect(setup) => Held::Connect(setup),
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
             Self::Shutdown => Held::Shutdown,
@@ -697,7 +701,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
-            | Self::Connect
+            | Self::Connect(_)
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -750,7 +754,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
-            Self::Connect => SyscallOpKind::Connect,
+            Self::Connect(_) => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
             Self::Shutdown => SyscallOpKind::Shutdown,
@@ -802,7 +806,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Recv(_)
             | Self::Send(_)
             | Self::SendZeroCopy(_)
-            | Self::Connect
+            | Self::Connect(_)
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
@@ -914,7 +918,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Fallocate
             | Self::CopyFileRange
             | Self::FusedCopyFileRange { .. }
-            | Self::Connect
+            | Self::Connect(_)
             | Self::OpenAt { .. }
             | Self::Close(_) => FailureEffect::Uncertain,
         }
@@ -938,7 +942,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
             // The driver may have acted on a cancelled command.
-            Self::Connect | Self::RawUringCmd(_) => CancelEffect::Uncertain,
+            Self::Connect(_) | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
             | Self::Write(_)
             | Self::ReadDirect(_)
@@ -1048,7 +1052,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
             Self::Socket => Done::Socket(adopt()),
             Self::Accept { .. } => Done::Accept(adopt()),
-            Self::Connect => Done::Connect,
+            Self::Connect(_) => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
             Self::Shutdown => Done::Shutdown,
@@ -1217,8 +1221,8 @@ struct Flight<'env, S: KernelSource> {
     /// its completion so `unregister` reports `Busy` meanwhile: the kernel
     /// may look a link's file up only when the link starts (assumed, not
     /// pinned; holding is safe either way). A waiting graph node holds
-    /// every one it names until it starts.
-    #[expect(dead_code, reason = "held for its strong count, which `unregister` reads")]
+    /// every one it names until it starts. Post-connect setup holds its
+    /// socket until the options have been applied.
     hold: [Option<Arc<OwnedDescriptor>>; 2],
     /// The registrations it names, each counted in its `flights` until
     /// the completion. Unbranded: a slot outlives no
@@ -1756,7 +1760,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
         SyscallOp::Socket { .. } => Done::Socket(None),
         SyscallOp::Accept { .. } => Done::Accept(None),
-        SyscallOp::Connect { .. } => Done::Connect,
+        SyscallOp::Connect { .. } | SyscallOp::ConnectWithSetup { .. } => Done::Connect,
         SyscallOp::Bind { .. } => Done::Bind,
         SyscallOp::Listen { .. } => Done::Listen,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
@@ -2939,11 +2943,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         ops: [SyscallOp<'env, 'static, S>; N],
     ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
-        // A signal wait is retried by the driver when the kernel gives up
-        // on it (`uring::Driver::terminal`), which a link cannot follow.
+        // A kernel link cannot wait for a retried signal read or for the
+        // engine to apply connect setup after the connect completes.
         if !self.primary.links()
             || !ops.iter().all(|op| self.primary.supports(op.kind()))
-            || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait)
+            || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait || has_connect_setup(op))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
@@ -4111,19 +4115,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
+                // Setup runs on the engine after the backend finishes connecting.
+                let hold = [has_connect_setup(&op).then(|| registration(&request)).flatten(), None];
                 begin_change(&self.reservations, &op);
                 let on = count_flights(&mut self.files, &op);
                 let phase = FlightPhase::Running(Held::submit(op));
                 // Backends that act after `submit` returns hold their own
                 // reference (the kernel's, or `Target::persist`), and
                 // `unregister` hands staged entries over first.
-                vacant.insert(Flight {
-                    backend: Some(backend),
-                    phase,
-                    hold: [None, None],
-                    on,
-                    graph: None,
-                });
+                vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
                 Ok(Ticket::new(cookie))
             }
             Err(error) => Err(Rejected { error, op }),
@@ -4605,9 +4605,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             begin_change(&self.reservations, sys_op);
         }
+        let keep_hold =
+            matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
-            hold: [None, None],
+            hold: if keep_hold { flight.hold } else { [None, None] },
             phase: match flight.phase {
                 FlightPhase::Pending(op) => FlightPhase::Running(held_for_planned_op(op)),
                 other @ (FlightPhase::Running(_)
@@ -6086,6 +6088,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         } else {
             unstarted_outcome(event)
         };
+        Self::apply_connect_setup(&flight, &mut outcome);
         let change = flight.phase.change();
         // SAFETY: this is the operation's terminal event, so its backend
         // holds no pointer into the operation's memory any more, and a
@@ -6119,6 +6122,23 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             outcome
         };
         Some(Completion { cookie, outcome: reported_outcome, done })
+    }
+
+    fn apply_connect_setup(flight: &Flight<'_, S>, outcome: &mut TerminalOutcome) {
+        if matches!(*outcome, TerminalOutcome::Completed { .. })
+            && let FlightPhase::Running(Held::Connect(Some(setup)))
+            | FlightPhase::Canceling(Held::Connect(Some(setup))) = &flight.phase
+        {
+            let applied = flight
+                .hold
+                .first()
+                .and_then(Option::as_deref)
+                .ok_or(Error::new(ErrorKind::BadDescriptor))
+                .and_then(|fd| crate::options::apply_connect(borrow_descriptor(fd), setup));
+            if let Err(error) = applied {
+                *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+            }
+        }
     }
 
     const fn accept_setup_of(phase: &FlightPhase<'_, S>) -> Option<AcceptSetup> {
@@ -6869,6 +6889,14 @@ fn chain_cookies<S: KernelSource, const N: usize>(
     Some(cookies)
 }
 
+fn nonempty_connect_setup(setup: &ConnectSetup) -> Option<ConnectSetup> {
+    (*setup != ConnectSetup::new()).then_some(*setup)
+}
+
+fn has_connect_setup<S: KernelSource>(op: &SyscallOp<'_, '_, S>) -> bool {
+    matches!(op, SyscallOp::ConnectWithSetup { setup, .. } if **setup != ConnectSetup::new())
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
 fn describe<'a, S: KernelSource>(
     op: &SyscallOp<'_, 'a, S>,
@@ -6923,6 +6951,11 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Accept { target, .. } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
             Request::Connect { target: resolve(files, target)?, address }
+        }
+        SyscallOp::ConnectWithSetup { target, address, setup } => {
+            let target = resolve(files, target)?;
+            crate::options::validate_connect(target, setup)?;
+            Request::Connect { target, address }
         }
         SyscallOp::Bind { target, address } => {
             Request::Bind { target: resolve(files, target)?, address }
@@ -7959,6 +7992,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
+            | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
             | SyscallOp::Shutdown { .. }
@@ -8149,7 +8183,8 @@ fn chain_candidate<'a, S: KernelSource>(
     else {
         return None;
     };
-    if matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
+    if matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op))
+        || matches!(planned_granule_change(op, files), Ok(Some(_)) | Err(_))
         || matches!(planned_bounce_plan(files, op, has_copy, has_splice), Ok(Some(_)) | Err(_))
     {
         return None;
@@ -8989,7 +9024,7 @@ mod outcome_tests {
     #[test]
     fn only_connect_cancels_uncertainly() {
         use crate::buf::Heap;
-        assert_eq!(Held::<Heap, Running>::Connect.quiet_cancel(), CancelEffect::Uncertain);
+        assert_eq!(Held::<Heap, Running>::Connect(None).quiet_cancel(), CancelEffect::Uncertain);
         assert_eq!(
             Held::<Heap, Running>::Accept { setup: None }.quiet_cancel(),
             CancelEffect::NoEffect
@@ -8997,7 +9032,7 @@ mod outcome_tests {
         let got = outcome(
             event(Err(CANCELED), Moved::Nothing),
             FailureEffect::NoEffect,
-            Held::<Heap, Running>::Connect.quiet_cancel(),
+            Held::<Heap, Running>::Connect(None).quiet_cancel(),
         );
         assert_eq!(got, TerminalOutcome::Canceled(CancelEffect::Uncertain));
     }

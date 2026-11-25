@@ -164,14 +164,24 @@ impl IoctlCall {
 
 /// One `IORING_OP_URING_CMD` command for
 /// [`SyscallOp::RawUringCmd`](crate::op::SyscallOp::RawUringCmd): the
-/// command number (`cmd_op`) and the 16 bytes a submission entry holds for
-/// it. Only `charon::hazmat::uring_cmd` makes one (T3). Neither `Clone`
+/// command number (`cmd_op`) and its payload. Only the
+/// `charon::hazmat` command constructors make one (T3). Neither `Clone`
 /// nor `Copy`: the caller's word covers one operation.
 #[derive(Debug)]
 #[expect(missing_copy_implementations, reason = "the caller's word covers one operation")]
 pub struct UringCmd {
     pub(crate) cmd_op: u32,
-    pub(crate) cmd: [u8; 16],
+    pub(crate) cmd: UringPayload,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(all(target_os = "linux", charon_hazmat)),
+    expect(dead_code, reason = "only Linux hazmat constructs raw commands")
+)]
+pub(crate) enum UringPayload {
+    Short([u8; 16]),
+    Wide([u8; 80]),
 }
 
 impl UringCmd {
