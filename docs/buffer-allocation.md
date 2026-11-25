@@ -1,73 +1,79 @@
-# Buffer allocation study
+# Buffer allocation plan
 
-**Planned experiment.** Compare uninitialized boxed storage with the current
-zeroed heap for engine-owned graph handoffs. A handoff has a fixed capacity,
-one producing read and an engine-tracked lifetime. Its consumers can use the
-prefix the producer filled. The performance benefit is unmeasured.
+**Planned work.** This page plans how graph handoff buffers are allocated
+and lists which allocation crates and Rust 1.100 APIs apply. Nothing on this
+page has shipped. Crate-wide toolchain adoption is planned in
+[toolchain adoption](toolchain-adoption.md).
 
-## Findings
+## Current behaviour
 
-- **Boxed slices.** In [`Heap::new`](../src/buf.rs), `vec![0; capacity]`
-  initializes the bytes. Converting the vector to a boxed slice discards spare
-  capacity. `Box::<[u8]>::new_uninit_slice(n)` allocates fixed storage as
-  `[MaybeUninit<u8>]`. A short read initializes only its written prefix.
-  Keep the allocation in its original element type through deallocation. The
-  public `Heap` contract permits safe length increases and a mutable byte slice
-  over the full capacity. Those APIs require every byte to be initialized.
-  Direct I/O also needs the explicit alignment supported by `Heap::aligned`.
-  [Box constructors](https://doc.rust-lang.org/std/boxed/struct.Box.html#method.new_uninit_slice)
-  and [Vec conversion](https://doc.rust-lang.org/std/vec/struct.Vec.html#method.into_boxed_slice).
-- **Bytes 1.12.2.** A `BytesMut` view tracks an initialized prefix and spare
-  capacity. `split_off` can divide capacity into disjoint views before a write.
-  Each view could then have its own Charon ownership state. Publishing written
-  bytes with `set_len` requires evidence of initialization. Freezing and
-  slicing can share completed payloads across protocol consumers without a
-  payload copy. A small retained slice can keep the whole allocation alive.
-  Consider an optional adapter when a consumer needs this sharing. Keep kernel
-  ownership, release notifications and permission to recycle in the engine.
-  [BytesMut](https://docs.rs/bytes/1.12.2/bytes/struct.BytesMut.html) and
-  [Bytes](https://docs.rs/bytes/1.12.2/bytes/struct.Bytes.html).
-- **Tokio slab 0.4.12.** Its growable collection reuses integer keys.
-  Charon's [slots](../src/slots.rs) reject stale generations and reserve
-  bounded capacity before submission. Its [page-backed slab](../src/slab.rs)
-  serves aligned memory and registration. Neither use gains a simpler
-  implementation from adopting the collection. [slab API](https://docs.rs/slab/0.4.12/slab/).
-- **bumpalo 3.20.4.** Arena reset fits temporary planner values that all expire
-  together. In-flight operations retire independently. Reset skips destructors
-  for directly allocated values. Profile planner allocations before introducing
-  an arena. [bumpalo allocation and destruction](https://docs.rs/bumpalo/3.20.4/bumpalo/).
-- **Per-allocator collections.** On the Rust 1.100 MSRV, `Allocator`,
-  `Vec::with_capacity_in` and `Box::new_in` support caller-selected
-  allocation. Potential uses include accounting for engine-owned allocations
-  and enforcing an engine budget through fallible paths. The global
-  `Box::new_uninit_slice` is stable. Its custom-allocator and fallible
-  counterparts still require `allocator_ext`. Bumpalo 3.20.4 gates its
-  standard allocator implementation behind a nightly feature. Its stable
-  `allocator-api2` feature implements that crate's separate trait.
-  [Rust 1.100](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/) and
-  [allocator extensions](https://github.com/rust-lang/rust/issues/163177).
+`HandoffPool::new` in [`engine.rs`](../src/engine.rs) allocates
+`Config::handoff_buffers` buffers of `Config::handoff_buffer_size` bytes
+each when the engine starts. The default is 16 buffers of 16 KiB. Each buffer
+is a [`Heap`](../src/buf.rs), and `Heap::new` zeroes it with
+`vec![0; capacity]`. `take` and `give_back` reuse the buffers and never zero
+them again. So zeroing costs one `alloc_zeroed` per buffer at startup and
+nothing in steady state. For large sizes the allocator can hand out pages the
+kernel has already zeroed, so the startup cost can be smaller still.
 
-## Experiment and acceptance
+Because buffers are reused without clearing, a consumer must only see the
+bytes its producer wrote. Two rules keep it that way:
 
-1. Measure the existing [handoff pool](../src/engine.rs) in a release build.
-   Record engine startup, first completed handoff and steady-state reuse
-   separately. Vary buffer size, pool size and the fraction of each buffer
-   written. Use the same backend, workload and allocator for both runs.
-2. Prototype a private boxed handoff allocation. Track capacity and produced
-   length separately. Start each lease with zero readable bytes. Pass a stable
-   raw destination to the kernel and limit every consumer to proven writes.
-   Audit bounce transfers and linked io_uring writes in particular:
-   `graph_write_request` accepts a length override before completion.
-   A pre-submitted consumer needs a backend guarantee that a short producer
-   cancels it. Otherwise submit the consumer after the producer completes.
-3. Exercise full and short reads, EOF, cancellation, partial and uncertain
-   outcomes, and two successive leases where the second receives fewer bytes.
-   Check the destination bytes and length, including for linked and bounce
-   paths. A short or canceled producer must never disclose the previous
-   lease's tail. Release storage only after the kernel and every consumer
-   finish. Check prefix bounds and reuse with Kani, Rust-side access with
-   Miri, and kernel completion semantics on each applicable native backend.
-4. Compare repeated measurements against the baseline, including first-use
-   latency. Adopt the private path only with a reproducible workload benefit
-   and passing safety checks. Record the tested configurations and observed
-   trade-offs before considering a public receive-buffer API.
+- `graph_write_request` limits a consumer to the producer's recorded length,
+  or to the length a linked read is expected to produce.
+- Only `ReadSeekable` producers pass that expected length ahead of
+  completion. `chain_candidate` never links after `RecvSequential`, and a
+  short io_uring read cancels the rest of its link chain.
+
+Tests in [`handoffs.rs`](../src/engine/unix_tests/handoffs.rs) cover short
+receives and short reads. None of them reuses one buffer for two leases, so
+none would catch an old lease's tail reaching a consumer.
+
+## Options
+
+| Option | Verdict | Reason |
+| --- | --- | --- |
+| `Box::<[u8]>::new_uninit_slice` (std) | Stage 3, only if the stage 2 gate passes | It saves only the one-time startup zeroing. It also needs a private type, because `Heap` allows safe `set_len` and full-capacity `as_mut_slice`, and both need initialized bytes. A length bug would then expose freed heap memory rather than the engine's own earlier data. |
+| `core::io::BorrowedBuf` | Reject until stable | It is the std vocabulary for initialized-prefix tracking, but it is still unstable (`core_io_borrowed_buf`, [#117693](https://github.com/rust-lang/rust/issues/117693)). |
+| `allocator_api` (Rust 1.100) | Defer | `Allocator`, `Vec::new_in`, `Vec::with_capacity_in` and `Box::new_in` are stable. The `VecDeque` `*_in` constructors, `Vec::try_with_capacity_in`, `Box::try_new_in` and `Box::new_uninit_slice_in` are still unstable (`allocator_ext`, [#163177](https://github.com/rust-lang/rust/issues/163177)). The engine sizes its `VecDeque` queues at startup, so an engine-wide accounting allocator cannot cover them yet. Fallible startup does not need it: `Vec::try_reserve_exact` and `VecDeque::try_reserve_exact` are already stable. |
+| [`allocator-api2`](https://docs.rs/allocator-api2/0.4.0/) 0.4.0 | Reject | It is a stable copy of the trait that std now provides at the MSRV. |
+| [`bumpalo`](https://docs.rs/bumpalo/3.20.4/bumpalo/) 3.20.4 | Reject | In-flight operations retire one by one, while an arena frees everything together. Its `allocator_api` feature still sets `#![feature(allocator_api)]` and so needs nightly. |
+| [`bytes`](https://docs.rs/bytes/1.12.2/bytes/) 1.12.2 | Reject now | `freeze` and slicing share finished payloads without a copy, but a small retained slice keeps the whole buffer alive. Consider an optional adapter only when a consumer needs shared payloads. Kernel ownership and recycling stay in the engine. |
+| [`slab`](https://docs.rs/slab/0.4.12/slab/) 0.4.12 | Reject | [`slots.rs`](../src/slots.rs) already rejects stale generations and reserves bounded capacity. [`slab.rs`](../src/slab.rs) serves aligned, registerable pages. |
+| `compio-buf` 0.8.3, `tokio-uring` 0.5.0 buffer traits | Design reference only | They track an initialized length next to the capacity for completion I/O. Charon's sealed `IoBuf` already separates length from capacity and keeps ownership in the engine. Revisit them only when designing a public receive-buffer API. |
+| Handoff pool carved from the registered page slab | Defer | Registered buffers save io_uring's per-operation page pinning, which repeats on every use, unlike zeroing. It waits on the `ReadFixed`/`WriteFixed` routes, which the [coverage matrix](coverage.md) lists as planned. |
+
+## Stages
+
+1. **Pin reuse on current code.** Add a handoff test with
+   `with_handoff_buffers(1)`:
+   - The first graph fills the buffer with a full 8-byte read.
+   - The second graph's producer returns fewer bytes. Run it once as a
+     `ReadSeekable` (its consumer is skipped) and once as a `RecvSequential`
+     (its consumer writes only the new bytes).
+   - Assert the destination bytes and length on each primary. On io_uring,
+     also assert that `Engine::linked_chains` grew, so the test proves it ran
+     the linked path. Use a destination that the copy and splice fusion
+     planners do not rewrite.
+2. **Measure startup.** In a release build, time `Engine::scope` startup and
+   the first completed handoff with zeroed buffers against a
+   `new_uninit_slice` prototype. Vary the buffer count (16, 256) and size
+   (4 KiB, 16 KiB, 64 KiB). Use the same backend and allocator for both, and
+   repeat until the spread is known. Continue only if the saving is
+   reproducible and material next to total engine startup.
+3. **Private uninitialized handoff storage**, only if stage 2 passes.
+   - Give handoff buffers their own private type, never a `Heap`. It holds
+     the capacity, the produced length and a stable raw pointer for the
+     kernel.
+   - Each lease starts with zero readable bytes. Consumers and bounce copies
+     read only the produced prefix.
+   - Prove the prefix bound with a Kani harness and a negative control. Run
+     Rust-side accesses under Miri.
+   - Rerun the stage 1 test on every applicable primary.
+4. **Registered handoff buffers**, after the `ReadFixed` route ships. Carve
+   the pool from the page slab, register it, and lower handoff reads and
+   writes to `READ_FIXED`/`WRITE_FIXED`. Measure it against the stage 2
+   baseline.
+
+Each stage records the configurations it tested and replaces this page's
+planned text with the shipped contract.
