@@ -288,6 +288,10 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Apple) {
         set = set.union(KindSet::of(&[K::Fallocate]));
     }
+    // FreeBSD only: DragonFly has no `copy_file_range(2)` and declines it.
+    if matches!(os, Os::Bsd) {
+        set = set.union(KindSet::of(&[K::CopyFileRange]));
+    }
     if os.is_unix() {
         set = set.union(KindSet::of(&[
             K::Readv,

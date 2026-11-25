@@ -3197,6 +3197,8 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 }
 
 mod copies;
+#[cfg(target_os = "freebsd")]
+mod copy_file_range;
 mod handoffs;
 #[cfg(charon_hazmat)]
 mod hazmat;
@@ -3233,6 +3235,9 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::Transfer,
         K::MemAdvise,
         K::AsyncCancel,
+        K::RawFcntl,
+        #[cfg(target_os = "freebsd")]
+        K::CopyFileRange,
     ];
     let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout];
     let quirks = Quirks::DNS_MAY_BLOCK | Quirks::LAZY_COMMIT | Quirks::SIGNAL_WAIT_MAY_BLOCK;
@@ -3548,6 +3553,9 @@ fn lazy_commit_requires_the_opt_in_and_cannot_decommit() {
     }
 }
 
+// FreeBSD's pool copies file to file with copy_file_range, and kqueue alone
+// refuses the transfer, so no FreeBSD engine bounces between files.
+#[cfg(not(target_os = "freebsd"))]
 #[test]
 fn transfer_bounces_between_files_without_copy_file_range() {
     use crate::resource::Seekable;

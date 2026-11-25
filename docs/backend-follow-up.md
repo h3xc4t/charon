@@ -39,38 +39,53 @@ This plan covers the remaining core and macOS/BSD work. The
 - [ ] Resolve the Actions billing or spending-limit block with the account
   owner. Get a current main workflow run to execute its Linux and macOS
   jobs and the FreeBSD cross-checks.
-- [ ] Document a repeatable FreeBSD VM run with UFS and ZFS fixtures.
+- [x] Document a repeatable FreeBSD VM run with UFS and ZFS fixtures.
   Record the tested commit, OS and architecture, filesystem, active backend
   mask and test profile. Run kqueue with the pool and pool-only, including
   the standalone limit and signal binaries. Compare fixture behavior
   against the reservation tests.
+  Done: [native runs](native-runs.md) records the procedure and the
+  FreeBSD 15.1 run on UFS and ZFS.
 - [ ] Run the existing raw-control suite on native macOS and FreeBSD in
   debug and release. Check safe queries, intact refusal of guarded changes,
   and pool admission under the blocking opt-in where applicable. Include
   the engine-local and shared-pool paths where the suite exercises them.
   Run the applicable hazmat cases with `cfg(charon_hazmat)`.
+  FreeBSD done (see [native runs](native-runs.md)); it found and fixed a
+  stale expected list in `supported_kinds_follow_the_kqueue_configuration`.
+  macOS remains: it needs Apple hardware.
 - [ ] Reconcile the macOS pool `RawFcntl` support assertion in
   `supported_kinds_follow_the_kqueue_configuration` with the guarded
   admission contract. PR #19 reproduced the mismatch on its unchanged
   baseline. Pin default and opt-in cases against both the support query
   and actual submission.
+  The FreeBSD fix adds `RawFcntl` to the expected list on every kqueue
+  target, which matches the support query; macOS still needs a native run
+  and the default and opt-in submission pins.
 
 ### 2. Probe FreeBSD file-range copy
 
-- [ ] Probe `copy_file_range` on UFS and ZFS. Cover explicit offsets and
+- [x] Probe `copy_file_range` on UFS and ZFS. Cover explicit offsets and
   current file positions, EOF and short copies, sparse ranges, copies
   between filesystems and `RLIMIT_FSIZE`. Record return counts, raw
   errors, cursor changes, destination extent and content. Use an isolated
   process for `SIGXFSZ` cases.
-- [ ] If the results fit Charon's completion contract, wire the FreeBSD
+  Done on FreeBSD 15.1: results match Linux, except that ZFS refuses a
+  copy crossing `RLIMIT_FSIZE` whole and copies across file systems
+  succeed (see [quirks](quirks.md)).
+- [x] If the results fit Charon's completion contract, wire the FreeBSD
   blocking-pool route. Keep both regular-file descriptors alive until
   terminal completion. Report short counts and classify failures by
   observed effect. If a kernel failure can change the destination and
   the effect cannot be made safe by default, document the required tier
   or keep the route unsupported.
-- [ ] Update coverage and add native regression tests for successful,
+- [x] Update coverage and add native regression tests for successful,
   unsupported and limit cases. Give any graph lowering the same completed
   byte-count and failure guarantees as the existing Linux route.
+  Done: `unix_tests/copy_file_range.rs` and `tests/limits.rs`. A
+  file-to-file `Transfer` lowers to the same copy wherever the engine
+  supports `CopyFileRange`, so FreeBSD no longer bounces it through
+  handoff buffers.
 
 [FreeBSD copy_file_range(2)](https://man.freebsd.org/cgi/man.cgi?query=copy_file_range&sektion=2)
 
@@ -106,3 +121,5 @@ This plan covers the remaining core and macOS/BSD work. The
   and pool-only in a VM, covering readiness, cancellation, teardown,
   signal delivery and basic file I/O. Record platform-specific failures
   and qualify coverage claims to match the results.
+  Blocked: DragonFly's packaged Rust is 1.85.1, below the 1.100 MSRV, and
+  rustup ships no DragonFly host toolchain.

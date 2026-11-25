@@ -797,24 +797,24 @@ pub(crate) enum Request<'a> {
     },
     CopyFileRange {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         from: Target<'a>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         from_offset: Option<u64>,
         to: Target<'a>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         to_offset: Option<u64>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         len: u32,
     },

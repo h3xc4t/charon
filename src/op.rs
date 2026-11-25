@@ -1244,10 +1244,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// have written part of the range (a server-side copy on a network
     /// file system reports no count), so its effect is `Uncertain`, except
     /// at the file-size limit (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]):
-    /// a copy crossing it completes short, and one starting at or past it
-    /// fails with [`FailureEffect::NoEffect`] or may end the process with
-    /// `SIGXFSZ`, as for [`Write`](Self::Write).
-    /// Offsets must not exceed `i64::MAX`. Linux only so far, through the
+    /// a copy crossing it completes short (FreeBSD ZFS refuses it whole),
+    /// and one starting at or past it fails with
+    /// [`FailureEffect::NoEffect`] or may end the process with `SIGXFSZ`,
+    /// as for [`Write`](Self::Write).
+    /// Offsets must not exceed `i64::MAX`. Linux and FreeBSD, through the
     /// blocking pool: io_uring has no such operation.
     CopyFileRange {
         /// The file to read.

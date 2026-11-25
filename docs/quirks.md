@@ -229,7 +229,9 @@ and its default action ends the process.
   file system: shmem (`mm/shmem.c`, `shmem_fallocate`) calls
   `inode_newsize_ok` (`fs/attr.c`) before allocating; tested on memfd
   only, other file systems unverified. The macOS and FreeBSD limit tests
-  cover writes with kqueue and with the pool alone.
+  cover writes with kqueue and with the pool alone; the FreeBSD tests also
+  cover `CopyFileRange`, which on 15.1 completes short at the limit on UFS
+  and is refused whole on ZFS.
   Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
 - **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
   per transfer without the call (killed or refused as above) and with it
@@ -283,6 +285,12 @@ and on some virtual file systems reported success without copying; charon
 cannot detect that and does not try. Pinned by
 `copy_file_range_reports_crossing_file_systems` (a memfd to `/dev/shm`;
 control: without the `EXDEV` mapping the kind is `Other`).
+
+FreeBSD's kernel copies across file systems itself
+(`vn_generic_copy_file_range`): on 15.1, copies between UFS and ZFS
+succeeded in both directions with the right bytes. The copy stays one
+kernel call, so charon does not copy through user space there either.
+[FreeBSD `copy_file_range(2)`](https://man.freebsd.org/cgi/man.cgi?query=copy_file_range&sektion=2).
 
 ### Memory advice on part of a page, or on pinned pages
 
