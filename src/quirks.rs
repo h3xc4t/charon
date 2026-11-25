@@ -144,6 +144,14 @@ bitflags! {
         /// [`Uncertain`](crate::op::FailureEffect::Uncertain), never
         /// mapped again (P10). No effect where the mapping can be named.
         const MAP_MAY_LOSE_GRANULES = 1 << 6;
+
+        /// Q9: FreeBSD may create or truncate a file before `openat(2)`
+        /// fails with `EMFILE`. By default such dispositions are refused.
+        ///
+        /// With this flag the pool runs these opens, and `EMFILE` completes
+        /// with [`FailureEffect::Uncertain`](crate::op::FailureEffect::Uncertain)
+        /// (P10). No effect on other systems.
+        const OPEN_MAY_MODIFY_AT_FD_LIMIT = 1 << 7;
     }
 }
 

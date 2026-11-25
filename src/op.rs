@@ -1017,8 +1017,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `0o666`, less the process's umask. A failure is
     /// [`FailureEffect::Uncertain`] when the disposition may create or
     /// empty a file, except at the limit of descriptors
-    /// ([`ErrorKind::LimitReached`]): the kernel takes the descriptor
-    /// before it opens anything. Unix only so far.
+    /// ([`ErrorKind::LimitReached`]). FreeBSD can create or truncate a
+    /// file before returning `EMFILE`, so those dispositions require
+    /// [`Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`](crate::quirks::Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT)
+    /// there and report [`FailureEffect::Uncertain`] on `EMFILE`.
+    /// Unix only so far.
     ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].

@@ -56,7 +56,13 @@ pub(super) const ALL: [BackendMask; 3] = [URING, EPOLL, POOL];
 pub(super) const POLLERS: [BackendMask; 2] = [URING, EPOLL];
 
 pub(super) fn config(backends: BackendMask) -> Config {
-    Config::default().with_capacity(8).with_backends(backends)
+    // Run every open disposition here. The default refusal is pinned in limits.rs.
+    let quirks = if cfg!(target_os = "freebsd") {
+        Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT
+    } else {
+        Quirks::empty()
+    };
+    Config::default().with_capacity(8).with_backends(backends).with_quirks(quirks)
 }
 
 /// Runs `test` with an engine on each of `backends`, checking that
@@ -178,6 +184,14 @@ fn large_pipe_write_completes_short() {
         let written = only(engine).outcome.to_result().expect("write");
         assert!(written > 0 && written < 1 << 20, "{written}");
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        let (_reader, writer) = std::io::pipe().expect("pipe");
+        let wbufs = vectored_vec([filled(&vec![7; 1 << 19]), filled(&vec![8; 1 << 19])]);
+        let _ticket = engine
+            .submit(SyscallOp::Writev { target: writer.as_fd().into(), bufs: wbufs, offset: None })
+            .expect("submit writev");
+        let written = only(engine).outcome.to_result().expect("writev");
+        assert!(written > 0 && written < 1 << 20, "{written}");
     });
 }
 
@@ -290,6 +304,14 @@ impl Scratch {
 
     pub(super) fn has(&self, name: &str) -> bool {
         self.path.join(name).exists()
+    }
+
+    fn fifo(&self) -> std::path::PathBuf {
+        let fifo = self.path.join("styx");
+        assert!(
+            std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success()
+        );
+        fifo
     }
 }
 
@@ -676,7 +698,15 @@ fn concurrent_operations_on_one_registered_descriptor() {
 #[test]
 fn wrong_direction_fails() {
     each(&POLLERS, |engine| {
-        let (reader, _writer) = std::io::pipe().expect("pipe");
+        use rustix::fs::{Mode, OFlags, open};
+        let scratch = Scratch::new("wrong-direction");
+        // FreeBSD's anonymous pipes are bidirectional.
+        let reader = open(
+            scratch.fifo(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("read-only FIFO");
         let _ticket = engine
             .submit(SyscallOp::Write {
                 target: reader.as_fd().into(),
@@ -3347,10 +3377,7 @@ fn unregister_waits_for_operations_holding_the_descriptor() {
 fn opening_a_fifo_never_waits() {
     each(&ALL, |engine| {
         let scratch = Scratch::new("fifo");
-        let fifo = scratch.path.join("styx");
-        assert!(
-            std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success()
-        );
+        let fifo = scratch.fifo();
         let fifo = fifo.to_str().expect("UTF-8 temporary directory");
         let _ticket =
             engine.submit(open(fifo, FileAccess::Read, Disposition::OpenExisting)).expect("submit");

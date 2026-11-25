@@ -1127,8 +1127,8 @@ const fn outcome(
         Moved::Nothing if matches!(error.kind(), ErrorKind::BadAddress) => FailureEffect::Uncertain,
         // A limit refuses before anything happens: the kernel takes the
         // new descriptor's number and file before it opens, accepts or
-        // creates (`tests/limits.rs`), and a driver reports `LimitReached`
-        // otherwise only where it saw the state untouched (decision 37).
+        // creates. A driver that cannot guarantee this reports `Unknown`
+        // with the opt-in (`tests/limits.rs`, decision 37).
         Moved::Nothing if matches!(error.kind(), ErrorKind::LimitReached) => {
             FailureEffect::NoEffect
         }
@@ -3162,14 +3162,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return;
             };
             let step = core::mem::take(&mut record.owed);
+            // A sink can fail before the next waiter has been armed. If
+            // both actions are owed, the waiter must exist to be canceled.
+            if let Some(lane) = step.arm {
+                self.arm_lane(key, lane);
+            }
             for lane in steps::nodes(step.cancel) {
                 self.cancel_lane(key, lane);
             }
             for lane in steps::nodes(step.release) {
                 self.release_lane(key, lane);
-            }
-            if let Some(lane) = step.arm {
-                self.arm_lane(key, lane);
             }
             if let Some(end) = step.end
                 && let Some(record) = self.repeater_mut(key)

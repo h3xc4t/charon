@@ -416,6 +416,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
+        // Q9: FreeBSD can create or truncate before open fails with EMFILE (P10).
+        (K::OpenAt, B::BlockingPool) if matches!(os, Os::Bsd) => Some(built(OptInTier::T1)),
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8), and lookups on Windows'
         // pool (Q5); copying across file systems through user space (P10).

@@ -31,7 +31,7 @@ and `R T1?` on `Recv` for the pool is a route that only a planned T1
 opt-in will open.
 
 Each column is the backend as built for the system named. Native tests exercise
-the Linux and macOS backends. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
+Linux, macOS and FreeBSD. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
@@ -62,7 +62,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
 | `Fallocate` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |

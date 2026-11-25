@@ -52,11 +52,12 @@ pinning tests yet; until it lands, its route is refused as described.
 | Opt-in | Tier | Gives up | Status |
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
-| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; built, untested on both sides (no macOS run) |
+| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively, a tier that is an open decision until charon runs on Windows: `docs/architecture.md`, "Open decisions"); its pool does not resolve |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
+| FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -425,14 +426,22 @@ below is today's behaviour.
 ### Descriptors
 
 At the process's limit of descriptors (`RLIMIT_NOFILE`, `EMFILE`) or the
-system's (`fs.file-max`, `ENFILE`), an operation that creates one fails
-with `LimitReached` and `NoEffect`: the kernel takes the descriptor
-before it opens, accepts or creates anything, so a creating open makes
-no file. An operation whose backend keeps a duplicate of its target
+system's (`fs.file-max`, `ENFILE` on Linux), an operation that creates one
+fails with `LimitReached` and `NoEffect` by default. An operation whose
+backend keeps a duplicate of its target
 (the pool, readiness pollers, io_uring for a directory) meets the limit
 at `submit` and comes back rejected with `LimitReached`, intact
-(decision 37). No opt-in: nothing is lost. Pinned by `tests/limits.rs`
-on each primary.
+(decision 37). Pinned by `tests/limits.rs` on each primary.
+
+**Q9 (FreeBSD).** `openat` allocates the file structure, looks up or
+creates the file, and truncates it if requested before installing the
+descriptor. When installation fails with `EMFILE`, the change can survive.
+By default `OpenAt` refuses dispositions that create or truncate, with
+`Unsupported` and the operation intact. With
+`Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`, the pool accepts those dispositions
+and reports `LimitReached` with `Uncertain` on `EMFILE` (P10).
+`OpenExisting` remains available. `tests/limits.rs` checks default refusal
+and an opted-in creation that survives `EMFILE` on FreeBSD. [FreeBSD `openatfp`](https://cgit.freebsd.org/src/tree/sys/kern/vfs_syscalls.c?h=releng/15.1#n1163)
 
 ### Commits
 
@@ -456,7 +465,8 @@ lost. Pinned by `tests/limits.rs` on io_uring.
 
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
 `Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
-completes short at the limit (`Completed(n)`). One starting at or past
+can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
+refuse the whole write with `EFBIG`. A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
 `NoEffect`. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
@@ -488,8 +498,8 @@ and its default action ends the process.
   there leaves its bytes in the pipe (pinned). `Fallocate` relies on the
   file system: shmem (`mm/shmem.c`, `shmem_fallocate`) calls
   `inode_newsize_ok` (`fs/attr.c`) before allocating; tested on memfd
-  only, other file systems unverified. The macOS limit tests cover writes
-  on kqueue and on the pool. FreeBSD receives cross-target checks.
+  only, other file systems unverified. The macOS and FreeBSD limit tests
+  cover writes with kqueue and with the pool alone.
   Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
 - **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
   per transfer without the call (killed or refused as above) and with it
@@ -671,11 +681,11 @@ reported it, so the wait would never end (read in `sys/kern/kern_sig.c`,
 `tdsendsignal`); install a handler, even an empty one, to wait for it.
 Charon reads the action only at submit: setting `SIG_IGN` while a wait
 is in flight can leave it waiting until cancelled. Apple systems are
-assumed to discard the same way; not checked. The macOS test in
-`tests/sigterm.rs` pins process-directed delivery with Q2. The native
-kqueue test `a_thread_directed_signal_completes_a_blocking_wait` pins
-thread-directed delivery. Both deliveries through FreeBSD's
-`sigtimedwait` and FreeBSD's real-time range remain unverified.
+assumed to discard the same way; not checked. `tests/sigterm.rs` pins
+process-directed delivery on macOS with Q2 and on FreeBSD through
+`sigtimedwait`, including the sender PID. The native macOS test
+`a_thread_directed_signal_completes_a_blocking_wait` pins thread-directed
+delivery. FreeBSD's thread-directed delivery and real-time range remain unverified.
 
 On Windows the signals are console control events (Q3 has the mapping).
 Charon installs one console handler for the process, the first time
@@ -922,15 +932,16 @@ collision, about `n² / 2⁶⁵` among `n` sockets, which no test can rule
 out. Where a sandbox refuses process information (`EPERM`), registering
 a blocking socket fails, as on FreeBSD. Apple's other systems (iOS and
 the rest) have no `proc_pidfdinfo` in `libc`: there registering a
-blocking socket on kqueue is `Unsupported`. Native macOS tests check that duplicates share a key and that distinct
-IPv4 and Unix-domain sockets have different keys. FreeBSD runtime behavior
-and keys for other families remain unverified (including
+blocking socket on kqueue is `Unsupported`. Native macOS and FreeBSD
+tests check that duplicates share a key and that distinct IPv4 and
+Unix-domain sockets have different keys. Keys for other families remain
+unverified (including
 `AF_ROUTE`, `AF_BLUETOOTH`, `AF_VSOCK`, `AF_SYSTEM` and `AF_NDRV`): if
 two open sockets share a key, one's mode can stay non-blocking after its
 last registration, or be cleared while the other is registered.
 
 **Pinned by** `registration_sets_and_restores_the_blocking_mode` (set
-on epoll and macOS kqueue, left on io_uring and the pool; restored by `unregister` and
+on epoll and kqueue on macOS and FreeBSD, left on io_uring and the pool; restored by `unregister` and
 by the scope's end; a mode it did not set stays),
 `a_shared_socket_keeps_its_mode_until_the_last_registration_goes`
 (duplicates in one engine in both orders, two engines with the inner
@@ -944,17 +955,15 @@ across threads), `a_refused_adoption_hands_the_parcel_back` and
 the mode at detach, and not undoing it in the parcel's drop, each fail
 them),
 `an_accept_in_flight_keeps_its_socket_non_blocking` (a borrowed accept
-keeps the mode past `unregister` on epoll, and its end restores it;
+keeps the mode past `unregister` on epoll and kqueue, and its end restores it;
 controls: not counting the accept, and not releasing it, each fail it),
 with the Kani proof
 `join_and_leave_count` and unit tests of the count under Miri.
-**Not pinned:** kqueue, including its accept and connect holds and
-FreeBSD's `F_KINFO` key and macOS's `proc_pidfdinfo` key
-(type-checked only; the `kinfo_file` mirror's size is checked against
-`libc`'s, its offset only against the header as read; the
-`socket_fdinfo` mirror's size and offset only against XNU's header as
-read, with `vinfo_stat` from `libc`; Apple's other systems are not
-type-checked).
+**Not pinned:** the connect operation's mode hold, beyond the shared
+count tested above. The `kinfo_file` mirror's size is checked against
+`libc` and its offset against the FreeBSD header. The `socket_fdinfo`
+mirror's size and offset are checked against XNU's header, with
+`vinfo_stat` from `libc`.
 
 ### Direct I/O: Apple `F_NOCACHE`, mode probing, and filesystem support
 

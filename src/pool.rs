@@ -269,7 +269,16 @@ impl Work {
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
-        (self.run(local), Moved::Nothing)
+        let result = self.run(local);
+        #[cfg(target_os = "freebsd")]
+        if let Self::OpenAt { disposition, .. } = *self
+            && disposition.modifies()
+            && result.is_err_and(|error| error.os_code() == rustix::io::Errno::MFILE.raw_os_error())
+        {
+            // FreeBSD installs the fd after it creates or truncates the file.
+            return (result, Moved::Unknown);
+        }
+        (result, Moved::Nothing)
     }
 
     /// Runs the work on this worker's thread, reusing `local`.
@@ -909,6 +918,13 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            #[cfg(target_os = "freebsd")]
+            Request::OpenAt { disposition, .. }
+                if disposition.modifies()
+                    && !self.quirks.contains(Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT) =>
+            {
+                return Start::Declined;
+            }
             Request::Socket { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

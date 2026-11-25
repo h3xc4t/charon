@@ -3,7 +3,8 @@
 //! A reactor adapted to the completion contract, like the epoll driver.
 //! Reads and writes on pollable descriptors wait with a one-shot
 //! `EVFILT_READ`/`EVFILT_WRITE` registration. Pipe I/O is limited to the
-//! amount the event reports available. Socket I/O uses `MSG_DONTWAIT` so
+//! amount the event reports available, with a further cap for blocking
+//! pipe writes on FreeBSD. Socket I/O uses `MSG_DONTWAIT` so
 //! readiness byte estimates cannot cut datagrams short. Storage
 //! descriptors always report ready and would block on the disk instead, so
 //! they are declined and go to the blocking pool.
@@ -32,6 +33,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use rustix::event::kqueue::{
     Event as KEvent, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent, kqueue,
 };
+use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
 use super::signal::{self, Taken};
@@ -142,6 +144,7 @@ fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
 struct Pending<'env> {
     descriptor: HeldDescriptor,
     attempt: Attempt,
+    max_transfer: usize,
     /// An accept's or connect's share in the socket's non-blocking mode,
     /// released when the operation ends, however it ends.
     hold: Option<super::unix::Hold<'env>>,
@@ -169,8 +172,26 @@ impl Pending<'_> {
     fn attempt(&self, available: usize) -> Result<u32, Errno> {
         // A read with nothing available but end-of-file still has to run
         // once to report it, so never limit below one byte.
-        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), Some(available.max(1)))
+        let limit = available.max(1).min(self.max_transfer);
+        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), Some(limit))
     }
+}
+
+fn max_transfer(
+    fd: BorrowedFd<'_>,
+    file_type: FileType,
+    direction: Direction,
+) -> Result<usize, Error> {
+    if cfg!(target_os = "freebsd")
+        && file_type == FileType::Fifo
+        && direction == Direction::Write
+        && !super::unix::is_nonblocking(fd)?
+    {
+        // FreeBSD's sys/kern/sys_pipe.c may wait for a reader during a direct
+        // write above PIPE_BUF, even if kevent reports enough buffered space.
+        return Ok(512);
+    }
+    Ok(usize::MAX)
 }
 
 /// The kqueue driver.
@@ -437,11 +458,18 @@ impl DriverTrait for Driver<'_> {
             return Start::Declined;
         };
         // Storage always reports ready; it belongs to the blocking pool.
-        match super::unix::is_disk(target.descriptor) {
-            Ok(false) => {}
-            Ok(true) => return Start::Declined,
-            Err(error) => return Start::Rejected(error),
+        let stat = match fstat(target.descriptor) {
+            Ok(stat) => stat,
+            Err(error) => return Start::Rejected(error.into()),
+        };
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+            return Start::Declined;
         }
+        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.direction()) {
+            Ok(limit) => limit,
+            Err(error) => return Start::Rejected(error),
+        };
         let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
@@ -456,7 +484,7 @@ impl DriverTrait for Driver<'_> {
             }
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt, hold };
+        let pending = Pending { descriptor, attempt, max_transfer, hold };
         let filter = pending.filter();
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));

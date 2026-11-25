@@ -11,16 +11,26 @@
 //! Failing is panicking: a `SIGTERM` delivered the usual way would end the
 //! process instead, which fails the test too.
 #![cfg_attr(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "dragonfly"),
     expect(clippy::print_stdout, reason = "reports what it checked, as the harness would")
 )]
 
 fn main() {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     native::run();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
 mod native {
     use core::time::Duration;
     use std::process::Command;
@@ -42,9 +52,16 @@ mod native {
         ("epoll", BackendMask::LINUX_EPOLL.union(BackendMask::BLOCKING_POOL)),
     ];
 
-    #[cfg(target_os = "macos")]
-    const PRIMARIES: [(&str, BackendMask); 1] =
-        [("kqueue", BackendMask::DARWIN_KQUEUE.union(BackendMask::BLOCKING_POOL))];
+    #[cfg(kqueue)]
+    const PRIMARIES: [(&str, BackendMask); 1] = [(
+        "kqueue",
+        if cfg!(target_vendor = "apple") {
+            BackendMask::DARWIN_KQUEUE
+        } else {
+            BackendMask::BSD_KQUEUE
+        }
+        .union(BackendMask::BLOCKING_POOL),
+    )];
 
     /// `si_code` for a signal `kill(2)` sent.
     #[cfg(target_os = "linux")]
@@ -109,14 +126,14 @@ mod native {
             .args(["-TERM", &std::process::id().to_string()])
             .spawn()
             .expect("spawn kill");
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_vendor = "apple"))]
         let sender = kill.id();
         let done = engine.wait().expect("wait").expect("in flight");
         assert!(kill.wait().expect("kill").success(), "kill succeeded");
         assert_eq!(done.cookie, wait.cookie(), "{name}: the signal came before the watchdog");
         #[cfg(target_os = "linux")]
         let record_len = 128;
-        #[cfg(target_os = "macos")]
+        #[cfg(kqueue)]
         let record_len =
             u32::try_from(size_of::<charon::op::SignalInfo>()).expect("signal record size");
         assert_eq!(done.outcome, TerminalOutcome::Completed(record_len));
@@ -125,9 +142,10 @@ mod native {
         assert_eq!(info.signal, Signal::Terminate.into());
         #[cfg(target_os = "macos")]
         assert!(info.origin.is_none());
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_vendor = "apple"))]
         {
-            let origin = info.origin.expect("signalfd reports the sender");
+            let origin = info.origin.expect("backend reports the sender");
+            #[cfg(target_os = "linux")]
             assert_eq!(origin.code, SI_USER, "{name}: sent with kill(2)");
             assert_eq!(origin.sender_pid, sender, "{name}: from the kill process");
         }

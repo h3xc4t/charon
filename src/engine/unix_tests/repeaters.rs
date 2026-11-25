@@ -470,6 +470,8 @@ fn a_failed_sink_stops_the_repeater_and_leaves_the_stream_armed() {
             let (mut tx, rx) = tcp_pair();
             let stream = engine.submit_recv_stream(rx.as_fd().into()).expect("stream");
             let (reader, pipe) = std::io::pipe().expect("pipe");
+            // FreeBSD can return EPIPE while registering EVFILT_WRITE, before
+            // the repeater has armed the next lane.
             drop(reader);
             let pipe = engine.register_as::<Sequential>(OwnedFd::from(pipe)).expect("reg");
             let graph = RepeatGraph::build(&stream, NonZero::new(2).expect("2"), |item, t| {

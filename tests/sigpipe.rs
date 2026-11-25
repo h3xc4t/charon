@@ -1,15 +1,30 @@
 //! A send to a closed peer must return a completion without raising
 //! SIGPIPE. This executable restores the default disposition to check it.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
 fn main() {
     native::run();
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+)))]
 const fn main() {}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
 mod native {
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt as _;
@@ -25,8 +40,12 @@ mod native {
 
     #[cfg(target_os = "linux")]
     const PRIMARIES: [BackendMask; 2] = [BackendMask::LINUX_IO_URING, BackendMask::LINUX_EPOLL];
-    #[cfg(target_os = "macos")]
-    const PRIMARIES: [BackendMask; 1] = [BackendMask::DARWIN_KQUEUE];
+    #[cfg(kqueue)]
+    const PRIMARIES: [BackendMask; 1] = [if cfg!(target_vendor = "apple") {
+        BackendMask::DARWIN_KQUEUE
+    } else {
+        BackendMask::BSD_KQUEUE
+    }];
 
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
 
@@ -68,7 +87,7 @@ mod native {
     }
 
     fn send_with_default_signal_disposition(engine: &mut Engine<'_, Heap>) {
-        let supported = cfg!(any(target_os = "linux", darwin_msg_nosignal));
+        let supported = cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal));
         assert_eq!(engine.supports(charon::op::SyscallOpKind::Send), supported);
         let (sender, peer) = pair();
         #[cfg(target_os = "macos")]

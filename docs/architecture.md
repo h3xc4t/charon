@@ -171,7 +171,9 @@ Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
   cannot starve other slots. `Busy` is also the backpressure signal.
 - **P6. The engine thread does not block on I/O.** Readiness drivers only attempt
   transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
-  the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
+  the reported amount on kqueue. FreeBSD blocking pipe writes are also capped
+  at 512 bytes (`PIPE_BUF`) to avoid direct writes that wait for a reader.
+  Storage goes to the pool. Caveat for kqueue:
   if another process drains a blocking descriptor between the event and the
   read, the read blocks; give such descriptors `O_NONBLOCK`. `Inline`
   execution only accepts operations and targets proven to never block and to
@@ -336,8 +338,7 @@ every other outcome counts as closed, since
 Linux releases the descriptor even when `close` fails (`Uncertain`). The
 pool reports `close`'s error through rustix's `try_close`.
 macOS and the BSDs run these operations on the pool. Tests run natively
-on macOS and are cross-checked for FreeBSD. Windows path operations are
-planned.
+on macOS and FreeBSD. Windows path operations are planned.
 
 **Fallocate.** `Fallocate` takes an `op::Allocation` (`Reserve`,
 `ReserveKeepSize`, `PunchHole`, `ZeroRange`) instead of raw
@@ -808,8 +809,9 @@ the caller creates it, before the scope, as a slab's free list is.
   it is closed. Timers are a deadline queue driving the `epoll_wait` timeout.
 - **kqueue:** one-shot `EVFILT_READ`/`EVFILT_WRITE` on a per-transfer
   duplicate descriptor, with the operation's slot in `udata` so an event
-  leads straight to its state; transfers are bounded by the event's reported
-  amount. `EVFILT_TIMER` timers use the slot as identifier (rounded up to
+  leads straight to its state. Pipe transfers are bounded by the event's reported
+  amount, and FreeBSD blocking pipe writes are further capped at `PIPE_BUF`.
+  Socket I/O uses `MSG_DONTWAIT`. `EVFILT_TIMER` timers use the slot as identifier (rounded up to
   whole milliseconds, because rustix encodes a duration with a zero
   millisecond part as whole seconds); wakeups are `EVFILT_USER`.
 - **IOCP:** serves only handles registered with the engine, because
@@ -1142,17 +1144,17 @@ allocator metadata from backing memory:
 
 | What | How | Where it runs |
 |---|---|---|
-| Engine and futures | File and pipe I/O, graph ordering and cancellation, socket registration and connection, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux and macOS |
+| Engine and futures | File and pipe I/O, graph ordering and cancellation, socket registration and connection, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux, macOS and FreeBSD |
 | Linux-specific engine operations | io_uring, epoll and pool-only | Linux |
-| System limits | Open rejection, retries and socket setup cleanup at `RLIMIT_NOFILE`. Short writes, refusal, retry and child signal disposition at `RLIMIT_FSIZE` | Linux and macOS |
-| Races | Stress loops for pool wakeups and cancel-versus-start | Linux and macOS |
-| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux and macOS |
+| System limits | Open rejection, retries and socket setup cleanup at `RLIMIT_NOFILE`. Short writes or refusal, retry and child signal disposition at `RLIMIT_FSIZE` | Linux, macOS and FreeBSD |
+| Races | Stress loops for pool wakeups and cancel-versus-start | Linux, macOS and FreeBSD |
+| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux, macOS and FreeBSD |
 | Type-level rules | `compile_fail` doctests with error codes | Linux and macOS |
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
 | `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux and macOS |
 | Cookies, slot table, slab offsets, metadata buffer, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
-| kqueue timers and signals | Timer cancellation, slot reuse, process-directed signals and thread-directed signals while waiting | macOS |
-| Intel macOS, FreeBSD kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
+| kqueue timers and signals | Timer cancellation, slot reuse and process-directed signals. macOS also checks thread-directed signals while waiting | macOS and FreeBSD |
+| Intel macOS, x86-64 FreeBSD, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet
 
@@ -1571,8 +1573,10 @@ it needs:
      in `Progress` but offered to no backend until its lane is released;
      cancelling it ends it without effect. Each freed slot and graph
      record goes back to the reserve while the repeater lives, so
-     occupied plus reserved stays what admission held. Teardown cancels
-     every repeater through its lanes, then retires it.
+     occupied plus reserved stays what admission held. If a sink fails
+     before the next waiter starts, the engine must arm and cancel that
+     waiter in the same pass. Teardown cancels every repeater through its
+     lanes, then retires it.
    - *Stages, one commit each:* (1) *(done)* a pure model `src/graph/repeat.rs`
      (lanes, one waiter, the per-target order gate, phases) with Kani
      proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
@@ -1580,8 +1584,8 @@ it needs:
      reservation in `Slots` and the proven admission arithmetic
      (`repeat::need`); (3) *(done)* engine wiring (`submit_repeat`, `RepeatTicket`,
      `RepeatEvent`, the repeater's own instances exempt from its claim),
-     tested on io_uring (native and emulated receives), epoll, and macOS
-     kqueue. Stage 3 must not lower a gated sink
+     tested on io_uring (native and emulated receives), epoll, and kqueue
+     on macOS and FreeBSD. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9). Ruled (journal `COMPLETION-ENGINE:0154`; branch
@@ -1703,8 +1707,8 @@ Decisions 35, 36 and 45 are built (see item 7).
   `fcntl(F_KINFO)` (`kf_sock_pcb`) and macOS's
   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`soi_so`) return unique,
   non-zero keys across non-IP families (`AF_ROUTE`, `AF_BLUETOOTH`,
-  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Native macOS tests cover IPv4 and Unix-domain sockets. The listed
-  families and FreeBSD runtime behavior remain unverified.
+  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Native macOS and FreeBSD tests
+  cover IPv4 and Unix-domain sockets. The listed families remain unverified.
 - **Non-IP Winsock extension support on IOCP.** Which IOCP socket
   extensions (`AcceptEx`, `ConnectEx`, `RIO`) support Windows' non-IP
   families (`AF_UNIX` stream, `AF_BTH`, `AF_HYPERV`) versus falling back
@@ -2291,19 +2295,20 @@ The questions previously open here are settled by Design decisions 6,
 
     Descriptors (built): `EMFILE` and `ENFILE` are `LimitReached`
     wherever they come from (`ERROR_TOO_MANY_OPEN_FILES` and
-    `WSAEMFILE` on Windows). A failure of that kind with nothing moved
-    is `NoEffect` whatever the operation, since Linux takes the new
-    descriptor's number and file before it opens, accepts or creates
-    anything (`get_unused_fd_flags`, `alloc_empty_file`); a creating
-    open is no longer uncertain there. Where a backend duplicates the
+    `WSAEMFILE` on Windows). Linux takes the new descriptor's number
+    and file before it opens, accepts or creates anything
+    (`get_unused_fd_flags`, `alloc_empty_file`). FreeBSD installs the
+    descriptor after creating or truncating a file. Those `OpenAt`
+    dispositions require Q9 and report `Uncertain` on `EMFILE`
+    (`docs/quirks.md`, "Descriptors"). Where a backend duplicates the
     target at `submit` (`Target::persist`, `Target::duplicate`), the
     limit is met before the operation is accepted, so it comes back as
     `Rejected` with `LimitReached`, intact: an amendment of the rule
     above, which made every limit a failure; returning the operation is
     the stronger form of `NoEffect`. Pinned by `tests/limits.rs` on each
     primary (`RLIMIT_NOFILE` at the lowest free number: an open beside a
-    held directory is rejected, an open by absolute path fails with no
-    file created). At a soft limit of 3 or less, `std`'s duplicate
+    held directory is rejected. An open by absolute path can create a
+    file with Q9 on FreeBSD). At a soft limit of 3 or less, `std`'s duplicate
     (`F_DUPFD_CLOEXEC` from 3) gets `EINVAL`, reported as
     `InvalidInput`.
 
@@ -2342,8 +2347,9 @@ The questions previously open here are settled by Design decisions 6,
     mapping the error is `OutOfMemory`).
 
     File size (built): a write, `CopyFileRange` or `Splice` into a
-    file that starts below `RLIMIT_FSIZE` and crosses it completes short
-    at the limit (`Completed(n)`). One starting at or past the limit (or
+    file that starts below `RLIMIT_FSIZE` and crosses it can complete short
+    at the limit (`Completed(n)`). FreeBSD ZFS can refuse the whole write
+    with `EFBIG`. A transfer starting at or past the limit (or
     the file system's maximum), or a `Fallocate` reaching past it, fails
     with `EFBIG` (`ERROR_FILE_TOO_LARGE` on Windows), mapped to
     `LimitReached` with `NoEffect`, since Linux checks the limit before

@@ -13,7 +13,8 @@
 //! forked children show which of them `SIGXFSZ` ends.
 //!
 //! The descriptor limit, file-size write limit and failed socket setup cases run on the kqueue
-//! and pool-only primaries on Apple and BSD.
+//! and pool-only primaries on Apple and BSD. FreeBSD also pins the opt-in
+//! for creating or truncating opens that can change a file at the descriptor limit.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
@@ -780,9 +781,24 @@ mod unix {
             .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })
             .expect("submit crossing write");
         let done = engine.wait().expect("wait").expect("in flight");
-        assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing write");
-        assert_eq!(target.metadata().expect("meta").len(), 4, "{name} crossing write len");
         let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+        let buf = if cfg!(target_os = "freebsd") && limited(done.outcome) {
+            // FreeBSD ZFS may refuse the entire write that crosses the limit.
+            assert_eq!(target.metadata().expect("meta").len(), 0, "{name} crossing write len");
+            let mut buf = buf.reset();
+            buf.fill_from(b"abcd");
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: target.as_fd().into(), buf, offset: Some(0) })
+                .expect("submit write up to the limit");
+            let done = engine.wait().expect("wait").expect("in flight");
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} exact-limit write");
+            let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
+            buf
+        } else {
+            assert_eq!(done.outcome, TerminalOutcome::Completed(4), "{name} crossing write");
+            buf
+        };
+        assert_eq!(target.metadata().expect("meta").len(), 4, "{name} reached the limit");
         let mut buf = buf.reset();
         buf.fill_from(b"abcdefgh");
         let _ticket = engine
@@ -850,15 +866,39 @@ mod unix {
     /// relative to a directory needs the directory duplicated at `submit`
     /// on every primary (io_uring holds it for the entry, the pool for
     /// the job), so it comes back rejected, intact; an open by absolute
-    /// path reaches the kernel, which refuses before it creates the file.
+    /// path reaches the kernel. FreeBSD creates the file before failing,
+    /// which requires the opt-in. The other kernels refuse first.
     /// Both work once the limit allows.
     pub(super) fn descriptors(name: &str, backends: BackendMask) {
+        fn create<'e>(absolute: &str) -> SyscallOp<'e, 'static, Heap> {
+            SyscallOp::OpenAt {
+                dir: None,
+                path: path(absolute),
+                access: FileAccess::Write,
+                disposition: Disposition::CreateNew,
+                setup: charon::options::OpenSetup::cached(),
+            }
+        }
         let dir = std::env::temp_dir().join(format!("charon-limits-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("directory");
         let held = File::open(&dir).expect("open directory");
         let absolute = dir.join("styx");
         let absolute = absolute.to_str().expect("UTF-8 temporary directory");
-        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+        let mut cfg = config(backends);
+        if cfg!(target_os = "freebsd") {
+            Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+                let rejected =
+                    engine.submit(create(absolute)).expect_err("creating open needs opt-in");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported, "{name}");
+                core::assert_matches!(rejected.op, SyscallOp::OpenAt { path: back, .. }
+                    if back.as_c_str().to_bytes() == absolute.as_bytes(), "{name}");
+                assert_eq!(engine.in_flight(), 0, "{name}");
+            })
+            .expect("engine");
+            assert!(!std::fs::exists(absolute).expect("look"), "{name}: no creation on rejection");
+            cfg = cfg.with_quirks(charon::quirks::Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT);
+        }
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
             assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
             let old = set_limit(libc::RLIMIT_NOFILE, lowest_free_descriptor());
             let relative = |dir| SyscallOp::OpenAt {
@@ -869,14 +909,7 @@ mod unix {
                 setup: charon::options::OpenSetup::cached(),
             };
             let rejected = engine.submit(relative(held.as_fd().into()));
-            let open = SyscallOp::OpenAt {
-                dir: None,
-                path: path(absolute),
-                access: FileAccess::Write,
-                disposition: Disposition::CreateNew,
-                setup: charon::options::OpenSetup::cached(),
-            };
-            let _ticket = engine.submit(open).expect("submit");
+            let _ticket = engine.submit(create(absolute)).expect("submit");
             let done = engine.wait().expect("wait").expect("in flight");
             set_limit(libc::RLIMIT_NOFILE, old);
 
@@ -887,9 +920,17 @@ mod unix {
             };
             assert_eq!(back.as_c_str(), c"acheron", "{name}");
             assert_eq!(engine.in_flight(), 0, "{name}");
-            assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
             core::assert_matches!(done.done, Done::OpenAt { file: None, .. }, "{name}");
-            assert!(!std::fs::exists(dir.join("styx")).expect("look"), "{name}: not created");
+            let created = std::fs::exists(absolute).expect("look");
+            if cfg!(target_os = "freebsd") {
+                core::assert_matches!(done.outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                    if error.kind() == ErrorKind::LimitReached, "{name}");
+                assert!(created, "{name}: created before EMFILE");
+            } else {
+                assert!(limited(done.outcome), "{name}: {:?}", done.outcome);
+                assert!(!created, "{name}: not created");
+            }
 
             let _ticket = engine.submit(relative(held.as_fd().into())).expect("submit");
             let done = engine.wait().expect("wait").expect("in flight");
