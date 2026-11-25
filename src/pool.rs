@@ -606,6 +606,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1000,7 +1001,9 @@ impl Driver for Pool<'_> {
             }
             // Transfers on sockets, and waiting for a connection, can block
             // forever; the pool takes none. Nor a lookup, without Q5.
-            Request::Timeout { .. }
+            // `RawUringCmd` is io_uring's only.
+            Request::RawUringCmd { .. }
+            | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
@@ -1063,7 +1066,9 @@ impl Driver for Pool<'_> {
             | Request::RawIoctl { .. } => {
                 return Start::Declined;
             }
-            Request::Timeout { .. }
+            // `RawUringCmd` is io_uring's only.
+            Request::RawUringCmd { .. }
+            | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }

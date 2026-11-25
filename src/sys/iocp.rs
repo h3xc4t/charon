@@ -813,6 +813,7 @@ impl DriverTrait for Driver<'_> {
             Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
+            | Request::RawUringCmd { .. }
             | Request::SendZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

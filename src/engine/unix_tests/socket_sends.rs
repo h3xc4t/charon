@@ -46,6 +46,7 @@ fn sockets_send_and_receive() {
                 | Done::FsSync
                 | Done::RawFcntl
                 | Done::RawIoctl
+                | Done::RawUringCmd(_)
                 | Done::Fallocate
                 | Done::Splice
                 | Done::Tee

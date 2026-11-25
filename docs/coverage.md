@@ -101,6 +101,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3? |
+| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 

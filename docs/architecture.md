@@ -209,14 +209,9 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-Implement the remaining raw descriptor control, T3 `RawUringCmd` via
-`IORING_OP_URING_CMD`. Retain its buffer through terminal completion.
-Report `Unsupported` on other backends. `RawFcntl` and `RawIoctl` are
-built (see [options](options.md#raw-controls)). Use typed operations for
-results available across platforms.
-
-Test it on io_uring and type-check kqueue and IOCP.
-
+- Offer `RawUringCmd` commands that need 128-byte entries
+  (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
+  Windows (`DeviceIoControl`); see [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated

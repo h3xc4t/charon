@@ -735,6 +735,17 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         call: fcntl::RawIoctlCall,
     },
+    /// An `IORING_OP_URING_CMD` command `charon::hazmat::uring_cmd`'s
+    /// caller vouched for, with the operation's buffer, if any.
+    RawUringCmd {
+        target: Target<'a>,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
+        cmd_op: u32,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
+        cmd: [u8; 16],
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "io_uring only"))]
+        buf: Option<RawBuf>,
+    },
     Fallocate {
         target: Target<'a>,
         #[cfg_attr(
@@ -939,6 +950,7 @@ impl<'a> Request<'a> {
             | Self::FsSync { .. }
             | Self::RawFcntl { .. }
             | Self::RawIoctl { .. }
+            | Self::RawUringCmd { .. }
             | Self::Fallocate { .. }
             | Self::Splice { .. }
             | Self::Tee { .. }
@@ -988,6 +1000,7 @@ impl<'a> Request<'a> {
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
             Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
+            Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,

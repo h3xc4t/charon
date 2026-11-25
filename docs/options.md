@@ -295,8 +295,8 @@ engine can wait on, and wait for a spawn operation.
 On a socket or file charon holds, the caller has no descriptor. The raw
 control operations require the gates below. `RawFcntl` (`FcntlCall`,
 `charon::hazmat::unchecked_fcntl` for commands outside the table) and
-`RawIoctl` (`charon::hazmat::ioctl`) are built; `RawUringCmd` is planned
-and returns `Unsupported`.
+`RawIoctl` (`charon::hazmat::ioctl`) and `RawUringCmd`
+(`charon::hazmat::uring_cmd`, io_uring only) are built.
 
 | Operation | Tier | Gate | Why |
 |---|---|---|---|

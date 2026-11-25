@@ -1271,6 +1271,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::FsSync
         | Done::RawFcntl
         | Done::RawIoctl
+        | Done::RawUringCmd(_)
         | Done::Fallocate
         | Done::Splice
         | Done::Tee

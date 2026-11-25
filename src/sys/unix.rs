@@ -881,6 +881,7 @@ pub(crate) fn perform_blocking(
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
         // it.
         Request::Timeout { .. }
+        | Request::RawUringCmd { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
@@ -2098,6 +2099,7 @@ pub(crate) fn perform_ready(
         Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
         | Request::ReadvDirect { .. }

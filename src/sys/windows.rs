@@ -505,7 +505,7 @@ pub(crate) fn perform_blocking(
             Ok(0)
         }
         // No `fcntl(2)` on Windows: refused at submit (the table is empty).
-        Request::RawFcntl { .. } | Request::RawIoctl { .. } => {
+        Request::RawFcntl { .. } | Request::RawIoctl { .. } | Request::RawUringCmd { .. } => {
             Err(Error::new(ErrorKind::Unsupported))
         }
         // The pool takes no sockets, paths, pipes or allocations here, and

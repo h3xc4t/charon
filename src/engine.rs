@@ -397,6 +397,7 @@ enum Held<S: KernelSource, P: Phase> {
     FsSync,
     RawFcntl,
     RawIoctl,
+    RawUringCmd(Option<IoBuf<S, InFlight<P>>>),
     Fallocate,
     Splice,
     Tee,
@@ -487,6 +488,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::RawFcntl { .. } => Self::RawFcntl,
             SyscallOp::RawIoctl { .. } => Self::RawIoctl,
+            SyscallOp::RawUringCmd { buf, .. } => Self::RawUringCmd(buf.map(IoBuf::submit)),
             SyscallOp::Fallocate { .. } => Self::Fallocate,
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
@@ -562,6 +564,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::FsSync { .. }
             | SyscallOp::RawFcntl { .. }
             | SyscallOp::RawIoctl { .. }
+            | SyscallOp::RawUringCmd { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -615,6 +618,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::FsSync => Held::FsSync,
             Self::RawFcntl => Held::RawFcntl,
             Self::RawIoctl => Held::RawIoctl,
+            Self::RawUringCmd(buf) => Held::RawUringCmd(buf.map(IoBuf::cancel)),
             Self::Fallocate => Held::Fallocate,
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
@@ -680,6 +684,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -731,6 +736,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::FsSync => SyscallOpKind::FsSync,
             Self::RawFcntl => SyscallOpKind::RawFcntl,
             Self::RawIoctl => SyscallOpKind::RawIoctl,
+            Self::RawUringCmd(_) => SyscallOpKind::RawUringCmd,
             Self::Fallocate => SyscallOpKind::Fallocate,
             Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
@@ -780,6 +786,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -873,6 +880,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::CopyFileRange
             | Self::FusedCopyFileRange { .. }
@@ -899,7 +907,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// in the network stack, which the cancel does not stop.
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
-            Self::Connect => CancelEffect::Uncertain,
+            // The driver may have acted on a cancelled command.
+            Self::Connect | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
             | Self::Write(_)
             | Self::ReadDirect(_)
@@ -1035,6 +1044,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::FsSync => Done::FsSync,
             Self::RawFcntl => Done::RawFcntl,
             Self::RawIoctl => Done::RawIoctl,
+            // SAFETY: forwarded from the caller.
+            Self::RawUringCmd(buf) => Done::RawUringCmd(buf.map(|buf| unsafe { buf.complete() })),
             Self::Fallocate => Done::Fallocate,
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
@@ -1324,6 +1335,7 @@ impl Expect {
             | Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
+            | Request::RawUringCmd { .. }
             | Request::Fallocate { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }
@@ -1721,6 +1733,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::FsSync { .. } => Done::FsSync,
         SyscallOp::RawFcntl { .. } => Done::RawFcntl,
         SyscallOp::RawIoctl { .. } => Done::RawIoctl,
+        SyscallOp::RawUringCmd { buf, .. } => Done::RawUringCmd(buf.map(IoBuf::unsent)),
         SyscallOp::Fallocate { .. } => Done::Fallocate,
         SyscallOp::Splice { .. } => Done::Splice,
         SyscallOp::Tee { .. } => Done::Tee,
@@ -6125,6 +6138,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::FsSync
             | Done::RawFcntl
             | Done::RawIoctl
+            | Done::RawUringCmd(_)
             | Done::Fallocate
             | Done::Splice
             | Done::Tee
@@ -6740,6 +6754,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::FsSync { target, .. }
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
+        | Request::RawUringCmd { target, .. }
         | Request::Fallocate { target, .. }
         // io_uring holds its own reference to the input.
         | Request::Splice { to: target, .. }
@@ -6898,6 +6913,12 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::RawIoctl { target, ref call } => {
             Request::RawIoctl { target: resolve(files, target)?, call: call.0 }
         }
+        SyscallOp::RawUringCmd { target, ref cmd, ref buf } => Request::RawUringCmd {
+            target: resolve(files, target)?,
+            cmd_op: cmd.cmd_op,
+            cmd: cmd.cmd,
+            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+        },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.
             let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
@@ -7887,6 +7908,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::FsSync { .. }
             | SyscallOp::RawFcntl { .. }
             | SyscallOp::RawIoctl { .. }
+            | SyscallOp::RawUringCmd { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -9293,6 +9315,7 @@ mod tests {
                     K::SignalWait,
                     K::AsyncCancel,
                     K::RawFcntl,
+                    K::RawUringCmd,
                 ],
             ),
             // fsync and fallocate are not readiness operations; the pool

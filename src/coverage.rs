@@ -231,6 +231,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::MemAdvise,
             K::SignalWait,
             K::AsyncCancel,
+            K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
@@ -457,6 +458,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // only, behind Q10. Windows' `DeviceIoControl` is planned.
         (K::RawFcntl | K::RawIoctl, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T3)),
         (K::RawIoctl, B::BlockingPool) => Some(planned(OptInTier::T3)),
+        // A driver command on the caller's unverified word
+        // (`charon::hazmat`, T3).
+        (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {

@@ -255,6 +255,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::RawFcntl => B::INLINE.union(B::BLOCKING_POOL),
         // Any request may wait: the pool only, behind Q10.
         K::RawIoctl => B::BLOCKING_POOL,
+        // `IORING_OP_URING_CMD`: io_uring only.
+        K::RawUringCmd => B::LINUX_IO_URING,
 
         // Namespace and metadata: only io_uring is async, everything else
         // blocks in path resolution.
@@ -544,19 +546,29 @@ mod tests {
             K::ALL.into_iter().filter(|&kind| select(kind, active).is_none()).collect()
         };
 
-        // `Inline` is active unless the caller forbids it.
+        // `Inline` is active unless the caller forbids it. `RawUringCmd`
+        // is io_uring's only.
         assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), []);
-        assert_eq!(unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
-        assert_eq!(unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
+        assert_eq!(
+            unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE),
+            [K::LinkTimeout, K::RawUringCmd]
+        );
+        assert_eq!(
+            unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
+            [K::LinkTimeout, K::RawUringCmd]
+        );
         assert_eq!(
             unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::LinkTimeout]
+            [K::LinkTimeout, K::RawUringCmd]
         );
-        assert_eq!(unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE), [K::LinkTimeout]);
+        assert_eq!(
+            unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE),
+            [K::LinkTimeout, K::RawUringCmd]
+        );
         // Without it, nothing sets up a socket on a readiness primary.
         assert_eq!(
             unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-            [K::Bind, K::Listen, K::LinkTimeout]
+            [K::Bind, K::Listen, K::LinkTimeout, K::RawUringCmd]
         );
         // The pool alone: data transfer, metadata and DNS, but nothing that
         // needs a poller or a kernel timer.
@@ -576,11 +588,12 @@ mod tests {
                 K::Timeout,
                 K::LinkTimeout,
                 K::SignalWait,
+                K::RawUringCmd,
             ]
         );
         assert_eq!(
             unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL | B::INLINE),
-            [K::LinkTimeout]
+            [K::LinkTimeout, K::RawUringCmd]
         );
         // `Inline` gives the pool zero-length timeouts and `bind` and
         // `listen`, nothing else new.
@@ -597,6 +610,7 @@ mod tests {
                 K::MsgRing,
                 K::LinkTimeout,
                 K::SignalWait,
+                K::RawUringCmd,
             ]
         );
     }

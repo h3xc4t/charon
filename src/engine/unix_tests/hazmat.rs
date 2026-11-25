@@ -82,3 +82,46 @@ fn unknown_fcntl_commands_need_the_word_and_the_opt_in() {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     });
 }
+
+/// `SOCKET_URING_OP_SIOCINQ` (`cmd_op` 0, `include/uapi/linux/io_uring.h`,
+/// Linux 6.7): the size of the next datagram waiting on a UDP socket. The
+/// attached buffer comes back unchanged; other primaries refuse.
+#[cfg(target_os = "linux")]
+#[test]
+fn uring_commands_reach_the_driver() {
+    const SIOCINQ: u32 = 0;
+    each(&[URING], |engine| {
+        assert!(engine.supports(SyscallOpKind::RawUringCmd));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let address = socket.local_addr().expect("address");
+        socket.send_to(b"styx", address).expect("send");
+        // SAFETY: `SIOCINQ` names no memory.
+        let cmd = unsafe { hazmat::uring_cmd(SIOCINQ, [0; 16]) };
+        let op = SyscallOp::RawUringCmd {
+            target: socket.as_fd().into(),
+            cmd,
+            buf: Some(filled(b"obol")),
+        };
+        let _ticket = engine.submit(op).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(done.done, Done::RawUringCmd(Some(ref buf)) if buf.as_slice() == b"obol");
+    });
+    each(&[EPOLL, POOL], |engine| {
+        assert!(!engine.supports(SyscallOpKind::RawUringCmd));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        // SAFETY: as above.
+        let cmd = unsafe { hazmat::uring_cmd(SIOCINQ, [0; 16]) };
+        let op = SyscallOp::RawUringCmd {
+            target: socket.as_fd().into(),
+            cmd,
+            buf: Some(filled(b"obol")),
+        };
+        let rejected = engine.submit(op).expect_err("io_uring only");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RawUringCmd { buf: Some(ref buf), .. } if buf.as_slice() == b"obol"
+        );
+    });
+}

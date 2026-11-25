@@ -152,6 +152,26 @@ impl IoctlCall {
     }
 }
 
+/// One `IORING_OP_URING_CMD` command for
+/// [`SyscallOp::RawUringCmd`](crate::op::SyscallOp::RawUringCmd): the
+/// command number (`cmd_op`) and the 16 bytes a submission entry holds for
+/// it. Only `charon::hazmat::uring_cmd` makes one (T3). Neither `Clone`
+/// nor `Copy`: the caller's word covers one operation.
+#[derive(Debug)]
+#[expect(missing_copy_implementations, reason = "the caller's word covers one operation")]
+pub struct UringCmd {
+    pub(crate) cmd_op: u32,
+    pub(crate) cmd: [u8; 16],
+}
+
+impl UringCmd {
+    /// The command number.
+    #[must_use]
+    pub const fn cmd_op(&self) -> u32 {
+        self.cmd_op
+    }
+}
+
 /// An [`IoctlCall`], copied into the driver request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawIoctlCall {
