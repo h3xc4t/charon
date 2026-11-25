@@ -49,6 +49,8 @@ impl Inline {
     /// next backend (so linked graph lowering preserves `Inline` priority).
     pub(crate) const fn handles(request: &Request<'_>) -> bool {
         match *request {
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => false,
             Request::Timeout { duration } => duration.is_zero(),
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => {
                 buf.len <= MAX_BYTES
@@ -193,6 +195,8 @@ impl Driver for Inline {
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf) = match *request {
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => return Start::Declined,
             Request::Timeout { duration } if duration.is_zero() => {
                 self.ready.push_back(Event::new(cookie, Ok(0)));
                 return Start::Accepted;

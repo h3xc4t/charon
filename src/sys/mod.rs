@@ -740,6 +740,11 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         call: fcntl::RawIoctlCall,
     },
+    #[cfg(all(windows, charon_hazmat))]
+    DeviceIoControl {
+        target: Target<'a>,
+        out: RawBuf,
+    },
     /// An `IORING_OP_URING_CMD` command `charon::hazmat::uring_cmd`'s
     /// caller vouched for, with the operation's buffer, if any.
     RawUringCmd {
@@ -937,6 +942,8 @@ impl<'a> Request<'a> {
             #[cfg(not(target_os = "linux"))]
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl { .. } => return None,
             Self::Socket { .. }
             | Self::ReadDirect { .. }
             | Self::WriteDirect { .. }
@@ -1006,6 +1013,8 @@ impl<'a> Request<'a> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl { .. } => SyscallOpKind::RawIoctl,
             Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
             Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,

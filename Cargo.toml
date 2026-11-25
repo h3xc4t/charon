@@ -201,9 +201,10 @@ strip = "none"
 # Raw Win32/NT bindings without wrappers: IOCP, overlapped file I/O, handle
 # modes, VirtualAlloc for slabs and reservations (with the page size from
 # GetSystemInfo), the console control handler (SignalWait),
-# GetAddrInfoExW (ResolveDns). No default features.
+# GetAddrInfoExW (ResolveDns), and buffered DeviceIoControl with a check
+# of the handle's completion notification flags. No default features.
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock", "Win32_System_Ioctl", "Win32_System_WindowsProgramming", "Wdk_System_SystemServices", "Win32_System_Pipes"] }
 
 # Typed, `errno`-free syscalls (direct on Linux): io_uring, epoll, kqueue,
 # eventfd, mmap, send/recv. `std` feature: descriptors are the standard library's
