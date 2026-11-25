@@ -25,6 +25,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
 | FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
+| `Connect` to a Unix-domain path on io_uring, epoll and kqueue, the kernel looking the path up during `submit` (Q12) | T1 | P6 (the engine thread waits while a stalled file system holds the lookup) | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`; both sides tested on Linux io_uring and epoll and FreeBSD kqueue (`a_path_connect_needs_q12`); macOS kqueue unverified |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -488,6 +489,24 @@ DragonFly declines this route pending a native run.
 Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)
 it supports (`docs/sockets.md`):
 
+- **Unix-domain addresses:** a path must fit `sun_path` with its NUL
+  (108 bytes on Linux and illumos, 104 on macOS and the BSDs);
+  `UnixAddress::path` refuses a longer one with `InvalidInput`. Linux
+  also has abstract names, which have no file, keep every byte including
+  trailing NULs, and exist only on Linux and Android
+  (`UnixAddress::abstract_name`). Binding a path creates the socket file,
+  so the pool runs it; `Inline` binds abstract names.
+  Tests: `src/net.rs`, `unix_domain::an_abstract_name_binds_inline`.
+- **Full Unix-domain backlog:** a non-blocking `AF_UNIX` stream
+  `connect` to a listener whose backlog is full fails at once instead of
+  reporting it in progress. Linux fails with `EAGAIN` (`WouldBlock`) on
+  io_uring and epoll alike, and the same socket connects once the
+  listener accepts. FreeBSD fails with `ECONNREFUSED`
+  (`ConnectionRefused`) on kqueue. Like any failed connect the effect is
+  `Uncertain`. Test: `unix_domain::a_full_backlog_fails_the_connect_at_once`.
+  macOS and the other BSDs are *unverified*.
+  [Linux `unix(7)`](https://man7.org/linux/man-pages/man7/unix.7.html)
+- **Unix-domain path lookup during `submit`:** see Q12.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with
   `Unsupported`.
@@ -674,3 +693,23 @@ file description, are tested on every Linux primary. As for Q5, workers
 shared through `ProcessControlBlock::with_shared_pool` never run calls that
 may wait; with the flag they go to the engine's `Config::local_workers`
 (`work_that_may_wait_needs_local_workers`).
+
+## Q12: a Unix-domain connect looks its path up during `submit`
+
+epoll and kqueue start a connect on the engine thread, and io_uring's
+first non-blocking attempt runs inside `io_uring_enter`. For a
+Unix-domain path the kernel resolves the path in that call, so a path on
+a stalled network file system holds the engine thread (P6). No backend
+connects off the engine thread: the pool's `Connect` is a planned T1 of
+its own. An abstract name has no path and is not affected.
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | No backend takes a connect to a path: `Unsupported`, returned intact, the socket unconnected | Unix-domain stream and datagram sockets connect only to abstract names (Linux and Android), or outside the engine |
+| `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` | The primary connects to paths as to any address | A stalled lookup holds the engine thread inside the call that started the connect |
+
+The gate is in the engine, before any primary sees the request, and covers
+linked submissions too. Both sides are tested on Linux io_uring and epoll
+and on FreeBSD kqueue (`unix_domain::a_path_connect_needs_q12`); the
+abstract-name connect without the flag on Linux
+(`an_abstract_name_connects_without_q12`). macOS kqueue is unverified.

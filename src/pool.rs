@@ -49,7 +49,7 @@ use crate::num::usize_from;
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
-use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
+use crate::op::{Disposition, FileAccess, IpFamily, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -227,6 +227,13 @@ enum Work {
         domain: SocketDomain,
         kind: SocketType,
     },
+    /// `bind(2)` to a Unix-domain path creates the socket file, as
+    /// `mknod` would: filesystem work that terminates.
+    #[cfg(unix)]
+    Bind {
+        descriptor: HeldDescriptor,
+        address: crate::net::UnixAddress,
+    },
     /// `shutdown(2)` returns at once; lingering applies to `close`.
     #[cfg(unix)]
     Shutdown {
@@ -282,7 +289,7 @@ enum Work {
     ResolveDns {
         host: RawPath,
         port: u16,
-        family: Option<SocketDomain>,
+        family: Option<IpFamily>,
         out: crate::path::RawAddrs,
     },
 }
@@ -431,9 +438,10 @@ impl Work {
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
-            Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
-                self.run_on_descriptor(local)
-            }
+            Self::Readv { .. }
+            | Self::Writev { .. }
+            | Self::Bind { .. }
+            | Self::Shutdown { .. } => self.run_on_descriptor(local),
             Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
         }
     }
@@ -475,6 +483,10 @@ impl Work {
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
+            }
+            #[cfg(unix)]
+            Self::Bind { ref descriptor, ref address } => {
+                (descriptor, Request::Bind { target: target(descriptor), address: address.into() })
             }
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
@@ -604,6 +616,12 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
             target.persist().map(|descriptor| Work::Shutdown { descriptor, how })
+        }
+        // `Inline` binds anywhere else, during `submit`.
+        Request::Bind { target, address: crate::net::SocketAddress::Unix(address) }
+            if !address.is_abstract() =>
+        {
+            target.persist().map(|descriptor| Work::Bind { descriptor, address: *address })
         }
         Request::OpenAt { dir, path, access, disposition, setup } => {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })

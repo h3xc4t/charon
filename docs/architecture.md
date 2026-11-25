@@ -60,7 +60,10 @@ results before notifying, and the engine resets the notifier before draining.
 
 `OP_BACKEND_TABLE` intersects the operation's candidate mask with the enabled,
 implemented, successfully probed backends. Visit bits in priority order.
-Inline handles bounded work during submission. One primary owns the wait
+Inline handles bounded work during submission. It binds and listens on IP and
+Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
+on the pool; the primary connects to a path only with Q12, since the lookup runs
+on the engine thread ([sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). Optional
 Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible configuration.

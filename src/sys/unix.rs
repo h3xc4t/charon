@@ -871,9 +871,10 @@ pub(crate) fn perform_blocking(
             shutdown(fd, how)?;
             0
         }
-        // Run by `Inline`, on an IP socket only (`inline_socket`).
+        // Run by `Inline` (`inline_socket`), or for a Unix-domain path by
+        // the pool.
         Request::Bind { address, .. } => {
-            rustix::net::bind(fd, &address)?;
+            address.bind(fd)?;
             0
         }
         Request::Listen { backlog, .. } => {
@@ -1391,6 +1392,7 @@ pub(crate) const fn socket_parts(
     let family = match domain {
         SocketDomain::Ipv4 => AddressFamily::INET,
         SocketDomain::Ipv6 => AddressFamily::INET6,
+        SocketDomain::Unix => AddressFamily::UNIX,
     };
     let kind = match kind {
         SocketType::Stream => Type::STREAM,
@@ -1422,15 +1424,18 @@ pub(crate) fn new_socket(
     Ok(fd)
 }
 
-/// Whether `fd` is an IP socket (IPv4 or IPv6), on which `bind` and
-/// `listen` never wait: they take the socket's lock, which no holder keeps
-/// across a sleep, and touch no file system (a Unix-domain path does).
-/// Anything that is not a socket, or whose address cannot be read, is not.
-pub(crate) fn ip_socket(fd: BorrowedFd<'_>) -> bool {
+/// Whether `fd` is an IP or Unix-domain socket, on which `listen`, and
+/// `bind` to anything but a Unix-domain path, never wait: they take the
+/// socket's lock, which no holder keeps across a sleep, and touch no file
+/// system. Anything that is not a socket, or whose address cannot be
+/// read, is not.
+pub(crate) fn inline_socket(fd: BorrowedFd<'_>) -> bool {
     use rustix::net::AddressFamily;
     rustix::net::getsockname(fd).is_ok_and(|address| {
         let family = address.address_family();
-        family == AddressFamily::INET || family == AddressFamily::INET6
+        family == AddressFamily::INET
+            || family == AddressFamily::INET6
+            || family == AddressFamily::UNIX
     })
 }
 
@@ -1867,9 +1872,9 @@ impl KinfoFile {
 )]
 pub(crate) fn start_connect(
     fd: BorrowedFd<'_>,
-    address: &core::net::SocketAddr,
+    address: &crate::net::SocketAddress<'_>,
 ) -> Result<(), Errno> {
-    match rustix::net::connect(fd, address) {
+    match address.connect(fd) {
         Err(Errno::INTR) => Err(Errno::INPROGRESS),
         other => other,
     }

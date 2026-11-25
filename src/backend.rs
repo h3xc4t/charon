@@ -272,10 +272,12 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // `Inline` creates the sockets that come with a setup.
         K::Socket => URING_OR_POOL.union(B::INLINE),
         K::Accept | K::AcceptMultishot | K::Connect => NET,
-        // `bind` and `listen` on an IP socket never wait, so `Inline` runs
-        // them; `IORING_OP_BIND` and `IORING_OP_LISTEN` (Linux 6.11) are
-        // planned, for the sockets `Inline` declines.
-        K::Bind | K::Listen => B::INLINE.union(B::LINUX_IO_URING),
+        // `bind` and `listen` on an IP or Unix-domain socket never wait,
+        // so `Inline` runs them, except a bind that creates a socket file,
+        // which the pool runs; `IORING_OP_BIND` and `IORING_OP_LISTEN`
+        // (Linux 6.11) are planned, for the sockets `Inline` declines.
+        K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
+        K::Listen => B::INLINE.union(B::LINUX_IO_URING),
         K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
             .union(B::WIN_RIO) // RIOSend
@@ -568,7 +570,7 @@ mod tests {
         // Without it, nothing sets up a socket on a readiness primary.
         assert_eq!(
             unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-            [K::Bind, K::Listen, K::LinkTimeout, K::RawUringCmd]
+            [K::Listen, K::LinkTimeout, K::RawUringCmd]
         );
         // The pool alone: data transfer, metadata and DNS, but nothing that
         // needs a poller or a kernel timer.
@@ -579,7 +581,6 @@ mod tests {
                 K::Accept,
                 K::AcceptMultishot,
                 K::Connect,
-                K::Bind,
                 K::Listen,
                 K::Send,
                 K::Recv,

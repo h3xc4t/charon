@@ -190,7 +190,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     match (backend, os) {
         (Backend::Inline, _) => {
             let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
-            // A socket with a setup, `bind` and `listen` on IP sockets, and
+            // A socket with a setup, `bind` and `listen` on IP and Unix-domain
+            // sockets, and
             // `fcntl(2)` commands that cannot wait.
             if os.is_unix() {
                 set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen, K::RawFcntl]))
@@ -302,6 +303,7 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::Readv,
             K::Writev,
             K::Socket,
+            K::Bind,
             K::Shutdown,
             K::OpenAt,
             K::Close,
@@ -422,7 +424,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // disabled unseen (P10). Q5: resolve names on the Unix pool, where
         // the resolver may wait without bound (P8). Windows resolves
         // natively on IOCP; its pool does not resolve (planned below).
-        (K::SendZeroCopy, B::LinuxIoUring) | (K::SignalWait, B::DarwinKqueue | B::WinIocp) => {
+        // Q12: look a Unix-domain connect's path up on the engine thread
+        // (P6); Windows connects no Unix-domain socket yet.
+        (K::SendZeroCopy, B::LinuxIoUring)
+        | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
+        | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
         }
         // Q6: a commit that only allows access, its pages coming on first

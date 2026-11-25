@@ -7,6 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::net::SocketAddress;
 use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
@@ -169,11 +170,21 @@ flat_enum! {
 }
 
 /// The address family of a socket [`SyscallOp::Socket`] creates.
-///
-/// Only the families [`SyscallOp::Connect`] can reach; Unix-domain
-/// addresses are not supported yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SocketDomain {
+    /// IPv4 (`AF_INET`).
+    Ipv4,
+    /// IPv6 (`AF_INET6`).
+    Ipv6,
+    /// Unix-domain (`AF_UNIX`), addressed by a
+    /// [`UnixAddress`](crate::net::UnixAddress).
+    #[cfg(unix)]
+    Unix,
+}
+
+/// The address family [`SyscallOp::ResolveDns`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpFamily {
     /// IPv4 (`AF_INET`).
     Ipv4,
     /// IPv6 (`AF_INET6`).
@@ -972,12 +983,20 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
     /// connect may still have connected, or still be connecting, and a
     /// failed one leaves the socket in an unspecified state (POSIX): both
-    /// effects are `Uncertain`. Unix only so far.
+    /// effects are `Uncertain`. On Linux a Unix-domain stream connect to a
+    /// listener whose backlog is full fails at once with
+    /// [`ErrorKind::WouldBlock`](crate::error::ErrorKind) ("Full
+    /// Unix-domain backlog" in `docs/quirks.md`). A connect to a
+    /// Unix-domain path is refused with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind) and returned
+    /// intact unless [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
+    /// (Q12) lets the primary look the path up during `submit`; an
+    /// abstract name needs no flag. Unix only so far.
     Connect {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to. Copied into the engine at submission.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
     },
     /// Connect as in [`Self::Connect`] and apply setup before reporting success.
     ///
@@ -990,13 +1009,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The socket, registered when setup is nonempty.
         target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
         /// Options to apply after connect. Copied into the engine at submission.
         setup: &'fd ConnectSetup,
     },
     /// Give a socket its local address (`bind(2)`). Runs during `submit`
-    /// on an IP socket, which `bind` never blocks; any other socket has no
-    /// route yet and is rejected with
+    /// on an IP or Unix-domain socket unless the address is a Unix-domain
+    /// path, whose socket file the blocking pool creates; any other socket
+    /// has no route yet and is rejected with
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind). An address
     /// another socket holds fails with
     /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local
@@ -1008,12 +1028,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The local address; port 0 lets the system pick one. Copied into
         /// the engine at submission.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
     },
     /// Make a stream socket accept connections (`listen(2)`), queueing up
     /// to `backlog` of them; the system lowers a larger backlog to its own
     /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
-    /// IP socket, as [`Bind`](Self::Bind) does. A listening socket can then
+    /// IP or Unix-domain socket. A listening socket can then
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
     /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
@@ -1628,7 +1648,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The port every address gets.
         port: u16,
         /// Only addresses of this family, or `None` for both.
-        family: Option<SocketDomain>,
+        family: Option<IpFamily>,
         /// Where the addresses go. Comes back in [`Done::ResolveDns`].
         buf: AddrBuf,
     },

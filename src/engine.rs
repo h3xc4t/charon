@@ -2964,7 +2964,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
             *deadline == Deadline::Linked && !self.primary.bounds(request)
-        }) {
+        }) || requests.iter().any(|request| path_connect_refused(self.quirks, request))
+        {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
         let Some(cookies) = self.slots.next_keys::<N>().and_then(|keys| chain_cookies(&ops, keys))
@@ -4112,6 +4113,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
@@ -4164,6 +4166,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => backend,
@@ -4596,6 +4599,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         if let Some(Flight {
@@ -4655,6 +4659,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         let GraphMemory::Heap(memory) = self
@@ -6306,6 +6311,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
@@ -6593,6 +6599,7 @@ struct Lanes<'a, 'env> {
     primary: &'a mut Primary<'env>,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
+    quirks: Quirks,
 }
 
 impl Lanes<'_, '_> {
@@ -6609,6 +6616,7 @@ impl Lanes<'_, '_> {
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
+            Lane::Primary if path_connect_refused(self.quirks, request) => Start::Declined,
             Lane::Primary => match entry {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
@@ -6643,6 +6651,14 @@ impl Lanes<'_, '_> {
         }
         Err(error)
     }
+}
+
+/// Whether the primary must decline `request`: a Unix-domain connect to a
+/// path, whose lookup runs on the engine thread, without
+/// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`] (Q12, P6).
+const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
+    matches!(request, Request::Connect { address, .. } if address.names_a_path())
+        && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
 /// When an accepted operation reaches the kernel.
@@ -9395,6 +9411,7 @@ mod tests {
                     K::Accept,
                     K::AcceptMultishot,
                     K::Connect,
+                    K::Bind,
                     K::Send,
                     K::Recv,
                     K::SendZeroCopy,
@@ -9443,6 +9460,7 @@ mod tests {
                     K::Accept,
                     K::AcceptMultishot,
                     K::Connect,
+                    K::Bind,
                     K::Send,
                     K::Recv,
                     K::Shutdown,
@@ -9480,6 +9498,7 @@ mod tests {
                     K::RenameAt,
                     K::MkdirAt,
                     K::Socket,
+                    K::Bind,
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemCopy,

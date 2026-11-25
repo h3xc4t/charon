@@ -6,10 +6,20 @@ configuration model, operations, resource kinds and quirks
 (`docs/architecture.md`).
 
 **Built today:** `Socket`, `Bind`, `Listen`, `Connect` and `Accept` cover
-IPv4 and IPv6 (`SocketDomain::Ipv4`, `Ipv6`) with `SOCK_STREAM` and
-`SOCK_DGRAM` (`SocketType::Stream`, `Datagram`), plus `Send`, `Recv`,
-`Shutdown` and `SendZeroCopy` on connected or registered descriptors.
-All other families and socket types below are planned.
+IPv4, IPv6 and, on Unix, Unix-domain sockets (`SocketDomain::Ipv4`,
+`Ipv6`, `Unix`) with `SOCK_STREAM` and `SOCK_DGRAM`
+(`SocketType::Stream`, `Datagram`), plus `Send`, `Recv`, `Shutdown` and
+`SendZeroCopy` on connected or registered descriptors. `Bind` and
+`Connect` take a `net::SocketAddress`: an IP address, or a
+`net::UnixAddress` path or Linux abstract name. `Inline` binds and
+listens on IP and Unix-domain sockets, except a bind to a Unix-domain
+path, which creates a file and runs on the pool. The primary connects
+to an abstract name by default and to a path only with
+`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` (Q12, `docs/quirks.md`), since the
+kernel looks the path up during `submit`. Every listed
+family/type pair is valid, so no compile-time pairing is needed yet.
+Windows `AF_UNIX` and all other families and socket types below are
+planned.
 
 ## 1. Socket families by operating system
 
@@ -92,11 +102,13 @@ All other families and socket types below are planned.
     decoded through integer layouts (`AGENTS.md` §10), plus
     `GetSockName`, `GetPeerName`, and peer-address return on `Accept`.
   - `Bind` and `Listen` run `Inline` only where provably O(1) and
-    non-blocking (`AF_INET`/`AF_INET6`); non-IP sockets (`AF_UNIX`
-    filesystem paths, `AF_XDP` NIC queue attach, `AF_ALG` kernel module
-    loads, `AF_PACKET`, `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline`
-    under P6 (`AGENTS.md` §8). No socket family runs on `BlockingPool`
-    without the planned P8 T1 opt-in (`AGENTS.md` §11).
+    non-blocking (`AF_INET`/`AF_INET6`, `AF_UNIX` abstract names and
+    listen); `AF_UNIX` filesystem paths bind on `BlockingPool`, which
+    creates the socket file as `mknod` would. Other families (`AF_XDP`
+    NIC queue attach, `AF_ALG` kernel module loads, `AF_PACKET`,
+    `AF_CAN`, `AF_NETLINK`, etc.) decline `Inline` under P6
+    (`AGENTS.md` §8). Transfers and connects never run on
+    `BlockingPool` without the planned P8 T1 opt-in (`AGENTS.md` §11).
   - Zero-copy L2 packet rings (`AF_XDP` UMEM/fill/completion/RX/TX rings
     and `AF_PACKET` `PACKET_MMAP`/`TPACKET_V3`) integrate with
     `Slab`/`Reservation`/`KernelSource` with host-side ring metadata,

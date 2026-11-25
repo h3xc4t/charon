@@ -90,6 +90,7 @@ pub mod graph;
 #[cfg(charon_hazmat)]
 pub mod hazmat;
 mod inline;
+pub mod net;
 mod num;
 pub mod op;
 pub mod options;

@@ -12,7 +12,7 @@ use core::ptr::{self, NonNull};
 
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::SocketDomain;
+use crate::op::IpFamily;
 use crate::path::Addrs;
 
 /// The addresses of `host`, each with `port`, of `family` or of both: the
@@ -22,15 +22,11 @@ use crate::path::Addrs;
 /// # Errors
 ///
 /// The resolver's failure, mapped by [`gai_error`].
-pub(crate) fn resolve(
-    host: &CStr,
-    port: u16,
-    family: Option<SocketDomain>,
-) -> Result<Addrs, Error> {
+pub(crate) fn resolve(host: &CStr, port: u16, family: Option<IpFamily>) -> Result<Addrs, Error> {
     let family = match family {
         None => libc::AF_UNSPEC,
-        Some(SocketDomain::Ipv4) => libc::AF_INET,
-        Some(SocketDomain::Ipv6) => libc::AF_INET6,
+        Some(IpFamily::Ipv4) => libc::AF_INET,
+        Some(IpFamily::Ipv6) => libc::AF_INET6,
     };
     // One socket type, so each address comes back once rather than once
     // per type; no flags, so no `AI_ADDRCONFIG` filtering of loopback names.
