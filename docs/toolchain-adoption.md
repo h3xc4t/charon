@@ -5,8 +5,9 @@ the 1.100 MSRV that charon can use, with the code they change. Nothing on
 this page has shipped. Buffer allocation is planned separately in
 [buffer allocation](buffer-allocation.md). Sources: the
 [release notes](https://doc.rust-lang.org/stable/releases.html) and the
-`#[stable]` attributes in the 1.100 standard library source. Every item marked
-Adopt compiles warning-free under `cargo +1.100 clippy`.
+`#[stable]` attributes in the 1.100 standard library source. Each API and
+syntax item on this page compiled under `cargo +1.100 clippy` in a scratch
+crate. The Cargo items were run against this repository, as each row says.
 
 ## Adopt
 
@@ -14,8 +15,8 @@ Adopt compiles warning-free under `cargo +1.100 clippy`.
 | --- | --- | --- |
 | `Box::into_non_null`, `Box::from_non_null` | 1.99 | Replace `Box::into_raw` followed by `unsafe { NonNull::new_unchecked(..) }` in `Heap::new` ([`buf.rs`](../src/buf.rs)) and at the four `MaybeUninit` storage sites in [`path.rs`](../src/path.rs). This removes five `unsafe` blocks. The matching `Box::from_raw` drops become `Box::from_non_null` and stay `unsafe`. `KernelPath`'s `CString::into_raw` has no `NonNull` counterpart, so it stays as it is. |
 | `Layout::dangling_ptr` | 1.95 | `Heap::aligned` with zero capacity builds its pointer with `NonNull::without_provenance(align)`. `layout.dangling_ptr()` gives the same address and states the intent. |
-| `[lints.cargo]` `unused_dependencies` | 1.100 | Add the table to `Cargo.toml` and keep it warning-free on every target in `check-targets`. Target-specific and `cfg(loom)` dependencies need checking for false positives before the lint is denied. Record the policy in the same patch. |
-| Dependency cooldown | Cargo 1.100 | Set `registry.global-min-publish-age` (for example `"7 days"`) and `resolver.incompatible-publish-age = "deny"` in `.cargo/config.toml`. The resolver then skips versions newer than the cooldown unless `Cargo.lock` already has them. Document the setting next to the `deny.toml` policy. |
+| `[lints.cargo]` `unused_dependencies` | 1.100 | Add the table to `Cargo.toml`. On Linux, `cargo +1.100 check --all-targets` reports nothing, with and without `rayon`. Run `check-targets` and the `cfg(loom)` build before denying it. Record the policy in the same patch. |
+| Dependency cooldown | Cargo 1.100 | Set `registry.global-min-publish-age` (for example `"7 days"`) and `resolver.incompatible-publish-age = "deny"` in `.cargo/config.toml`. The resolver then skips versions newer than the cooldown unless `Cargo.lock` already has them. A minimum version in `Cargo.toml` must also be older than the cooldown. With 7 days, `cargo update --dry-run` failed because `heapless = "0.9.4"` was too new. Set the bump policy with the setting, and document both next to the `deny.toml` policy. |
 
 ## Use in new code, no sweep
 
