@@ -44,6 +44,10 @@ Prefer core, std, existing crates. Justify each new dependency in Cargo.toml, mi
 ## 13. API and docs
 Default to pub(crate). Derive semantically valid traits; preserve auto traits and downstream contracts. Document fallible and unsafe public functions, ownership and drop order. Keep generic shells thin.
 
+Keep AGENTS.md terse and actionable. Keep docs/ readable as standalone references: use short prose for behavior and rationale, tables for comparisons, and exact symbols for search. State each rule once in its owning document and link to it elsewhere.
+
+When behavior changes, replace superseded text in the same patch, including affected rustdoc and source comments. State the current contract, its scope and verified limits. Label planned work explicitly and remove the plan when shipped. Omit decision histories, ruling numbers, user prompts, and references to conversations, memory files or journals. Cite code, tests or primary platform sources when a claim needs evidence.
+
 ## 14. Lints
 Cargo.toml and clippy.toml set policy. Keep warnings at zero. Prefer narrow expect with reason; allow only where generated code or a boundary requires it. Update policy alongside lint changes.
 
