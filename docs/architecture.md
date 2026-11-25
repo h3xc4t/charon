@@ -158,6 +158,11 @@ under caller control. Nonblocking datagram transfers use the caller's length,
 independent of kqueue's readiness byte estimate. FreeBSD blocking pipe writes
 are capped at 512 bytes to avoid waiting for a reader in the direct-write path.
 
+`WatchVnode` registers a one-shot `EVFILT_VNODE` on a duplicate of its target,
+so each watch has its own kqueue key and two watches on one file never replace
+each other. It completes with the requested events seen, plus `REVOKE`; it is
+FreeBSD only until a native macOS run. See [vnode watches](quirks.md#vnode-watches).
+
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
 flush has uncertain effect. Kqueue targets obtain basic metadata through
 `fstatat`, or `fstat` for an empty path naming the descriptor. Linux `Statx`
@@ -228,8 +233,8 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-The [backend follow-up plan](backend-follow-up.md) covers native verification,
-FreeBSD file-range copy and one-shot kqueue vnode watches.
+The [backend follow-up plan](backend-follow-up.md) covers native verification
+and the macOS half of the kqueue vnode watches.
 
 - Offer `RawUringCmd` commands that need 128-byte entries
   (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on

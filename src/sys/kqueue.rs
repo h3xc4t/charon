@@ -46,7 +46,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{AnySignal, SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{AnySignal, SignalInfo, SignalSet, SyscallOpKind, VnodeEvents};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
 
@@ -139,6 +139,35 @@ fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
     u32::try_from(signal::RECORD_LEN).unwrap_or(0)
 }
 
+// `VnodeEvents` uses the `NOTE_*` bits of `sys/event.h` as they are.
+const _: () = {
+    use rustix::event::kqueue::VnodeEvents as Note;
+    assert!(VnodeEvents::DELETE.bits() == Note::DELETE.bits());
+    assert!(VnodeEvents::WRITE.bits() == Note::WRITE.bits());
+    assert!(VnodeEvents::EXTEND.bits() == Note::EXTEND.bits());
+    assert!(VnodeEvents::ATTRIB.bits() == Note::ATTRIBUTES.bits());
+    assert!(VnodeEvents::LINK.bits() == Note::LINK.bits());
+    assert!(VnodeEvents::RENAME.bits() == Note::RENAME.bits());
+    assert!(VnodeEvents::REVOKE.bits() == Note::REVOKE.bits());
+};
+
+/// A vnode watch: the duplicate its registration is keyed by, which keeps
+/// the key unique among watches, and the events it waits for.
+#[derive(Debug)]
+struct Watch {
+    descriptor: HeldDescriptor,
+    events: VnodeEvents,
+}
+
+impl Watch {
+    fn filter(&self) -> EventFilter {
+        EventFilter::Vnode {
+            vnode: self.descriptor.borrow().as_raw_fd(),
+            flags: rustix::event::kqueue::VnodeEvents::from_bits_retain(self.events.bits()),
+        }
+    }
+}
+
 /// An operation waiting for its descriptor to become ready.
 #[derive(Debug)]
 struct Pending<'env> {
@@ -203,6 +232,8 @@ pub(crate) struct Driver<'env> {
     timers: BySlot<()>,
     /// Signal waits, by engine slot.
     waiters: BySlot<Waiter>,
+    /// Vnode watches, by engine slot.
+    watches: BySlot<Watch>,
     /// The waits for each signal, by number: its registration exists while
     /// this is above zero. `SIGNALS` long, allocated at start-up.
     watched: Box<[u32]>,
@@ -221,6 +252,7 @@ impl core::fmt::Debug for Driver<'_> {
             .field("pending", &self.pending)
             .field("timers", &self.timers)
             .field("waiters", &self.waiters)
+            .field("watches", &self.watches)
             .finish_non_exhaustive()
     }
 }
@@ -237,6 +269,7 @@ impl<'env> Driver<'env> {
             pending: BySlot::new(capacity),
             timers: BySlot::new(capacity),
             waiters: BySlot::new(capacity),
+            watches: BySlot::new(capacity),
             watched: vec![0; SIGNALS].into_boxed_slice(),
             quirks,
             modes,
@@ -315,6 +348,71 @@ impl<'env> Driver<'env> {
         if let Some((cookie, ())) = self.timers.remove_slot(index) {
             out.push_back(Event::new(cookie, Ok(0)));
         }
+    }
+
+    /// Starts a vnode watch on a duplicate of `target`. A socket or pipe
+    /// has no vnode: the kernel refuses it with `EINVAL`, which rejects
+    /// the watch rather than declining it, as no other driver can take it.
+    fn start_watch(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        events: VnodeEvents,
+    ) -> Start {
+        if !self.supports(SyscallOpKind::WatchVnode) {
+            return Start::Declined;
+        }
+        let descriptor = match target.duplicate() {
+            Ok(descriptor) => descriptor,
+            Err(error) => return Start::Rejected(error),
+        };
+        let watch = Watch { descriptor, events };
+        let filter = watch.filter();
+        if self.watches.insert(cookie, watch).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        match self.register(filter, cookie) {
+            Ok(()) => Start::Accepted,
+            Err(errno) => {
+                self.watches.remove(cookie);
+                Start::Rejected(errno.into())
+            }
+        }
+    }
+
+    /// Ends the watch in slot `index` with the events reported on `fd`:
+    /// the requested ones, plus a revocation, which ends any watch. The
+    /// kernel also reports events that came with a requested one.
+    fn on_vnode(&mut self, index: usize, fd: i32, event: &KEvent, out: &mut VecDeque<Event>) {
+        let Some((cookie, watch)) = self.watches.get_slot(index) else {
+            return;
+        };
+        // A registration outlives its slot only until the slot's duplicate
+        // is closed, but check that the event is the slot's own.
+        if watch.descriptor.borrow().as_raw_fd() != fd {
+            return;
+        }
+        let EventFilter::Vnode { flags, .. } = event.filter() else {
+            return;
+        };
+        let wanted = watch.events.union(VnodeEvents::REVOKE);
+        let mut seen = VnodeEvents::from_bits_truncate(flags.bits()).intersection(wanted);
+        if event.flags().contains(EventFlags::EOF) {
+            seen = seen.union(VnodeEvents::REVOKE);
+        }
+        let result = if event.flags().contains(EventFlags::ERROR) {
+            Err(Errno::from_raw_os_error(i32::try_from(event.data()).unwrap_or(i32::MAX)).into())
+        } else if seen.is_empty() {
+            // Nothing this watch asked for: wait on.
+            match self.register(watch.filter(), cookie) {
+                Ok(()) => return,
+                Err(errno) => Err(errno.into()),
+            }
+        } else {
+            Ok(seen.bits())
+        };
+        self.watches.remove_slot(index);
+        out.push_back(Event::new(cookie, result));
     }
 
     /// Whether this driver takes signal waits: everywhere but on Apple
@@ -439,6 +537,10 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
+        // Verified natively on FreeBSD only, not yet on DragonFly.
+        if kind == SyscallOpKind::WatchVnode && !cfg!(target_os = "freebsd") {
+            return false;
+        }
         coverage::native(self.backend(), Os::CURRENT).contains(kind)
             || (kind == SyscallOpKind::SignalWait && self.waits_for_signals())
     }
@@ -449,6 +551,9 @@ impl DriverTrait for Driver<'_> {
         }
         if let Request::SignalWait { signals, out } = *request {
             return self.start_signal_wait(cookie, signals, out);
+        }
+        if let Request::WatchVnode { target, events } = *request {
+            return self.start_watch(cookie, target, events);
         }
         // `supports` keeps `Send` away where it could raise `SIGPIPE`.
         if !self.supports(request.kind()) {
@@ -515,6 +620,9 @@ impl DriverTrait for Driver<'_> {
         } else if let Some(waiter) = self.waiters.remove(cookie) {
             self.unwatch(waiter.signals);
             self.ready.push_back(Event::canceled(cookie));
+        } else if let Some(watch) = self.watches.remove(cookie) {
+            self.deregister(watch.filter());
+            self.ready.push_back(Event::canceled(cookie));
         }
     }
 
@@ -550,6 +658,7 @@ impl DriverTrait for Driver<'_> {
                 EventFilter::Read(_) | EventFilter::Write(_) => {
                     self.on_ready(index, event.flags(), event.data(), out);
                 }
+                EventFilter::Vnode { vnode, .. } => self.on_vnode(index, vnode, event, out),
                 EventFilter::Signal { signal, .. } => {
                     woken = range.signal(signal.as_raw()).map_or(woken, |it| woken.with_any(it));
                 }

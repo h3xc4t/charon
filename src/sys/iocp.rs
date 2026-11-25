@@ -830,6 +830,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Shutdown { .. }
+            | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
             | Request::Statx { .. }

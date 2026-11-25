@@ -1263,6 +1263,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::Bind
         | Done::Listen
         | Done::Shutdown
+        | Done::WatchVnode(_)
         | Done::Close(_)
         | Done::Statx { .. }
         | Done::MkdirAt(_)
@@ -3209,6 +3210,8 @@ mod repeaters;
 mod signals;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;
+#[cfg(target_os = "freebsd")]
+mod vnode;
 
 #[cfg(kqueue)]
 #[test]
@@ -3265,6 +3268,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
+                    || (readiness && kind == K::WatchVnode && cfg!(target_os = "freebsd"))
                     || (quirks.contains(Quirks::DNS_MAY_BLOCK) && kind == K::ResolveDns)
                     || (quirks.contains(Quirks::LAZY_COMMIT) && kind == K::VmCommit);
                 assert_eq!(engine.supports(kind), supported, "{backends:?} {quirks:?} {kind:?}");
@@ -4143,5 +4147,19 @@ fn vectored_validation_returns_rejected_buffers() {
         assert_eq!(rej_w.error.kind(), ErrorKind::InvalidInput);
         let SyscallOp::Writev { bufs, .. } = rej_w.op else { panic!("writev") };
         assert_eq!(bufs.len(), 2);
+    });
+}
+
+/// Linux has no vnode watch yet: every primary refuses it intact.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_refuses_a_vnode_watch_intact() {
+    use crate::op::VnodeEvents;
+    each(&ALL, |engine| {
+        let file = scratch_file();
+        let op = SyscallOp::WatchVnode { target: file.as_fd().into(), events: VnodeEvents::all() };
+        let rejected = engine.submit(op).expect_err("no route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::WatchVnode { events, .. } if events.is_all());
     });
 }

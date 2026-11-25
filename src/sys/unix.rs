@@ -890,6 +890,7 @@ pub(crate) fn perform_blocking(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -2160,6 +2161,7 @@ pub(crate) fn perform_ready(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

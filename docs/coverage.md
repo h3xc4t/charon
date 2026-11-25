@@ -71,7 +71,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `WatchVnode` | – | – | P | P | – | – | P | P | – | – | P | – |
+| `WatchVnode` | – | – | P | P | – | – | P | N | – | – | P | – |
 | `Socket` | N | P | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |

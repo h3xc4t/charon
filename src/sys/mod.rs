@@ -613,6 +613,11 @@ pub(crate) enum Request<'a> {
         )]
         how: std::net::Shutdown,
     },
+    WatchVnode {
+        target: Target<'a>,
+        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue watches vnodes"))]
+        events: crate::op::VnodeEvents,
+    },
     OpenAt {
         #[cfg_attr(
             windows,
@@ -940,6 +945,7 @@ impl<'a> Request<'a> {
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
+            | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
             | Self::Statx { .. }
@@ -991,6 +997,7 @@ impl<'a> Request<'a> {
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,

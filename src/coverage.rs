@@ -233,8 +233,11 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
             K::RawUringCmd,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
+        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[K::Send, K::SignalWait])),
+        // `WatchVnode` on FreeBSD only: DragonFly declines it until a
+        // native run verifies its `EVFILT_VNODE`.
+        (Backend::BsdKqueue, Os::Bsd) => {
+            READINESS.union(KindSet::of(&[K::Send, K::SignalWait, K::WatchVnode]))
         }
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[K::Send])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
@@ -730,6 +733,14 @@ mod tests {
         assert_eq!(
             cell(K::SignalWait, B::BsdKqueue, Os::Bsd),
             Cell { route: Route::Native, opt_in: None }
+        );
+        assert_eq!(
+            cell(K::WatchVnode, B::BsdKqueue, Os::Bsd),
+            Cell { route: Route::Native, opt_in: None }
+        );
+        assert_eq!(
+            cell(K::WatchVnode, B::DarwinKqueue, Os::Apple),
+            Cell { route: Route::Planned, opt_in: None }
         );
         assert_eq!(
             cell(K::SignalWait, B::WinIocp, Os::Windows),

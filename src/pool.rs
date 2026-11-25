@@ -657,7 +657,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => return None,
+        | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. } => return None,
     };
     Some(work)
 }
@@ -1214,6 +1215,7 @@ impl Driver for Pool {
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1279,6 +1281,7 @@ impl Driver for Pool {
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }

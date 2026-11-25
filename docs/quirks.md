@@ -444,6 +444,44 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
 
+### Vnode watches
+
+`WatchVnode` is one `EVFILT_VNODE` registration with `EV_ONESHOT`. What a
+change reports is the kernel's choice, observed on FreeBSD 15.1, the same on
+UFS and ZFS:
+
+| Change | Events |
+| --- | --- |
+| append | `WRITE`, `EXTEND` |
+| overwrite | `WRITE` |
+| `ftruncate`, shrinking or growing | `ATTRIB` only |
+| `chmod` | `ATTRIB` |
+| `link` | `LINK` |
+| `unlink` of one of several names | `DELETE`, though the file keeps a name |
+| `rename` | `RENAME` |
+| entry added to or removed from a watched directory | `WRITE` |
+| forced unmount | `REVOKE`, with `EV_EOF` |
+
+A content watcher must ask for `ATTRIB` too: a truncation reports nothing
+else. The kernel also reports events that came with a requested one (an
+append watched for `WRITE` reports `EXTEND`); charon reports only the
+requested events, plus `REVOKE`, which ends every watch. Changes before
+the engine collects the event coalesce into one completion. A change before
+registration is not reported: check the file's state once the watch is
+accepted. Sockets and pipes have no vnode and are refused with `EINVAL`
+(`InvalidInput`); a pty is refused too, so `revoke(2)` of a terminal never
+reaches a watch.
+
+Each watch registers its own duplicate of the target, so the kqueue key is
+unique per watch: two watches on one descriptor both deliver and canceling
+one leaves the other. Pinned by `unix_tests/vnode.rs` on UFS and ZFS (the
+change table, masking and coalescing, independence, cancellation and slot
+reuse, teardown and refusals). Revocation by unmount was probed by hand on
+an md-backed UFS and a ZFS dataset, not in the test suite: it needs root.
+Apple's `EVFILT_VNODE` has not run natively; `WatchVnode` stays planned
+there. DragonFly declines it until a native run.
+[FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
+
 ### Socket families and privileges
 
 Each OS limits which socket families (`AF_*`) and socket types (`SOCK_*`)

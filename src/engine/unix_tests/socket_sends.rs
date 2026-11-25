@@ -37,6 +37,7 @@ fn sockets_send_and_receive() {
                 | Done::Bind
                 | Done::Listen
                 | Done::Shutdown
+                | Done::WatchVnode(_)
                 | Done::OpenAt { .. }
                 | Done::Close(_)
                 | Done::Statx { .. }

@@ -24,8 +24,9 @@ This plan covers the remaining core and macOS/BSD work. The
   [native reservation results](https://github.com/h3xc4t/charon/pull/13).
 - `CopyFileRange` has blocking-pool routes on Linux and FreeBSD. The
   [syscall wrapper](../src/sys/unix.rs) and
-  [pool dispatch](../src/pool.rs) gate it to those two. `WatchVnode` is listed
-  as planned for both kqueue columns and has no submittable variant.
+  [pool dispatch](../src/pool.rs) gate it to those two.
+- `WatchVnode` runs natively on FreeBSD's kqueue and is planned on macOS
+  (see [vnode watches](quirks.md#vnode-watches)).
 - Hosted CI did not start jobs on the
   [latest audited main run](https://github.com/h3xc4t/charon/actions/runs/45623862082)
   because of an account billing or spending-limit block. The workflow
@@ -91,21 +92,31 @@ This plan covers the remaining core and macOS/BSD work. The
 
 ### 3. Add one-shot kqueue vnode watches
 
-- [ ] Define the typed `WatchVnode` request and completion, including
+- [x] Define the typed `WatchVnode` request and completion, including
   event flags, coalescing and what happens when watched access is revoked.
   Use `EVFILT_VNODE` for the initial native macOS and FreeBSD routes.
+  Done: `SyscallOp::WatchVnode`, `VnodeEvents` and `Done::WatchVnode`;
+  FreeBSD route in [the kqueue driver](../src/sys/kqueue.rs).
 - [ ] Reserve each active `(kevent.ident, EVFILT_VNODE)` key before registration.
   Reject a second request for the same key with `Busy` and return it intact.
   Keep the key reserved through terminal watch cleanup. Test that a duplicate
   cannot replace the first watch and that canceling an accepted watch on a
   different key leaves the other accepted watch deliverable. Verify that a
   new request for the original key succeeds after cleanup.
+  Not done as written: each watch registers its own duplicate of the target
+  (`Target::duplicate`), so two watches never share a key and the `Busy`
+  path cannot arise. `watches_on_one_descriptor_are_independent` pins that
+  both deliver, that canceling one leaves the other and that a later watch
+  works. Decide whether that replaces this item.
 - [ ] Retain the watched descriptor through completion. Test that event
   delivery, cancellation and teardown release the watch exactly once and
   that stale events cannot complete a reused slot. Exercise rename, delete
   and at least one content or attribute change on both systems.
+  FreeBSD done (`unix_tests/vnode.rs`, UFS and ZFS); macOS remains.
 - [ ] Record platform differences and update the coverage matrix after
   native verification.
+  FreeBSD done ([vnode watches](quirks.md#vnode-watches), coverage `N`);
+  macOS remains.
 
 [Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
 [FreeBSD kqueue(2)](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2)
