@@ -593,14 +593,168 @@ pub(crate) fn raw(descriptor: &crate::op::OwnedDescriptor) -> super::RawDescript
     descriptor.as_handle().as_raw_handle()
 }
 
-/// Takes ownership of a descriptor an operation created. No backend
-/// creates one on Windows yet, so there is never anything to adopt.
+/// Takes ownership of a socket an operation created, which a driver
+/// reported as its result ([`release`]). Only sockets are created on
+/// Windows: `OpenAt` has no route here.
 ///
 /// # Safety
 ///
-/// As on Unix: `raw` is the result of a successful `Socket`, `Accept` or `OpenAt`.
-pub(crate) const unsafe fn adopt(_raw: u32) -> Option<crate::op::OwnedDescriptor> {
-    None
+/// `raw` is the result of a successful `Socket` or `Accept`: a socket
+/// this process opened, that nothing else owns or will close.
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix version")]
+pub(crate) unsafe fn adopt(raw: u32) -> Option<crate::op::OwnedDescriptor> {
+    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+    // SAFETY: the caller's contract.
+    Some(crate::op::OwnedDescriptor::Socket(unsafe { OwnedSocket::from_raw_socket(raw.into()) }))
+}
+
+/// Hands a created socket's ownership over to the engine, as a result the
+/// engine [`adopt`]s. Windows keeps handle values within 32 bits so that
+/// 32-bit processes can share them; one that is not closes and fails.
+pub(crate) fn release(socket: std::os::windows::io::OwnedSocket) -> Result<u32, Error> {
+    use std::os::windows::io::{FromRawSocket as _, IntoRawSocket as _, OwnedSocket};
+    let raw = socket.into_raw_socket();
+    u32::try_from(raw).map_err(|_| {
+        // SAFETY: `raw` left an `OwnedSocket` just now; this closes it.
+        drop(unsafe { OwnedSocket::from_raw_socket(raw) });
+        Error::new(ErrorKind::Unsupported)
+    })
+}
+
+/// Creates an overlapped, non-inheritable IPv4 or IPv6 TCP socket, or
+/// `None` for any other domain and type, which no Windows backend
+/// creates. Never blocks. Winsock must have started.
+///
+/// # Errors
+///
+/// `WSASocketW`'s error.
+pub(crate) fn new_socket(
+    domain: crate::op::SocketDomain,
+    kind: crate::op::SocketType,
+) -> Option<Result<std::os::windows::io::OwnedSocket, Error>> {
+    use crate::op::{SocketDomain, SocketType};
+    use std::os::windows::io::{FromRawSocket as _, OwnedSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, WSA_FLAG_NO_HANDLE_INHERIT,
+        WSA_FLAG_OVERLAPPED, WSASocketW,
+    };
+    let family = match (domain, kind) {
+        (SocketDomain::Ipv4, SocketType::Stream) => AF_INET,
+        (SocketDomain::Ipv6, SocketType::Stream) => AF_INET6,
+        (_, SocketType::Datagram) => return None,
+    };
+    // SAFETY: no protocol info is passed; the arguments are plain values.
+    let raw = unsafe {
+        WSASocketW(
+            family.into(),
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
+    if raw == INVALID_SOCKET {
+        return Some(Err(wsa_error()));
+    }
+    // SAFETY: `WSASocketW` returned a new socket that nothing else owns.
+    Some(Ok(unsafe { OwnedSocket::from_raw_socket(crate::num::u64_from_usize(raw)) }))
+}
+
+/// Winsock's last error on this thread.
+fn wsa_error() -> Error {
+    use windows_sys::Win32::Networking::WinSock::WSAGetLastError;
+    // SAFETY: reads Winsock's thread-local last error.
+    let code = unsafe { WSAGetLastError() };
+    Error::from_win32(code.cast_unsigned())
+}
+
+/// Whether `handle` is an IPv4 or IPv6 stream socket, on which `bind` to
+/// an IP address and `listen` never wait: they touch no file system and
+/// send nothing. Anything that is not, or whose protocol cannot be read,
+/// is not.
+pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, SO_PROTOCOL_INFOW, SOCK_STREAM, SOL_SOCKET, WSAPROTOCOL_INFOW,
+        getsockopt,
+    };
+    let mut info = WSAPROTOCOL_INFOW::default();
+    let Ok(mut len) = i32::try_from(size_of::<WSAPROTOCOL_INFOW>()) else { return false };
+    // SAFETY: the handle is valid for the duration of the borrow; `info`
+    // and `len` are writable for the call, and `len` is `info`'s size.
+    let result = unsafe {
+        getsockopt(
+            handle.as_raw_handle().addr(),
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            (&raw mut info).cast(),
+            &raw mut len,
+        )
+    };
+    result == 0
+        && (info.iAddressFamily == i32::from(AF_INET) || info.iAddressFamily == i32::from(AF_INET6))
+        && info.iSocketType == SOCK_STREAM
+}
+
+/// `bind` to an IP address. Never blocks.
+///
+/// # Errors
+///
+/// `bind`'s error; the socket is then left as it was.
+pub(crate) fn bind(
+    handle: BorrowedHandle<'_>,
+    address: core::net::SocketAddr,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
+        SOCKADDR_IN6_0, SOCKADDR_INET, bind,
+    };
+    let (raw, len) = match address {
+        core::net::SocketAddr::V4(v4) => (
+            SOCKADDR_INET {
+                Ipv4: SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(v4.ip().octets()) },
+                    },
+                    sin_zero: [0; 8],
+                },
+            },
+            size_of::<SOCKADDR_IN>(),
+        ),
+        core::net::SocketAddr::V6(v6) => (
+            SOCKADDR_INET {
+                Ipv6: SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: v6.ip().octets() } },
+                    Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: v6.scope_id() },
+                },
+            },
+            size_of::<SOCKADDR_IN6>(),
+        ),
+    };
+    let len = i32::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the handle is valid for the duration of the borrow, and
+    // `raw` holds `len` initialized bytes of socket address.
+    let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+/// `listen`. Never blocks. A backlog past the system's limit is lowered
+/// to the limit.
+///
+/// # Errors
+///
+/// `listen`'s error: an unbound socket is `InvalidInput` (`WSAEINVAL`).
+pub(crate) fn listen(handle: BorrowedHandle<'_>, backlog: u32) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::listen;
+    let backlog = i32::try_from(backlog).unwrap_or(i32::MAX);
+    // SAFETY: the handle is valid for the duration of the borrow.
+    let result = unsafe { listen(handle.as_raw_handle().addr(), backlog) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
 #[derive(Debug, Clone, Copy)]

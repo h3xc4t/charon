@@ -190,14 +190,11 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     match (backend, os) {
         (Backend::Inline, _) => {
             let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
-            // A socket with a setup, `bind` and `listen` on IP and Unix-domain
-            // sockets, and
-            // `fcntl(2)` commands that cannot wait.
-            if os.is_unix() {
-                set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen, K::RawFcntl]))
-            } else {
-                set
-            }
+            // A socket, `bind` and `listen` on IP sockets (and on Unix a
+            // socket with a setup, Unix-domain sockets, and `fcntl(2)`
+            // commands that cannot wait).
+            let set = set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]));
+            if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
             K::Read,

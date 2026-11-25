@@ -45,9 +45,11 @@ pub enum OwnedDescriptor {
 
 #[cfg(windows)]
 impl OwnedDescriptor {
-    /// The descriptor as the file handle it is: a socket's value is a
-    /// handle of its provider.
-    pub(crate) fn as_handle(&self) -> BorrowedDescriptor<'_> {
+    /// The descriptor as the file handle it is, to name it in an
+    /// operation without registering it: a socket's value is a handle of
+    /// its provider: never `CloseHandle` or duplicate it as one.
+    #[must_use]
+    pub fn as_handle(&self) -> BorrowedDescriptor<'_> {
         use std::os::windows::io::{AsHandle as _, AsSocket as _};
         match self {
             Self::Handle(handle) => handle.as_handle(),

@@ -570,9 +570,7 @@ pub(crate) enum Request<'a> {
         buf: RawBuf,
     },
     Socket {
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
         domain: SocketDomain,
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
         kind: SocketType,
         /// Run by `Inline` alone, which sets the socket up before anything
         /// else sees it; every other backend declines a setup.
@@ -598,12 +596,10 @@ pub(crate) enum Request<'a> {
     },
     Bind {
         target: Target<'a>,
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend binds yet"))]
         address: crate::net::SocketAddress<'a>,
     },
     Listen {
         target: Target<'a>,
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend listens yet"))]
         backlog: u32,
     },
     Shutdown {

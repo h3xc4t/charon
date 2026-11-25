@@ -2343,6 +2343,10 @@ impl<'env> Parts<'env> {
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
         if inline.is_some() {
             active |= BackendMask::INLINE;
+            // `Inline` creates Windows sockets. Should Winsock not start,
+            // each `Socket` fails with `WSANOTINITIALISED` instead.
+            #[cfg(windows)]
+            self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));

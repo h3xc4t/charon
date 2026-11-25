@@ -578,3 +578,140 @@ fn teardown_drains_a_pending_socket_recv() {
         .expect("teardown drains");
     }
 }
+
+fn with_inline() -> [BackendMask; ALL.len()] {
+    ALL.map(|primary| primary | BackendMask::INLINE)
+}
+
+const fn socket_op<'e>(
+    domain: crate::op::SocketDomain,
+    setup: Option<&'static crate::options::SocketSetup<'static>>,
+) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::Socket { domain, kind: crate::op::SocketType::Stream, setup }
+}
+
+/// The socket a `Socket` completion carries.
+#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+fn created(completion: Completion<Heap>) -> OwnedDescriptor {
+    assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no socket value as a count");
+    let Done::Socket(Some(socket)) = completion.done else {
+        panic!("no socket: {:?}", completion.done)
+    };
+    socket
+}
+
+fn bind(
+    engine: &mut Engine<'_, Heap>,
+    socket: &OwnedDescriptor,
+    address: SocketAddr,
+) -> TerminalOutcome {
+    let _ticket = engine
+        .submit(SyscallOp::Bind { target: socket.as_handle().into(), address: address.into() })
+        .expect("bind");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Bind);
+    done.outcome
+}
+
+use core::net::SocketAddr;
+
+/// `Socket`, `Bind` and `Listen` build an IPv4 or IPv6 listener inside
+/// the engine, which registers as one and takes a connection.
+#[test]
+fn a_listener_is_built_inside_the_engine() {
+    use crate::op::SocketDomain;
+    static SETUP: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::RestartSafe);
+        setup
+    };
+    for (domain, ip, setup) in
+        [(SocketDomain::Ipv4, LOOPBACKS[0], None), (SocketDomain::Ipv6, LOOPBACKS[1], Some(&SETUP))]
+    {
+        each(&with_inline(), |engine| {
+            let _ticket = engine.submit(socket_op(domain, setup)).expect("socket");
+            let socket = created(only(engine));
+            assert_eq!(
+                bind(engine, &socket, SocketAddr::new(ip, 0)),
+                TerminalOutcome::Completed(0)
+            );
+            let _ticket = engine
+                .submit(SyscallOp::Listen { target: socket.as_handle().into(), backlog: 16 })
+                .expect("listen");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Listen);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let OwnedDescriptor::Socket(socket) = socket else { panic!("a socket") };
+            let listener = std::net::TcpListener::from(socket);
+            let address = listener.local_addr().expect("address");
+            assert_ne!(address.port(), 0, "the system picked a port");
+            engine.register_as::<crate::resource::Listener>(listener).expect("a listener");
+            drop(std::net::TcpStream::connect(address).expect("connect"));
+        });
+    }
+}
+
+/// An address another socket holds fails the bind and leaves the socket
+/// unbound.
+#[test]
+fn a_taken_address_fails_the_bind() {
+    each(&with_inline(), |engine| {
+        let holder = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("holder");
+        let taken = holder.local_addr().expect("address");
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let outcome = bind(engine, &socket, taken);
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::AddressInUse,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            bind(engine, &socket, SocketAddr::new(LOOPBACKS[0], 0)),
+            TerminalOutcome::Completed(0)
+        );
+    });
+}
+
+/// What no Windows backend creates or runs comes back intact before any
+/// socket exists: a datagram socket, a setup that fails, and `Listen` on a
+/// registered socket, whose kind would change.
+#[test]
+fn socket_setup_refusals_come_back_intact() {
+    static SHARED: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::SharedPort);
+        setup
+    };
+    each(&with_inline(), |engine| {
+        let rejected = engine
+            .submit(SyscallOp::Socket {
+                domain: crate::op::SocketDomain::Ipv4,
+                kind: crate::op::SocketType::Datagram,
+                setup: None,
+            })
+            .expect_err("no datagram route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::Socket { kind: crate::op::SocketType::Datagram, .. }
+        );
+
+        let rejected = engine
+            .submit(socket_op(crate::op::SocketDomain::Ipv4, Some(&SHARED)))
+            .expect_err("no shared port on Windows");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(_), .. });
+
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Listen { target: id.into(), backlog: 1 })
+            .expect_err("a registered socket keeps its kind");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
+        assert!(engine.reap().is_none(), "nothing in flight");
+    });
+}
