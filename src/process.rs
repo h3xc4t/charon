@@ -13,8 +13,9 @@ use crate::op::SignalSet;
 /// started, for name lookups and for classifying a pipe at registration. On Linux and kqueue systems it is the
 /// sockets registration made non-blocking for a readiness primary, and
 /// how many registrations, in any engine, need them so: the mode is
-/// restored only when the last lets go. Pass it on every system, so code
-/// stays portable.
+/// restored only when the last lets go. Built
+/// [`with_shared_pool`](Self::with_shared_pool), it also owns one blocking
+/// pool for every engine. Pass it on every system, so code stays portable.
 ///
 /// Create it with [`new`](Self::new), which is `const`, where you like: a
 /// `static` (needed to block signals, [`block_signals`](Self::block_signals))
@@ -42,6 +43,9 @@ use crate::op::SignalSet;
 pub struct ProcessControlBlock {
     /// The hardware probe, taken once for every engine (`caps`).
     caps: crate::caps::Probed,
+    /// The blocking pool's workers, if every engine shares them
+    /// ([`with_shared_pool`](Self::with_shared_pool)).
+    blocking_pool: crate::pool::ProcessPool,
     /// Whether rayon's global pool runs for `CpuBound` (`cpu::start_pool`).
     #[cfg(feature = "rayon")]
     cpu_pool: portable_atomic::AtomicBool,
@@ -79,6 +83,7 @@ impl ProcessControlBlock {
     pub const fn new() -> Self {
         Self {
             caps: crate::caps::Probed::new(),
+            blocking_pool: crate::pool::ProcessPool::new(),
             #[cfg(feature = "rayon")]
             cpu_pool: portable_atomic::AtomicBool::new(false),
             #[cfg(windows)]
@@ -89,6 +94,65 @@ impl ProcessControlBlock {
             modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
             _private: (),
         }
+    }
+
+    /// This block with one blocking pool for every engine on it, instead
+    /// of each engine starting [`Config::workers`](crate::engine::Config::workers)
+    /// threads of its own: `workers` threads that take jobs from a queue of
+    /// `jobs`, shared by all those engines.
+    ///
+    /// The first engine that allows the pool starts the threads; they serve
+    /// every engine until the block drops, which joins them. An engine with
+    /// [`Config::workers`](crate::engine::Config::workers) zero, or without
+    /// [`BackendMask::BLOCKING_POOL`](crate::backend::BackendMask::BLOCKING_POOL),
+    /// still uses no pool; for the others the number only turns the pool on.
+    ///
+    /// What changes for an engine:
+    ///
+    /// - A full queue rejects a submit with
+    ///   [`ErrorKind::Busy`](crate::error::ErrorKind::Busy), also when the
+    ///   engine has free slots: the other engines' jobs fill it too.
+    /// - Jobs of one engine wait behind those of the others.
+    /// - The shared workers never run work that may wait without bound,
+    ///   even under
+    ///   [`Quirks::DNS_MAY_BLOCK`](crate::quirks::Quirks::DNS_MAY_BLOCK)
+    ///   or [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK):
+    ///   it would hold a thread the engines that did not opt in rely on.
+    ///   An engine can keep threads of its own for it beside the shared
+    ///   ones ([`Config::local_workers`](crate::engine::Config::local_workers));
+    ///   without them it declines such work.
+    ///
+    /// The threads keep the signal mask of the thread that started them,
+    /// for as long as they run: start the first engine after
+    /// [`block_signals`](Self::block_signals).
+    ///
+    /// ```
+    /// use core::num::NonZeroUsize;
+    /// use charon::buf::Heap;
+    /// use charon::engine::{Config, Engine};
+    /// use charon::process::ProcessControlBlock;
+    ///
+    /// const FOUR: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+    /// const JOBS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+    /// static PCB: ProcessControlBlock = ProcessControlBlock::new().with_shared_pool(FOUR, JOBS);
+    ///
+    /// let one = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity());
+    /// let two = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity());
+    /// assert_eq!(one.expect("engine"), two.expect("engine"));
+    /// ```
+    #[must_use]
+    pub const fn with_shared_pool(
+        mut self,
+        workers: core::num::NonZeroUsize,
+        jobs: core::num::NonZeroUsize,
+    ) -> Self {
+        self.blocking_pool.share(workers, jobs);
+        self
+    }
+
+    /// The blocking pool's workers every engine shares, if any.
+    pub(crate) const fn blocking_pool(&self) -> &crate::pool::ProcessPool {
+        &self.blocking_pool
     }
 
     /// Blocks every signal in `signals` so that

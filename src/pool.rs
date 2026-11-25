@@ -2,11 +2,18 @@
 //! interface can run asynchronously (all file I/O on macOS, regular files
 //! under epoll, unregistered handles on Windows).
 //!
-//! Workers are scoped threads (`std::thread::scope`) that borrow the pool's
-//! shared state and the primary driver's notifier from the engine's scope,
-//! with jobs and results passed over `crossbeam-channel` channels. A worker
-//! posts each result to the channel first and then wakes the primary, so a
-//! result is never left unseen while the engine sleeps.
+//! By default each engine starts its own workers, scoped threads
+//! (`std::thread::scope`) joined when its scope ends. A
+//! [`ProcessControlBlock`](crate::process::ProcessControlBlock) built
+//! [`with_shared_pool`](crate::process::ProcessControlBlock::with_shared_pool)
+//! instead runs one set of workers for every engine on it
+//! ([`ProcessPool`]). Either way jobs pass over a `crossbeam-channel`
+//! queue, and each job carries its engine's [`Route`]: the slot states, the
+//! engine's own results channel and its wakeup. A worker posts each result
+//! to that channel first and then wakes the engine, so a result is never
+//! left unseen while the engine sleeps. An engine's side waits in `Drop`
+//! for every result it has not received, so no worker outlives the memory
+//! it was given, whoever owns the threads.
 //!
 //! The pool only accepts descriptors whose operations end in bounded time
 //! (regular files and block devices, or disk handles on Windows). Pipes,
@@ -21,10 +28,13 @@
 #![allow(unsafe_code, reason = "jobs carry raw buffer pointers to worker threads")]
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
 use portable_atomic::{AtomicU8, Ordering};
 use std::panic::catch_unwind;
-use std::thread::{self, Scope};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, JoinHandle, Scope};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -32,6 +42,7 @@ use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::cpu;
+use crate::engine::RemoteShared;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(any(target_os = "linux", kqueue))]
@@ -54,24 +65,36 @@ const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
 const WITHDRAWN: u8 = 2;
 
-/// State shared with the workers for the whole scope.
+/// The primary's notifier, which the engine's scope owns.
 #[derive(Debug)]
 pub(crate) struct Shared {
-    /// Indexed by engine slot. A slot is reused only after its job's result
-    /// has been reaped, so one entry never serves two live jobs.
-    states: Box<[AtomicU8]>,
     notifier: sys::Notifier,
 }
 
 impl Shared {
-    pub(crate) fn new(slots: usize, notifier: sys::Notifier) -> Self {
-        Self { states: (0..slots).map(|_| AtomicU8::new(QUEUED)).collect(), notifier }
+    pub(crate) const fn new(notifier: sys::Notifier) -> Self {
+        Self { notifier }
     }
 
     pub(crate) const fn notifier(&self) -> &sys::Notifier {
         &self.notifier
     }
+}
 
+/// Where a worker reports one engine's jobs. Each job holds it, so a
+/// worker that is not the engine's own borrows nothing from its scope.
+#[derive(Debug)]
+struct Route {
+    /// Indexed by engine slot. A slot is reused only after its job's result
+    /// has been reaped, so one entry never serves two live jobs.
+    states: Box<[AtomicU8]>,
+    /// One result per slot, so it is never full: a worker never waits on
+    /// an engine that is not reaping.
+    done: Sender<Event>,
+    remote: Arc<RemoteShared>,
+}
+
+impl Route {
     fn state(&self, cookie: CompletionCookie) -> Option<&AtomicU8> {
         self.states.get(usize_from(cookie.slot().value()))
     }
@@ -265,6 +288,17 @@ enum Work {
 }
 
 impl Work {
+    /// Whether the work may wait without bound (Q5, Q11).
+    const fn may_wait(&self) -> bool {
+        match *self {
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::ResolveDns { .. } => true,
+            Self::RawFcntl { may_block, .. } => may_block,
+            Self::RawIoctl { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
         #[cfg(target_os = "linux")]
@@ -656,22 +690,139 @@ const fn bounded_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
 struct Job {
     cookie: CompletionCookie,
     work: Work,
+    route: Arc<Route>,
 }
 
 // SAFETY: the raw buffer and path pointers inside `Work` refer to memory
-// the engine keeps alive and untouched until the job's result is reported;
+// the engine keeps alive and untouched until the job's result is reported,
+// and the engine's `Pool` waits in `Drop` for every result it has not
+// received, so this holds even when the engine leaks its slots;
 // a `RawFcntl` argument is the caller's, kept so by `FcntlCall::pointer`'s
 // contract, until the terminal completion that follows the report.
 // The `KernelSource` contract allows a buffer's address to be passed to
 // the kernel from any thread, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
 
+/// The workers of a [`ProcessControlBlock`](crate::process::ProcessControlBlock)
+/// built [`with_shared_pool`](crate::process::ProcessControlBlock::with_shared_pool):
+/// started by the first engine that uses them, joined when the block drops.
+#[derive(Debug)]
+pub(crate) struct ProcessPool {
+    /// `None` without the opt-in: each engine starts its own.
+    size: Option<(NonZeroUsize, NonZeroUsize)>,
+    running: Mutex<Option<Running>>,
+}
+
+#[derive(Debug)]
+struct Running {
+    jobs: Sender<Job>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ProcessPool {
+    /// Without the opt-in.
+    pub(crate) const fn new() -> Self {
+        Self { size: None, running: Mutex::new(None) }
+    }
+
+    /// Sets the opt-in: `workers` threads sharing a queue of `jobs`.
+    pub(crate) const fn share(&mut self, workers: NonZeroUsize, jobs: NonZeroUsize) {
+        self.size = Some((workers, jobs));
+    }
+
+    /// The queue's sender, starting the workers the first time, or `None`
+    /// without the opt-in.
+    ///
+    /// # Errors
+    ///
+    /// If no thread could be spawned; a later call tries again.
+    fn jobs(&self) -> Option<Result<Sender<Job>, Error>> {
+        let (workers, jobs) = self.size?;
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = running.as_ref() {
+            return Some(Ok(running.jobs.clone()));
+        }
+        let (sender, queue) = crossbeam_channel::bounded::<Job>(jobs.get());
+        let mut threads = Vec::with_capacity(workers.get());
+        let spawned = start_workers(workers.get(), &queue, |builder, worker| {
+            threads.push(builder.spawn(move || worker.run())?);
+            Ok(())
+        });
+        if let Err(error) = spawned {
+            return Some(Err(error));
+        }
+        *running = Some(Running { jobs: sender.clone(), threads });
+        Some(Ok(sender))
+    }
+}
+
+impl Drop for ProcessPool {
+    /// Disconnects the queue and joins the workers. No engine borrows the
+    /// block any more, so every engine's sender is gone too.
+    fn drop(&mut self) {
+        let running = self.running.get_mut().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(Running { jobs, threads }) = running {
+            drop(jobs);
+            for thread in threads {
+                // A job's panic is caught and reported; nothing else can.
+                thread.join().ok();
+            }
+        }
+    }
+}
+
+/// One worker's ends of the channels.
+struct Worker {
+    queue: Receiver<Job>,
+    started: Sender<()>,
+}
+
+/// Spawns `count` workers on `queue` through `spawn` and waits until each
+/// runs: a spawn returns before the thread has set itself up (its signal
+/// stack, its `Local`), so without this a worker could still be starting,
+/// and allocating, after `Engine::scope` hands the engine to the caller.
+///
+/// # Errors
+///
+/// If no thread could be spawned; fewer than `count` is not an error.
+fn start_workers(
+    count: usize,
+    queue: &Receiver<Job>,
+    mut spawn: impl FnMut(thread::Builder, Worker) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let (started, running) = crossbeam_channel::bounded::<()>(0);
+    let mut spawned = 0_usize;
+    for index in 0..count {
+        let worker = Worker { queue: queue.clone(), started: started.clone() };
+        match spawn(thread::Builder::new().name(format!("charon-pool-{index}")), worker) {
+            Ok(()) => spawned = spawned.saturating_add(1_usize),
+            Err(error) if spawned == 0 => return Err(error.into()),
+            Err(_) => break,
+        }
+    }
+    // Every worker drops its sender after reporting, or while unwinding if
+    // it failed to start, so with this one gone the loop ends.
+    drop(started);
+    for _ in 0..spawned {
+        if running.recv().is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The engine's side of the pool.
 #[derive(Debug)]
-pub(crate) struct Pool<'env> {
+pub(crate) struct Pool {
     jobs: Sender<Job>,
     results: Receiver<Event>,
-    shared: &'env Shared,
+    route: Arc<Route>,
+    /// Jobs queued whose result this side has not received.
+    outstanding: usize,
+    /// The engine's own workers' queue, for work that may wait without
+    /// bound: the same as `jobs` without the process's workers, and `None`
+    /// with them but no [`Config::local_workers`](crate::engine::Config::local_workers).
+    local: Option<Sender<Job>>,
     /// From [`Config::quirks`](crate::engine::Config::quirks).
     quirks: Quirks,
     /// Whether a commit can map its pages so that a shortage fails it:
@@ -683,61 +834,68 @@ pub(crate) struct Pool<'env> {
     names: bool,
 }
 
-impl<'env> Pool<'env> {
-    /// Spawns `workers` threads in `scope`.
+impl Pool {
+    /// The engine's pool for `capacity` slots: the process's workers if
+    /// `process` was built with them, plus `local` threads of its own in
+    /// `scope` for the work those decline; else `workers` threads of its
+    /// own. An engine's own queue holds one job per slot.
     ///
     /// # Errors
     ///
     /// If no thread could be spawned.
     pub(crate) fn start<'scope>(
-        scope: &'scope Scope<'scope, 'env>,
-        workers: usize,
-        shared: &'env Shared,
+        scope: &'scope Scope<'scope, '_>,
+        process: &ProcessPool,
+        (workers, local): (usize, usize),
+        capacity: usize,
+        remote: Arc<RemoteShared>,
         quirks: Quirks,
     ) -> Result<Self, Error> {
-        let capacity = shared.states.len();
-        let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
+        let own = |count| -> Result<Option<Sender<Job>>, Error> {
+            if count == 0 {
+                return Ok(None);
+            }
+            let (jobs, queue) = crossbeam_channel::bounded::<Job>(capacity);
+            start_workers(count, &queue, |builder, worker| {
+                builder.spawn_scoped(scope, move || worker.run()).map(drop)
+            })?;
+            Ok(Some(jobs))
+        };
+        let (jobs, local) = if let Some(shared) = process.jobs() {
+            (shared?, own(local)?)
+        } else {
+            // The engine starts no pool without workers.
+            let jobs = own(workers)?.ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+            (jobs.clone(), Some(jobs))
+        };
         let (done, results) = crossbeam_channel::bounded::<Event>(capacity);
-        // Each worker reports once it runs: `spawn_scoped` returns before
-        // the thread has set itself up (its signal stack, its `Local`), so
-        // without this a worker could still be starting, and allocating,
-        // after `Engine::scope` hands the engine to the caller.
-        let (started, running) = crossbeam_channel::bounded::<()>(0);
-        let mut spawned = 0_usize;
-        for index in 0..workers {
-            let (queue, done, started) = (queue.clone(), done.clone(), started.clone());
-            let worker = thread::Builder::new()
-                .name(format!("charon-pool-{index}"))
-                .spawn_scoped(scope, move || worker(&queue, &done, started, shared));
-            match worker {
-                Ok(_) => spawned = spawned.saturating_add(1_usize),
-                Err(error) if spawned == 0 => return Err(error.into()),
-                Err(_) => break,
-            }
-        }
-        // Every worker drops its sender after reporting, or while
-        // unwinding if it failed to start, so with this one gone the loop
-        // ends; a worker that panicked is reported when the scope joins.
-        drop(started);
-        for _ in 0..spawned {
-            if running.recv().is_err() {
-                break;
-            }
-        }
+        let states = (0..capacity).map(|_| AtomicU8::new(QUEUED)).collect();
         let (populates, names) = core::cfg_select! {
             all(target_os = "linux", not(miri)) => { (sys::os::populates(), sys::os::names()) }
             // Miri runs no `madvise` and no test under it commits; nothing
             // is mapped here, or under Miri.
             _ => { (false, false) }
         };
-        Ok(Self { jobs, results, shared, quirks, populates, names })
+        Ok(Self {
+            jobs,
+            results,
+            route: Arc::new(Route { states, done, remote }),
+            outstanding: 0,
+            local,
+            quirks,
+            populates,
+            names,
+        })
     }
 
     /// Whether the pool takes name lookups: where it can run one, and
     /// only with [`Quirks::DNS_MAY_BLOCK`] (Q5), since a lookup may wait
-    /// without bound.
+    /// without bound; only on the engine's own workers, never on the
+    /// process's, whose other engines did not opt in to waiting behind it.
     const fn resolves(&self) -> bool {
-        cfg!(any(target_os = "linux", kqueue)) && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
+        cfg!(any(target_os = "linux", kqueue))
+            && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
+            && self.local.is_some()
     }
 
     /// FreeBSD reservations can allocate part of the range before failing at a limit.
@@ -804,9 +962,10 @@ impl<'env> Pool<'env> {
     }
 
     /// Whether the pool takes raw controls that may wait: on Unix, with
-    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11, P8).
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11, P8), and, as for
+    /// [`resolves`](Self::resolves), only on the engine's own workers.
     const fn raw_may_block(&self) -> bool {
-        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK)
+        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK) && self.local.is_some()
     }
 
     /// The descriptor for a raw control (`fcntl(2)`, `ioctl(2)`), or `None`
@@ -827,7 +986,7 @@ impl<'env> Pool<'env> {
 
     /// Hands `work` to the workers if there is any: `None` declines, an
     /// error from preparing it rejects.
-    fn offer(&self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
+    fn offer(&mut self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
         match work {
             Some(Ok(work)) => self.enqueue(cookie, work),
             Some(Err(error)) => Start::Rejected(error),
@@ -836,15 +995,26 @@ impl<'env> Pool<'env> {
     }
 
     /// Hands `work` to the workers.
-    fn enqueue(&self, cookie: CompletionCookie, work: Work) -> Start {
-        let Some(state) = self.shared.state(cookie) else {
+    fn enqueue(&mut self, cookie: CompletionCookie, work: Work) -> Start {
+        let Some(state) = self.route.state(cookie) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         };
         state.store(QUEUED, Ordering::Release);
-        // The queue holds as many jobs as the engine has slots, so it is
-        // never full; it only fails if every worker is gone.
-        match self.jobs.try_send(Job { cookie, work }) {
-            Ok(()) => Start::Accepted,
+        // An engine's own queue holds a job per slot, so it is never full
+        // and fails only if every worker is gone; the process's is full
+        // when the engines on it have queued that many jobs.
+        // Work that may wait goes to the engine's own workers, which the
+        // pool accepts it only with (`resolves`, `raw_may_block`).
+        let queue = match (work.may_wait(), &self.local) {
+            (true, Some(local)) => local,
+            _ => &self.jobs,
+        };
+        let job = Job { cookie, work, route: Arc::clone(&self.route) };
+        match queue.try_send(job) {
+            Ok(()) => {
+                self.outstanding = self.outstanding.saturating_add(1);
+                Start::Accepted
+            }
             Err(_) => Start::Rejected(Error::new(ErrorKind::Busy)),
         }
     }
@@ -853,6 +1023,12 @@ impl<'env> Pool<'env> {
     /// selects on it beside `CpuBound`'s.
     pub(crate) const fn results(&self) -> &Receiver<Event> {
         &self.results
+    }
+
+    /// Takes `event`, received from [`results`](Self::results).
+    pub(crate) fn received(&mut self, event: Event, out: &mut VecDeque<Event>) {
+        self.outstanding = self.outstanding.saturating_sub(1);
+        out.push_back(event);
     }
 
     /// Blocks until one result arrives or `wake` is signalled, then takes
@@ -864,7 +1040,8 @@ impl<'env> Pool<'env> {
     ) -> Result<(), Error> {
         crossbeam_channel::select! {
             recv(self.results) -> event => {
-                out.push_back(event.map_err(|_| Error::new(ErrorKind::Other))?);
+                let event = event.map_err(|_| Error::new(ErrorKind::Other))?;
+                self.received(event, out);
             }
             // Only the engine's own sender could disconnect it, and the
             // engine outlives this call.
@@ -874,42 +1051,48 @@ impl<'env> Pool<'env> {
     }
 }
 
-fn worker(queue: &Receiver<Job>, done: &Sender<Event>, started: Sender<()>, shared: &Shared) {
-    // This worker's own, for every job it runs.
-    let local = sys::os::Local::new();
-    // `Pool::start` waits for this; it holds the receiver until every
-    // worker has reported, so the send cannot fail.
-    started.send(()).ok();
-    drop(started);
-    for Job { cookie, work } in queue {
-        let started = shared.state(cookie).is_some_and(|state| {
-            state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
-        });
-        let event = if !started {
-            Event::canceled(cookie)
-        } else if let Ok((result, moved)) = catch_unwind(AssertUnwindSafe(|| work.report(&local))) {
-            Event { cookie, result, moved, more: false, buf_id: None }
-        } else {
-            // The work panicked part-way: nobody knows what it did.
-            Event {
-                cookie,
-                result: Err(Error::new(ErrorKind::Other)),
-                moved: Moved::Unknown,
-                more: false,
-                buf_id: None,
+impl Worker {
+    fn run(self) {
+        // This worker's own, for every job it runs.
+        let local = sys::os::Local::new();
+        // `start_workers` waits for this; it holds the receiver until every
+        // worker has reported, so the send cannot fail.
+        self.started.send(()).ok();
+        drop(self.started);
+        for Job { cookie, work, route } in self.queue {
+            let started = route.state(cookie).is_some_and(|state| {
+                state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            });
+            let event = if !started {
+                Event::canceled(cookie)
+            } else if let Ok((result, moved)) =
+                catch_unwind(AssertUnwindSafe(|| work.report(&local)))
+            {
+                Event { cookie, result, moved, more: false, buf_id: None }
+            } else {
+                // The work panicked part-way: nobody knows what it did.
+                Event {
+                    cookie,
+                    result: Err(Error::new(ErrorKind::Other)),
+                    moved: Moved::Unknown,
+                    more: false,
+                    buf_id: None,
+                }
+            };
+            // Close the duplicate before reporting, so the descriptor is
+            // released by the time the caller sees the completion.
+            drop(work);
+            // Post, then notify (AGENTS §11). Disconnected cannot happen
+            // while the engine's `Pool` waits for this result; a worker
+            // the process shares goes on serving the other engines.
+            if route.done.send(event).is_ok() {
+                route.remote.notify();
             }
-        };
-        // Close the duplicate before reporting, so the descriptor is
-        // released by the time the caller sees the completion.
-        drop(work);
-        if done.send(event).is_err() {
-            return;
         }
-        shared.notifier().notify();
     }
 }
 
-impl Driver for Pool<'_> {
+impl Driver for Pool {
     fn backend(&self) -> Backend {
         Backend::BlockingPool
     }
@@ -1115,7 +1298,7 @@ impl Driver for Pool<'_> {
 
     fn cancel(&mut self, cookie: CompletionCookie) {
         // The worker that dequeues a withdrawn job reports it cancelled.
-        if let Some(state) = self.shared.state(cookie) {
+        if let Some(state) = self.route.state(cookie) {
             // Failure means a worker already started it; it then finishes.
             // AcqRel pairs with the worker's start exchange.
             state.compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).ok();
@@ -1123,8 +1306,23 @@ impl Driver for Pool<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
-        out.extend(self.results.try_iter());
+        while let Ok(event) = self.results.try_recv() {
+            self.received(event, out);
+        }
         Ok(())
+    }
+}
+
+impl Drop for Pool {
+    /// Waits for every job whose result the engine has not taken: only
+    /// when its drain failed and it leaks the buffers, which may be
+    /// borrowed from memory the scope frees once it returns. A job the
+    /// pool takes ends (unbounded ones only on the engine's own workers,
+    /// whose scope would wait for them anyway), so this ends.
+    fn drop(&mut self) {
+        while self.outstanding > 0 && self.results.recv().is_ok() {
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
     }
 }
 
@@ -1136,12 +1334,14 @@ mod tests {
 
     #[test]
     fn wait_returns_when_woken_from_another_thread() {
-        let shared = Shared::new(1, sys::Notifier::None);
         let (wake, woken) = crossbeam_channel::bounded::<()>(1);
+        let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake.clone()));
+        let process = ProcessPool::new();
         thread::scope(|scope| {
             // An idle worker and no jobs: only the wakeup can arrive. (The
             // engine never starts a pool without workers.)
-            let mut pool = Pool::start(scope, 1, &shared, Quirks::empty()).expect("pool");
+            let mut pool =
+                Pool::start(scope, &process, (1, 0), 1, remote, Quirks::empty()).expect("pool");
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(20));
                 wake.send(()).expect("waiter alive");
@@ -1152,5 +1352,83 @@ mod tests {
             // Dropping the pool disconnects the worker, so the scope joins.
             drop(pool);
         });
+    }
+
+    /// A process queue full of other jobs rejects with `Busy`; a queued
+    /// job withdrawn is reported cancelled; dropping the engine's side
+    /// waits for the result it has not received.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_process_queue_is_busy() {
+        use arbitrary_int::u24;
+        let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+        let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
+        let one = NonZeroUsize::MIN;
+        let mut process = ProcessPool::new();
+        process.share(one, one);
+        // No worker runs yet: the test holds the queue's receiver.
+        let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+        *process.running.get_mut().expect("unpoisoned") =
+            Some(Running { jobs, threads: Vec::new() });
+        thread::scope(|scope| {
+            let mut pool =
+                Pool::start(scope, &process, (0, 0), 2, remote, Quirks::empty()).expect("pool");
+            assert!(pool.local.is_none());
+            let socket = || Work::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Datagram };
+            let cookie =
+                |slot| CompletionCookie::for_slot(SyscallOpKind::Socket, u24::new(slot), 0);
+            let (first, second) = (cookie(0), cookie(1));
+            assert!(matches!(pool.enqueue(first, socket()), Start::Accepted));
+            let busy = pool.enqueue(second, socket());
+            assert!(matches!(busy, Start::Rejected(ref error) if error.kind() == ErrorKind::Busy));
+            pool.cancel(first);
+            start_workers(1, &queue, |builder, worker| {
+                builder.spawn_scoped(scope, move || worker.run()).map(drop)
+            })
+            .expect("worker");
+            let event = pool.results().recv().expect("reported");
+            assert_eq!(event.cookie, first);
+            assert_eq!(event.result.map_err(|error| error.kind()), Err(ErrorKind::Canceled));
+            let mut out = VecDeque::new();
+            pool.received(event, &mut out);
+            assert_eq!(pool.outstanding, 0);
+            // Nothing outstanding: dropping returns at once.
+            drop(pool);
+            drop(process);
+        });
+    }
+
+    /// Dropping the engine's side waits for a job a worker has not yet
+    /// reported: without that barrier the queue would still hold it.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_waits_for_outstanding_jobs() {
+        use arbitrary_int::u24;
+        let (wake, _woken) = crossbeam_channel::bounded::<()>(1);
+        let remote = Arc::new(RemoteShared::new(sys::Notifier::None, wake));
+        let mut process = ProcessPool::new();
+        process.share(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let (jobs, queue) = crossbeam_channel::bounded::<Job>(1);
+        *process.running.get_mut().expect("unpoisoned") =
+            Some(Running { jobs, threads: Vec::new() });
+        thread::scope(|scope| {
+            let mut pool =
+                Pool::start(scope, &process, (0, 0), 1, remote, Quirks::empty()).expect("pool");
+            let cookie = CompletionCookie::for_slot(SyscallOpKind::Socket, u24::new(0), 0);
+            let work = Work::Socket { domain: SocketDomain::Ipv4, kind: SocketType::Datagram };
+            assert!(matches!(pool.enqueue(cookie, work), Start::Accepted));
+            pool.cancel(cookie);
+            let delayed = queue.clone();
+            let spawn = |builder: thread::Builder, worker: Worker| {
+                builder.spawn(move || worker.run()).map(drop)
+            };
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                start_workers(1, &delayed, spawn).expect("worker");
+            });
+            drop(pool);
+            assert!(queue.is_empty(), "the job ran before the drop returned");
+        });
+        drop(process);
     }
 }
