@@ -14,7 +14,7 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
 #[cfg(any(target_os = "linux", kqueue))]
@@ -840,6 +840,11 @@ pub(crate) fn perform_blocking(
         #[cfg(target_os = "linux")]
         Request::Fallocate { offset, len, mode, .. } => {
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
+            0
+        }
+        #[cfg(target_os = "freebsd")]
+        Request::Fallocate { offset, len, mode: Allocation::Reserve, .. } => {
+            rustix::fs::fallocate(fd, rustix::fs::FallocateFlags::empty(), offset, len.get())?;
             0
         }
         #[cfg(target_vendor = "apple")]

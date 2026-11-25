@@ -38,7 +38,10 @@ the same table (io_uring also asks its probe, so an old kernel shows less).
 
 Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
 `Engine::supports` reports it as unavailable on builds targeting an
-older macOS deployment or another Apple OS.
+older macOS deployment or another Apple OS. The BSD pool's `Fallocate`
+opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
+requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
+support is determined by the operation's completion.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -61,7 +64,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |

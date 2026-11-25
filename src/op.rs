@@ -1127,7 +1127,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// can (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) runs only on
     /// the blocking pool, on a registered target, with
     /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
-    /// (Q10); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// (Q11); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
     /// count is the command's return value, as `u32`
     /// ([`u32::cast_signed`] gives back a negative one, such as a process
     /// group from `F_GETOWN`). A failure has no effect the kernel reports,
@@ -1146,7 +1146,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// check. A request may wait, so it never runs `Inline`: the blocking
     /// pool runs it, on a registered target, with
     /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
-    /// (Q10); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// (Q11); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
     /// count is the request's return value, as for
     /// [`RawFcntl`](Self::RawFcntl); a failure is `Uncertain`.
     RawIoctl {
@@ -1184,7 +1184,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
     /// not exceed `i64::MAX`. On Apple systems only
     /// [`Allocation::PunchHole`] is available, and the range must be
-    /// aligned to the file system's block size.
+    /// aligned to the file system's block size. FreeBSD offers only
+    /// [`Allocation::Reserve`], through the blocking pool with
+    /// [`Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`](crate::quirks::Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT).
+    /// That route reports `EFBIG` as [`ErrorKind::LimitReached`] with
+    /// [`FailureEffect::Uncertain`] because part of the range can be backed.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,

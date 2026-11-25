@@ -225,7 +225,7 @@ impl Driver for Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
-            // One that can wait goes to the pool, behind Q10.
+            // One that can wait goes to the pool, behind Q11.
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }

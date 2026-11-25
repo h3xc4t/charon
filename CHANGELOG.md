@@ -66,10 +66,10 @@ pushed (docs/releasing.md).
   charon's per-system table on a registered or borrowed descriptor,
   `FcntlCall` checked at submit; commands that change engine state are
   refused. Commands that can wait run on the pool only with
-  `Quirks::RAW_CONTROL_MAY_BLOCK` (Q10).
+  `Quirks::RAW_CONTROL_MAY_BLOCK` (Q11).
 - `charon::hazmat` behind `--cfg charon_hazmat` (opt-in tier T3,
   unverified): `unchecked_fcntl` for commands outside the table and
-  `ioctl` for `SyscallOp::RawIoctl`, both on the pool only, with Q10;
+  `ioctl` for `SyscallOp::RawIoctl`, both on the pool only, with Q11;
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.

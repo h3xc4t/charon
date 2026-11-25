@@ -1,5 +1,5 @@
 //! `charon::hazmat` (T3): `RawIoctl` and `fcntl(2)` commands outside the
-//! table run only on the pool, on a registered target, with Q10.
+//! table run only on the pool, on a registered target, with Q11.
 
 use super::*;
 
@@ -54,7 +54,7 @@ fn ioctl_requests_run_on_the_pool_with_the_opt_in() {
 }
 
 /// A command outside the table: refused without the caller's word or
-/// without Q10, run (and failed by the kernel) with both.
+/// without Q11, run (and failed by the kernel) with both.
 #[test]
 fn unknown_fcntl_commands_need_the_word_and_the_opt_in() {
     each(&ALL, |engine| {

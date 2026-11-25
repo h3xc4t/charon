@@ -139,7 +139,7 @@ enum Work {
         descriptor: HeldDescriptor,
         call: sys::fcntl::RawIoctlCall,
     },
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
     Fallocate {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -265,9 +265,7 @@ enum Work {
 }
 
 impl Work {
-    /// Runs the work and says what a failure moved: nothing, except for
-    /// a map that could not reserve its granules again, whose effect is
-    /// then unknown (the engine poisons them).
+    /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
         #[cfg(target_os = "linux")]
         if let Self::MemMap { ref descriptor, offset, range, view } = *self {
@@ -288,6 +286,13 @@ impl Work {
             && result.is_err_and(|error| error.os_code() == rustix::io::Errno::MFILE.raw_os_error())
         {
             // FreeBSD installs the fd after it creates or truncates the file.
+            return (result, Moved::Unknown);
+        }
+        #[cfg(target_os = "freebsd")]
+        if matches!(self, Self::Fallocate { .. })
+            && result.is_err_and(|error| error.os_code() == rustix::io::Errno::FBIG.raw_os_error())
+        {
+            // UFS can back sparse blocks before hitting the limit.
             return (result, Moved::Unknown);
         }
         (result, Moved::Nothing)
@@ -389,7 +394,7 @@ impl Work {
             | Self::ReadvDirect { .. }
             | Self::WritevDirect { .. }
             | Self::FsSync { .. } => self.run_on_descriptor(local),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
@@ -433,7 +438,7 @@ impl Work {
             Self::FsSync { ref descriptor, data_only } => {
                 (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
@@ -735,6 +740,12 @@ impl<'env> Pool<'env> {
         cfg!(any(target_os = "linux", kqueue)) && self.quirks.contains(Quirks::DNS_MAY_BLOCK)
     }
 
+    /// FreeBSD reservations can allocate part of the range before failing at a limit.
+    const fn reserves_file_space(&self) -> bool {
+        cfg!(target_os = "freebsd")
+            && self.quirks.contains(Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT)
+    }
+
     /// How the pool commits: populating where the system can (Linux 5.14,
     /// and Windows, whose commit charges the memory); only allowing access
     /// with [`Quirks::LAZY_COMMIT`] (Q6), on Linux too; `None` where it
@@ -793,7 +804,7 @@ impl<'env> Pool<'env> {
     }
 
     /// Whether the pool takes raw controls that may wait: on Unix, with
-    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q10, P8).
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11, P8).
     const fn raw_may_block(&self) -> bool {
         cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK)
     }
@@ -906,6 +917,7 @@ impl Driver for Pool<'_> {
     fn supports(&self, kind: SyscallOpKind) -> bool {
         (coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
             && (kind != SyscallOpKind::MemMap || self.maps()))
+            || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
@@ -935,9 +947,15 @@ impl Driver for Pool<'_> {
             Request::FsSync { target, .. } => (target, Some(0)),
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(target_os = "freebsd")]
+            Request::Fallocate { mode, .. }
+                if !self.reserves_file_space() || mode != crate::op::Allocation::Reserve =>
+            {
+                return Start::Declined;
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Request::Fallocate { target, .. } => (target, Some(0)),
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
@@ -1049,11 +1067,11 @@ impl Driver for Pool<'_> {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
             Request::Fallocate { offset, len, mode, .. } => {
                 Work::Fallocate { descriptor, offset, len, mode }
             }
-            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::Fallocate { .. } => return Start::Declined,
             Request::Splice { .. }
             | Request::MemMap { .. }

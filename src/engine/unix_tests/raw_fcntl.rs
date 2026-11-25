@@ -1,6 +1,6 @@
 //! `RawFcntl`: commands from the table run `Inline`, during `submit`, on
 //! every primary; refused commands come back intact; a command that can
-//! wait runs only on the pool, behind Q10.
+//! wait runs only on the pool, behind Q11.
 
 use super::*;
 
@@ -135,7 +135,7 @@ fn refused_commands_come_back_intact() {
 }
 
 /// `F_OFD_SETLKW` waits for a lock another open file description holds:
-/// refused by default (P8), run by the pool with Q10, on a registered
+/// refused by default (P8), run by the pool with Q11, on a registered
 /// target only.
 #[cfg(target_os = "linux")]
 #[test]

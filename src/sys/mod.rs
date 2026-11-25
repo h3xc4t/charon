@@ -749,18 +749,18 @@ pub(crate) enum Request<'a> {
     Fallocate {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "only Linux and Apple backends run it")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
         )]
         offset: u64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "only Linux and Apple backends run it")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
         )]
         len: core::num::NonZeroU64,
         #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple")),
-            expect(dead_code, reason = "only Linux and Apple backends run it")
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux, Apple and FreeBSD backends run it")
         )]
         mode: crate::op::Allocation,
     },

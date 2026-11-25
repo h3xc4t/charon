@@ -356,6 +356,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
         && matches!(os, Os::Apple | Os::Bsd))
+        || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
 const fn built(tier: OptInTier) -> OptIn {
@@ -420,8 +421,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
-        // Q9: FreeBSD can create or truncate before open fails with EMFILE (P10).
-        (K::OpenAt, B::BlockingPool) if matches!(os, Os::Bsd) => Some(built(OptInTier::T1)),
+        // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
+        (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8), and lookups on Windows'
         // pool (Q5); copying across file systems through user space (P10).
@@ -451,11 +454,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
-        // that can wait needs Q10 (T1, P8).
+        // that can wait needs Q11 (T1, P8).
         (K::RawFcntl, B::Inline) if os.is_unix() => Some(built(OptInTier::T2)),
         // A command outside the table, or any `ioctl(2)` request, on the
         // caller's unverified word (`charon::hazmat`, T3); on the pool
-        // only, behind Q10. Windows' `DeviceIoControl` is planned.
+        // only, behind Q11. Windows' `DeviceIoControl` is planned.
         (K::RawFcntl | K::RawIoctl, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T3)),
         (K::RawIoctl, B::BlockingPool) => Some(planned(OptInTier::T3)),
         // A driver command on the caller's unverified word
@@ -710,6 +713,10 @@ mod tests {
         assert_eq!(
             at(K::MemAdvise, B::BlockingPool),
             Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
+        );
+        assert_eq!(
+            cell(K::Fallocate, B::BlockingPool, Os::Bsd),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
         assert_eq!(
