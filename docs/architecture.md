@@ -154,6 +154,40 @@ decodes only fields marked valid by the kernel.
 Reject a range ending beyond `i64::MAX` before submission. A filesystem failure
 can affect part of the range.
 
+**Planned FreeBSD allocation slice**
+
+Add `Fallocate(Reserve)` for writable regular files on the FreeBSD
+blocking pool. A FreeBSD 15.1 probe allocated blocks and grew the file
+on UFS. On the tested ZFS dataset, the same call returned `EOPNOTSUPP`.
+[FreeBSD `posix_fallocate(2)`](https://man.freebsd.org/cgi/man.cgi?query=posix_fallocate&sektion=2&manpath=FreeBSD+15.1-RELEASE).
+
+1. Reuse `Work::Fallocate`, the checked signed-offset range, and the pool's
+   descriptor retention. Call `rustix::fs::fallocate` with empty flags on
+   FreeBSD, where rustix calls `posix_fallocate`. Complete success as
+   `Completed(0)`. Decline `ReserveKeepSize`, `PunchHole`, and `ZeroRange`
+   at submission on FreeBSD, returning each operation intact.
+2. Surface filesystem refusal through the existing OS error mapping and
+   retain the raw error code. Older FreeBSD releases can report `EINVAL`
+   for an unsupported filesystem. Preserve the distinction wherever the
+   kernel exposes it. Keep `Uncertain` for failures that can follow partial
+   allocation. Verify that `EFBIG` leaves the file unchanged before advertising the
+   route, including whether the kernel checks the whole request before
+   changing block allocation or file length.
+3. Update the coverage table, `Engine::supports`, and `docs/coverage.md`
+   for the FreeBSD pool route. Keep its availability explicit within the
+   shared BSD column. Record the verified filesystem and limit behaviour
+   in `docs/quirks.md`.
+
+Run the engine tests on native FreeBSD with UFS and ZFS fixtures. On UFS,
+verify growth, allocated blocks, zero reads from newly allocated bytes,
+and preservation of existing data. Pin the refusal of the other modes and
+out-of-range inputs at submission. On ZFS, verify the filesystem's failure
+completion and unchanged file state. Extend the standalone `RLIMIT_FSIZE`
+test to pin the error, signal disposition, file length, and allocated block
+count on UFS. Exercise the pool with kqueue enabled and with the pool alone.
+Run the repository's verification commands and record the runtime and
+cross-target results on the draft PR.
+
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
 Close it on setup failure. Descriptor configuration outside engine ownership
