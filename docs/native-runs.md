@@ -1,8 +1,8 @@
 # Native test runs
 
-Hosted CI runs the suite on Linux and Apple Silicon and type-checks the other
-targets. This page describes how to run the suite natively on FreeBSD in a
-local VM, and records the runs made that way.
+Run native tests on each kernel before claiming that a route works there.
+Use the exact tested commit, record the toolchain and filesystem, and
+choose the primary explicitly where the test harness supports it.
 
 ## FreeBSD VM
 
@@ -53,11 +53,35 @@ outside the repository.
    The `limits`, `sigterm` and `sigpipe` binaries run as part of
    `cargo test`.
 
+### Apple Silicon host
+
+Boot a FreeBSD arm64 cloud image with Lima and its VZ driver. The default
+ZFS image supplies a ZFS fixture at `/tmp`. To add UFS inside the guest,
+create a scratch `mdconfig -a -t swap -s 2g` disk, format that new device
+with `newfs -U`, mount it separately and create a writable temporary
+directory on it. Run Cargo as an unprivileged user with `TMPDIR` set to
+each fixture. Unmount and detach the scratch disk after use.
+
+When the packaged Rust is below the MSRV, install the official arm64
+FreeBSD `rustc`, `rust-std` and `cargo` distributions into a user prefix.
+Verify each archive against its published SHA-256 and run its installer
+with Bash. Add the prefix's `bin` to `PATH` and confirm `rustc -vV`
+reports a FreeBSD host.
+[Official Rust distributions](https://static.rust-lang.org/dist/channel-rust-1.100.0.toml)
+
+## macOS
+
+Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
+with the pool and pool-only. Use the same commands as for FreeBSD. To
+check revocation, arm an `ATTRIB` watch on a file in a disposable APFS
+disk image and force-detach that image after the watch is accepted. The
+watch should complete once with `REVOKE`.
+
 ## Recorded runs
 
-| Commit | OS | Arch | Filesystems | Primaries | Profiles | Result |
-| --- | --- | --- | --- | --- | --- | --- |
-| `4da9dea` plus the `RawFcntl` test fix | FreeBSD 15.1-RELEASE-p7, ZFS 2.4.2 | amd64 (KVM) | UFS, ZFS | kqueue + pool, pool-only | debug, release | In each of the four runs, 341 library, 12 integration and 77 doc tests pass, and so do the `limits`, `sigterm` and `sigpipe` binaries; hazmat raw-control tests pass in both profiles. Before the fix, `supported_kinds_follow_the_kqueue_configuration` failed: its expected list lacked `RawFcntl`. |
-| `6d0855a` plus the FreeBSD `CopyFileRange` route | FreeBSD 15.1-RELEASE-p7, ZFS 2.4.2 | amd64 (KVM) | UFS, ZFS | kqueue + pool, pool-only | debug, release | In each of the four runs, 346 library, 12 integration and 77 doc tests pass, and so do the `limits`, `sigterm` and `sigpipe` binaries; hazmat raw-control tests pass. The limit test found that ZFS refuses a copy crossing `RLIMIT_FSIZE` whole, where UFS completes it short. |
-| `9ebdfc3` plus the FreeBSD signal tests | FreeBSD 15.1-RELEASE-p7, ZFS 2.4.2 | amd64 (KVM) | UFS, ZFS | kqueue + pool, pool-only | debug, release | In each of the four runs, 350 library, 12 integration and 77 doc tests pass, and so do the `limits`, `sigterm` and `sigpipe` binaries. The four signal tests also passed 20 repeated runs; a wait canceled with its signal pending ended as canceled every time. |
-| `bd6f589` plus the FreeBSD `WatchVnode` route | FreeBSD 15.1-RELEASE-p7, ZFS 2.4.2 | amd64 (KVM) | UFS, ZFS | kqueue + pool, pool-only | debug, release | In each of the four runs, 358 library, 12 integration and 77 doc tests pass. The eight vnode tests also passed 20 repeated runs on UFS. Revocation by forced unmount was probed by hand on md-backed UFS and a ZFS dataset. |
+| Rust source commit | Kernel and architecture | Filesystems | Results |
+| --- | --- | --- | --- |
+| `9a829bc` | macOS 27.2.1 (26B131), arm64, Rust 1.100.0 | APFS | Debug and release each passed 353 library, 12 integration and 77 doc tests plus the standalone binaries. Focused raw-control and hazmat tests passed in both profiles. APFS forced-detach delivered `REVOKE` to the engine. |
+| `9a829bc` | FreeBSD 15.1-RELEASE-p7, arm64 (Lima/VZ), Rust 1.100.0, ZFS 2.4.2 | UFS, ZFS | Each filesystem passed 359 library, 12 integration and 77 doc tests, the standalone binaries, and focused hazmat tests in both profiles. Native Clippy passed. |
+| `0c40574` implementation | FreeBSD 15.1-RELEASE-p7, amd64 (KVM), ZFS 2.4.2 | UFS, ZFS | Debug and release each passed 358 library, 12 integration and 77 doc tests on both filesystems. Vnode tests passed 20 repeats on UFS. Forced unmount was probed on both filesystems. |
+| `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |

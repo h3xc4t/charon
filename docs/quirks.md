@@ -471,9 +471,10 @@ and anonymous pipes with `EINVAL` (`InvalidInput`).
 Each watch registers its own duplicate of the target. Two watches on one
 descriptor have distinct keys, and canceling one leaves the other armed.
 The native suite covers event delivery, masking, coalescing, cancellation,
-slot reuse, teardown and refusal. FreeBSD also reported `REVOKE` with
-`EV_EOF` on forced unmount of an md-backed UFS and a ZFS dataset. DragonFly
-declines this route pending a native run.
+slot reuse, teardown and refusal. Forced unmount reported `REVOKE` with
+`EV_EOF` on md-backed UFS, a ZFS dataset and a detachable APFS image. The
+macOS engine delivered `REVOKE` to a watch that asked only for `ATTRIB`.
+DragonFly declines this route pending a native run.
 [Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
 [FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
 

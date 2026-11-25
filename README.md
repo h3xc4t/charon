@@ -41,10 +41,10 @@ Missing backends are skipped without an error.
 | macOS, FreeBSD (DragonFly builds the same driver, unchecked) | kqueue | Blocking pool |
 | Windows | I/O completion port | Blocking pool |
 
-The test suite runs only on Linux, once on each primary (io_uring, epoll,
-and the pool alone). The kqueue and IOCP drivers are type-checked for their
-targets but have not yet been executed. [`docs/coverage.md`](docs/coverage.md)
-shows, for each operation and backend, whether it runs natively, needs an
+The suite runs natively on Linux (io_uring, epoll and pool-only) and on
+macOS and FreeBSD (kqueue and pool-only). Windows IOCP is cross-checked.
+[`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
+whether it runs natively, needs an
 opt-in, is planned, or has no mechanism there. Socket operations today
 cover IPv4/IPv6 stream and datagram sockets; planned coverage of all OS
 socket families (`AF_*`), socket types (`SOCK_*`), typed setup, and
