@@ -235,6 +235,8 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 The [backend follow-up](backend-follow-up.md) records the macOS and FreeBSD
 routes and links to the remaining native verification.
+The [core, Linux and Windows plan](core-linux-windows-plan.md) covers
+typed connect setup, IOCP DNS cancellation and larger io_uring commands.
 
 - Offer `RawUringCmd` commands that need 128-byte entries
   (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
