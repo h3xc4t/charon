@@ -15,7 +15,7 @@
 //! [`SyscallOp::RawIoctl`](crate::op::SyscallOp::RawIoctl), which only
 //! `charon::hazmat` builds, live here too.
 
-use core::ffi::{c_int, c_ulong, c_void};
+use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
 
 use crate::error::ErrorKind;
@@ -34,7 +34,8 @@ pub enum FcntlAccess {
 /// One `fcntl(2)` command and its third argument, for
 /// [`SyscallOp::RawFcntl`](crate::op::SyscallOp::RawFcntl).
 ///
-/// Only commands in charon's per-system table are accepted; the table
+/// Commands in charon's per-system table are accepted (others only through
+/// `charon::hazmat::unchecked_fcntl`); the table
 /// gives each command's argument shape (none, an integer, or memory of at
 /// least a given size read or written), checked at submit, and refuses
 /// commands that change state the engine relies on. Neither `Clone` nor
@@ -136,6 +137,15 @@ pub(crate) struct RawCall {
     pub(crate) vetting: Vetting,
 }
 
+/// The type of `ioctl(2)`'s request on this system: `libc`'s on Linux,
+/// where glibc and musl differ, `unsigned long` elsewhere.
+#[cfg(target_os = "linux")]
+pub type IoctlRequest = libc::Ioctl;
+/// The type of `ioctl(2)`'s request on this system: `libc`'s on Linux,
+/// where glibc and musl differ, `unsigned long` elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub type IoctlRequest = core::ffi::c_ulong;
+
 /// One `ioctl(2)` request and its argument, for
 /// [`SyscallOp::RawIoctl`](crate::op::SyscallOp::RawIoctl). Only
 /// `charon::hazmat::ioctl` makes one (T3). Neither `Clone` nor `Copy`: the
@@ -147,7 +157,7 @@ pub struct IoctlCall(pub(crate) RawIoctlCall);
 impl IoctlCall {
     /// The request number.
     #[must_use]
-    pub const fn request(&self) -> c_ulong {
+    pub const fn request(&self) -> IoctlRequest {
         self.0.request
     }
 }
@@ -175,7 +185,7 @@ impl UringCmd {
 /// An [`IoctlCall`], copied into the driver request.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawIoctlCall {
-    pub(crate) request: c_ulong,
+    pub(crate) request: IoctlRequest,
     #[cfg_attr(
         not(any(target_os = "linux", kqueue)),
         expect(dead_code, reason = "no ioctl(2) binding here")

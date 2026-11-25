@@ -2032,6 +2032,42 @@ fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: 
     sqe.off_or_addr2.off = offset.unwrap_or(u64::MAX);
 }
 
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    /// The command number goes in `cmd_op`, the 16 command bytes in the
+    /// kernel's `cmd` area (`addr3` and the pad after it) in order, and the
+    /// buffer in `addr` and `len`.
+    #[test]
+    fn uring_cmd_entries_place_every_field() {
+        let file = std::fs::File::open("/dev/null").expect("open");
+        let target = Target { descriptor: std::os::fd::AsFd::as_fd(&file), registered: None };
+        let mut memory = [0_u8; 4];
+        let buf = RawBuf::new(NonNull::from(&mut memory).cast(), memory.len());
+        let cmd: [u8; 16] =
+            core::array::from_fn(|i| u8::try_from(i).expect("small").wrapping_add(1));
+        let mut sqe = io_uring_sqe::default();
+        set_uring_cmd(&mut sqe, target, 0xdead_beef, cmd, Some(buf));
+        assert_eq!(sqe.opcode, IoringOp::UringCmd);
+        assert_eq!(sqe.fd, file.as_raw_fd());
+        // SAFETY: plain integers, written above (also for the reads below).
+        let cmd_op = unsafe { sqe.off_or_addr2.cmd_op.cmd_op };
+        // SAFETY: as above.
+        let addr = unsafe { sqe.addr_or_splice_off_in.addr };
+        // SAFETY: as above.
+        let len = unsafe { sqe.len.len };
+        // SAFETY: as above.
+        let area = unsafe { sqe.addr3_or_cmd.addr3 };
+        assert_eq!(cmd_op, 0xdead_beef);
+        assert_eq!(addr.ptr, NonNull::from(&mut memory).cast::<c_void>().as_ptr());
+        assert_eq!(len, 4);
+        let mut bytes = area.addr3.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&area.__pad2[0].to_ne_bytes());
+        assert_eq!(bytes, cmd);
+    }
+}
+
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
 #[cfg(kani)]
 mod proofs {

@@ -801,7 +801,7 @@ mod uring_inventory {
         (Op::IORING_OP_FGETXATTR, None, "read an extended attribute (descriptor)"),
         (Op::IORING_OP_GETXATTR, None, "read an extended attribute (path)"),
         (Op::IORING_OP_SOCKET, Some(K::Socket), "create a socket"),
-        (Op::IORING_OP_URING_CMD, None, "driver-specific command (NVMe, sockets)"),
+        (Op::IORING_OP_URING_CMD, Some(K::RawUringCmd), "driver-specific command (NVMe, sockets)"),
         (Op::IORING_OP_SEND_ZC, Some(K::SendZeroCopy), "zero-copy send"),
         (Op::IORING_OP_SENDMSG_ZC, None, "zero-copy message send"),
         (Op::IORING_OP_READ_MULTISHOT, None, "repeated reads into provided buffers"),

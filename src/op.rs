@@ -11,7 +11,7 @@ use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
-pub use crate::sys::fcntl::{FcntlAccess, FcntlCall, IoctlCall, RawArg, UringCmd};
+pub use crate::sys::fcntl::{FcntlAccess, FcntlCall, IoctlCall, IoctlRequest, RawArg, UringCmd};
 use crate::vm::{VmRange, Vouch};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -1119,7 +1119,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `O_ASYNC`, duplicating the descriptor, `F_SETOWN` and the other
     /// commands that have the kernel signal the process) or an argument of
     /// the wrong shape or length, with [`ErrorKind::InvalidInput`]; a
-    /// command outside the table, with [`ErrorKind::Unsupported`].
+    /// command outside the table, with [`ErrorKind::Unsupported`], unless
+    /// `charon::hazmat::unchecked_fcntl` (T3) vouched for it, which admits it
+    /// as a command that can wait.
     ///
     /// A command that cannot wait runs `Inline`, during `submit`. One that
     /// can (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) runs only on

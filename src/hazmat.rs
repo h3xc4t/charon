@@ -6,9 +6,7 @@
 //! unverified.
 #![allow(unsafe_code, reason = "T3 constructors: the caller vouches for what charon cannot check")]
 
-use core::ffi::c_ulong;
-
-use crate::op::{FcntlCall, IoctlCall, RawArg, UringCmd};
+use crate::op::{FcntlCall, IoctlCall, IoctlRequest, RawArg, UringCmd};
 use crate::sys::fcntl::RawIoctlCall;
 
 /// `call`, admitted also when its command is outside charon's table for
@@ -44,7 +42,7 @@ pub const unsafe fn unchecked_fcntl(call: FcntlCall) -> FcntlCall {
 /// runs the request on another thread, later, and cannot stop it once it
 /// starts.
 #[must_use]
-pub const unsafe fn ioctl(request: c_ulong, arg: RawArg) -> IoctlCall {
+pub const unsafe fn ioctl(request: IoctlRequest, arg: RawArg) -> IoctlCall {
     IoctlCall(RawIoctlCall { request, arg })
 }
 
