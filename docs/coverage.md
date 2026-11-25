@@ -87,7 +87,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | N | P | P |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
 | `Tee` | – | – | N | P | – | P | – | – | P | P | – | P |
 | `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | N T1? | – | P T1? |

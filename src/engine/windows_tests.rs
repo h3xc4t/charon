@@ -838,3 +838,49 @@ fn a_detached_socket_moves_between_engines() {
         adopt_elsewhere(to, parcel, peer);
     }
 }
+
+/// `Shutdown` of the sending side reads as the end at the peer, on IPv4
+/// and IPv6; an unconnected socket fails, and a borrowed one comes back
+/// intact.
+#[test]
+fn shutdown_ends_the_stream_at_the_peer() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let how = std::net::Shutdown::Write;
+            let _ticket =
+                engine.submit(SyscallOp::Shutdown { target: id.into(), how }).expect("submit");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Shutdown);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut peer, &mut rest).expect("peer read");
+            assert_eq!(rest.len(), 0, "the peer read only the end");
+        });
+    }
+    each(&with_inline(), |engine| {
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let rejected = engine
+            .submit(SyscallOp::Shutdown {
+                target: socket.as_handle().into(),
+                how: std::net::Shutdown::Both,
+            })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let id = engine.register(socket).expect("register").id();
+        if engine.supports(SyscallOpKind::Shutdown) {
+            let _ticket = engine
+                .submit(SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both })
+                .expect("submit");
+            let outcome = only(engine).outcome;
+            core::assert_matches!(
+                outcome,
+                TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::NotConnected,
+                "{outcome:?}"
+            );
+        }
+    });
+}

@@ -612,10 +612,6 @@ pub(crate) enum Request<'a> {
     },
     Shutdown {
         target: Target<'a>,
-        #[cfg_attr(
-            windows,
-            expect(dead_code, reason = "no Windows backend shuts sockets down yet")
-        )]
         how: std::net::Shutdown,
     },
     WatchVnode {

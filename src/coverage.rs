@@ -252,6 +252,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::WritevDirect,
             K::Recv,
             K::Send,
+            K::Shutdown,
             K::Timeout,
             K::SignalWait,
             K::ResolveDns,

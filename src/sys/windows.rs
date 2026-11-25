@@ -800,6 +800,24 @@ pub(crate) fn listen(handle: BorrowedHandle<'_>, backlog: u32) -> Result<(), Err
     if result == 0 { Ok(()) } else { Err(wsa_error()) }
 }
 
+/// `shutdown`. Never blocks: a send shutdown queues the FIN behind data
+/// already sent.
+///
+/// # Errors
+///
+/// `shutdown`'s error: an unconnected socket is `NotConnected`.
+pub(crate) fn shutdown(handle: BorrowedHandle<'_>, how: std::net::Shutdown) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{SD_BOTH, SD_RECEIVE, SD_SEND, shutdown};
+    let how = match how {
+        std::net::Shutdown::Read => SD_RECEIVE,
+        std::net::Shutdown::Write => SD_SEND,
+        std::net::Shutdown::Both => SD_BOTH,
+    };
+    // SAFETY: the handle is valid for the duration of the borrow.
+    let result = unsafe { shutdown(handle.as_raw_handle().addr(), how) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Direction {
     Read,

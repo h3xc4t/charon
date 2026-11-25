@@ -221,11 +221,18 @@ impl Error {
         const WSAEMFILE: u32 = W::WSAEMFILE.cast_unsigned();
         const WSAEADDRINUSE: u32 = W::WSAEADDRINUSE.cast_unsigned();
         const WSAEADDRNOTAVAIL: u32 = W::WSAEADDRNOTAVAIL.cast_unsigned();
+        const WSAECONNREFUSED: u32 = W::WSAECONNREFUSED.cast_unsigned();
+        const WSAECONNRESET: u32 = W::WSAECONNRESET.cast_unsigned();
+        const WSAECONNABORTED: u32 = W::WSAECONNABORTED.cast_unsigned();
+        const WSAENOTCONN: u32 = W::WSAENOTCONN.cast_unsigned();
+        const WSAETIMEDOUT: u32 = W::WSAETIMEDOUT.cast_unsigned();
 
         let kind = match code {
             // Winsock's two for a cancelled name lookup (`GetAddrInfoExW`).
             F::ERROR_OPERATION_ABORTED | WSA_E_CANCELLED | WSAECANCELLED => ErrorKind::Canceled,
-            F::ERROR_TIMEOUT | F::WAIT_TIMEOUT => ErrorKind::TimedOut,
+            F::ERROR_TIMEOUT | F::WAIT_TIMEOUT | F::ERROR_SEM_TIMEOUT | WSAETIMEDOUT => {
+                ErrorKind::TimedOut
+            }
             // Winsock's: no such name, or a name with no address.
             F::ERROR_FILE_NOT_FOUND | F::ERROR_PATH_NOT_FOUND | WSAHOST_NOT_FOUND | WSANO_DATA => {
                 ErrorKind::NotFound
@@ -242,10 +249,10 @@ impl Error {
             }
             F::ERROR_NOT_SUPPORTED | F::ERROR_INVALID_FUNCTION => ErrorKind::Unsupported,
             F::ERROR_BROKEN_PIPE | F::ERROR_NO_DATA => ErrorKind::BrokenPipe,
-            F::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,
-            F::ERROR_NETNAME_DELETED => ErrorKind::ConnectionReset,
-            F::ERROR_CONNECTION_ABORTED => ErrorKind::ConnectionAborted,
-            F::ERROR_NOT_CONNECTED => ErrorKind::NotConnected,
+            F::ERROR_CONNECTION_REFUSED | WSAECONNREFUSED => ErrorKind::ConnectionRefused,
+            F::ERROR_NETNAME_DELETED | WSAECONNRESET => ErrorKind::ConnectionReset,
+            F::ERROR_CONNECTION_ABORTED | WSAECONNABORTED => ErrorKind::ConnectionAborted,
+            F::ERROR_NOT_CONNECTED | WSAENOTCONN => ErrorKind::NotConnected,
             F::ERROR_ADDRESS_ALREADY_ASSOCIATED | WSAEADDRINUSE => ErrorKind::AddressInUse,
             WSAEADDRNOTAVAIL => ErrorKind::AddressNotAvailable,
             F::ERROR_ALREADY_EXISTS | F::ERROR_FILE_EXISTS => ErrorKind::AlreadyExists,

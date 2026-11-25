@@ -539,6 +539,21 @@ impl<'env> Driver<'env> {
         Ok(true)
     }
 
+    /// `shutdown` on a registered IP stream socket, which never waits.
+    fn shutdown(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        how: std::net::Shutdown,
+    ) -> Start {
+        if target.registered.is_none() || !super::windows::ip_stream(target.descriptor) {
+            return Start::Declined;
+        }
+        let result = super::windows::shutdown(target.descriptor, how).map(|()| 0);
+        self.ready.push_back(Event::new(cookie, result));
+        Start::Accepted
+    }
+
     fn start_timer(&mut self, cookie: CompletionCookie, duration: core::time::Duration) -> Start {
         if self.timers.add(cookie, duration) {
             Start::Accepted
@@ -889,6 +904,7 @@ impl DriverTrait for Driver<'_> {
             #[cfg(charon_hazmat)]
             Request::DeviceIoControl { target, out } => self.start_device_control(cookie, target, out),
             Request::Timeout { duration } => self.start_timer(cookie, duration),
+            Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
             // AcceptEx and ConnectEx are not wired up yet; socket
             // creation, shutdown and path operations would need the pool.
             Request::FsSync { .. }
@@ -910,7 +926,6 @@ impl DriverTrait for Driver<'_> {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
-            | Request::Shutdown { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }

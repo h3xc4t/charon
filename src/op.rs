@@ -1104,7 +1104,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         backlog: u32,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. Unix only so far.
+    /// connection. On Windows the completion port runs it at once on a
+    /// registered IPv4 or IPv6 stream socket; any other target is
+    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
+    /// intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
