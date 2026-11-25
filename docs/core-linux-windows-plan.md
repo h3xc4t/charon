@@ -7,15 +7,19 @@ stream socket connects. Admission checks `SO_TYPE` before connect.
 The engine retains the socket until setup ends. See the
 [option catalogue](options.md#after-creation) for the failure contract.
 
-- [ ] On io_uring and epoll, run `registered_connect_applies_setup_before_completion`,
+- [x] On io_uring and epoll, run `registered_connect_applies_setup_before_completion`,
   `connect_setup_refuses_unsupported_options_before_connect`,
   `connect_setup_failure_reports_the_live_connection` and
   `canceled_connect_setup_only_applies_on_success`.
-- [ ] With `CAP_NET_RAW`, run
+  Done: Linux 7.3 x86_64 and Linux 6.8 arm64, debug and release.
+- [x] With `CAP_NET_RAW`, run
   `connect_setup_refuses_raw_tcp_before_connect`. Check intact rejection
   and an unchanged peer on both primaries.
-- [ ] Run `graph_waits_for_connect_setup_before_starting_dependents`
+  Done: Linux 7.3 x86_64 in a user and network namespace
+  (`unshare -rn`), debug and release.
+- [x] Run `graph_waits_for_connect_setup_before_starting_dependents`
   to check that setup failure prevents dependent graph nodes from starting.
+  Done: Linux 7.3 x86_64 and Linux 6.8 arm64, debug and release.
 
 ## Windows name resolution
 
@@ -46,18 +50,24 @@ reserves two adjacent slots and pads at wrap with an internal NOP.
 The NOP skips its success CQE. A failure CQE carries an internal cookie
 and stays inside the driver.
 
-- [ ] With `--cfg charon_hazmat`, run
+- [x] With `--cfg charon_hazmat`, run
   `mixed_width_staging_keeps_all_bytes_and_filters_failed_padding`.
   Inspect a distinct 80-byte pattern across both SQ slots before and
   after wrap, and feed a failed padding CQE through driver dispatch.
-- [ ] With `--cfg charon_hazmat`, run
+  Done: Linux 7.3 x86_64, debug and release.
+- [x] With `--cfg charon_hazmat`, run
   `uring_mixed_width_commands_keep_their_own_completions` on a kernel with
   the mixed-width opcode. The read-only socket command must return the
   datagram size. Exercise staged and eager submission, ring wrap and
   preserved 16-byte commands.
+  Done: Linux 7.3 x86_64, which has the opcode, debug and release.
 - [ ] Run the same test on a kernel without the mixed-width opcode and
   confirm intact rejection. On a capable kernel, cancel or drain a wide
   command and confirm the attached buffer stays held through its CQE.
+  The capable-kernel half is done on Linux 7.3 x86_64: the test cancels
+  its first wide command, which returns its buffer with its CQE, and
+  leaves another queued for teardown to drain. A kernel without the
+  opcode remains.
 
 [Linux SQE layout](https://github.com/torvalds/linux/blob/master/include/uapi/linux/io_uring.h) ·
 [Linux command lowering](https://github.com/torvalds/linux/blob/master/io_uring/uring_cmd.c)
