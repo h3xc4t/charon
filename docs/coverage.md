@@ -77,9 +77,9 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `WatchVnode` | – | – | P | P | – | – | N | N | – | – | P | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
-| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
+| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
-| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | P | R T1? |
+| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | N | R T1? |
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
@@ -273,7 +273,8 @@ not operations.
 | `WSARecv` | `Recv` |
 | `WSASend` | `Send` |
 | `AcceptEx` (`LPFN_ACCEPTEX`) | `Accept` |
-| `LPFN_CONNECTEX` | `Connect` |
+| `ConnectEx` (`LPFN_CONNECTEX`) | `Connect` (binds a socket never bound first) |
+| `shutdown` (synchronous) | `Shutdown` |
 | `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
 | `ReadDirectoryChangesW` | `WatchVnode` |
 | `PostQueuedCompletionStatus` | `MsgRing` |

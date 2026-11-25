@@ -1028,7 +1028,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking listener, since the connection a readiness event
     /// announced may be gone by the time `accept` runs: a blocking one is
     /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind).
-    /// io_uring takes either. Unix only so far.
+    /// io_uring takes either. On Windows the completion port accepts on a
+    /// registered IPv4 or IPv6 listener (`AcceptEx`), into a socket it
+    /// creates; any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Accept {
         /// The listening socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1048,7 +1051,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind) and returned
     /// intact unless [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
     /// (Q12) lets the primary look the path up during `submit`; an
-    /// abstract name needs no flag. Unix only so far.
+    /// abstract name needs no flag. On Windows the completion port
+    /// connects a registered IPv4 or IPv6 stream socket to an IP address
+    /// (`ConnectEx`), first binding one never bound to its family's
+    /// wildcard address, as `connect` does ("Windows completion-port
+    /// sockets" in `docs/quirks.md`).
     Connect {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1062,6 +1069,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// If applying setup fails, the socket is connected and some options may
     /// have changed. The outcome is [`FailureEffect::Uncertain`].
     /// Nonempty setup cannot run in a directly submitted kernel chain.
+    /// Elsewhere nonempty setup is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     ConnectWithSetup {
         /// The socket, registered when setup is nonempty.
         target: TargetDescriptor<'e, 'fd>,

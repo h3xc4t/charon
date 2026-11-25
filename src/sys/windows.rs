@@ -13,6 +13,7 @@ use std::os::windows::io::{
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE,
 };
+use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SEGMENT_ELEMENT, FILE_TYPE_DISK, FlushFileBuffers, GetFileType, ReadFile, ReadFileScatter,
     WriteFile, WriteFileGather,
@@ -717,12 +718,18 @@ fn wsa_error() -> Error {
 /// send nothing. Anything that is not, or whose protocol cannot be read,
 /// is not.
 pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
+    ip_stream_domain(handle).is_some()
+}
+
+/// The domain of an IPv4 or IPv6 stream socket, or `None` as for
+/// [`ip_stream`].
+pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, SO_PROTOCOL_INFOW, SOCK_STREAM, SOL_SOCKET, WSAPROTOCOL_INFOW,
         getsockopt,
     };
     let mut info = WSAPROTOCOL_INFOW::default();
-    let Ok(mut len) = i32::try_from(size_of::<WSAPROTOCOL_INFOW>()) else { return false };
+    let Ok(mut len) = i32::try_from(size_of::<WSAPROTOCOL_INFOW>()) else { return None };
     // SAFETY: the handle is valid for the duration of the borrow; `info`
     // and `len` are writable for the call, and `len` is `info`'s size.
     let result = unsafe {
@@ -734,23 +741,23 @@ pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
             &raw mut len,
         )
     };
-    result == 0
-        && (info.iAddressFamily == i32::from(AF_INET) || info.iAddressFamily == i32::from(AF_INET6))
-        && info.iSocketType == SOCK_STREAM
+    if result != 0 || info.iSocketType != SOCK_STREAM {
+        return None;
+    }
+    if info.iAddressFamily == i32::from(AF_INET) {
+        Some(crate::op::SocketDomain::Ipv4)
+    } else if info.iAddressFamily == i32::from(AF_INET6) {
+        Some(crate::op::SocketDomain::Ipv6)
+    } else {
+        None
+    }
 }
 
-/// `bind` to an IP address. Never blocks.
-///
-/// # Errors
-///
-/// `bind`'s error; the socket is then left as it was.
-pub(crate) fn bind(
-    handle: BorrowedHandle<'_>,
-    address: core::net::SocketAddr,
-) -> Result<(), Error> {
+/// A socket address in Winsock's layout, and its length.
+fn sockaddr(address: core::net::SocketAddr) -> (SOCKADDR_INET, i32) {
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
-        SOCKADDR_IN6_0, SOCKADDR_INET, bind,
+        SOCKADDR_IN6_0,
     };
     let (raw, len) = match address {
         core::net::SocketAddr::V4(v4) => (
@@ -779,7 +786,208 @@ pub(crate) fn bind(
             size_of::<SOCKADDR_IN6>(),
         ),
     };
-    let len = i32::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // Both lengths are under 32 bytes.
+    (raw, i32::try_from(len).unwrap_or(i32::MAX))
+}
+
+/// Room for what `AcceptEx` writes, the local and the remote address,
+/// each `SOCKADDR_IN6` plus the 16 bytes it requires; and for the address
+/// `ConnectEx` reads.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+pub(crate) struct AddressRoom([u8; 2 * usize_from(ACCEPT_ADDRESS)]);
+
+/// The room `AcceptEx` takes for each address.
+const ACCEPT_ADDRESS: u32 = 28 + 16;
+
+impl Default for AddressRoom {
+    fn default() -> Self {
+        Self([0; 2 * usize_from(ACCEPT_ADDRESS)])
+    }
+}
+
+const _: () = assert!(size_of::<SOCKADDR_INET>() <= size_of::<AddressRoom>());
+const _: () = assert!(align_of::<SOCKADDR_INET>() <= align_of::<AddressRoom>());
+
+/// A Winsock extension function of `handle`'s provider.
+///
+/// # Safety
+///
+/// `F` is the `LPFN_*` type of the function `guid` names.
+unsafe fn extension<F: Default>(
+    handle: BorrowedHandle<'_>,
+    guid: windows_sys::core::GUID,
+) -> Result<F, Error> {
+    use windows_sys::Win32::Networking::WinSock::{SIO_GET_EXTENSION_FUNCTION_POINTER, WSAIoctl};
+    let mut function = F::default();
+    let mut returned = 0_u32;
+    let len = u32::try_from(size_of::<F>()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let guid_len = u32::try_from(size_of::<windows_sys::core::GUID>()).unwrap_or(u32::MAX);
+    // SAFETY: the handle is valid for the duration of the borrow; `guid`
+    // is readable and `function` writable for their sizes; the call is
+    // synchronous (no overlapped structure).
+    let result = unsafe {
+        WSAIoctl(
+            handle.as_raw_handle().addr(),
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&raw const guid).cast(),
+            guid_len,
+            (&raw mut function).cast(),
+            len,
+            &raw mut returned,
+            ptr::null_mut(),
+            None,
+        )
+    };
+    if result == 0 { Ok(function) } else { Err(wsa_error()) }
+}
+
+/// Starts an `AcceptEx` of a connection on `listener` into `accepted`,
+/// receiving no data. Success, immediate or pending, posts a packet.
+///
+/// # Errors
+///
+/// The extension's lookup error, or the call's when it fails at once:
+/// no packet follows.
+///
+/// # Safety
+///
+/// `room` and `entry` stay valid, and both sockets open, until the
+/// operation's packet is taken.
+pub(crate) unsafe fn accept_ex(
+    listener: BorrowedHandle<'_>,
+    accepted: BorrowedSocket<'_>,
+    room: *mut AddressRoom,
+    entry: *mut OVERLAPPED,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        LPFN_ACCEPTEX, WSA_IO_PENDING, WSAGetLastError, WSAID_ACCEPTEX,
+    };
+    // SAFETY: `LPFN_ACCEPTEX` is the type of `WSAID_ACCEPTEX`.
+    let function = unsafe { extension::<LPFN_ACCEPTEX>(listener, WSAID_ACCEPTEX) };
+    let Some(function) = function? else { return Err(Error::new(ErrorKind::Unsupported)) };
+    let mut received = 0_u32;
+    // SAFETY: the caller keeps `room` (room for both addresses) and
+    // `entry` valid and both sockets open until the packet.
+    let ok = unsafe {
+        function(
+            listener.as_raw_handle().addr(),
+            accepted.as_raw_socket().try_into().unwrap_or(usize::MAX),
+            room.cast(),
+            0,
+            ACCEPT_ADDRESS,
+            ACCEPT_ADDRESS,
+            &raw mut received,
+            entry,
+        )
+    };
+    // SAFETY: reads Winsock's thread-local last error.
+    if ok != 0 || unsafe { WSAGetLastError() } == WSA_IO_PENDING {
+        return Ok(());
+    }
+    Err(wsa_error())
+}
+
+/// Starts a `ConnectEx` of the bound socket `socket` to `address`, which
+/// is copied into `room`, sending no data.
+///
+/// # Errors
+///
+/// As for [`accept_ex`].
+///
+/// # Safety
+///
+/// As for [`accept_ex`].
+pub(crate) unsafe fn connect_ex(
+    socket: BorrowedHandle<'_>,
+    address: core::net::SocketAddr,
+    room: *mut AddressRoom,
+    entry: *mut OVERLAPPED,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        LPFN_CONNECTEX, WSA_IO_PENDING, WSAGetLastError, WSAID_CONNECTEX,
+    };
+    // SAFETY: `LPFN_CONNECTEX` is the type of `WSAID_CONNECTEX`.
+    let function = unsafe { extension::<LPFN_CONNECTEX>(socket, WSAID_CONNECTEX) };
+    let Some(function) = function? else { return Err(Error::new(ErrorKind::Unsupported)) };
+    let (raw, len) = sockaddr(address);
+    let name = room.cast::<SOCKADDR_INET>();
+    // SAFETY: the room holds a `SOCKADDR_INET`, aligned (asserted above).
+    unsafe { name.write(raw) };
+    // SAFETY: the caller keeps `room` and `entry` valid and the socket
+    // open until the packet; `name` holds `len` bytes of address.
+    let ok = unsafe {
+        function(
+            socket.as_raw_handle().addr(),
+            name.cast(),
+            len,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            entry,
+        )
+    };
+    // SAFETY: reads Winsock's thread-local last error.
+    if ok != 0 || unsafe { WSAGetLastError() } == WSA_IO_PENDING {
+        return Ok(());
+    }
+    Err(wsa_error())
+}
+
+/// Gives an accepted or connected socket the state `getpeername`,
+/// `shutdown` and the like need (`SO_UPDATE_ACCEPT_CONTEXT` with the
+/// listener, `SO_UPDATE_CONNECT_CONTEXT` with nothing).
+///
+/// # Errors
+///
+/// `setsockopt`'s error.
+pub(crate) fn update_context(
+    socket: BorrowedHandle<'_>,
+    listener: Option<BorrowedHandle<'_>>,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOL_SOCKET, setsockopt,
+    };
+    let listener = listener.map(|listener| listener.as_raw_handle().addr());
+    let (option, value, len) = match &listener {
+        Some(listener) => (
+            SO_UPDATE_ACCEPT_CONTEXT,
+            ptr::from_ref(listener).cast::<u8>(),
+            i32::try_from(size_of::<usize>()).unwrap_or(i32::MAX),
+        ),
+        None => (SO_UPDATE_CONNECT_CONTEXT, ptr::null(), 0),
+    };
+    // SAFETY: the socket is valid for the duration of the borrow, and
+    // `value` holds `len` bytes.
+    let result =
+        unsafe { setsockopt(socket.as_raw_handle().addr(), SOL_SOCKET, option, value, len) };
+    if result == 0 { Ok(()) } else { Err(wsa_error()) }
+}
+
+/// Whether `handle` has a local address: `getsockname` fails with
+/// `WSAEINVAL` on a socket never bound.
+pub(crate) fn is_bound(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::getsockname;
+    let mut raw = SOCKADDR_INET::default();
+    let mut len = i32::try_from(size_of::<SOCKADDR_INET>()).unwrap_or(0);
+    // SAFETY: the handle is valid for the duration of the borrow; `raw`
+    // and `len` are writable, and `len` is `raw`'s size.
+    let result =
+        unsafe { getsockname(handle.as_raw_handle().addr(), (&raw mut raw).cast(), &raw mut len) };
+    result == 0
+}
+
+/// `bind` to an IP address. Never blocks.
+///
+/// # Errors
+///
+/// `bind`'s error; the socket is then left as it was.
+pub(crate) fn bind(
+    handle: BorrowedHandle<'_>,
+    address: core::net::SocketAddr,
+) -> Result<(), Error> {
+    use windows_sys::Win32::Networking::WinSock::bind;
+    let (raw, len) = sockaddr(address);
     // SAFETY: the handle is valid for the duration of the borrow, and
     // `raw` holds `len` initialized bytes of socket address.
     let result = unsafe { bind(handle.as_raw_handle().addr(), (&raw const raw).cast(), len) };
