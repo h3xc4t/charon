@@ -127,7 +127,7 @@ bitflags! {
         /// process), not the commit (P10). No effect on Windows.
         const LAZY_COMMIT = 1 << 5;
         /// Q7: a map refused at the limit of mappings may lose its
-        /// granules (`docs/quirks.md`; decision 37).
+        /// granules (`docs/quirks.md`).
         ///
         /// A [`MemMap`](crate::op::SyscallOp::MemMap) that meets the
         /// system's limit of mappings (`vm.max_map_count`) fails with

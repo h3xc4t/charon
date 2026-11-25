@@ -1,6 +1,4 @@
-//! Which items of a repeated stream subgraph run, wait and end (step 6
-//! of "Order from here" in `docs/architecture.md`; ruled in journal
-//! `COMPLETION-ENGINE:0145`, defaults `0146`).
+//! Which items of a repeated stream subgraph run, wait and end.
 //!
 //! A repeater runs one instance of a template graph per item of a
 //! receive stream, with at most `cap` instances at a time. Each instance
@@ -28,7 +26,7 @@
 //!
 //! The stream itself is never cancelled here: stopping withdraws the
 //! waiting instance, and the stream stays armed for its own
-//! `StreamTicket` (ruling `0148`).
+//! `StreamTicket`.
 //!
 //! [`Repeat::valid`] is the invariant. The proofs show that
 //! [`Repeat::begin`] establishes it and every transition keeps it, that a

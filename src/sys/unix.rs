@@ -81,8 +81,8 @@ pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
         )
     }?;
     let base = NonNull::new(address.cast()).ok_or(Error::new(ErrorKind::Other))?;
-    // Named after itself, so a failed map can tell its granules intact
-    // (decision 37). `EINVAL`: a kernel that names no mapping, where
+    // Named after itself, so a failed map can tell its granules intact.
+    // `EINVAL`: a kernel that names no mapping, where
     // the pool maps only with Q7 (`names`).
     #[cfg(target_os = "linux")]
     if let Err(errno) = name(RawRange { ptr: base, len, tag: super::Tag::of(base) })
@@ -196,7 +196,7 @@ fn intact(range: RawRange) -> bool {
 /// # Errors
 ///
 /// The system's error; [`ErrorKind::LimitReached`] for `ENOMEM` from
-/// allowing access, undone (decision 37); [`ErrorKind::Unsupported`]
+/// allowing access, undone; [`ErrorKind::Unsupported`]
 /// where populating is not available (before Linux 5.14, and on other
 /// systems).
 ///
@@ -265,7 +265,7 @@ pub(crate) unsafe fn commit(
 /// # Errors
 ///
 /// The system's error; [`ErrorKind::LimitReached`] for `ENOMEM` from
-/// taking the access away, undone (decision 37).
+/// taking the access away, undone.
 ///
 /// # Safety
 ///
@@ -391,7 +391,7 @@ pub(crate) unsafe fn map_file(
 }
 
 /// The error of a change of mappings that changed nothing: `ENOMEM` as
-/// [`ErrorKind::LimitReached`] (decision 37), keeping the code.
+/// [`ErrorKind::LimitReached`], keeping the code.
 fn limited(errno: Errno) -> Error {
     if errno == Errno::NOMEM {
         Error::with_os_code(ErrorKind::LimitReached, errno.raw_os_error())
@@ -673,7 +673,7 @@ pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
     })
 }
 
-/// What `fd` is, for registration (decision 38): `fstat`, then for a
+/// What `fd` is, for registration: `fstat`, then for a
 /// socket `SO_TYPE` and the listener flag. macOS reads the flag through
 /// `proc_pidfdinfo` because it has no `SO_ACCEPTCONN` socket option.
 pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
@@ -1351,8 +1351,7 @@ pub(crate) enum Readiness<'m> {
 /// ([`ErrorKind::InvalidInput`]); on a socket a registration made
 /// non-blocking, it counts in `modes` as one more registration until the
 /// [`Hold`] is released, so letting go of the registration meanwhile
-/// cannot make the socket block under it (journal
-/// `COMPLETION-ENGINE:0108`).
+/// cannot make the socket block under it.
 ///
 /// # Errors
 ///
@@ -1452,8 +1451,7 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error>
 /// Makes `descriptor` non-blocking if it is a socket in blocking mode,
 /// for a readiness driver, and counts the registration in `modes` while
 /// charon's change stands: one it made now, or one an earlier
-/// registration of the same socket made (journal
-/// `COMPLETION-ENGINE:0108`). A socket that was non-blocking already,
+/// registration of the same socket made. A socket that was non-blocking already,
 /// by nobody's registration, is left alone and not counted.
 ///
 /// # Errors
@@ -2269,7 +2267,7 @@ mod socket_tests {
     use super::*;
     /// The key that counts a socket's registrations names its open file
     /// description: duplicates share it, another socket, even of another
-    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
+    /// family, has its own.
     #[test]
     fn socket_keys_name_the_open_file_description() {
         use rustix::net::{AddressFamily, SocketType};
@@ -2314,8 +2312,7 @@ mod tests {
         statx
     }
 
-    /// Pins what `reserve_again` relies on (`MAP_FIXED_NOREPLACE`,
-    /// journal 0071): a hole is reserved again, and a range with anything
+    /// Pins what `reserve_again` relies on (`MAP_FIXED_NOREPLACE`): a hole is reserved again, and a range with anything
     /// mapped in it, whole or in part, is refused and left as it was.
     /// A reservation is named after itself where the kernel names
     /// mappings, and found intact until a granule is unmapped or someone

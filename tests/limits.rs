@@ -1,5 +1,5 @@
 //! An operation that meets a system limit is refused with nothing
-//! changed (decision 37), on each Linux primary: a `MemMap` fails with
+//! changed, on each Linux primary: a `MemMap` fails with
 //! `LimitReached` and `NoEffect`, its granules still reserved and
 //! mappable once the limit allows; at the limit of descriptors, an
 //! operation that needs a duplicate is rejected at `submit`, intact, and

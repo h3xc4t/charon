@@ -60,7 +60,7 @@ pub enum ErrorKind {
     /// The system has not enough memory for the request (`ENOMEM`; a
     /// commit past the commit limit on Windows).
     OutOfMemory,
-    /// A system limit refused the operation (decision 37): the limit of
+    /// A system limit refused the operation: the limit of
     /// mappings (`vm.max_map_count`) for a
     /// [`MemMap`](crate::op::SyscallOp::MemMap); of mappings or data
     /// (`RLIMIT_DATA`) for a [`VmCommit`](crate::op::SyscallOp::VmCommit)

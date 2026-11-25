@@ -128,7 +128,7 @@ flat_enum! {
         /// not submitted as such.
         MemCopy,
         /// Move bytes between a buffer and registered descriptors, by
-        /// whichever route their kinds allow (decision 39).
+        /// whichever route their kinds allow.
         Transfer,
         /// Advise the kernel how a buffer's memory will be used.
         MemAdvise,
@@ -706,8 +706,8 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
 }
 
 /// One end of a [`SyscallOp::Transfer`]: what the bytes come from or go
-/// to. A descriptor end is registered, and its kind picks the route
-/// (decision 39); only a [`Seekable`] has an offset.
+/// to. A descriptor end is registered, and its kind picks the route;
+/// only a [`Seekable`] has an offset.
 ///
 /// A stream is not a file, so it has no offset to name:
 ///
@@ -927,7 +927,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     ///
     /// With a `setup`, the socket is created and set up during `submit`
     /// (`socket(2)` and `setsockopt(2)` never wait), before anything else
-    /// can see it (decision 43). A setup that fails (an option with no
+    /// can see it. A setup that fails (an option with no
     /// route on this system, [`ErrorKind::Unsupported`]; a value the
     /// system refuses, [`ErrorKind::InvalidInput`]; a privilege the
     /// process lacks, [`ErrorKind::PermissionDenied`]) closes the socket
@@ -1049,7 +1049,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Describe the file at `path` (`statx`). An empty path describes `dir`
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
-    /// not possible yet (decision 38). The result comes back in
+    /// not possible yet. The result comes back in
     /// [`Done::Statx`]. Available on Linux and the kqueue targets.
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
@@ -1183,7 +1183,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         len: u32,
     },
     /// Move up to `len` bytes from `from` to `to`, by whichever route
-    /// their kinds and the active backends allow (decision 39):
+    /// their kinds and the active backends allow:
     ///
     /// | From \\ To | Buffer | `Seekable` | `Sequential` |
     /// |---|---|---|---|
@@ -1557,8 +1557,8 @@ const fn unbranded_dir<'b, 'fd>(
 
 impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// The same operation under the brand `'b`, if it names nothing of
-    /// its engine: no registered descriptor and no reservation's range
-    /// (decision 46). Otherwise hands it back unchanged.
+    /// its engine: no registered descriptor and no reservation's range.
+    /// Otherwise hands it back unchanged.
     #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
     pub(crate) fn rebrand<'b>(self) -> Result<SyscallOp<'b, 'fd, S>, Self> {
         Ok(match self {
@@ -1732,7 +1732,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
 
     /// Every registered descriptor the operation names, at most two: what
     /// [`Engine::detach`](crate::engine::Engine::detach) waits for while
-    /// the operation is in flight (decision 46).
+    /// the operation is in flight.
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
         if let Self::Transfer { from, to, .. } = self {
             return [to.registration(), from.registration()];
@@ -1988,7 +1988,7 @@ pub enum Done<S: KernelSource> {
         /// The buffer copied into.
         to: IoBuf<S, Completed>,
     },
-    /// A graph node whose buffer stayed inside the engine (decision 40):
+    /// A graph node whose buffer stayed inside the engine:
     /// nothing to return; `outcome` carries the bytes moved.
     Handoff,
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
@@ -2040,7 +2040,7 @@ pub enum CancelEffect {
     /// A two-step transfer read from a [`Sequential`]
     /// source and delivered only `transferred` bytes before stopping: the
     /// remaining `lost` bytes left the source without reaching the
-    /// destination (decision 39).
+    /// destination.
     PartialLoss {
         /// Bytes that reached the destination (may be zero).
         transferred: u32,
@@ -2066,7 +2066,7 @@ pub enum FailureEffect {
     /// A two-step transfer read from a [`Sequential`]
     /// source and delivered only `transferred` bytes before failing: the
     /// remaining `lost` bytes left the source without reaching the
-    /// destination (decision 39).
+    /// destination.
     PartialLoss {
         /// Bytes that reached the destination (may be zero).
         transferred: u32,
@@ -2244,7 +2244,7 @@ mod tests {
     use super::{AnySignal, RealtimeSignal, Signal, SignalSet};
 
     /// An operation reports every registration it names, its output's
-    /// first: what `Engine::detach` waits for (decision 46).
+    /// first: what `Engine::detach` waits for.
     #[test]
     fn operations_report_the_registrations_they_name() {
         use core::time::Duration;
@@ -2273,7 +2273,7 @@ mod tests {
     }
 
     /// Only an operation that names nothing of its engine takes another
-    /// brand; one that does comes back as it was (decision 46).
+    /// brand; one that does comes back as it was.
     #[test]
     fn rebranding_refuses_what_names_an_engine() {
         use core::num::NonZeroU32;

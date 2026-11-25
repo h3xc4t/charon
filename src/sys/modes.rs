@@ -1,6 +1,5 @@
 //! Which sockets charon made non-blocking, and how many registrations
-//! need them so, for the whole process (decision 38; journal
-//! `COMPLETION-ENGINE:0108`).
+//! need them so, for the whole process.
 //!
 //! `O_NONBLOCK` belongs to the open file description, which duplicates
 //! share, in one engine or in several. A readiness primary sets it on a

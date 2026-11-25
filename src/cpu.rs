@@ -176,7 +176,7 @@ impl crate::sys::Driver for CpuPool {
 }
 
 /// `CpuBound`: copies run on rayon's global pool, which every engine of the
-/// process shares (journal `COMPLETION-ENGINE:0155`).
+/// process shares.
 #[cfg(feature = "rayon")]
 mod parallel {
     use alloc::collections::VecDeque;

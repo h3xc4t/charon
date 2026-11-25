@@ -3,7 +3,7 @@
 Catalogue of operating-system socket families (`AF_*`) and socket types
 (`SOCK_*`) that charon aims to cover, mapped onto charon's three-tier
 configuration model, operations, resource kinds and quirks
-(`docs/architecture.md`, decision 47).
+(`docs/architecture.md`).
 
 **Built today:** `Socket`, `Bind`, `Listen`, `Connect` and `Accept` cover
 IPv4 and IPv6 (`SocketDomain::Ipv4`, `Ipv6`) with `SOCK_STREAM` and
@@ -54,7 +54,7 @@ All other families and socket types below are planned.
 
 ## 4. Three-tier design and operations in charon
 
-- **Three-tier `cfg` gating (decision 47, matching decision 43):**
+- **Three-tier `cfg` gating:**
   - **Tier 1 (both Unix and Windows):** `AF_INET`, `AF_INET6`, `AF_UNIX`
     (`SOCK_STREAM` only on Windows; `SOCK_DGRAM`/`SOCK_SEQPACKET` report
     `Unsupported` there).
@@ -64,7 +64,7 @@ All other families and socket types below are planned.
     returning `Unsupported` at submit on Unix systems that lack the
     family; on Windows, `AF_BTH` and `AF_HYPERV`. Whether Bluetooth and
     VM sockets gain shared Tier-1 intent/address wrappers is an open
-    decision (`docs/architecture.md`, "Open decisions").
+    design question.
   - **Tier 3 (`cfg(target_os = ..)` / `cfg(target_vendor = "apple")`):**
     Linux-only `AF_PACKET`, `AF_XDP`, `AF_NETLINK`, `AF_IEEE802154`,
     `AF_TIPC`, `AF_ALG`, and Linux-specific `AF_CAN` sub-protocols
@@ -106,7 +106,7 @@ All other families and socket types below are planned.
     `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`), and
     will carry Windows `OwnedSocket` alongside `OwnedHandle` in
-    `OwnedDescriptor` (`docs/architecture.md`, decision 38). Blocking-mode
+    `OwnedDescriptor` (`docs/architecture.md`). Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
     `Netmap` on FreeBSD, STREAMS `DLPI` on Solaris/illumos) are never
@@ -117,13 +117,12 @@ All other families and socket types below are planned.
 ## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
 
 Planned cross-process transfer of OS handles/descriptors and
-`HandleSource`-backed buffers across processes (`docs/architecture.md`,
-decision 48; unexecuted and unverified by test here until built).
+`HandleSource`-backed buffers across processes.
 
 - **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
-  - Distinct from `Transfer` (intra-process byte movement, decision 39),
+  - Distinct from `Transfer` (intra-process byte movement),
     `parcel::Descriptor` / `parcel::Operation` (intra-process
-    engine-to-engine handoff inside one process, decision 46), and raw
+    engine-to-engine handoff inside one process), and raw
     `SendMsg`/`RecvMsg` control bytes.
   - Gives the router one explicit pair of kinds for cross-OS lowering
     (Unix `AF_UNIX` `SCM_RIGHTS` vs Windows
@@ -141,21 +140,20 @@ decision 48; unexecuted and unverified by test here until built).
 | **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk); XNU `msg_control` truncation can leak excess fds into receiver fd table (T1 quirk / bounded buffer) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
-| **Windows** | `AF_UNIX` has **no `SCM_RIGHTS`**. (1) Sockets: `WSADuplicateSocketW` (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over IPC (`AF_UNIX` stream or named pipe) -> `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)`. (2) General handles / section handles: `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target handle with `PROCESS_DUP_HANDLE`) + raw handle value over IPC | `WinIocp` over the IPC channel (`AF_UNIX` stream or named pipe) | `WSA_FLAG_NO_HANDLE_INHERIT` / `bInheritHandle = FALSE`; `DuplicateHandle` receiver adoption is a **T2 (`unsafe`) trust boundary** (peer sends a raw handle integer rather than kernel allocating a fresh fd) | `CreateFileMappingW` file-mapping section handles, regular files | IOCP-associated handles cannot be cleanly detached on the sender (decisions 16, 46) |
+| **Windows** | `AF_UNIX` has **no `SCM_RIGHTS`**. (1) Sockets: `WSADuplicateSocketW` (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over IPC (`AF_UNIX` stream or named pipe) -> `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)`. (2) General handles / section handles: `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target handle with `PROCESS_DUP_HANDLE`) + raw handle value over IPC | `WinIocp` over the IPC channel (`AF_UNIX` stream or named pipe) | `WSA_FLAG_NO_HANDLE_INHERIT` / `bInheritHandle = FALSE`; `DuplicateHandle` receiver adoption is a **T2 (`unsafe`) trust boundary** (peer sends a raw handle integer rather than kernel allocating a fresh fd) | `CreateFileMappingW` file-mapping section handles, regular files | IOCP-associated handles cannot be cleanly detached on the sender |
 | **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned `SolarisEventPorts` / `SolarisDevPoll` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
 
 - **Buffer and ownership contract:**
   - Plain `Heap`, anonymous `SlabSlice` and `VmSlice<ReadWrite>` buffers
     have no OS object handle and travel only by copying bytes inside the
     IPC payload. Zero-copy cross-process buffer sharing takes a
-    `HandleSource` (decision 34) alongside caller-framed `(offset, len)`
+    `HandleSource` alongside caller-framed `(offset, len)`
     payload metadata.
   - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
     preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
     heap allocation). To view a received memory handle's bytes, the
     receiver maps it via `MemMap` into a `KernelOnly` reservation
-    (Native), a write+shrink-sealed `ReadOnly` reservation (Native,
-    decision 35), or via `vm::Vouch` (T2 `unsafe`, decision 45) — never
+    (Native), a write+shrink-sealed `ReadOnly` reservation (Native), or via `vm::Vouch` (T2 `unsafe`) — never
     exposing peer-writable memory as `CpuAccessible` or `CpuWritable`
     through safe APIs (`AGENTS.md` §8, promise P1).
   - Sent descriptors and the `msghdr`/`msg_control` backing stay

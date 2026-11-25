@@ -1,4 +1,4 @@
-//! Typed socket setup in three tiers (decision 43).
+//! Typed socket setup in three tiers.
 //!
 //! Charon applies typed setup to sockets it creates (`SocketSetup`), accepts
 //! (`AcceptSetup`), and connects (`ConnectSetup`); options on descriptors owned
@@ -33,7 +33,7 @@
 //! `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) belong to no tier.
 #![allow(
     unsafe_code,
-    reason = "setsockopt, WSAIoctl, bpf(BPF_MAP_UPDATE_ELEM) and mmap of the reuseport load counter (AGENTS §9, decision 43)"
+    reason = "setsockopt, WSAIoctl, bpf(BPF_MAP_UPDATE_ELEM) and mmap of the reuseport load counter (AGENTS §9)"
 )]
 
 use core::marker::PhantomData;
@@ -1242,10 +1242,7 @@ pub mod linux {
     /// Validates `sockarray` metadata via `/proc/self/fdinfo/<fd>` first so
     /// wrong map types, sizes, or out-of-range shard indices fail with
     /// [`ErrorKind::InvalidInput`].
-    #[cfg_attr(
-        any(not(test), miri),
-        expect(dead_code, reason = "unwired until Listen lands (decision 43; ruling 0096)")
-    )]
+    #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
     pub(crate) fn insert_reuseport_listener(
         sockarray: BorrowedFd<'_>,
         shard_index: u32,
@@ -1293,20 +1290,14 @@ pub mod linux {
     #[derive(Debug)]
     #[cfg_attr(
         any(not(test), miri),
-        expect(
-            dead_code,
-            reason = "unwired until Listen/AcceptMultishot lands (decision 43; ruling 0096)"
-        )
+        expect(dead_code, reason = "unwired until Listen/AcceptMultishot lands")
     )]
     pub(crate) struct CounterSlot {
         base: NonNull<core::ffi::c_void>,
         len: usize,
         #[cfg_attr(
             not(kani),
-            expect(
-                dead_code,
-                reason = "unwired until AcceptMultishot/Close lands (decision 43; ruling 0096)"
-            )
+            expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")
         )]
         offset: usize,
     }
@@ -1314,10 +1305,7 @@ pub mod linux {
     impl CounterSlot {
         /// Validates `map_fd` via `/proc/self/fdinfo/<fd>` and maps the page(s)
         /// covering `shard_index`.
-        #[cfg_attr(
-            any(not(test), miri),
-            expect(dead_code, reason = "unwired until Listen lands (decision 43; ruling 0096)")
-        )]
+        #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
         pub(crate) fn map(map_fd: BorrowedFd<'_>, shard_index: u32) -> Result<Self, Error> {
             let info = read_fdinfo(map_fd)?;
             let offset = info.validate_load_map(shard_index)?;
@@ -1346,10 +1334,7 @@ pub mod linux {
             Ok(Self { base, len: mapped_len, offset })
         }
 
-        #[expect(
-            dead_code,
-            reason = "unwired until AcceptMultishot/Close lands (decision 43; ruling 0096)"
-        )]
+        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         fn counter(&self) -> &AtomicU32 {
             let ptr = self.base.as_ptr().wrapping_byte_add(self.offset).cast::<AtomicU32>();
             // SAFETY: `self.base..self.base + self.len` is an active
@@ -1363,16 +1348,13 @@ pub mod linux {
         ///
         /// Uses `Ordering::Relaxed`: the counter is an advisory hint read by the
         /// eBPF reuseport program without cross-thread synchronization.
-        #[expect(
-            dead_code,
-            reason = "unwired until AcceptMultishot/Close lands (decision 43; ruling 0096)"
-        )]
+        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         pub(crate) fn store(&self, active_connections: u32) {
             self.counter().store(active_connections, Ordering::Relaxed);
         }
 
         /// Reads the shard's published connection count (`Ordering::Relaxed`).
-        #[expect(dead_code, reason = "unwired until Listen lands (decision 43; ruling 0096)")]
+        #[expect(dead_code, reason = "unwired until Listen lands")]
         pub(crate) fn load(&self) -> u32 {
             self.counter().load(Ordering::Relaxed)
         }
@@ -1975,7 +1957,7 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 /// As for [`apply_socket`].
 #[cfg_attr(
     any(not(test), not(target_os = "linux"), miri),
-    expect(dead_code, reason = "unwired until Connect lands (decision 43; ruling 0096)")
+    expect(dead_code, reason = "unwired until Connect lands")
 )]
 pub(crate) fn apply_connect(fd: BorrowedDescriptor<'_>, setup: &ConnectSetup) -> Result<(), Error> {
     os::apply_common_connect(fd, &setup.common)?;

@@ -194,7 +194,7 @@ pub(crate) struct Block {
     /// Signals that came and no wait has taken yet (`Events` bits). One bit
     /// per signal, never a count: the handler could count Ctrl-C presses,
     /// but standard signals do not queue on Unix, and a wait means the same
-    /// everywhere (ruled by the user: the lowest common denominator).
+    /// everywhere.
     pending: AtomicU32,
     /// Waits in flight for `Hangup` and for `Terminate`, by drivers that
     /// took `CONSOLE_END_NOTIFY_ONLY`. While none is, the handler leaves
@@ -370,8 +370,7 @@ impl Block {
 /// Takes the first signal of `set` (in `SignalSet::iter` order) that is
 /// in `pending`, removing it. A signal is pending or not, never counted:
 /// the handler could count Ctrl-C presses, but standard signals do not
-/// queue on Unix, and a wait means the same everywhere (ruled by the user:
-/// the lowest common denominator).
+/// queue on Unix, and a wait means the same everywhere.
 pub(crate) fn take(pending: &mut SignalSet, set: SignalSet) -> Option<AnySignal> {
     let signal = set.iter().find(|&signal| pending.contains(signal))?;
     *pending = pending.difference(SignalSet::EMPTY.with_any(signal));
@@ -467,7 +466,7 @@ mod process {
         if event == CTRL_LOGOFF {
             // Only services get log-off, and a service outlives it: the
             // default handler decides, without parking a thread per
-            // log-off (ruled by the user).
+            // log-off.
             return FALSE;
         }
         if ENDING.contains(AnySignal::Standard(signal)) {

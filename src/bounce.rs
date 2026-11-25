@@ -1,6 +1,6 @@
 //! Pure state machine for two-step
 //! [`Transfer`](crate::op::SyscallOp::Transfer) lowering through an
-//! engine-owned bounce buffer (decision 39).
+//! engine-owned bounce buffer.
 //!
 //! When a descriptor-to-descriptor transfer has no single kernel operation
 //! (file ↔ socket, socket ↔ socket, device ends, or file/pipe/socket cells

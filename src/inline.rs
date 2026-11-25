@@ -113,7 +113,7 @@ impl Inline {
         }
         // A registered socket keeps the kind it was registered as; one
         // that starts listening would be a listener typed as something
-        // else (decision 38).
+        // else.
         if matches!(request, Request::Listen { .. }) && target.registered.is_some() {
             return Start::Declined;
         }
@@ -122,7 +122,7 @@ impl Inline {
         Start::Accepted
     }
 
-    /// `socket` with its setup (decision 43), both of which never wait.
+    /// `socket` with its setup, both of which never wait.
     /// A setup that fails closes the socket and rejects the operation:
     /// nothing is left of it. A failure to create the socket is the
     /// operation's own, reported as for any backend.

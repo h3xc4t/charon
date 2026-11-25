@@ -313,7 +313,7 @@ also lists filters that charon has yet to use.
 
 ### Socket families and message I/O
 
-Full socket-family coverage (`docs/sockets.md`, decision 47) wires the
+Full socket-family coverage (`docs/sockets.md`) wires the
 existing "no kind yet" message and control entries in the inventories
 above:
 
@@ -324,7 +324,7 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  dedicated planned operations (decision 48, `docs/sockets.md`) lowering
+  dedicated planned operations (`docs/sockets.md`) lowering
   to `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` (`SCM_RIGHTS` +
   `MSG_CMSG_CLOEXEC`) on `LinuxIoUring`, non-blocking `sendmsg`/`recvmsg`
   on Unix readiness primaries, and `WSADuplicateSocketW`/`DuplicateHandle`
