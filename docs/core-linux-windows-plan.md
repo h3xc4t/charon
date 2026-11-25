@@ -26,7 +26,8 @@ The engine retains the socket until setup ends. See the
 IOCP discards canceled results when it consumes the completion packet.
 Winsock's optional cancel handle expires at callback entry. The engine
 keeps the lookup record until the packet arrives and frees the result list
-before returning a terminal event.
+before returning a terminal event. A provider abort the engine did not
+request is the lookup's own 30-second wait and fails with `TimedOut`.
 
 - [ ] On Windows, run `pending_lookup_cancellation_discards_only_its_own_result`.
   Keep a successful numeric lookup pending until cancel, then release its
@@ -37,6 +38,13 @@ before returning a terminal event.
   callback, a callback already queued when cancellation arrives, a timeout
   and scope teardown with work pending. Check one terminal event per lookup,
   slot reuse and empty canceled output.
+  Written and type-checked for Windows, not yet run:
+  `queued_callback_is_discarded_and_its_slot_reused`,
+  `provider_abort_fails_as_a_timeout` and
+  `teardown_leaves_a_pending_lookup_its_record_and_port`. Winsock's
+  documentation names no code for an expired provider wait; the test
+  assumes `WSA_E_CANCELLED`, so confirm the code natively. Synchronous
+  return cannot be forced from a test and needs a native observation.
 
 [Microsoft lookup contract](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw)
 
