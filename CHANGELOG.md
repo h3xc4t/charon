@@ -60,7 +60,7 @@ pushed (docs/releasing.md).
   and `submit_accept_stream`, and transparent single-shot fallback
   re-arming on readiness backends and `EINVAL`.
 - Typed setup for files and sockets charon opens, creates, or accepts
-  (`OpenSetup`, `SocketSetup`, `AcceptSetup`, decision 43), and the
+  (`OpenSetup`, `SocketSetup`, `AcceptSetup`), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
 - Kani proofs of the bookkeeping (61 harnesses), Miri for code without
   system calls, and loom models of the console signal state.

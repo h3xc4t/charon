@@ -1128,7 +1128,7 @@ const fn outcome(
         // A limit refuses before anything happens: the kernel takes the
         // new descriptor's number and file before it opens, accepts or
         // creates. A driver that cannot guarantee this reports `Unknown`
-        // with the opt-in (`tests/limits.rs`, decision 37).
+        // with the opt-in (`tests/limits.rs`).
         Moved::Nothing if matches!(error.kind(), ErrorKind::LimitReached) => {
             FailureEffect::NoEffect
         }
@@ -1154,7 +1154,7 @@ struct Flight<'env, S: KernelSource> {
     #[expect(dead_code, reason = "held for its strong count, which `unregister` reads")]
     hold: [Option<Arc<OwnedDescriptor>>; 2],
     /// The registrations it names, each counted in its `flights` until
-    /// the completion (decision 46). Unbranded: a slot outlives no
+    /// the completion. Unbranded: a slot outlives no
     /// engine, and the generation keeps a reused registration apart.
     on: [Option<ResourceId<'static>>; 2],
     /// The graph node it is, if it came from
@@ -1255,7 +1255,7 @@ struct GraphRecord {
 }
 
 /// What a graph node's completion must report to let its successors
-/// start (ruling 0142).
+/// start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Expect {
     /// Any success.
@@ -1631,7 +1631,7 @@ impl<S: KernelSource> FlightPhase<'_, S> {
 }
 
 /// How a graph node that never started ended: cancelled, or refused when
-/// it was to start; either way without effect (ruling 0142).
+/// it was to start; either way without effect.
 const fn unstarted_outcome(event: Event) -> TerminalOutcome {
     match event.result {
         Err(error) if !matches!(error.kind(), ErrorKind::Canceled) => {
@@ -2401,7 +2401,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// Hands `descriptor` to the engine, which owns it from now on, and
-    /// returns its id, typed by what the descriptor is (decision 38): a
+    /// returns its id, typed by what the descriptor is: a
     /// regular file or block device is [`Seekable`](Resource::Seekable),
     /// a stream socket, pipe, FIFO, character device or other descriptor
     /// with no offset (an eventfd) [`Sequential`](Resource::Sequential), a datagram or
@@ -2585,7 +2585,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Takes a registered descriptor out of this engine as a
     /// [`parcel::Descriptor`], for another engine on the same block to
-    /// [`adopt`](Self::adopt) (decision 46). It leaves the engine as by
+    /// [`adopt`](Self::adopt). It leaves the engine as by
     /// [`unregister`](Self::unregister), except that the blocking mode
     /// registration set stays, counted by the parcel (`docs/quirks.md`,
     /// Q8), and the kind stays known.
@@ -2712,7 +2712,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Takes an unsubmitted operation out of this engine's brand as a
     /// [`parcel::Operation`], for another engine to
-    /// [`adopt_op`](Self::adopt_op) (decision 46). Only an operation that
+    /// [`adopt_op`](Self::adopt_op). Only an operation that
     /// names nothing of this engine moves: no registered descriptor (move
     /// it with [`detach`](Self::detach)) and no reservation's range.
     /// Nothing in the engine changes.
@@ -2919,7 +2919,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// An operation that fails, is cancelled, or falls short ends every
     /// operation that waits on it, directly or through others: each
     /// completes with [`TerminalOutcome::Canceled`] without effect,
-    /// having never started (ruling 0133). Short means a read, write,
+    /// having never started. Short means a read, write,
     /// splice or tee, or a [`Transfer`](SyscallOp::Transfer) lowered to
     /// one, that moved fewer bytes than asked; a short
     /// [`Recv`](SyscallOp::Recv) or [`Send`](SyscallOp::Send) is a
@@ -2929,7 +2929,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// cannot start when its turn comes (a change of granules that the
     /// state its predecessors left refuses, a backend that refuses it)
     /// completes with [`TerminalOutcome::Failed`] without effect, and
-    /// ends the operations after it (ruling 0142).
+    /// ends the operations after it.
     ///
     /// Every operation holds a slot from now until its completion, so
     /// [`in_flight`](Self::in_flight) counts the ones still waiting, and a
@@ -3025,8 +3025,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// Runs `graph` for each item of its stream, at most
-    /// [`in_flight`](RepeatGraph::in_flight) items at a time
-    /// (`docs/architecture.md`, "Order from here", step 6).
+    /// [`in_flight`](RepeatGraph::in_flight) items at a time.
     ///
     /// Admission holds everything the run needs, so the repeater is never
     /// [`ErrorKind::Busy`] mid-stream, and claims the stream: no other
@@ -4224,7 +4223,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// backend cancel request, started ones offered to their backends
     /// (linking linear chains onto `io_uring` `IOSQE_IO_LINK` where safe),
     /// and a node no backend takes fails without effect, ending its
-    /// pending descendants (ruling 0142). Releases any handoff buffers whose
+    /// pending descendants. Releases any handoff buffers whose
     /// holders have all ended and forgets the graph once all nodes ended.
     fn advance(&mut self, key: (u32, u16), first: Step) {
         let mut step = first;
@@ -5983,8 +5982,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         normalise_uring_cancel(flight.backend, &flight.phase, &mut event);
         // A zero-copy send charges the pages it locks before it sends
-        // anything; its `ENOMEM` is the locked-memory limit (decision 37,
-        // `tests/limits.rs`).
+        // anything; its `ENOMEM` is the locked-memory limit (`tests/limits.rs`).
         #[cfg(target_os = "linux")]
         if flight.phase.locks_memory()
             && let Err(error) = event.result
@@ -6367,7 +6365,7 @@ impl<S: KernelSource> Engine<'_, S> {
         let pinned = self.primary.pin(base, len);
         // Pinning charges the pages to the locked-memory limit
         // (`RLIMIT_MEMLOCK`); `ENOMEM` is that limit, and nothing was
-        // registered (decision 37, `tests/limits.rs`).
+        // registered (`tests/limits.rs`).
         #[cfg(target_os = "linux")]
         let pinned = pinned.map_err(|error| {
             if error.kind() == ErrorKind::OutOfMemory {
@@ -6945,7 +6943,7 @@ const fn unbrand_id(id: ResourceId<'_>) -> ResourceId<'static> {
 }
 
 /// Lowers a `Transfer` either to one direct request or to a two-step bounce
-/// plan through an engine-owned buffer (decision 39).
+/// plan through an engine-owned buffer.
 ///
 /// # Errors
 ///
@@ -8948,7 +8946,7 @@ mod outcome_tests {
     }
 
     #[test]
-    fn graph_nodes_end_as_ruling_0142_says() {
+    fn graph_nodes_report_outcomes_for_each_role() {
         let done = TerminalOutcome::Completed;
         let canceled = TerminalOutcome::Canceled(CancelEffect::NoEffect);
         let failed = TerminalOutcome::Failed { error: OTHER, effect: FailureEffect::NoEffect };
@@ -9716,7 +9714,7 @@ mod tests {
         });
     }
 
-    /// Each cell lowers to the operation decision 39 names (either one direct
+    /// Each cell lowers to its endpoint operation (either one direct
     /// request or a two-step bounce plan), by the endpoints' kinds, what
     /// carries a stream's bytes, and active kernel copy/splice support.
     #[test]

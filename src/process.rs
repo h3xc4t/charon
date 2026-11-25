@@ -1,6 +1,6 @@
 //! [`ProcessControlBlock`]: the state charon keeps for the whole process,
 //! passed explicitly to every engine instead of hidden in a `static`
-//! (AGENTS.md §11, decision 28 in `docs/architecture.md`).
+//! (AGENTS.md §11).
 
 use crate::error::Error;
 use crate::op::SignalSet;
@@ -204,8 +204,8 @@ impl ProcessControlBlock {
     /// whose default action ends the process (`docs/quirks.md`,
     /// "Limits"). After this call it fails with
     /// [`ErrorKind::LimitReached`](crate::error::ErrorKind::LimitReached)
-    /// and [`NoEffect`](crate::op::FailureEffect::NoEffect) instead
-    /// (decision 37). A transfer that crosses the limit completes short
+    /// and [`NoEffect`](crate::op::FailureEffect::NoEffect) instead.
+    /// A transfer that crosses the limit completes short
     /// at it either way.
     ///
     /// **The change is the whole process's, and outlives it:** the

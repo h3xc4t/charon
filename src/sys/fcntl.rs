@@ -1,5 +1,5 @@
 //! Per-system closed command table and classification for `RawFcntl`
-//! (decision 44, `docs/options.md`).
+//! (`docs/options.md`).
 //!
 //! Compiled on every target so unit tests, Miri and Kani cover every OS
 //! table (`FcntlOs`). Commands in the closed per-system table are T2
@@ -8,15 +8,9 @@
 //! state (`FD_CLOEXEC`, clearing `O_NONBLOCK`, setting `O_APPEND`,
 //! `O_DIRECT` or `O_ASYNC`, duplicating descriptors) or have the kernel
 //! send a signal for it (`F_SETOWN`, `F_SETSIG`, `F_NOTIFY`, `F_SETLEASE`)
-//! are refused (`GuardedEngineState`; ruling 0096); anything outside the table is T3
+//! are refused (`GuardedEngineState`); anything outside the table is T3
 //! (`UnknownCommand`, `charon_hazmat`).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "unwired until the RawFcntl operation lands (decision 44; ruling 0096)"
-    )
-)]
+#![cfg_attr(not(test), expect(dead_code, reason = "unwired until the RawFcntl operation lands"))]
 
 /// Operating system whose `fcntl(2)` command table is queried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,5 +1,4 @@
-//! Objects on their way from one engine to another (decision 46 in
-//! `docs/architecture.md`).
+//! Objects on their way from one engine to another.
 //!
 //! Charon is thread-per-core: an engine stays on its thread, and an
 //! object moves to another engine only through an explicit hand-over.
@@ -74,12 +73,12 @@ mod sealed {
 }
 
 /// An object in transit between engines: it names no engine and may cross
-/// threads. Sealed; the set is closed (decision 46).
+/// threads. Sealed; the set is closed.
 pub trait Parcel: sealed::Sealed + Send {}
 
 /// A buffer source whose memory may leave its engine with an operation:
 /// it names no engine's slab or reservation, which stay bound to the
-/// engine they are from (journal `COMPLETION-ENGINE:0113`). Sealed.
+/// engine they are from. Sealed.
 pub trait Portable: KernelSource + Send + sealed::Sealed {}
 
 impl sealed::Sealed for Heap {}

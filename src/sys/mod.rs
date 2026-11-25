@@ -78,12 +78,12 @@ pub(crate) use console as signal;
 pub(crate) struct RawRange {
     pub(crate) ptr: NonNull<u8>,
     pub(crate) len: usize,
-    /// The reservation's own name, for its mapping (decision 37).
+    /// The reservation's own name, for its mapping.
     #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux names mappings"))]
     pub(crate) tag: Tag,
 }
 
-/// What one reservation's mapping is named (decision 37): its base
+/// What one reservation's mapping is named: its base
 /// address, which no other reservation has while it lives. A range
 /// mapped with the name is the reservation's own, so a failed change
 /// that left it can be told from one that unmapped it, and from a
@@ -304,14 +304,13 @@ pub(crate) struct RegisteredFile {
     /// probed at registration.
     pub(crate) direct: Option<crate::direct::DirectAlign>,
     /// How many operations in flight name it, counted once per operand:
-    /// `Engine::detach` refuses while any does, on every primary
-    /// (decision 46). Bounded by the slot table, two per slot.
+    /// `Engine::detach` refuses while any does, on every primary.
+    /// Bounded by the slot table, two per slot.
     pub(crate) flights: u32,
 }
 
 /// What carries a registered descriptor's bytes, as far as the route of a
-/// [`Transfer`](crate::op::SyscallOp::Transfer) depends on it (decision
-/// 39): a socket sends and receives, a pipe splices, anything else reads
+/// [`Transfer`](crate::op::SyscallOp::Transfer) depends on it: a socket sends and receives, a pipe splices, anything else reads
 /// and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
@@ -330,7 +329,7 @@ pub(crate) enum Medium {
 }
 
 /// What registration changed in a descriptor's mode, to undo when the
-/// engine lets go of it (decision 38). The mode belongs to the open file
+/// engine lets go of it. The mode belongs to the open file
 /// description, which duplicates share, in this engine and others; the
 /// [`ProcessControlBlock`] counts the registrations that need it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -760,7 +759,7 @@ pub(crate) enum Request<'a> {
         )]
         to_offset: Option<u64>,
         /// Read by every engine: a graph node that moved less ends its
-        /// dependents (ruling 0142).
+        /// dependents.
         len: u32,
     },
     Tee {

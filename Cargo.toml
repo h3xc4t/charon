@@ -70,7 +70,7 @@ heapless = { version = "0.9.4", default-features = false }
 portable-atomic = { version = "1.15.0", default-features = false }
 # Work-stealing threads for `Backend::CpuBound` (`rayon` feature, off by
 # default): `std` has no pool that splits one job across threads. Every
-# engine shares rayon's global pool (journal COMPLETION-ENGINE:0155).
+# engine shares rayon's global pool.
 rayon = { version = "1.12.0", default-features = false, optional = true }
 
 # Model checking of the lock-free console state (AGENTS.md §11), only under

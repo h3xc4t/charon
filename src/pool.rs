@@ -650,7 +650,7 @@ pub(crate) struct Pool<'env> {
     populates: bool,
     /// Whether a reservation's mapping can be named and read back, so a
     /// map refused at the limit of mappings leaves its granules
-    /// reserved (decision 37): `CONFIG_ANON_VMA_NAME`, probed once.
+    /// reserved: `CONFIG_ANON_VMA_NAME`, probed once.
     names: bool,
 }
 

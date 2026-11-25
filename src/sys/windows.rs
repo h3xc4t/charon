@@ -149,7 +149,7 @@ pub(crate) fn socket_as_handle(socket: BorrowedSocket<'_>) -> BorrowedHandle<'_>
     unsafe { BorrowedHandle::borrow_raw(raw) }
 }
 
-/// What `handle` is, for registration (decision 38): `GetFileType`, the
+/// What `handle` is, for registration: `GetFileType`, the
 /// directory attribute of a disk file, and for a socket `SO_TYPE` and
 /// `SO_ACCEPTCONN`. A pipe that is not a socket is
 /// [`Sequential`](ResourceKind::Sequential), and so is a handle of no type

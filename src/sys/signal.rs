@@ -23,7 +23,7 @@ use crate::op::{AnySignal, RealtimeSignal, Signal, SignalSet};
 
 /// Sets `SIGXFSZ` to `SIG_IGN` if its action is `SIG_DFL`, so that a
 /// transfer past `RLIMIT_FSIZE` fails with `EFBIG`
-/// ([`ErrorKind::LimitReached`], decision 37) instead of ending the
+/// ([`ErrorKind::LimitReached`]) instead of ending the
 /// process. A handler the process installed, or `SIG_IGN` already set, is
 /// left in place. The action is read on every call, never cached, so a
 /// `SIG_DFL` set again later is seen. Reading and setting are two calls:

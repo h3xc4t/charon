@@ -1,5 +1,5 @@
 //! Branded operation DAGs, typed ports and one-pass topological planning
-//! (decisions 21, 40 and 41 in `docs/architecture.md`): [`Shape`], a graph's
+//! in `docs/architecture.md`: [`Shape`], a graph's
 //! nodes and edges, which the planner rewrites; and [`OpGraph`], a shape
 //! whose every node carries the operation the engine runs.
 //!
@@ -305,8 +305,7 @@ pub enum Ownership {
 
 /// Whether kernel TLS (kTLS) encrypts what is sent on a sequential
 /// descriptor: a property of that descriptor, set by the caller's
-/// `setsockopt(TCP_ULP, "tls")` and `TLS_TX`, never of the whole plan
-/// (decision 41: "on a kTLS socket"). The planner drops an
+/// `setsockopt(TCP_ULP, "tls")` and `TLS_TX`, never of the whole plan. The planner drops an
 /// `AeadEncrypt` before a send only where the send's descriptor node says
 /// [`Tx`](Self::Tx); a send with no descriptor node, or one on an
 /// [`Off`](Self::Off) descriptor, keeps its encryption.
@@ -1167,7 +1166,7 @@ impl Shape {
     }
 
     /// Rewrites this graph in a single topological pass using `caps` and the
-    /// `const` rewrite rule table (decision 41).
+    /// `const` rewrite rule table.
     ///
     /// ```
     /// use charon::graph::{NodeOp, Shape, Ownership, PlanCaps};
@@ -1220,7 +1219,7 @@ impl Shape {
 
 /// One operation inside an [`OpGraph`]: either a caller-supplied
 /// [`SyscallOp`] or a graph-owned intermediate-buffer handoff stage added
-/// through [`OpBuilder`] (decision 40).
+/// through [`OpBuilder`].
 #[derive(Debug)]
 pub enum GraphOp<'e, S: KernelSource> {
     /// A standalone operation submitted as it is, with any buffer owned by the
@@ -1296,7 +1295,7 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
 
 /// An operation graph the engine runs ([`Engine::submit_graph`](crate::engine::Engine::submit_graph)): up to
 /// [`MAX_NODES`] operations, each started once every operation it was
-/// added after has succeeded (decision 40).
+/// added after has succeeded.
 ///
 /// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
 /// [`OpBuilder`] accepts standalone [`SyscallOp`]s ([`OpBuilder::add`]) as well
@@ -1404,7 +1403,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
 
     /// Reads up to `len` bytes from registered `file` at `offset` into an
     /// engine-owned intermediate buffer (`BufferPort`) handed to downstream
-    /// consumers (decision 40).
+    /// consumers.
     ///
     /// # Errors
     ///
@@ -1456,7 +1455,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
 
     /// Receives or reads up to `len` bytes from registered `stream` into an
     /// engine-owned intermediate buffer (`BufferPort`) handed to downstream
-    /// consumers (decision 40).
+    /// consumers.
     ///
     /// # Errors
     ///
@@ -1498,8 +1497,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         )
     }
 
-    /// Writes the bytes produced by `data` into registered `file` at `offset`
-    /// (decision 40).
+    /// Writes the bytes produced by `data` into registered `file` at `offset`.
     ///
     /// # Errors
     ///
@@ -1522,8 +1520,7 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         )
     }
 
-    /// Sends or writes the bytes produced by `data` to registered `stream`
-    /// (decision 40).
+    /// Sends or writes the bytes produced by `data` to registered `stream`.
     ///
     /// # Errors
     ///
@@ -1664,8 +1661,7 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
 pub const MAX_REPEAT_IN_FLIGHT: usize = 64;
 
 /// A template run once for each item of a receive stream, at most
-/// [`in_flight`](Self::in_flight) items at a time (`docs/architecture.md`,
-/// "Order from here", step 6).
+/// [`in_flight`](Self::in_flight) items at a time.
 ///
 /// [`RepeatGraph::build`] records one item's graph: the stream item, and
 /// the [`RepeatBuilder::send_sequential`] sinks that send it on to
@@ -3124,7 +3120,7 @@ fn resolve_target(target: OutcomeTarget, planned_outcomes: &[NodeOutcome]) -> Op
     }
 }
 
-/// One outcome per original node of a fused pair (decision 41 (2)).
+/// One outcome per original node of a fused pair.
 ///
 /// The consumer's outcome is the fused operation's: what reached the sink
 /// is what the fused operation did. The producer's is the handoff: how
@@ -3423,7 +3419,7 @@ mod tests {
         assert_eq!(encrypts, 2, "the plain and the bare send keep their encryption");
     }
 
-    /// Decision 41 (2): the consumer keeps the fused outcome; the producer
+    /// The consumer keeps the fused outcome; the producer
     /// reports the bytes it handed on, so a partial transfer completes for
     /// it, and an outcome with no known count is passed through.
     #[test]
@@ -4191,7 +4187,7 @@ mod proofs {
             let target = planned.outcome_map.get(orig_idx).copied().expect("in range");
             let fused = outcome_slice[usize::from(target.planned_node())];
             // Direct nodes and consumers keep the planned outcome; a
-            // producer reports the bytes it handed on (decision 41 (2)).
+            // producer reports the bytes it handed on.
             let expected = match (target, fused) {
                 (
                     OutcomeTarget::FromFused { role: FusedRole::Producer, .. },
@@ -4280,7 +4276,7 @@ mod proofs {
         }
     }
 
-    /// kTLS is per descriptor (decision 41): an `AeadEncrypt` is elided
+    /// kTLS is per descriptor: an `AeadEncrypt` is elided
     /// into a send only if every `Sequential` input of that send comes
     /// from a `SequentialSource` with `KernelTls::Tx`, and it has one.
     #[kani::proof]

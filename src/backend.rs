@@ -195,7 +195,7 @@ impl BackendMask {
 }
 
 /// The kinds a [`SyscallOp::Transfer`](crate::op::SyscallOp::Transfer)
-/// lowers to (decision 39): it is routed as the one its endpoints pick.
+/// lowers to: it is routed as the one its endpoints pick.
 pub const TRANSFER_ROUTES: [SyscallOpKind; 7] = [
     SyscallOpKind::Read,
     SyscallOpKind::Write,

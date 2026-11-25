@@ -1,6 +1,6 @@
 //! Which nodes of an [`OpGraph`](super::OpGraph) start and end when one of
-//! them ends (decision 40; ruling 0133: dependents of a failed or
-//! cancelled node are cancelled, as io_uring's `IOSQE_IO_LINK` does).
+//! them ends. Dependents of a failed or
+//! cancelled node are cancelled, as io_uring's `IOSQE_IO_LINK` does.
 //!
 //! A pure function over bit masks, one bit per node. `preds[j]` holds the
 //! nodes that must succeed before node `j` starts, all below `j` (the

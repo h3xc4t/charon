@@ -1,5 +1,5 @@
 //! The pure half of telling a reservation's granules intact after a
-//! failed map (decision 37): the lines of `/proc/self/maps`, read as
+//! failed map: the lines of `/proc/self/maps`, read as
 //! untrusted bytes, and whether they show a range wholly mapped with no
 //! access under its reservation's own name. Compiled on every target
 //! for tests, Miri and Kani; Linux reads the file (`sys::unix`).

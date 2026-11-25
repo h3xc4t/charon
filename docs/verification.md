@@ -21,8 +21,8 @@ property that has to hold for *every* input (every 64-bit cookie, every slot
 order, every granule index), where tests can only sample. Planned non-IP
 `sockaddr_*`, `cmsg` (including `SCM_RIGHTS` control-buffer
 length/alignment via `CMSG_SPACE`/`CMSG_LEN` and fd-count decoding into
-`HandleBuf`, decision 48) and frame decoders as well as zero-copy socket
-ring bookkeeping (`AF_XDP` UMEM and ring indices, decision 47) fall in
+`HandleBuf`) and frame decoders as well as zero-copy socket
+ring bookkeeping (`AF_XDP` UMEM and ring indices) fall in
 this category too, while per-family kernel behaviour stays with
 real-kernel tests.
 
@@ -139,7 +139,7 @@ harnesses compile alongside their Linux-only implementation.
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `sys/mod.rs` | `scatter_extend_accepts_only_whole_pages_within_the_limit` | For every page size that is a power of two up to 64 KiB (every one the targets use; the bound keeps division by a symbolic page tractable) and any address, length and starting page count, `scatter_extend` accepts exactly the members that are whole pages at a page boundary and keep a Windows scatter/gather list within `MAX_SCATTER_PAGES`, adding exactly their pages; `fill_scatter_segments` builds lists and graph fusion merges members by it, so a fused direct vectored node is never refused where its members would run. Negative control: admitting `MAX_SCATTER_PAGES + 1` |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
-| `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved (decision 37) |
+| `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |
 | | `events_stand_for_exactly_the_console_signals` | The bits of the process-wide blocked set round-trip, and a set keeps exactly its console signals through them |
 | | `take_removes_exactly_what_it_returns` | Taking a pending console signal returns one of both sets and removes only it; a miss changes nothing |
@@ -153,7 +153,7 @@ harnesses compile alongside their Linux-only implementation.
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
 | | `vectored_outcomes_conserve_bytes_and_bounds` | For merged vectored chains up to `MAX_IOV` segments, per-member outcomes conserve transferred bytes without overflow or negative/out-of-bounds splits |
 | | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
-| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one (decision 41) |
+| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one |
 | | `splice_fusion_requires_eligible_endpoints` | Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least one pipe endpoint (`pipe_nodes`), and splice-eligible peers on both endpoints (`splice_peers`). Negative control: dropping the `pipe_nodes` check in `SpliceMask::allows` |
 | `stream.rs` | `pbuf_book_never_double_leases_or_overwrites` | For a 4-buffer `PbufBook` across any initial wrapping `u16` `ring_tail` and any sequence of `acquire`, `acquire_next`, and `release_slot` calls, buffers are never double-leased, slots never overwrite kernel-owned entries, and `ring_tail` wraps mod `u16` matching free-queue counts |
 | | `stream_cq_headroom_preserves_single_shot_budget` | For every `(single_shot, reserve, cq_entries)` triple in `u32`, `stream_cq_headroom` matches exact `u64` `single_shot * 3 + reserve + 2 <= cq_entries` without overflow and agrees with `max_single_shot_with_reserve` |

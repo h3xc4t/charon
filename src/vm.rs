@@ -168,8 +168,7 @@ pub(crate) struct HeldRange {
 
 /// The caller's word for one [`SyscallOp::MemMap`](crate::op::SyscallOp::MemMap)
 /// that the file it maps stays as the view needs it, for as long as the
-/// view lives: an opt-in of tier T2 (`AGENTS.md` §18; decision 35 in
-/// `docs/architecture.md`), which lets a map give user code loads from
+/// view lives: an opt-in of tier T2 (`AGENTS.md` §18), which lets a map give user code loads from
 /// any regular file, and stores to it, where charon could not check that
 /// nothing else changes the pages.
 ///
@@ -546,7 +545,7 @@ impl<A: Access> Reservation<A> {
 }
 
 impl Granules {
-    /// The name of this reservation's mapping (decision 37).
+    /// The name of this reservation's mapping.
     pub(crate) fn tag(&self) -> sys::Tag {
         sys::Tag::of(self.base)
     }

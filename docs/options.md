@@ -1,23 +1,15 @@
-# Options per system (planned)
+# Resource setup by system
 
-Typed setup charon applies to resources **it creates** (decision 43 in
-`docs/architecture.md`, amending decision 42): sockets first, then the
-other areas below. On a descriptor the caller owns, options stay the
-caller's (`std`, rustix, socket2). The socket types and Linux reuseport
-steering exist in `src/options.rs`. `SocketSetup` is wired: a `Socket`
-that carries one is created and set up by `Inline` during `submit`, on
-Unix, and a setup that fails rejects the operation with the socket
-closed (`docs/architecture.md`, "Order from here", step 4). When charon
-expands beyond IPv4/IPv6 to all OS socket families (`docs/sockets.md`,
-decision 47), `SocketSetup`, `AcceptSetup`, `ConnectSetup` and `SetOption`
-cover those families in the same three tiers with family matching
-enforced at compile time or at submit, and OpenBSD, NetBSD, Solaris and
-illumos join the tables alongside Linux, FreeBSD, DragonFly, macOS and
-Windows. Not wired yet: `AcceptSetup` and `ConnectSetup` (no `Accept` or
-`Connect` carries them), non-IP family options, the eBPF socket-array insert after `Listen` and the load counter
-(a setup naming either map is refused `Unsupported`), and Windows. The
-raw `fcntl` table and its guards exist in `src/sys/fcntl.rs`, unwired. This file is the catalogue the types
-are written from, and the research behind it.
+Charon applies typed setup to resources it creates. Callers configure
+their own descriptors directly. On Unix, `Inline` applies `SocketSetup`
+during socket creation and closes the new socket if setup fails.
+`AcceptSetup` applies before accepted sockets reach the caller.
+`OpenSetup` selects file caching. The types and platform implementations
+live in `src/options.rs`.
+
+Planned work includes connect setup, post-creation options, non-IP family
+options, and wiring the eBPF map helpers into the listener lifecycle.
+A setup naming either steering map currently returns `Unsupported`.
 
 ## Tiers
 
@@ -43,8 +35,7 @@ options are tier 2.
   (`SharedPort`: `SO_REUSEPORT`, `SO_REUSEPORT_LB`, a shared `AcceptEx`
   listener). Tiers 2 and 3 may name mechanisms.
 - **Gating.** Family and system tiers are `cfg`-gated fields and types:
-  naming a Linux option on macOS is a compile error (AGENTS §1, the top
-  rung). Portable code uses tier 1 and `cfg` blocks of its own, and
+  naming a Linux option on macOS is a compile error. Portable code uses tier 1 and `cfg` blocks of its own, and
   builds the setup from `Default` plus field assignments, since a struct
   literal cannot name a field that is compiled out.
 - **Engine-owned options are in no tier.** An option charon sets itself
@@ -64,9 +55,8 @@ options are tier 2.
 
 ## After creation
 
-A socket charon created ends in `Registered<'e, ..>` (decision 38), and
-the caller no longer holds its descriptor. Ruled by the user: both
-routes, each taking the same three tiers as `SocketSetup`.
+A socket charon created ends in `Registered<'e, ..>`, and
+the caller no longer holds its descriptor. Post-creation setup follows the same three tiers.
 
 - **`AcceptSetup` (built), `ConnectSetup` (planned).** `AcceptSetup` is
   carried by `SyscallOp::Accept` (`Option<&'fd AcceptSetup>`, copied at
@@ -80,7 +70,7 @@ routes, each taking the same three tiers as `SocketSetup`.
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
-- **`SetOption`.** A new `SyscallOpKind` on a registered socket or file,
+- **`SetOption` (planned).** A `SyscallOpKind` on a registered socket or file,
   for options that change later (pacing, low-water marks, keepalive).
   As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in
   `src/coverage.rs` and `docs/coverage.md`; most backends run it
@@ -99,7 +89,7 @@ libc" (and "—" in the tables of other areas) means only that the
 crates checked lack it; the system may not. Tier
 placement is provisional until every cell of a row is settled: a row
 with a "not in libc" cell may still move between tiers. Behaviour beyond existence is
-verified by the tests that come with each field (AGENTS §9).
+verified by the tests that come with each field.
 
 ## Sockets
 
@@ -108,7 +98,7 @@ verified by the tests that come with each field (AGENTS §9).
 | Option (result) | Linux | FreeBSD | DragonFly | macOS | Windows | Source |
 |---|---|---|---|---|---|---|
 | `ReuseMode::RestartSafe` | `SO_REUSEADDR` | same | same | same | `SO_EXCLUSIVEADDRUSE` | rustix, windows-sys |
-| `ReuseMode::SharedPort` (shared *and* spread) | `SO_REUSEPORT` | `SO_REUSEPORT_LB` | `SO_REUSEPORT` | `Unsupported` | shared `AcceptEx` listener | rustix (decision 42) |
+| `ReuseMode::SharedPort` (shared *and* spread) | `SO_REUSEPORT` | `SO_REUSEPORT_LB` | `SO_REUSEPORT` | `Unsupported` | shared `AcceptEx` listener | rustix |
 | No delay | `TCP_NODELAY` | same | same | same | same | rustix |
 | Keepalive (idle, interval, count) | `SO_KEEPALIVE`, `TCP_KEEPIDLE`/`INTVL`/`CNT` | same | same | `TCP_KEEPALIVE` for idle | `TCP_KEEPIDLE` etc. | rustix, libc, windows-sys |
 | Linger | `SO_LINGER` | same | same | same | same | rustix, windows-sys |
@@ -188,7 +178,7 @@ features at once.
 | `AF_BLUETOOTH` options | `SO_L2CAP_*`, `SO_RFCOMM_*` | *unverified* |
 | `AF_VSOCK` (guest) options | Guest socket options | *unverified* |
 
-**DragonFly:** `SO_REUSEPORT` is the route of `SharedPort` (decision 42);
+**DragonFly:** `SO_REUSEPORT` is the route of `SharedPort`;
 no option of its own catalogued yet.
 
 **macOS**
@@ -203,54 +193,18 @@ no option of its own catalogued yet.
 
 ### Least-loaded steering (Linux, eBPF)
 
-The result: a new connection goes to the shard with the fewest active
-connections. The split, as ruled by the user:
+The caller loads an `SK_REUSEPORT` program, a
+`BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` and an mmapable `BPF_MAP_TYPE_ARRAY`
+of per-shard counters. The program chooses a least-loaded shard with
+`bpf_sk_select_reuseport`. Closing-listener migration is program policy.
 
-- **The caller loads.** An `SK_REUSEPORT` program (aya, libbpf) and two
-  maps: a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` with one slot per shard, and
-  a `BPF_MAP_TYPE_ARRAY` created with `BPF_F_MMAPABLE` holding one
-  counter per shard. The program reads the counters and selects the
-  least-loaded slot with `bpf_sk_select_reuseport`. The descriptors go
-  into the listener's setup with the shard's index. Charon loads no BPF.
-- **Charon inserts the listener.** Ruled by the user. Once the listener
-  listens, before its first accept, each engine puts it into its shard's
-  slot of the socket array: `bpf(BPF_MAP_UPDATE_ELEM)` with the map's
-  descriptor, the slot index and the listener's descriptor. This is
-  charon's only `bpf(2)` call. rustix has no `bpf(2)`, and libc has the
-  system call number (`SYS_bpf`) but not `union bpf_attr` or the
-  command numbers, so the call goes through `libc::syscall` with a
-  `#[repr(C)]` layout mirroring the map-element part of
-  `include/uapi/linux/bpf.h` (AGENTS §9, §10, §12 gain the entry when it
-  is written).
-- **Charon publishes.** At setup, each engine checks the maps' type, key
-  and value sizes, entry count and flags (checked once, at the
-  boundary; `/proc/self/fdinfo/<fd>` shows them, no `bpf(2)` needed),
-  and maps its counter slot (a plain `mmap` of the map's descriptor).
-  It then stores its active-connection count there on every accept
-  and close: a plain atomic store into memory the kernel shares, no
-  system call per change. The kernel is the other party, so the atomic
-  is `core::sync::atomic` (AGENTS §11), and `Relaxed` suffices: the count
-  is a hint, and a stale one only places one connection less well.
-- **Refusal.** The insert may be refused to a process without
-  `CAP_BPF` while `kernel.unprivileged_bpf_disabled` is set (2 on the
-  machine these notes were written on; which kernels refuse which
-  commands is recalled, *unverified*). The setup then fails with
-  `PermissionDenied` and the listener is closed before any connection
-  reaches it, so the effect is `NoEffect`; charon neither retries nor
-  falls back to the hash, since the caller named the program. The test
-  pins both sides: insert with the privilege, refusal without.
-- **Fallback.** No program: `SharedPort`'s hash, plus pausing a shard's
-  `AcceptMultishot` at high water ("Multishot ops" in
-  `docs/architecture.md`).
-
-Notes. The kernel may require the socket to be listening (hashed)
-before it accepts it into the array (*unverified*), hence the insert
-after `Listen`. Not chosen: a socket-filter program attached with
-`SO_ATTACH_REUSEPORT_EBPF` that returns an index into the group needs no
-socket array and no `bpf(2)` call, but depends on the order the
-listeners joined. Whether a program also uses
-`BPF_SK_REUSEPORT_SELECT_OR_MIGRATE` (Linux 5.14) for closing listeners
-is left to the caller's program.
+The planned listener lifecycle validates map types, dimensions, flags and
+shard bounds at setup, inserts the listening descriptor using
+`BPF_MAP_UPDATE_ELEM` before the first accept, and maps the shard counter.
+Accept and close publish the active count with a relaxed atomic store. A
+stale count affects balancing only. A failed privileged insert closes the
+listener and reports the kernel error. Without a program, `SharedPort` uses
+the kernel hash.
 
 ## Other areas
 
@@ -306,7 +260,7 @@ requests that the drive flush its cache. Filesystem errors from
 | Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc; Windows *unverified* |
 | Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 | libc; Windows *unverified* |
 | Deallocate a range in place | `FALLOC_FL_PUNCH_HOLE` with `FALLOC_FL_KEEP_SIZE` | — | `F_PUNCHHOLE` | — | 1 | libc |
-| Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (decision 39, `Transfer`) | libc, windows-sys |
+| Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (`Transfer`) | libc, windows-sys |
 
 Charon uses `F_PUNCHHOLE` for `Fallocate(PunchHole)` on Apple systems.
 The file system checks alignment and keeps the file's logical length.
@@ -324,8 +278,7 @@ The file system checks alignment and keeps the file's logical length.
 
 ### Engine and backends (`Config`)
 
-Mechanism choices, so tier 3 or 2, and planned only behind measurements
-(AGENTS §15, "measure before optimising"): io_uring setup flags
+Benchmark before exposing planned io_uring setup flags
 (`IORING_SETUP_SQPOLL`, `COOP_TASKRUN`, `DEFER_TASKRUN`,
 `SINGLE_ISSUER`), each a `Config` field under `cfg(target_os = "linux")`.
 IOCP's `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is engine-owned.
@@ -339,9 +292,9 @@ engine can wait on, and wait for a spawn operation.
 
 ## Raw controls
 
-Decision 44. On a socket or file charon holds, the caller has no
-descriptor, so the raw controls are operations behind opt-ins
-(AGENTS §18). Planned; until built, each is `Unsupported`.
+On a socket or file charon holds, the caller has no
+descriptor. The planned raw control operations require the gates below.
+Each currently returns `Unsupported`.
 
 | Operation | Tier | Gate | Why |
 |---|---|---|---|
@@ -375,7 +328,7 @@ operation or setup instead, in the tiers above:
 | Pipe buffer size | `F_SETPIPE_SZ` | — | — | — | 3 | libc |
 
 FreeBSD's `copy_file_range` may share blocks on ZFS (block cloning) but
-does not promise it, so it is a copy route (decision 39), not a clone.
+does not promise it, so it is a copy route, not a clone.
 
 ## Open questions
 

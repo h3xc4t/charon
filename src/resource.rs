@@ -1,5 +1,5 @@
 //! Descriptors handed to an engine, and the branded, typed ids that name
-//! them (decision 38 in `docs/architecture.md`).
+//! them.
 //!
 //! [`Engine::register`](crate::engine::Engine::register) takes ownership
 //! of a descriptor, classifies it once, and returns a [`Resource`]: the

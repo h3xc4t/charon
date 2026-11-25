@@ -1315,7 +1315,7 @@ pub(super) fn stream_socket() -> OwnedFd {
 }
 
 /// Registration sets the mode the primary needs and puts back the one
-/// it found (decision 38): a readiness driver gets blocking sockets
+/// it found: a readiness driver gets blocking sockets
 /// non-blocking, so `Accept` and `Connect` run where they were
 /// refused before; io_uring and the pool leave the mode alone.
 /// `unregister` and the end of the scope restore it, as a duplicate
@@ -1385,8 +1385,7 @@ fn registration_sets_and_restores_the_blocking_mode() {
 /// Registrations of one socket share its mode, which belongs to the
 /// open file description: duplicates in one engine, or in two
 /// engines on one block. It is restored only when the last of them
-/// lets go, by `unregister` or the end of a scope (journal
-/// `COMPLETION-ENGINE:0108`), and a mode charon did not set is never
+/// lets go, by `unregister` or the end of a scope, and a mode charon did not set is never
 /// cleared.
 #[test]
 fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
@@ -1680,7 +1679,7 @@ fn name_lookups_fill_the_buffer() {
 /// A detached descriptor moves to an engine on another thread, of any
 /// primary, keeps its kind, and works there; the blocking mode the
 /// sender set stays counted on the way and is restored by the
-/// receiver's last registration (decision 46, Q8).
+/// receiver's last registration (Q8).
 #[test]
 fn detached_descriptors_move_between_engines() {
     use crate::resource::Listener;
@@ -1740,7 +1739,7 @@ fn detached_descriptors_move_between_engines() {
 
 /// An unsubmitted operation, its buffer with it, moves to an engine
 /// on another thread, of any primary, and runs there; one naming a
-/// registered descriptor stays, handed back intact (decision 46).
+/// registered descriptor stays, handed back intact.
 #[test]
 fn detached_operations_move_between_engines() {
     // A `'static` borrow, as a detached operation needs.
@@ -3814,7 +3813,7 @@ pub(super) fn take(fd: impl AsFd) -> Vec<u8> {
     buf.get(..read).expect("in bounds").to_vec()
 }
 
-/// Registration classifies what it is handed (decision 38), on every
+/// Registration classifies what it is handed, on every
 /// primary: the kind comes from the descriptor, not from the backend.
 #[test]
 fn registration_classifies_descriptors() {
