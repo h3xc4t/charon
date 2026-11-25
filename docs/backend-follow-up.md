@@ -112,11 +112,13 @@ This plan covers the remaining core and macOS/BSD work. The
 
 ### 4. Close the signal and DragonFly verification gaps
 
-- [ ] Extend native FreeBSD signal tests beyond the process-directed
+- [x] Extend native FreeBSD signal tests beyond the process-directed
   baseline. Isolate thread-directed delivery, real-time signal numbers,
   queued values and ordering, and cancellation with a pending signal.
   Update the [signal contract](quirks.md#signal-waits-and-other-threads-signal-masks)
   with the observed guarantees and any required refusal.
+  Done: `unix_tests/signals.rs` passes on FreeBSD 15.1; no refusal was
+  needed.
 - [ ] Establish a native DragonFly baseline. Build and exercise kqueue
   and pool-only in a VM, covering readiness, cancellation, teardown,
   signal delivery and basic file I/O. Record platform-specific failures

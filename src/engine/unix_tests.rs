@@ -3205,6 +3205,8 @@ mod hazmat;
 mod process_pool;
 mod raw_fcntl;
 mod repeaters;
+#[cfg(target_os = "freebsd")]
+mod signals;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;
 

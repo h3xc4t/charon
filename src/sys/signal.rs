@@ -114,8 +114,9 @@ impl Realtime {
         #[cfg(target_os = "linux")]
         return Self { min: libc::SIGRTMIN(), max: libc::SIGRTMAX() };
         // FreeBSD's `SIGRTMIN` and `SIGRTMAX` (`sys/sys/signal.h`), which
-        // the libc crate does not define. Not pinned by a test: none runs
-        // on FreeBSD.
+        // the libc crate does not define. The FreeBSD signal tests queue
+        // real-time signals by these numbers; nothing compares them with
+        // the header.
         #[cfg(target_os = "freebsd")]
         return Self { min: 65, max: 126 };
         // Apple systems have none; DragonFly's are not wired up yet.
@@ -228,7 +229,7 @@ pub(crate) fn block(set: SignalSet) -> Result<(), Error> {
 
 /// Test helpers: sending a signal to one thread, and looking at and taking
 /// pending ones.
-#[cfg(all(test, target_os = "linux", not(miri)))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd"), not(miri)))]
 pub(crate) mod testing {
     #![expect(
         clippy::expect_used,
@@ -271,13 +272,31 @@ pub(crate) mod testing {
         }
     }
 
+    /// Queues the real-time `signal` to the calling thread with `value`
+    /// (`sigqueue(2)` with FreeBSD's `__SIGQUEUE_TID`).
+    #[cfg(target_os = "freebsd")]
+    pub(crate) fn queue_here(signal: RealtimeSignal, value: u64) {
+        /// `sys/signal.h`: the target is a thread ID, not a process ID.
+        const SIGQUEUE_TID: libc::c_int = libc::c_int::MIN;
+        let signo = number(signal.into()).expect("in range");
+        let address = usize::try_from(value).expect("an address");
+        let value = libc::sigval { sival_ptr: core::ptr::without_provenance_mut(address) };
+        // SAFETY: no preconditions; returns the calling thread's ID.
+        let tid = unsafe { libc::pthread_getthreadid_np() };
+        // SAFETY: `value` is plain data, never read through.
+        let failed = unsafe { libc::sigqueue(tid, signo | SIGQUEUE_TID, value) };
+        assert_eq!(failed, 0, "sigqueue");
+    }
+
     /// A real-time signal no test waits for: each one sent queues and
     /// wakes every signalfd of the process, so a stream of them stands in
     /// for unwanted signals.
+    #[cfg(target_os = "linux")]
     fn realtime() -> libc::c_int {
         libc::SIGRTMIN().saturating_add(5)
     }
 
+    #[cfg(target_os = "linux")]
     impl Thread {
         /// Sends the stand-in real-time signal to this thread.
         pub(crate) fn send_realtime(self) {
@@ -288,6 +307,7 @@ pub(crate) mod testing {
     }
 
     /// The real-time signal, as a set of the C library's.
+    #[cfg(target_os = "linux")]
     fn realtime_set() -> libc::sigset_t {
         let mut set = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: writes one `sigset_t`.
@@ -300,6 +320,7 @@ pub(crate) mod testing {
     }
 
     /// Blocks the real-time signal on the calling thread.
+    #[cfg(target_os = "linux")]
     pub(crate) fn block_realtime() {
         let set = realtime_set();
         // SAFETY: `set` is initialised; the old mask is not asked for.
@@ -310,6 +331,7 @@ pub(crate) mod testing {
     }
 
     /// Takes every pending instance of the real-time signal.
+    #[cfg(target_os = "linux")]
     pub(crate) fn take_realtime() {
         let set = realtime_set();
         let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };

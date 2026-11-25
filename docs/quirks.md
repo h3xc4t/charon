@@ -398,6 +398,12 @@ real-time range are invalid. DragonFly and Apple targets reject real-time waits.
 Kqueue shares one `EVFILT_SIGNAL` registration across waits for each signal.
 It also checks pending signals at submission. FreeBSD consumes a pending
 signal with zero-timeout `sigtimedwait`. Its real-time range is 65–126.
+A wait takes only signals pending for the engine thread or the process:
+one sent to another thread stays pending there, and the wait goes on.
+Real-time signals are taken lowest number first, and each number's queue in
+the order sent, with the sender's code, process ID and whole `sigval`.
+Canceling a wait whose signal is already pending ends it as canceled with
+`NoEffect` and leaves the signal pending for the next wait.
 Apple's consumption rule is Q2. Kqueue rejects ignored signals at submit,
 including default-ignored `Child`, `WindowChange`, `Urgent` and `Io`.
 Changing a disposition to `SIG_IGN` later may strand a wait until cancellation.
@@ -414,9 +420,12 @@ service status and handlers registered later can prevent delivery.
 
 `tests/sigterm.rs` exercises process-directed delivery on Linux, macOS
 and FreeBSD. Linux checks standard coalescing, real-time values, and
-submitting-thread masks. Kani proves signal-number round trips.
+submitting-thread masks. On FreeBSD 15.1, `unix_tests/signals.rs` checks
+thread-directed delivery to the engine thread and to another thread,
+real-time values and order, and cancellation with a pending signal.
+Kani proves signal-number round trips.
 The console loom models check wakeups and port lifetime. Native Windows
-handling and FreeBSD thread-directed and real-time delivery need verification.
+handling needs verification.
 
 ### Signal waits in chains
 
