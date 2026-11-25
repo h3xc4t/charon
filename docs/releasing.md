@@ -8,8 +8,8 @@ the library is still imported as `charon`.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | push to `main`, pull requests, by hand, called by `release.yml` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles (one test skipped, see below), docs, nightly doctests, Miri, loom; plus the MSRV, `cargo deny` and a publish dry run |
-| `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; runs CI; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
+| `ci.yml` | push to `main` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles, docs, nightly doctests, Miri, loom; plus the MSRV, `cargo deny` and a publish dry run |
+| `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; requires a successful main CI run for the tagged commit; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
 | `publish.yml` | by hand, with a tag | Checks that the GitHub Release exists, dry-runs, then uploads to crates.io through trusted publishing |
 
 One check stays off hosted runners and runs on development machines
@@ -27,10 +27,10 @@ None of this is in the repository; set it in the web interfaces.
 1. **Environment.** Settings → Environments → New environment `crates-io`.
    Add yourself as a required reviewer and limit deployments to tags
    (`v*`). `publish.yml` runs in it.
-2. **Branch protection** for `main`: require pull requests and the CI
-   checks (`fmt`, `clippy`, `check-targets`, `test (dev)`,
-   `test (release)`, `doc`, `doctest-nightly`, `miri`, `loom`,
-   `msrv`, `deny`, `package`).
+2. **Branch protection** for `main`: require pull requests where supported.
+   Main-only CI starts after merge. Review local test evidence on the PR
+   before merging. Any branch rule that requires this workflow on the PR
+   head must be updated before adopting main-only CI.
 3. **Tag protection** (Settings → Rules → Rulesets): only maintainers may
    create `v*` tags.
 4. **First publish, by hand.** crates.io's trusted publishing works only
@@ -77,5 +77,5 @@ None of this is in the repository; set it in the web interfaces.
 
 - Fill in the changelog's notes for the version.
 - Check the README against what is built.
-- Decide whether macOS, FreeBSD and Windows get CI jobs that run the tests;
-  today kqueue and IOCP are type-checked only.
+- Review the [native kernel verification checklist](native-kernel-verification.md)
+  for hosted and guest coverage.

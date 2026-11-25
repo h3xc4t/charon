@@ -1,0 +1,162 @@
+# Native kernel verification
+
+This checklist coordinates native runs, fixtures and fixes across machines.
+Use [coverage](coverage.md) for shipped routes and the linked draft PRs for
+work in progress. Run the current code on each kernel first. Run branch tests
+once their implementation is available, then rerun affected checks on the
+integration commit.
+
+## Where to run
+
+| Kernel | Local access | Standard GitHub-hosted CI |
+|---|---|---|
+| Linux | Linux workstation. The MacBook also has an arm64 Linux VM for a second architecture. | Ubuntu x64 and arm64. Slim is used for formatting. |
+| NT | Windows Server VM. Record the build and architecture. Windows client and ARM64 coverage require an appropriate guest or hosted image. | Windows Server x64 and Windows 11 ARM64. |
+| XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
+| FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
+| NetBSD | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
+| DragonFly BSD | No provisioned guest or host confirmed. Needs an x86-64 guest or a collaborator. | None. |
+| illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
+| Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
+
+Linux, NT and XNU are available on the named machines. BSD, illumos and
+Solaris require booting the target kernel in a guest or on a separate host.
+FreeBSD has a prior local guest. The other four currently have no confirmed
+local execution path. Hosted Intel and ARM64 lanes cover architectures the
+named machines may lack, subject to Actions quota. CI selects one label
+per distinct standard image. Ubuntu 24.04 x64 and macOS 15 arm64 run the
+full CI gates. Other full VM images run Clippy and both test profiles in
+one job each. Ubuntu Slim runs formatting. Larger paid pools stay outside
+the matrix. [GitHub standard runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+
+## How to hand off a run
+
+Claim a checklist item in the draft PR before running to avoid duplicating
+work. For every result, link the tested commit, command and log, and record
+the kernel release or NT build, CPU architecture, Rust toolchain, filesystem,
+privileges and active backend. On Unix collect `uname -a`, and on Windows use
+`Get-CimInstance Win32_OperatingSystem`. Record `rustc -vV` on both.
+Run `cargo clippy --locked --all-targets -- -D warnings`,
+`cargo test --locked` and `cargo test --locked --release` where the target
+builds. Use the project's [verification guide](verification.md) for proof
+and compile-fail checks.
+
+Mark an item green only with evidence for its stated target and outcome.
+Record a skip, failed probe, missing fixture or cross-build separately, with
+the next action and responsible PR. When refusal is the expected outcome,
+verify the precise error, ownership and lack of side effects. On failures,
+attach the smallest reproducer, iterate in the owning branch and rerun the
+reproducer plus the surrounding suite. Keep logs free of host secrets.
+Keep the PR in draft until all items below have evidence, then use the
+summary checklist in the PR body to record sign-off.
+
+## Linux
+
+- [ ] Workstation and hosted x64/arm64. Run debug and release with io_uring,
+  epoll and pool-only. Verify the selected backend, cancellation, teardown
+  and resource limits. Run limit tests as an unprivileged user.
+- [ ] On PR #19, verify TCP setup success, rejection before side effects,
+  graph ordering and raw TCP rejection with `CAP_NET_RAW`. Run io_uring
+  staging and padding tests and exercise the wide command on a kernel that
+  probes both mixed-width SQEs and its opcode. Verify intact refusal on an
+  older kernel. [Linux and IOCP work](https://github.com/h3xc4t/charon/pull/19)
+- [ ] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
+  Unix datagrams carrying rights, and dedicated `SCM_RIGHTS` receipt with
+  atomic close-on-exec and descriptor-count checks.
+  [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
+- [ ] On native fixtures, verify direct-file AIO alignment, short I/O,
+  saturation and teardown, then AF_XDP and RDMA capability and refusal
+  on their scoped hardware. Record each probe and run independently.
+  [AIO](https://github.com/h3xc4t/charon/pull/32) · [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
+
+## NT
+
+- [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
+  Exercise registered overlapped pipes or files, socket lifetime, console
+  signal delivery, cancellation and teardown. Record the native Rust host.
+- [ ] On PR #19, run `pending_lookup_cancellation_discards_only_its_own_result`
+  and `canceled_lookup_cannot_discard_another_slots_result`. Verify delayed
+  callbacks, empty canceled output, slot reuse and teardown.
+  [IOCP DNS](https://github.com/h3xc4t/charon/pull/19)
+- [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
+  on unsupported handles. Exercise native socket setup and both Windows
+  handle-transfer routes with their ownership gates.
+  [RawIoctl](https://github.com/h3xc4t/charon/pull/20) · [Sockets](https://github.com/h3xc4t/charon/pull/22) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+- [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
+  completion coexistence, registration lifetime and refusal when absent.
+  Verify that an in-flight RIO send excludes disjoint slices of its own
+  registration until terminal completion.
+  [IoRing](https://github.com/h3xc4t/charon/pull/33) · [RIO](https://github.com/h3xc4t/charon/pull/35)
+
+## XNU
+
+- [ ] Run kqueue and pool-only on the MacBook and a hosted Intel image.
+  Close the existing `RawFcntl` support assertion, run the raw-control,
+  signal and limit tests and verify fallback, wakeup and teardown.
+- [ ] Verify vnode rename, delete and content changes. Pin duplicate key
+  refusal, cancellation isolation and reuse after terminal cleanup.
+  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [ ] Verify typed datagram ancillary data, default refusal of non-atomic
+  handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
+  [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
+
+## FreeBSD
+
+- [ ] Boot the native guest, record the setup and recreate UFS and ZFS
+  fixtures. Run kqueue and pool-only, including raw-control, signal and
+  limit tests. Verify the file reservation behavior on both filesystems.
+  [Fallocate](https://github.com/h3xc4t/charon/pull/13)
+- [ ] Verify file-range copy short counts and failure effects, vnode
+  duplicate and cancellation behavior, and thread-directed and queued
+  real-time signal delivery.
+  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [ ] Verify kernel AIO capacity, alignment, cancel, notification and
+  teardown. Check native close-on-exec and descriptor cleanup for handle
+  receipt. [AIO](https://github.com/h3xc4t/charon/pull/34) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+
+## NetBSD
+
+- [ ] Provision native access and establish the toolchain, kqueue build
+  and runtime probe. Pin notifier behavior, fd identity, signals and
+  supported filters before enabling coverage.
+- [ ] Run kqueue and pool-only smoke tests for pipes and sockets, timer
+  and signal wakeups, cancellation, stale events and teardown.
+  [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)
+
+## DragonFly BSD
+
+- [ ] Provision native access and build the existing kqueue and pool-only
+  routes. Record runtime support and unsupported operations.
+- [ ] Run native file and socket I/O, readiness, wakeups, signals,
+  cancellation and teardown. Update coverage from the observed results.
+  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+
+## illumos
+
+- [ ] Provision native access and establish a build plus event-port and
+  `/dev/poll` probes. Pin notification, rearm and hangup behavior.
+- [ ] Verify the scoped pipe and socket routes for capacity, stale events,
+  cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
+  separately from event ports.
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+
+## Oracle Solaris
+
+- [ ] Provision a distinct Solaris guest or host. Record the release,
+  toolchain and native build and probe event ports and `/dev/poll`.
+- [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
+  events, cancellation, wakeup and teardown on Solaris itself.
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+
+## CI and sign-off
+
+- [ ] Validate the workflow locally with `actionlint` and confirm
+  the main-only CI triggers and release check. Verify that PR merge
+  rules do not depend on checks that now run after merge.
+- [ ] After hosted quota returns, link successful runs of every configured
+  image on the main-only workflow. To verify the draft before merge, use
+  a separate authorized validation repository with a `main` branch, or
+  attach evidence from a prior main change containing the same workflow.
+- [ ] Verify the release guard accepts a tag whose commit has successful
+  main push CI and refuses a commit without it. Link the evidence and
+  confirm every kernel above has completed native sign-off.

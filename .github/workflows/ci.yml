@@ -10,16 +10,13 @@ name: CI
 on:
   push:
     branches: [main]
-  pull_request:
-  workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,10 +26,18 @@ env:
 
 jobs:
   fmt:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make rustup available
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --fail --silent --show-error --location https://sh.rustup.rs \
+              --output "$RUNNER_TEMP/rustup-init.sh"
+            sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
       - run: rustup toolchain install
       - run: cargo fmt --check
 
@@ -102,6 +107,53 @@ jobs:
           test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib -- raw_fcntl hazmat
       - if: matrix.profile == 'release'
         run: cargo build --locked --release
+
+  # One job per additional standard image. The core jobs above retain
+  # the full matrix on Ubuntu 24.04 x64 and macOS 15 arm64.
+  native:
+    name: native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-26.04
+          - ubuntu-22.04-arm
+          - ubuntu-24.04-arm
+          - ubuntu-26.04-arm
+          - windows-2022
+          - windows-2025
+          - windows-2025-vs2026
+          - windows-11-arm
+          - macos-15-intel
+          - macos-26-intel
+          - macos-26
+          - xcode-27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        name: Select native Windows ARM64 Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=stable-aarch64-pc-windows-msvc" >> $env:GITHUB_ENV
+      - if: runner.os != 'Windows' || runner.arch != 'ARM64'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+      - if: runner.os != 'Windows'
+        run: uname -a
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+      - run: rustc -vV
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --release
 
   doc:
     strategy:

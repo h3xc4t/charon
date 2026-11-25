@@ -21,6 +21,9 @@ jobs:
   # The tag names the manifest's version, points at a commit on main, and
   # the changelog has a section for it.
   guard:
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -59,12 +62,21 @@ jobs:
             exit 1
           fi
 
-  ci:
-    needs: guard
-    uses: ./.github/workflows/ci.yml
+      - name: main CI passed for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit="$(git rev-parse HEAD)"
+          conclusion="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch main --event push --commit "$commit" --limit 1 \
+            --json conclusion --jq '.[0].conclusion // ""')"
+          if [ "$conclusion" != success ]; then
+            echo "::error::CI on main must pass for $commit before releasing"
+            exit 1
+          fi
 
   package:
-    needs: [guard, ci]
+    needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

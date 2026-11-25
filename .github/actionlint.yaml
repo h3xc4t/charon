@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+      # GitHub lists these standard images. actionlint 1.7.12 predates them.
+      - 'label "(ubuntu-26\.04(-arm)?|xcode-27)" is unknown'
