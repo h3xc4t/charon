@@ -519,3 +519,70 @@ fn a_dependent_ended_but_not_reaped_completes_once() {
         assert!(file_contents(&file, 1).is_empty(), "{backends:?}");
     }
 }
+
+/// With one handoff buffer every lease reuses it: a lease shorter than the
+/// one before hands its consumers only the bytes it produced.
+#[test]
+fn a_reused_handoff_buffer_never_shows_an_earlier_lease() {
+    use crate::resource::{Seekable, Sequential};
+    use std::os::unix::net::UnixStream;
+    // Two consumers keep each read unfused, so the buffer carries it.
+    macro_rules! lease {
+        ($engine:expr, $src:expr, $a:expr, $b:expr) => {{
+            let graph = OpGraph::build(|g| {
+                let buf = g.read_seekable($src, 0, 8, &[])?;
+                g.write_seekable($a, 0, buf, &[])?;
+                g.write_seekable($b, 0, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("graph");
+            let tickets = $engine.submit_graph(graph).expect("submit");
+            outcomes_of(&graph_done($engine, &tickets))
+        }};
+    }
+    for backends in ALL {
+        let cfg = config(backends).with_handoff_buffers(1).with_handoff_buffer_size(8);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            let kept: Vec<OwnedFd> = (0..5).map(|_| scratch_file()).collect();
+            let [d1, d2, d3, d4, d5] = core::array::from_fn(|i| {
+                let file = kept.get(i).expect("five").try_clone().expect("dup");
+                engine.register_as::<Seekable>(file).expect("dst")
+            });
+            let full = scratch_file();
+            put(&full, b"acheron!");
+            let full = engine.register_as::<Seekable>(full).expect("full");
+            let short = scratch_file();
+            put(&short, b"abc");
+            let short = engine.register_as::<Seekable>(short).expect("short");
+            let (sock, peer) = UnixStream::pair().expect("pair");
+            let sock = engine.register_as::<Sequential>(OwnedFd::from(sock)).expect("sock");
+
+            let done = TerminalOutcome::Completed(8);
+            assert_eq!(lease!(engine, full, d1, d2), [done, done, done]);
+            let short_read = lease!(engine, short, d3, d4);
+            assert_eq!(short_read, [TerminalOutcome::Completed(3), SKIPPED, SKIPPED]);
+
+            let contents: Vec<Vec<u8>> = kept.iter().map(|f| file_contents(f, 16)).collect();
+            assert_eq!(contents, [&b"acheron!"[..], b"acheron!", b"", b"", b""]);
+            // The pool-only primary has no sequential receive.
+            if !POLLERS.contains(&backends) {
+                return;
+            }
+            put(&peer, b"hi");
+            let graph = OpGraph::build(|g| {
+                let buf = g.recv_sequential(sock, 8, &[])?;
+                g.write_seekable(d5, 0, buf, &[])?;
+                Ok::<_, Error>(())
+            })
+            .expect("recv graph");
+            let tickets = engine.submit_graph(graph).expect("submit");
+            let received = TerminalOutcome::Completed(2);
+            assert_eq!(outcomes_of(&graph_done(engine, &tickets)), [received, received]);
+
+            let contents: Vec<Vec<u8>> = kept.iter().map(|f| file_contents(f, 16)).collect();
+            assert_eq!(contents, [&b"acheron!"[..], b"acheron!", b"", b"", b"hi"]);
+            assert_eq!(engine.handoff_pool.available(), 1);
+        })
+        .expect("engine");
+    }
+}

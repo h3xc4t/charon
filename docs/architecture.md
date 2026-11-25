@@ -106,6 +106,8 @@ range by descriptor. CPU reads require initialized memory with no concurrent
 writer. CPU writes require exclusive writable access. Pass kernel-only ranges
 as raw addresses. Buffer sets use a closed enum-like type list. Fixed-buffer
 registration and fixed-file indices are internal lowerings.
+[Handoff buffer allocation](buffer-allocation.md) covers the engine's
+intermediate buffers and their reuse.
 
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns
 address space and tracks the mapping state of each granule. Operations on a

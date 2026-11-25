@@ -34,11 +34,11 @@ Assert static layout, bounds and table consistency beside their definitions. Con
 
 ## 5. Failures
 
-Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error.
+Use `Option` for one reason of absence and typed `Result` for distinguishable failures. Retain raw OS error codes when normalizing errors. Document public errors and effects. Validate before mutation and commit after the last fallible operation; `core::mem::DropGuard` can roll back a multi-step change that fails partway. Preserve inputs and cursors on transactional failure. Reserve panics for broken internal invariants or documented contracts that cannot report an error.
 
 ## 6. Control flow
 
-Use early returns, `?`, `let ... else`, let chains and match guards. Prefer destructuring, checked slice APIs and exhaustive matches. Scope each mutable borrow to its use. Name independent operations when nesting obscures ownership or failure order.
+Use early returns, `?`, `let ... else`, let chains and match guards, including `if let` guards. Define per-platform items once with `cfg_select!` where paired `#[cfg]` attributes would repeat them. Prefer destructuring, checked slice APIs and exhaustive matches. Scope each mutable borrow to its use. Name independent operations when nesting obscures ownership or failure order.
 
 ## 7. Arithmetic
 
@@ -72,7 +72,7 @@ Wrap FFI with safe ownership and lifetime contracts. Model MMIO access permissio
 
 ## 13. Dependencies
 
-Prefer existing language, library and repository facilities. Add a dependency for a specific gap and document it. Enable only required features. Keep optional integrations additive and disabled by default. Check duplicates with `cargo tree -d --target all` and apply repository license and advisory policy.
+Prefer existing language, library and repository facilities. Add a dependency for a specific gap and document it. Enable only required features. Keep optional integrations additive and disabled by default. Check duplicates with `cargo tree -d --target all` and apply repository license and advisory policy. `[lints.cargo]` denies unused dependencies. `.cargo/config.toml` sets a seven-day publish-age cooldown, so add or raise a requirement only to a version published at least seven days earlier.
 
 ## 14. Public APIs
 
