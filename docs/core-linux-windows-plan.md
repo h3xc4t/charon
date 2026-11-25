@@ -16,7 +16,7 @@ The engine retains the socket until setup ends. See the
   `connect_setup_refuses_raw_tcp_before_connect`. Check intact rejection
   and an unchanged peer on both primaries.
   Done: Linux 7.3 x86_64 in a user and network namespace
-  (`unshare -rn`), debug and release.
+  (`unshare -rn`) and Linux 6.1 x86_64 as root, debug and release.
 - [x] Run `graph_waits_for_connect_setup_before_starting_dependents`
   to check that setup failure prevents dependent graph nodes from starting.
   Done: Linux 7.3 x86_64 and Linux 6.8 arm64, debug and release.
@@ -54,20 +54,20 @@ and stays inside the driver.
   `mixed_width_staging_keeps_all_bytes_and_filters_failed_padding`.
   Inspect a distinct 80-byte pattern across both SQ slots before and
   after wrap, and feed a failed padding CQE through driver dispatch.
-  Done: Linux 7.3 x86_64, debug and release.
+  Done: Linux 7.3 and 6.1 x86_64, debug and release.
 - [x] With `--cfg charon_hazmat`, run
   `uring_mixed_width_commands_keep_their_own_completions` on a kernel with
   the mixed-width opcode. The read-only socket command must return the
   datagram size. Exercise staged and eager submission, ring wrap and
   preserved 16-byte commands.
   Done: Linux 7.3 x86_64, which has the opcode, debug and release.
-- [ ] Run the same test on a kernel without the mixed-width opcode and
+- [x] Run the same test on a kernel without the mixed-width opcode and
   confirm intact rejection. On a capable kernel, cancel or drain a wide
   command and confirm the attached buffer stays held through its CQE.
-  The capable-kernel half is done on Linux 7.3 x86_64: the test cancels
-  its first wide command, which returns its buffer with its CQE, and
-  leaves another queued for teardown to drain. A kernel without the
-  opcode remains.
+  Done: Linux 6.1 x86_64 rejects the wide command intact. On Linux 7.3
+  x86_64 the test cancels its first wide command, which returns its
+  buffer with its CQE, and leaves another queued for teardown to drain.
+  Both in debug and release.
 
 [Linux SQE layout](https://github.com/torvalds/linux/blob/master/include/uapi/linux/io_uring.h) ·
 [Linux command lowering](https://github.com/torvalds/linux/blob/master/io_uring/uring_cmd.c)
