@@ -1028,7 +1028,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VnodeEvents::REVOKE`] ends every watch whether requested or not:
     /// the file system was unmounted or access was revoked. An empty
     /// `events` is rejected with [`ErrorKind::InvalidInput`], as is a
-    /// socket or pipe, which the kernel cannot watch. FreeBSD only so far.
+    /// socket or anonymous pipe, which the kernel cannot watch. Available
+    /// on FreeBSD and macOS.
     WatchVnode {
         /// The watched file, directory or FIFO.
         target: TargetDescriptor<'e, 'fd>,

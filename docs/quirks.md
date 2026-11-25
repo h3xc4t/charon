@@ -446,40 +446,35 @@ check the chain without a link timeout is accepted).
 
 ### Vnode watches
 
-`WatchVnode` is one `EVFILT_VNODE` registration with `EV_ONESHOT`. What a
-change reports is the kernel's choice, observed on FreeBSD 15.1, the same on
-UFS and ZFS:
+`WatchVnode` registers `EVFILT_VNODE` with `EV_ONESHOT`. The kernel
+and filesystem choose the event flags. These flags were observed on
+FreeBSD 15.1 (UFS and ZFS) and macOS 27.2.1 (APFS).
 
-| Change | Events |
-| --- | --- |
-| append | `WRITE`, `EXTEND` |
-| overwrite | `WRITE` |
-| `ftruncate`, shrinking or growing | `ATTRIB` only |
-| `chmod` | `ATTRIB` |
-| `link` | `LINK` |
-| `unlink` of one of several names | `DELETE`, though the file keeps a name |
-| `rename` | `RENAME` |
-| entry added to or removed from a watched directory | `WRITE` |
-| forced unmount | `REVOKE`, with `EV_EOF` |
+| Change | UFS and ZFS | APFS |
+| --- | --- | --- |
+| Append | `WRITE`, `EXTEND` | `WRITE`, `EXTEND` |
+| Overwrite existing bytes | `WRITE` | `WRITE` |
+| Grow with `ftruncate` | `ATTRIB` | `ATTRIB`, `EXTEND` |
+| Shrink with `ftruncate` | `ATTRIB` | `ATTRIB` |
+| `chmod` | `ATTRIB` | `ATTRIB` |
+| Add hard link | `LINK` | `LINK` |
+| Unlink a name | `DELETE` | `DELETE`, `LINK` |
+| Rename | `RENAME` | `RENAME` |
+| Add an entry to a watched directory | `WRITE` | `WRITE` |
 
-A content watcher must ask for `ATTRIB` too: a truncation reports nothing
-else. The kernel also reports events that came with a requested one (an
-append watched for `WRITE` reports `EXTEND`); charon reports only the
-requested events, plus `REVOKE`, which ends every watch. Changes before
-the engine collects the event coalesce into one completion. A change before
-registration is not reported: check the file's state once the watch is
-accepted. Sockets and pipes have no vnode and are refused with `EINVAL`
-(`InvalidInput`); a pty is refused too, so `revoke(2)` of a terminal never
-reaches a watch.
+Watch for `ATTRIB` to include truncation. Charon returns the requested
+flags, plus `REVOKE` if access is revoked. Changes before collection can
+coalesce into one completion. Check the target's state after acceptance
+to account for changes before registration. Both kernels refuse sockets
+and anonymous pipes with `EINVAL` (`InvalidInput`).
 
-Each watch registers its own duplicate of the target, so the kqueue key is
-unique per watch: two watches on one descriptor both deliver and canceling
-one leaves the other. Pinned by `unix_tests/vnode.rs` on UFS and ZFS (the
-change table, masking and coalescing, independence, cancellation and slot
-reuse, teardown and refusals). Revocation by unmount was probed by hand on
-an md-backed UFS and a ZFS dataset, not in the test suite: it needs root.
-Apple's `EVFILT_VNODE` has not run natively; `WatchVnode` stays planned
-there. DragonFly declines it until a native run.
+Each watch registers its own duplicate of the target. Two watches on one
+descriptor have distinct keys, and canceling one leaves the other armed.
+The native suite covers event delivery, masking, coalescing, cancellation,
+slot reuse, teardown and refusal. FreeBSD also reported `REVOKE` with
+`EV_EOF` on forced unmount of an md-backed UFS and a ZFS dataset. DragonFly
+declines this route pending a native run.
+[Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
 [FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
 
 ### Socket families and privileges

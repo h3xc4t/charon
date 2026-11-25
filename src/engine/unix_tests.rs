@@ -3210,7 +3210,7 @@ mod repeaters;
 mod signals;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod vnode;
 
 #[cfg(kqueue)]
@@ -3268,7 +3268,9 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
-                    || (readiness && kind == K::WatchVnode && cfg!(target_os = "freebsd"))
+                    || (readiness
+                        && kind == K::WatchVnode
+                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
                     || (quirks.contains(Quirks::DNS_MAY_BLOCK) && kind == K::ResolveDns)
                     || (quirks.contains(Quirks::LAZY_COMMIT) && kind == K::VmCommit);
                 assert_eq!(engine.supports(kind), supported, "{backends:?} {quirks:?} {kind:?}");

@@ -163,7 +163,9 @@ impl Watch {
     fn filter(&self) -> EventFilter {
         EventFilter::Vnode {
             vnode: self.descriptor.borrow().as_raw_fd(),
-            flags: rustix::event::kqueue::VnodeEvents::from_bits_retain(self.events.bits()),
+            flags: rustix::event::kqueue::VnodeEvents::from_bits_retain(
+                self.events.union(VnodeEvents::REVOKE).bits(),
+            ),
         }
     }
 }
@@ -537,8 +539,10 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
-        // Verified natively on FreeBSD only, not yet on DragonFly.
-        if kind == SyscallOpKind::WatchVnode && !cfg!(target_os = "freebsd") {
+        // Other kqueue targets have no native verification for this route.
+        if kind == SyscallOpKind::WatchVnode
+            && !cfg!(any(target_os = "freebsd", target_os = "macos"))
+        {
             return false;
         }
         coverage::native(self.backend(), Os::CURRENT).contains(kind)

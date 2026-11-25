@@ -1,5 +1,5 @@
-//! `WatchVnode` on FreeBSD's kqueue (`EVFILT_VNODE`), on the file system
-//! `TMPDIR` names (UFS or ZFS).
+//! `WatchVnode` on macOS and FreeBSD kqueue (`EVFILT_VNODE`), on the
+//! file system `TMPDIR` names.
 
 use super::*;
 
@@ -43,8 +43,8 @@ fn quiet(engine: &mut Engine<'_, Heap>, ms: u64) {
     assert_eq!(only(engine).cookie, timer.cookie(), "no watch ended");
 }
 
-/// Each change ends a watch on every event with what the kernel reports
-/// for it; the same on UFS and ZFS.
+/// Each change ends the watch with the expected events. The filesystem
+/// can add flags, such as APFS reporting LINK when a name is removed.
 #[test]
 fn each_change_reports_its_event() {
     use std::io::Write as _;
@@ -75,11 +75,12 @@ fn each_change_reports_its_event() {
             change();
             let done = only(engine);
             assert_eq!(done.cookie, ticket.cookie());
-            assert_eq!(seen(&done), expected);
+            let events = seen(&done);
+            assert!(events.contains(expected), "expected {expected:?}, saw {events:?}");
         }
         let _ticket = engine.submit(watch(file.as_fd().into(), VnodeEvents::all())).expect("watch");
         std::fs::remove_file(&b).expect("unlink last");
-        assert_eq!(seen(&only(engine)), VnodeEvents::DELETE);
+        assert!(seen(&only(engine)).contains(VnodeEvents::DELETE));
     });
 }
 
@@ -130,7 +131,7 @@ fn watches_on_one_descriptor_are_independent() {
         let file = file_in(&scratch);
         let registered =
             engine.register(OwnedFd::from(file.try_clone().expect("dup"))).expect("register");
-        let first = engine.submit(watch(file.as_fd().into(), VnodeEvents::ATTRIB)).expect("first");
+        let first = engine.submit(watch(registered.into(), VnodeEvents::ATTRIB)).expect("first");
         let second = engine.submit(watch(registered.into(), VnodeEvents::ATTRIB)).expect("second");
         chmod(&file, 0o600);
         let ended = [only(engine), only(engine)].map(|done| {
@@ -144,8 +145,7 @@ fn watches_on_one_descriptor_are_independent() {
             "both delivered"
         );
 
-        let canceled =
-            engine.submit(watch(file.as_fd().into(), VnodeEvents::ATTRIB)).expect("again");
+        let canceled = engine.submit(watch(registered.into(), VnodeEvents::ATTRIB)).expect("again");
         let kept = engine.submit(watch(registered.into(), VnodeEvents::ATTRIB)).expect("again");
         let _canceling = engine.cancel(canceled);
         let done = only(engine);
@@ -168,12 +168,14 @@ fn a_canceled_watch_never_completes_its_slot_again() {
         let file = file_in(&scratch);
         let ticket = engine.submit(watch(file.as_fd().into(), VnodeEvents::ATTRIB)).expect("watch");
         let old = ticket.cookie();
+        chmod(&file, 0o600);
         let _canceling = engine.cancel(ticket);
         assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
         chmod(&file, 0o600);
         quiet(engine, 50);
         let next = engine.submit(watch(file.as_fd().into(), VnodeEvents::ATTRIB)).expect("reuse");
         assert_eq!(next.cookie().slot(), old.slot(), "the slot is reused");
+        quiet(engine, 50);
         chmod(&file, 0o644);
         let done = only(engine);
         assert_eq!(done.cookie, next.cookie());
