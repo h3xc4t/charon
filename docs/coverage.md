@@ -223,6 +223,14 @@ without it.
 | 62 | `IORING_OP_PIPE` | create a pipe | no kind yet |
 <!-- uring:end -->
 
+On Linux, registered TCP `ConnectWithSetup` uses the io_uring or epoll
+`Connect` route and applies its [supported options](options.md#after-creation)
+before success. Empty setup follows the usual `Connect` routes.
+
+Kernels beyond the pinned opcode inventory can expose
+`IORING_OP_URING_CMD128` (64). It is a T3 `RawUringCmd` route when the engine
+can create an `IORING_SETUP_SQE_MIXED` ring and probe the opcode.
+
 ### Windows
 
 Taken from `windows-sys` 0.61.2: the `IORING_OP_CODE` values, the
@@ -267,7 +275,7 @@ not operations.
 | `ReadDirectoryChangesW` | `WatchVnode` |
 | `PostQueuedCompletionStatus` | `MsgRing` |
 | `CancelIoEx` | `AsyncCancel` |
-| `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port) |
+| `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
 | `ReadDirectoryChangesExW` | no kind yet |
 | `ReadFileScatter`, `WriteFileGather` | no kind yet |
 | `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |

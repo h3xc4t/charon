@@ -244,7 +244,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         }
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
-        // `ResolveDns` through `GetAddrInfoExW`, which pends and cancels.
+        // `ResolveDns` through `GetAddrInfoExW`, which can pend and discard results on cancellation.
         (Backend::WinIocp, Os::Windows) => KindSet::of(&[
             K::Read,
             K::Write,

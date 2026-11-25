@@ -1950,15 +1950,48 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
     Ok(())
 }
 
+/// Checks which connect options the backend can apply after connection.
+pub(crate) fn validate_connect(
+    #[cfg(target_os = "linux")] target: crate::sys::Target<'_>,
+    #[cfg(not(target_os = "linux"))] _target: crate::sys::Target<'_>,
+    setup: &ConnectSetup,
+) -> Result<(), Error> {
+    if *setup == ConnectSetup::new() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::{AddressFamily, ipproto, sockopt};
+
+        let supported = ConnectSetup {
+            common: CommonConnectSetup {
+                flags: setup.common.flags & (ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE),
+                keepalive: setup.common.keepalive,
+                ..CommonConnectSetup::new()
+            },
+            ..ConnectSetup::new()
+        };
+        if *setup != supported {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        target.registered.is_some().ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let domain = sockopt::socket_domain(target.descriptor).map_err(Error::from)?;
+        let protocol = sockopt::socket_protocol(target.descriptor).map_err(Error::from)?;
+        (matches!(domain, AddressFamily::INET | AddressFamily::INET6)
+            && protocol == Some(ipproto::TCP))
+        .ok_or(Error::new(ErrorKind::InvalidInput))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(Error::new(ErrorKind::Unsupported))
+    }
+}
+
 /// Applies three-tier `ConnectSetup` to a socket descriptor for `Connect`.
 ///
 /// # Errors
 ///
 /// As for [`apply_socket`].
-#[cfg_attr(
-    any(not(test), not(target_os = "linux"), miri),
-    expect(dead_code, reason = "unwired until Connect lands")
-)]
 pub(crate) fn apply_connect(fd: BorrowedDescriptor<'_>, setup: &ConnectSetup) -> Result<(), Error> {
     os::apply_common_connect(fd, &setup.common)?;
     #[cfg(unix)]

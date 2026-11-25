@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
-use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
+use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -979,6 +979,21 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where to connect to. Copied into the engine at submission.
         address: core::net::SocketAddr,
     },
+    /// Connect as in [`Self::Connect`] and apply setup before reporting success.
+    ///
+    /// On Linux, nonempty setup requires a registered TCP socket and supports
+    /// `TCP_NODELAY` and keepalive. Other options are rejected before connect.
+    /// If applying setup fails, the socket is connected and some options may
+    /// have changed. The outcome is [`FailureEffect::Uncertain`].
+    /// Nonempty setup cannot run in a directly submitted kernel chain.
+    ConnectWithSetup {
+        /// The socket, registered when setup is nonempty.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Where to connect to.
+        address: core::net::SocketAddr,
+        /// Options to apply after connect. Copied into the engine at submission.
+        setup: &'fd ConnectSetup,
+    },
     /// Give a socket its local address (`bind(2)`). Runs during `submit`
     /// on an IP socket, which `bind` never blocks; any other socket has no
     /// route yet and is rejected with
@@ -1174,10 +1189,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         call: IoctlCall,
     },
     /// Run one io_uring driver command on `target`
-    /// (`IORING_OP_URING_CMD`), an opt-in of tier T3 (`docs/quirks.md`):
-    /// only `charon::hazmat::uring_cmd`, behind `--cfg charon_hazmat`,
-    /// makes a [`UringCmd`], and what the driver does with it is the
-    /// caller's word. io_uring only; [`ErrorKind::Unsupported`] elsewhere.
+    /// (`IORING_OP_URING_CMD` or `IORING_OP_URING_CMD128`), an opt-in of
+    /// tier T3 (`docs/quirks.md`). The constructors in `charon::hazmat`
+    /// require `--cfg charon_hazmat`. The caller vouches for the driver's
+    /// behaviour. An unsupported backend or entry width yields
+    /// [`ErrorKind::Unsupported`] and returns the operation intact.
     ///
     /// `buf`, if any, goes in the entry's `addr` and `len`, which the
     /// command may read and write; it must be writable
@@ -1583,8 +1599,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `port`, once per address (not once per socket type).
     ///
     /// On Windows' completion port the lookup is the system's own
-    /// asynchronous one (`GetAddrInfoExW`), which cancelling ends at once:
-    /// it needs no flag. The host must be UTF-8 of at most 255 UTF-16
+    /// asynchronous one (`GetAddrInfoExW`), with a 30-second provider wait.
+    /// Cancellation discards a pending lookup's result when Winsock finishes.
+    /// The host must be UTF-8 of at most 255 UTF-16
     /// units, and the same address may come back more than once (every
     /// namespace provider is asked), each counted.
     ///
@@ -1735,6 +1752,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::Connect { target: t, address }
             }
+            Self::ConnectWithSetup { target, address, setup } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::ConnectWithSetup { target, address, setup });
+                };
+                SyscallOp::ConnectWithSetup { target: t, address, setup }
+            }
             Self::Bind { target, address } => {
                 let Some(t) = unbranded(target) else { return Err(Self::Bind { target, address }) };
                 SyscallOp::Bind { target: t, address }
@@ -1881,6 +1904,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
+            | Self::ConnectWithSetup { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
@@ -1926,6 +1950,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SendZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
+            | Self::ConnectWithSetup { target, .. }
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }
             | Self::Shutdown { target, .. }
@@ -1990,7 +2015,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
-            Self::Connect { .. } => SyscallOpKind::Connect,
+            Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,

@@ -1,52 +1,49 @@
-# Core, Linux and Windows plan
+# Linux and Windows verification plan
 
-Start with typed Linux connect setup. The [coverage matrix](coverage.md)
-records currently available routes.
+## Linux connect setup
 
-## 1. Implement a narrow Linux ConnectSetup slice
+`ConnectWithSetup` applies TCP nodelay and keepalive after a registered
+socket connects. The engine retains the socket until setup ends. See the
+[option catalogue](options.md#after-creation) for the failure contract.
 
-- [ ] Wire the existing [ConnectSetup](options.md#after-creation) type into
-  submission for registered TCP sockets, preserving the existing empty
-  setup path. Start with a small set of already modelled post-connect
-  options such as `TCP_NODELAY` and keepalive. Establish which options
-  apply before or after connect before widening the supported fields.
-- [ ] Validate an unsupported option before any connection attempt.
-  Apply supported post-connect options before publishing success. Define
-  the outcome if setup fails after connection or after changing an option.
-  A registered socket may survive that failure, so its state and the
-  peer-visible connection must be accounted for.
-- [ ] Test successful setup, an empty setup, validation refusal, setup
-  failure and cancellation on the applicable Linux primaries. Update the
-  option catalogue and coverage with the shipped subset. Reuse that
-  contract for a later Windows connect route.
+- [ ] On io_uring and epoll, run `registered_connect_applies_setup_before_completion`,
+  `connect_setup_refuses_unsupported_options_before_connect` and
+  `connect_setup_failure_reports_the_live_connection` and
+  `canceled_connect_setup_only_applies_on_success`.
+- [ ] Run `graph_waits_for_connect_setup_before_starting_dependents`
+  to check that setup failure prevents dependent graph nodes from starting.
 
-## 2. Settle IOCP DNS cancellation semantics
+## Windows name resolution
 
-- [ ] Exercise immediate and pending lookups, completion racing cancellation,
-  repeated lookups and teardown using controlled fixtures on native Windows.
-  Verify that each accepted lookup gets one terminal event, output buffers
-  stay owned through completion, and cancelling one lookup cannot affect
-  another.
-- [ ] Establish what protects the cancellation handle if completion wins
-  before the cancel call. Microsoft's invalid-handle result covers completed
-  requests, and the documented lifetime ends at completion. Stress tests
-  can detect failures, but cannot establish a lifetime guarantee. If the
-  guarantee cannot be established, revise the implementation or classify
-  the route under the [opt-in policy](../AGENTS.md#18-opt-ins). Update the
-  [IOCP source contract](../src/sys/iocp.rs), coverage and quirks together.
+IOCP discards canceled results when it consumes the completion packet.
+Winsock's optional cancel handle expires at callback entry. The engine
+keeps the lookup record until the packet arrives and frees the result list
+before returning a terminal event.
 
-[Microsoft lookup contract](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw) ·
-[Microsoft cancellation contract](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexcancel)
+- [ ] Run `canceled_lookup_cannot_discard_another_slots_result` on Windows.
+- [ ] With a controlled resolver, exercise synchronous return, a delayed
+  callback, a callback already queued when cancellation arrives, a timeout
+  and scope teardown with work pending. Check one terminal event per lookup,
+  slot reuse and empty canceled output.
 
-## 3. Extend the Linux raw command path
+[Microsoft lookup contract](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw)
 
-- [ ] Compare ring-wide `IORING_SETUP_SQE128` and mixed-width support against
-  the kernels and Rust bindings Charon targets. Choose one capability-probed
-  path for the first slice. Preserve existing 16-byte command behavior and
-  reject large commands intact when the necessary mode is unavailable.
-- [ ] Keep the new route behind the existing T3 gate. Check payload bounds,
-  slot and queue accounting, kernel ownership of any attached buffer,
-  cancellation and teardown. Pin the ABI layout and run a non-destructive
-  native command on a compatible test device before marking the route built.
+## Linux mixed-width raw commands
 
-[Linux io_uring UAPI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/io_uring.h)
+The hazmat constructor `uring_cmd128` uses `IORING_OP_URING_CMD128` when a
+mixed-width ring and the opcode are available. Ring-wide
+`IORING_SETUP_SQE128` also marks short commands as wide for the target
+driver. Mixed width preserves the original command ABI. A wide submission
+reserves two adjacent slots and pads at wrap with a completion-free NOP.
+
+- [ ] With `--cfg charon_hazmat`, run
+  `uring_mixed_width_commands_keep_their_own_completions` on a kernel with
+  the mixed-width opcode. The read-only socket command must return the
+  datagram size. Exercise staged and eager submission, ring wrap and
+  preserved 16-byte commands.
+- [ ] Run the same test on a kernel without the mixed-width opcode and
+  confirm intact rejection. On a capable kernel, cancel or drain a wide
+  command and confirm the attached buffer stays held through its CQE.
+
+[Linux SQE layout](https://github.com/torvalds/linux/blob/master/include/uapi/linux/io_uring.h) ·
+[Linux command lowering](https://github.com/torvalds/linux/blob/master/io_uring/uring_cmd.c)

@@ -58,14 +58,20 @@ options are tier 2.
 A socket charon created ends in `Registered<'e, ..>`, and
 the caller no longer holds its descriptor. Post-creation setup follows the same three tiers.
 
-- **`AcceptSetup` (built), `ConnectSetup` (planned).** `AcceptSetup` is
+- **`AcceptSetup`.** `AcceptSetup` is
   carried by `SyscallOp::Accept` (`Option<&'fd AcceptSetup>`, copied at
   submission) and `Engine::submit_accept_stream` (`Option<AcceptSetup>`),
   and applied to each accepted socket before its completion or stream
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
-  side; the peer saw a connection open and close). `ConnectSetup` remains
-  planned on `Connect`.
+  side; the peer saw a connection open and close).
+- **`ConnectSetup`.** On Linux, `SyscallOp::ConnectWithSetup` accepts
+  `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive timing on registered IPv4
+  and IPv6 TCP sockets. The engine applies options after connect and before
+  reporting success. It rejects other fields before connecting. If an option
+  fails, the socket stays connected and earlier options may remain applied,
+  reported as `FailureEffect::Uncertain`. Empty setup uses the plain connect
+  route. Use an operation graph for dependencies that wait for setup.
 - **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
@@ -296,12 +302,12 @@ On a socket or file charon holds, the caller has no descriptor. The raw
 control operations require the gates below. `RawFcntl` (`FcntlCall`,
 `charon::hazmat::unchecked_fcntl` for commands outside the table) and
 `RawIoctl` (`charon::hazmat::ioctl`) and `RawUringCmd`
-(`charon::hazmat::uring_cmd`, io_uring only) are built.
+(`charon::hazmat::uring_cmd` and `uring_cmd128`, io_uring only) are built.
 
 | Operation | Tier | Gate | Why |
 |---|---|---|---|
 | `RawIoctl` | T3 | `unsafe`, `charon_hazmat`, `charon::hazmat` | The driver defines what the argument means, outside charon's view; unverified claim: it touches only the memory the request names, and keeps no pointer |
-| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | as `RawIoctl`; io_uring only | Same claim, asynchronous: an attached buffer stays engine-owned until the terminal completion; unverified claim: the driver touches only the memory the command names, and none after it completes |
+| `RawUringCmd` | T3 | io_uring only, with 16-byte `IORING_OP_URING_CMD` or probed 80-byte `IORING_OP_URING_CMD128` | Same claim, asynchronous: an attached buffer stays engine-owned until the terminal completion; unverified claim: the driver touches only the memory the command names, and none after it completes |
 | `RawFcntl`, command in charon's table | T2 | `unsafe fn` for a pointer argument (`FcntlCall::pointer`); none and integer arguments are safe | The command set is closed per system; the table gives each pointer argument's direction and size, checked at submit (Kani over the table); the caller vouches the memory stays valid until the terminal completion |
 | `RawFcntl`, command not in the table | T3 | as `RawIoctl` | Same reason as `RawIoctl` |
 

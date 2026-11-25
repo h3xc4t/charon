@@ -1527,6 +1527,166 @@ fn staged_connects_on_registered_sockets() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn registered_connect_applies_setup_before_completion() {
+    use crate::options::ConnectFlags;
+    use rustix::net::sockopt;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
+
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect("connect");
+        assert_eq!(engine.unregister(id).expect_err("setup still pending").kind(), ErrorKind::Busy);
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+        assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
+        drop(listener.accept().expect("peer connected"));
+        drop(engine.unregister(id).expect("setup released registration"));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_setup_refuses_unsupported_options_before_connect() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::TCP_FASTOPEN;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect_err("preflight");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            listener.accept().expect_err("no connection").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let setup = ConnectSetup::new();
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect("empty setup");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        drop(listener.accept().expect("peer connected"));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_setup_failure_reports_the_live_connection() {
+    use crate::options::KeepAlive;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        // Linux rejects more than 127 keepalive probes after enabling keepalive.
+        setup.common.keepalive =
+            Some(KeepAlive { count: core::num::NonZeroU32::new(128), ..KeepAlive::default() });
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect("submit");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
+        );
+        drop(listener.accept().expect("peer connected"));
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(rustix::net::sockopt::socket_keepalive(socket), Ok(true));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canceled_connect_setup_only_applies_on_success() {
+    use crate::options::ConnectFlags;
+    use rustix::net::sockopt;
+
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let ticket = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect("connect");
+        let cookie = ticket.cookie();
+        let _canceling = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, cookie);
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Completed(0) | TerminalOutcome::Canceled(CancelEffect::Uncertain)
+        );
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(
+            sockopt::tcp_nodelay(&socket),
+            Ok(done.outcome == TerminalOutcome::Completed(0))
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn graph_waits_for_connect_setup_before_starting_dependents() {
+    use crate::options::{CommonConnectSetup, KeepAlive};
+
+    const SETUP: ConnectSetup = ConnectSetup {
+        common: CommonConnectSetup {
+            keepalive: Some(KeepAlive {
+                idle: None,
+                interval: None,
+                count: core::num::NonZeroU32::new(128),
+            }),
+            ..CommonConnectSetup::new()
+        },
+        ..ConnectSetup::new()
+    };
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let graph = OpGraph::build(|graph| {
+            let connect = graph.add(
+                SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &SETUP },
+                &[],
+            )?;
+            graph.add(
+                SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both },
+                &[connect],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let done = graph_done(engine, &tickets);
+        core::assert_matches!(
+            done.as_slice(),
+            [
+                Completion {
+                    outcome: TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. },
+                    ..
+                },
+                Completion { outcome: SKIPPED, .. }
+            ]
+        );
+    });
+}
+
 /// A connect that fails at once (wrong address family) is a
 /// completion, not a rejection, on readiness backends too.
 #[test]
