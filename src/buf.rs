@@ -449,51 +449,19 @@ pub unsafe trait CpuWritable: CpuAccessible {}
 /// It has no address, so no accessor:
 ///
 /// ```compile_fail,E0599
-/// # #[cfg(unix)] {
-/// use std::fs::File;
-/// use std::os::fd::AsFd;
-/// use charon::buf::{HandleSource, IoBuf, OpaqueSource};
-/// use charon::op::BorrowedDescriptor;
+/// use charon::buf::{HandleSource, IoBuf};
 ///
-/// struct FileRange(File, usize);
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for FileRange {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl HandleSource for FileRange {
-///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
-///     fn offset(&self) -> u64 { 0 }
-/// }
-///
-/// fn peek(buf: &IoBuf<FileRange, charon::state::Completed>) -> &[u8] {
+/// fn peek<F: HandleSource>(buf: &IoBuf<F, charon::state::Completed>) -> &[u8] {
 ///     buf.as_slice() // the bytes are in the file, not at an address
 /// }
-/// # }
 /// ```
 ///
 /// and no engine takes it, since every operation needs an address:
 ///
 /// ```compile_fail,E0277
-/// # #[cfg(unix)] {
-/// use std::fs::File;
-/// use std::os::fd::AsFd;
-/// use charon::buf::{HandleSource, OpaqueSource};
-/// use charon::op::BorrowedDescriptor;
+/// use charon::buf::HandleSource;
 ///
-/// struct FileRange(File, usize);
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for FileRange {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl HandleSource for FileRange {
-///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
-///     fn offset(&self) -> u64 { 0 }
-/// }
-///
-/// fn run(engine: &charon::engine::Engine<'_, FileRange>) {}
-/// # }
+/// fn run<F: HandleSource>(engine: &charon::engine::Engine<'_, F>) {}
 /// ```
 ///
 /// Memory with an address is not reached through a descriptor:
@@ -783,26 +751,12 @@ mod sealed {
 /// since the buffer may be either, and only [`OpaqueSource`] is left:
 ///
 /// ```compile_fail,E0277
-/// # #[cfg(unix)] {
-/// use std::fs::File;
-/// use std::os::fd::AsFd;
-/// use charon::buf::{HandleSource, Heap, OpaqueSource};
-/// use charon::op::BorrowedDescriptor;
-///
-/// struct FileRange(File, usize);
-/// // SAFETY: (sketch) the value owns the file; the range never changes.
-/// unsafe impl OpaqueSource for FileRange {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl HandleSource for FileRange {
-///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.0.as_fd() }
-///     fn offset(&self) -> u64 { 0 }
-/// }
+/// use charon::buf::{HandleSource, Heap};
 ///
 /// fn by_descriptor<S: HandleSource>() {}
-/// by_descriptor::<charon::buffer_set![Heap, FileRange]>(); // may be a `Heap`
-/// # }
+/// fn mixed<F: HandleSource>() {
+///     by_descriptor::<charon::buffer_set![Heap, F]>(); // may be a `Heap`
+/// }
 /// ```
 #[derive(Debug)]
 pub enum Cons<H, T> {
