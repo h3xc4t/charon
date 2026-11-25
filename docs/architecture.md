@@ -209,10 +209,24 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-- Add opt-in raw descriptor controls. A closed per-system command table and
-  engine-state guards constrain `RawFcntl`. Unknown commands, raw ioctls and
-  io_uring commands need the stronger unsafe gate. Expose portable results
-  through typed operations when available.
+Implement raw descriptor controls in three commits. Use typed operations for
+results available across platforms.
+
+1. Add T2 `RawFcntl` for commands in `src/sys/fcntl.rs`. Wire the operation
+   kind, operation, completion, held state and driver request. Document the
+   caller's argument-memory validity obligation on the unsafe constructor.
+   At submission, reject `GuardedEngineState` commands. Keep blocking commands
+   off Inline and require the P8 opt-in for pool execution. Update the coverage
+   table, coverage matrix and quirks catalogue.
+2. Gate unknown fcntl commands and `RawIoctl` behind unsafe T3 APIs in
+   `charon::hazmat` and `--cfg charon_hazmat`. Document their unverified
+   contracts and the unsafe boundary. Run Clippy and cross-target checks
+   with the gate enabled.
+3. Implement T3 `RawUringCmd` via `IORING_OP_URING_CMD`. Retain its buffer
+   through terminal completion. Report `Unsupported` on other backends.
+
+Test each stage on every applicable Linux primary and type-check kqueue and IOCP.
+
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated
