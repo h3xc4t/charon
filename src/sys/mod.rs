@@ -253,15 +253,21 @@ impl Transfer {
     not(any(target_os = "linux", kqueue)),
     expect(dead_code, reason = "no readiness driver on this target")
 )]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
+#[cfg_attr(
+    not(any(target_os = "linux", darwin_msg_nosignal)),
+    expect(
+        clippy::large_enum_variant,
+        reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
+    )
 )]
 pub(crate) enum Attempt {
     /// Move bytes.
     Transfer(Transfer, RawBuf),
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
+    /// Send a UDP datagram without blocking.
+    #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+    SendMsg(SendMsg),
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -281,8 +287,22 @@ impl Attempt {
             Self::Vectored { direction, .. } => direction,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
+            #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+            Self::SendMsg(_) => Direction::Write,
         }
     }
+}
+
+/// The bounded data and metadata for a datagram send.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(any(target_os = "linux", darwin_msg_nosignal)),
+    expect(dead_code, reason = "other drivers decline SendMsg")
+)]
+pub(crate) struct SendMsg {
+    pub(crate) bufs: Option<RawBufs>,
+    pub(crate) destination: Option<core::net::SocketAddr>,
+    pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
 }
 
 /// A descriptor registered with the engine.
@@ -571,6 +591,10 @@ pub(crate) enum Request<'a> {
     Send {
         target: Target<'a>,
         buf: RawBuf,
+    },
+    SendMsg {
+        target: Target<'a>,
+        message: SendMsg,
     },
     SendZeroCopy {
         target: Target<'a>,
@@ -933,6 +957,10 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
+            #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+            Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
+            #[cfg(not(any(target_os = "linux", darwin_msg_nosignal)))]
+            Self::SendMsg { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -996,6 +1024,7 @@ impl<'a> Request<'a> {
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,

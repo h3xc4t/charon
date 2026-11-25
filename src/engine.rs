@@ -389,6 +389,7 @@ enum Held<S: KernelSource, P: Phase> {
     },
     Recv(IoBuf<S, InFlight<P>>),
     Send(IoBuf<S, InFlight<P>>),
+    SendMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     Socket,
     Accept {
@@ -497,6 +498,9 @@ impl<S: KernelSource> Held<S, Running> {
             },
             SyscallOp::Recv { buf, .. } => Self::Recv(buf.submit()),
             SyscallOp::Send { buf, .. } => Self::Send(buf.submit()),
+            SyscallOp::SendMsg { bufs, .. } => {
+                Self::SendMsg(bufs.into_iter().map(IoBuf::submit).collect())
+            }
             SyscallOp::SendZeroCopy { buf, .. } => Self::SendZeroCopy(buf.submit()),
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
@@ -581,6 +585,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::WriteDirect { .. }
             | SyscallOp::Recv { .. }
             | SyscallOp::Send { .. }
+            | SyscallOp::SendMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
@@ -637,6 +642,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             Self::Recv(buf) => Held::Recv(buf.cancel()),
             Self::Send(buf) => Held::Send(buf.cancel()),
+            Self::SendMsg(bufs) => Held::SendMsg(bufs.into_iter().map(IoBuf::cancel).collect()),
             Self::SendZeroCopy(buf) => Held::SendZeroCopy(buf.cancel()),
             Self::Socket => Held::Socket,
             Self::Accept { setup } => Held::Accept { setup },
@@ -708,6 +714,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendMsg(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
@@ -761,6 +768,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv(_) | Self::HandoffRecv => SyscallOpKind::Recv,
             Self::Send(_) | Self::HandoffSend => SyscallOpKind::Send,
+            Self::SendMsg(_) => SyscallOpKind::SendMsg,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
@@ -819,6 +827,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendMsg(_)
             | Self::SendZeroCopy(_)
             | Self::Connect(_)
             | Self::Bind
@@ -892,6 +901,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendMsg(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
@@ -971,6 +981,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::WritevDirect { .. }
             | Self::Recv(_)
             | Self::Send(_)
+            | Self::SendMsg(_)
             | Self::SendZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
@@ -1066,6 +1077,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::WriteDirect(buf) => Done::WriteDirect(unsafe { buf.complete() }),
             // SAFETY: forwarded from the caller.
             Self::Send(buf) => Done::Send(unsafe { buf.complete() }),
+            Self::SendMsg(bufs) => {
+                // SAFETY: forwarded from the caller, for every source segment.
+                Done::SendMsg(bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect())
+            }
             // SAFETY: forwarded from the caller; the driver reports a
             // zero-copy send only after the kernel's release notification.
             Self::SendZeroCopy(buf) => Done::SendZeroCopy(unsafe { buf.complete() }),
@@ -1375,6 +1390,10 @@ impl Expect {
             | Request::Writev { bufs, .. }
             | Request::ReadvDirect { bufs, .. }
             | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
+            Request::SendMsg { message, .. } => Self::Bytes(match message.bufs {
+                Some(bufs) => bufs.total_bytes(),
+                None => 0,
+            }),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { out, .. } => Self::Bytes(out.len),
@@ -1783,6 +1802,9 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
             Done::WritevDirect(bufs.into_iter().map(IoBuf::unsent).collect())
         }
         SyscallOp::Send { buf, .. } => Done::Send(buf.unsent()),
+        SyscallOp::SendMsg { bufs, .. } => {
+            Done::SendMsg(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
         SyscallOp::Socket { .. } => Done::Socket(None),
         SyscallOp::Accept { .. } => Done::Accept(None),
@@ -6235,6 +6257,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::WriteDirect(_)
             | Done::Recv(_)
             | Done::Send(_)
+            | Done::SendMsg(_)
             | Done::SendZeroCopy(_)
             | Done::Socket(_)
             | Done::Accept(_)
@@ -6872,6 +6895,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::WritevDirect { target, .. }
         | Request::Recv { target, .. }
         | Request::Send { target, .. }
+        | Request::SendMsg { target, .. }
         | Request::SendZeroCopy { target, .. }
         | Request::Accept { target }
         | Request::AcceptMultishot { target }
@@ -6996,6 +7020,13 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Send { target, ref buf } => {
             Request::Send { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
+        }
+        SyscallOp::SendMsg { target, ref bufs, destination, packet_info } => {
+            let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
+            Request::SendMsg {
+                target: resolve(files, target)?,
+                message: crate::sys::SendMsg { bufs: raw, destination, packet_info },
+            }
         }
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
@@ -8054,6 +8085,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::WritevDirect { .. }
             | SyscallOp::Recv { .. }
             | SyscallOp::Send { .. }
+            | SyscallOp::SendMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
@@ -9512,6 +9544,7 @@ mod tests {
                     K::Connect,
                     K::Bind,
                     K::Send,
+                    K::SendMsg,
                     K::Recv,
                     K::Shutdown,
                     K::CopyFileRange,

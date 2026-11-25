@@ -164,6 +164,8 @@ flat_enum! {
         Listen,
         /// Send on a socket.
         Send,
+        /// Send a vectored UDP datagram with an optional destination and packet info.
+        SendMsg,
         /// Receive on a socket.
         Recv,
         /// Receive multiple chunks in a stream.
@@ -978,6 +980,22 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Send one IPv4 or IPv6 UDP datagram. The buffers are read in order
+    /// and returned at completion. An empty list sends an empty datagram.
+    ///
+    /// A zero-length segment or a total larger than `u32::MAX` is
+    /// rejected with [`ErrorKind::InvalidInput`]. Unsupported socket
+    /// types and address-family mismatches are rejected before sending.
+    SendMsg {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or `None` to use the socket's connected peer.
+        destination: Option<core::net::SocketAddr>,
+        /// Optional source address and interface control.
+        packet_info: Option<crate::net::SendPacketInfo>,
     },
     /// [`Send`](Self::Send), with the kernel reading `buf` in place
     /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
@@ -1832,6 +1850,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
                 SyscallOp::Send { target: t, buf }
             }
+            Self::SendMsg { target, bufs, destination, packet_info } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::SendMsg { target, bufs, destination, packet_info });
+                };
+                SyscallOp::SendMsg { target, bufs, destination, packet_info }
+            }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::SendZeroCopy { target, buf });
@@ -2012,6 +2036,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::WritevDirect { .. }
             | Self::Recv { .. }
             | Self::Send { .. }
+            | Self::SendMsg { .. }
             | Self::SendZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
@@ -2061,6 +2086,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::WritevDirect { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
+            | Self::SendMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
@@ -2126,6 +2152,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
@@ -2221,6 +2248,8 @@ pub enum Done<S: KernelSource> {
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
     Send(IoBuf<S, Completed>),
+    /// The datagram's source buffers, in their original order and state.
+    SendMsg(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
     /// The send buffer, unchanged, once the kernel no longer reads it.
     SendZeroCopy(IoBuf<S, Completed>),
     /// The new socket, or `None` if the operation failed or was cancelled

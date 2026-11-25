@@ -83,6 +83,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `SendMsg` | – | – | P | N | – | – | N | P | – | – | P | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
@@ -115,17 +116,17 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `AsyncCancel`
 - `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`
-- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`
+- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`
+- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
 - `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
+- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
 ## Inventory
@@ -288,7 +289,8 @@ not operations.
 | `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
 | `WaitCommEvent` | no kind yet |
 | `WSARecvFrom`, `WSASendTo` | no kind yet |
-| `WSASendMsg` (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG` | no kind yet |
+| `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` (planned on Windows) |
+| `LPFN_WSARECVMSG` | no kind yet |
 | `LPFN_DISCONNECTEX` | no kind yet |
 | `LPFN_TRANSMITPACKETS` | no kind yet |
 | `WSAIoctl` | no kind yet |

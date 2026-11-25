@@ -513,6 +513,10 @@ it supports (`docs/sockets.md`):
   `Uncertain`. Test: `unix_domain::a_full_backlog_fails_the_connect_at_once`.
   Intel macOS and the other BSDs are *unverified*.
   [Linux `unix(7)`](https://man7.org/linux/man-pages/man7/unix.7.html)
+- **Empty UDP message:** Darwin returns `EMSGSIZE` from `sendmsg` with
+  zero iovecs. `SendMsg` passes one zero-length iovec for an empty
+  payload so it sends an empty datagram on Darwin and Linux.
+  Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
 - **Unix-domain path lookup during `submit`:** see Q12.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with

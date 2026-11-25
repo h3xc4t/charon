@@ -70,6 +70,12 @@ environmental probe permits the next route. Reject an impossible configuration.
 `active_backends` and `supports` expose the result. The [coverage matrix](coverage.md)
 records native, planned, refused and absent routes and their opt-in tiers.
 
+`SendMsg` keeps source buffers in the engine slot and a bounded copy of
+their descriptors with the readiness request. The driver validates the
+UDP socket before arming it. Each `sendmsg` attempt borrows stack-local
+address and control records for the duration of the syscall. The
+[socket catalogue](sockets.md) specifies the available routes.
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per

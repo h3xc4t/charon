@@ -9,6 +9,11 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
 - [ ] On Unix, queue a datagram carrying `SCM_RIGHTS` and confirm ordinary `RecvMsg` rejects it without consuming the datagram or increasing the receiver's open descriptor count.
 - [ ] Verify empty datagrams, short buffers, truncated/malformed control data, cancellation, delayed zero-copy release and resource cleanup. Compare ordinary and zero-copy semantics on capable and declining routes.
 
+- [x] Send ordinary typed IPv4 and IPv6 UDP messages through Linux epoll
+  and macOS kqueue. Support a connected peer or explicit destination,
+  source packet info, bounded payload segments, empty datagrams and
+  cancellation before readiness.
+
 ## Native UDP baseline
 
 Use loopback IPv4 and IPv6 with the packet-info socket option enabled.

@@ -603,6 +603,7 @@ pub(crate) fn perform_blocking(
         | Request::MemMap { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }

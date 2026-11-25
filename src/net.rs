@@ -9,6 +9,15 @@
 
 use crate::error::Error;
 
+/// IPv4 or IPv6 source information for one UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SendPacketInfo {
+    /// Source address. An unspecified address leaves selection to the kernel.
+    pub source: core::net::IpAddr,
+    /// Outgoing interface, if selected by the caller.
+    pub interface: Option<core::num::NonZeroU32>,
+}
+
 /// Where a socket binds or connects to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

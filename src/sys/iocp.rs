@@ -1084,6 +1084,7 @@ impl DriverTrait for Driver<'_> {
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
+            | Request::SendMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

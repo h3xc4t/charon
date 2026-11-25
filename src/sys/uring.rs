@@ -1090,6 +1090,7 @@ impl<'env> Driver<'env> {
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
             | Request::Bind { .. }
+            | Request::SendMsg { .. }
             | Request::Listen { .. } => {
                 return Err(Start::Declined);
             }
@@ -1784,6 +1785,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
@@ -1881,6 +1883,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
+        | K::SendMsg
         | K::Listen => None,
     }
 }
@@ -1956,6 +1959,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
@@ -2033,6 +2037,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }

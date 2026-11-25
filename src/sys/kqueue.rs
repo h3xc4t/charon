@@ -534,7 +534,7 @@ impl DriverTrait for Driver<'_> {
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
         // Older Apple deployment ABIs cannot suppress SIGPIPE on a send.
-        if kind == SyscallOpKind::Send
+        if matches!(kind, SyscallOpKind::Send | SyscallOpKind::SendMsg)
             && cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))
         {
             return false;

@@ -1123,6 +1123,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::Write(_)
         | Done::Recv(_)
         | Done::Send(_)
+        | Done::SendMsg(_)
         | Done::SendZeroCopy(_)
         | Done::Connect
         | Done::Bind
@@ -3332,6 +3333,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (readiness
                         && kind == K::Send
                         && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
+                    || (readiness && kind == K::SendMsg && cfg!(darwin_msg_nosignal))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
@@ -4194,3 +4196,6 @@ fn linux_refuses_a_vnode_watch_intact() {
         core::assert_matches!(rejected.op, SyscallOp::WatchVnode { events, .. } if events.is_all());
     });
 }
+
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+mod datagram_messages;

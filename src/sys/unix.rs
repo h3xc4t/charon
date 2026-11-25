@@ -5,6 +5,9 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+mod message;
+
 use core::ffi::CStr;
 use core::ptr::NonNull;
 use std::os::fd::BorrowedFd;
@@ -894,6 +897,7 @@ pub(crate) fn perform_blocking(
         | Request::WatchVnode { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
@@ -1489,6 +1493,11 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
+        #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+        Attempt::SendMsg(ref msg) => {
+            message::check(fd, msg)?;
+            Ok(Readiness::Ready(None))
+        }
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -1900,6 +1909,8 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
+        #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+        Attempt::SendMsg(ref msg) => message::send(fd, msg),
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }
@@ -2153,6 +2164,7 @@ pub(crate) fn perform_ready(
         | Request::WriteDirect { .. }
         | Request::ReadvDirect { .. }
         | Request::WritevDirect { .. }
+        | Request::SendMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }

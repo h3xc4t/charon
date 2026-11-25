@@ -86,6 +86,7 @@ impl Inline {
             | Request::MemMap { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
+            | Request::SendMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
@@ -292,6 +293,7 @@ impl Driver for Inline {
             | Request::MemMap { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
+            | Request::SendMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }

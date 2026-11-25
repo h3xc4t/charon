@@ -21,6 +21,15 @@ family/type pair is valid, so no compile-time pairing is needed yet.
 Windows `AF_UNIX` and all other families and socket types below are
 planned.
 
+`SendMsg` sends one IPv4 or IPv6 UDP datagram through Linux epoll or
+macOS kqueue on a macOS 11 or newer deployment. It accepts up to
+`MAX_IOV` payload segments, an explicit destination or connected peer,
+and optional source address and interface packet info. An empty list
+sends a zero-byte datagram. The engine checks socket family, type and
+protocol before submission, and returns source buffers unchanged at
+completion. Linux io_uring, the other readiness targets and Windows
+message sends are planned.
+
 ## 1. Socket families by operating system
 
 | OS | Supported socket families (`AF_*`) | Raw Layer-2 sockets | CAN sockets | Notes |
