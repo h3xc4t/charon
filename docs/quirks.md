@@ -709,7 +709,7 @@ its own. An abstract name has no path and is not affected.
 | `Quirks::UNIX_PATH_CONNECT_MAY_BLOCK` | The primary connects to paths as to any address | A stalled lookup holds the engine thread inside the call that started the connect |
 
 The gate is in the engine, before any primary sees the request, and covers
-linked submissions too. Both sides are tested on Linux io_uring and epoll
+linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both sides are tested on Linux io_uring and epoll
 and on FreeBSD kqueue (`unix_domain::a_path_connect_needs_q12`); the
 abstract-name connect without the flag on Linux
 (`an_abstract_name_connects_without_q12`). macOS kqueue is unverified.

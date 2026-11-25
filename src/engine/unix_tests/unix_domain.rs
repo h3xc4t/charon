@@ -329,3 +329,37 @@ fn an_address_of_the_other_family_fails() {
         }
     });
 }
+
+/// The Q12 gate covers linked submissions: without the flag a chain
+/// holding a path connect comes back whole; with it, the chain runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linked_path_connect_needs_q12() {
+    // A chain borrows for `'static`.
+    static ADDRESS: std::sync::OnceLock<UnixAddress> = std::sync::OnceLock::new();
+    let scratch = Scratch::new("unix-q12-chain");
+    let path = scratch.path.join("chain.sock");
+    let address = ADDRESS.get_or_init(|| UnixAddress::path(&path).expect("address"));
+    let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+    each(&[URING | BackendMask::INLINE], |engine| {
+        let socket = unix_socket(engine, SocketType::Stream);
+        let client = engine.register(socket).expect("register");
+        let op = SyscallOp::Connect { target: client.into(), address: address.into() };
+        let rejected = engine.submit_chain([op]).expect_err("Q12 not set");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.ops,
+            [SyscallOp::Connect { address: a, .. }] if a == address.into()
+        );
+        assert_eq!(engine.in_flight(), 0);
+    });
+    each_q12(&[URING | BackendMask::INLINE], |engine| {
+        let socket = unix_socket(engine, SocketType::Stream);
+        let client = engine.register(socket).expect("register");
+        let op = SyscallOp::Connect { target: client.into(), address: address.into() };
+        let _tickets = engine.submit_chain([op]).expect("linked");
+        let done = only(engine);
+        core::assert_matches!(done.done, Done::Connect);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+    });
+}
