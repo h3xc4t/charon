@@ -2533,8 +2533,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Anything with a route into [`OwnedDescriptor`] is accepted: `std`'s
     /// files, sockets and pipes, and through them socket2, mio and tokio
     /// (`into_std`). On Windows that is an `OwnedHandle` or an
-    /// `OwnedSocket`; a socket must be overlapped, as `std`'s are, and
-    /// closes with `closesocket`. macOS reads the listener
+    /// `OwnedSocket`; a socket must be an overlapped IPv4 or IPv6 stream
+    /// socket, as `std`'s TCP sockets are, and closes with `closesocket`.
+    /// macOS reads the listener
     /// flag from the socket's process metadata. Where that query is
     /// unavailable on Apple, a stream socket is classified as `Sequential`.
     /// [`register_as`](Self::register_as) also accepts a stream socket with
@@ -2551,15 +2552,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// found, as readiness primaries do for pipes and terminals.
     ///
     /// On Windows this associates the handle with the engine's completion
-    /// port, which is what lets that port serve it; the association is
-    /// permanent, even after [`unregister`](Self::unregister).
+    /// port, which is what lets that port serve it, until
+    /// [`unregister`](Self::unregister) or [`detach`](Self::detach)
+    /// removes the association (Windows 8.1 or later), so the handle can
+    /// be registered again, here or with another engine.
     ///
     /// # Errors
     ///
     /// Returns the descriptor if the table is full ([`ErrorKind::Busy`]),
     /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
     /// link opened with `O_PATH`, say), the system refuses to say what it
-    /// is, or the backend refuses it.
+    /// is, or the backend refuses it. On Windows any socket other than an
+    /// IPv4 or IPv6 stream socket is [`ErrorKind::Unsupported`].
     pub fn register(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
@@ -2696,7 +2700,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // it was. The primary's step can fail only on io_uring, which
         // changes no mode, so nothing restored ever needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
-        self.primary.unregister(registered.attachment)?;
+        self.primary.unregister(registered.attachment, &registered.descriptor)?;
         self.files
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
@@ -2722,9 +2726,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// primary (io_uring's hold the kernel's reference, which
     /// `unregister` does not wait for; a detach does, so no operation of
     /// this engine runs on it once another engine has it), or the
-    /// kernel's error. On Windows, a handle associated with
-    /// the completion port stays with it ([`ErrorKind::Unsupported`]):
-    /// the association is permanent. The descriptor then stays registered.
+    /// kernel's error. The descriptor then stays registered.
     pub fn detach<'p, K: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -2742,10 +2744,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // engine's, so the count is what sees them.
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
-        #[cfg(windows)]
-        (registered.attachment != crate::sys::Attachment::Associated)
-            .ok_or(Error::new(ErrorKind::Unsupported))?;
-        self.primary.unregister(registered.attachment)?;
+        self.primary.unregister(registered.attachment, &registered.descriptor)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
         let (mode, inline, medium, direct) =

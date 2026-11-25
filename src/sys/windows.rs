@@ -210,23 +210,23 @@ pub(crate) fn classify(
     Ok(ResourceKind::Sequential)
 }
 
-/// A pipe, or a socket by `SO_TYPE` and `SO_ACCEPTCONN`.
+/// A pipe, or an IPv4 or IPv6 stream socket by `SO_ACCEPTCONN`; any
+/// other socket is `Unsupported`.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
-    use windows_sys::Win32::Networking::WinSock::{
-        SO_ACCEPTCONN, SO_TYPE, SOCK_SEQPACKET, SOCK_STREAM, WSAENOTSOCK,
-    };
-    let socket_type = match socket_option(handle, SO_TYPE) {
-        Ok(value) => value,
+    use windows_sys::Win32::Networking::WinSock::{SO_ACCEPTCONN, SO_TYPE, WSAENOTSOCK};
+    match socket_option(handle, SO_TYPE) {
+        Ok(_) => {}
         Err(error) if error.os_code() == WSAENOTSOCK => return Ok(ResourceKind::Sequential),
         Err(error) => return Err(error),
-    };
-    if socket_type != SOCK_STREAM && socket_type != SOCK_SEQPACKET {
-        return Ok(ResourceKind::Datagram);
+    }
+    // Charon routes IPv4 and IPv6 stream sockets only on Windows.
+    if !ip_stream(handle) {
+        return Err(Error::new(ErrorKind::Unsupported));
     }
     if socket_option(handle, SO_ACCEPTCONN)? != 0 {
         return Ok(ResourceKind::Listener);
     }
-    Ok(if socket_type == SOCK_STREAM { ResourceKind::Sequential } else { ResourceKind::Datagram })
+    Ok(ResourceKind::Sequential)
 }
 
 /// What a zero-byte receive on `handle` means, by `SO_TYPE`.
@@ -242,6 +242,13 @@ pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
         }
         Ok(_) | Err(_) => super::ZeroRead::EndOfStream,
     }
+}
+
+/// Whether `handle` is a socket, by whether it has a `SO_TYPE`. Winsock
+/// must have started, or every handle reads as not a socket.
+pub(crate) fn is_socket(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::SO_TYPE;
+    socket_option(handle, SO_TYPE).is_ok()
 }
 
 /// `getsockopt(SOL_SOCKET, option)` for an integer option.
@@ -405,6 +412,42 @@ pub(crate) fn is_synchronous(handle: HANDLE) -> Option<bool> {
     };
     (result >= 0)
         .then_some(info.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0)
+}
+
+/// Removes a handle's completion-port association, so that it can be
+/// associated again, with the same port or another. Needs Windows 8.1 or
+/// later (`FileReplaceCompletionInformation`) and nothing in flight.
+///
+/// # Errors
+///
+/// The status `NtSetInformationFile` returns, as a Win32 error.
+pub(crate) fn dissociate(handle: BorrowedHandle<'_>) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_COMPLETION_INFORMATION, FileReplaceCompletionInformation, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut status = IO_STATUS_BLOCK::default();
+    // A null port removes the association.
+    let info = FILE_COMPLETION_INFORMATION { Port: ptr::null_mut(), Key: ptr::null_mut() };
+    let len = u32::try_from(size_of::<FILE_COMPLETION_INFORMATION>()).unwrap_or(u32::MAX);
+    // SAFETY: the handle is valid for the duration of the borrow; `status`
+    // is writable and `info` readable for `len` bytes.
+    let result = unsafe {
+        NtSetInformationFile(
+            handle.as_raw_handle(),
+            &raw mut status,
+            (&raw const info).cast(),
+            len,
+            FileReplaceCompletionInformation,
+        )
+    };
+    if result >= 0 {
+        return Ok(());
+    }
+    // SAFETY: a pure status-code translation.
+    Err(Error::from_win32(unsafe { RtlNtStatusToDosError(result) }))
 }
 
 /// Number of bytes in the `USHORT` returned by `FSCTL_GET_COMPRESSION`.

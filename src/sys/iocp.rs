@@ -1,8 +1,8 @@
 //! Windows I/O completion port driver.
 //!
 //! A completion port only receives packets for handles associated with it,
-//! and that association is permanent. So the driver only serves handles the
-//! engine owns: those registered with
+//! and the association lasts until it is removed, which unregistering
+//! does. So the driver only serves handles the engine owns: those registered with
 //! [`Engine::register`](crate::engine::Engine::register) that were opened
 //! for overlapped I/O. Handles opened for synchronous I/O would block in
 //! `ReadFile`, so they are registered without association, and unregistered
@@ -1006,7 +1006,7 @@ mod tests {
     use crate::process::ProcessControlBlock;
 
     #[cfg(charon_hazmat)]
-    fn control_pipe() -> (Arc<OwnedHandle>, std::fs::File) {
+    fn control_pipe() -> (Arc<OwnedDescriptor>, std::fs::File) {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND};
         use windows_sys::Win32::System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS,
@@ -1037,7 +1037,7 @@ mod tests {
         // connected. The call reports ERROR_PIPE_CONNECTED without pending.
         let connected = unsafe { ConnectNamedPipe(raw, &raw mut entry) };
         assert_eq!(check(connected), Err(windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED));
-        (Arc::new(handle), client)
+        (Arc::new(OwnedDescriptor::Handle(handle)), client)
     }
 
     #[cfg(charon_hazmat)]
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(driver.associate(&handle).expect("associate overlapped pipe"));
         let mut bytes = RawArray::<[u8; 2]>::new(1);
         let out = bytes.get(0).expect("two output bytes");
-        let raw = handle.as_raw_handle();
+        let raw = handle.as_handle().as_raw_handle();
         let mut events = VecDeque::new();
         let event = driver.control_event.as_ref().expect("control event").as_raw_handle();
         let mut observed = Ok(());

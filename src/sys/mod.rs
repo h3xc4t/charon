@@ -425,12 +425,20 @@ impl Target<'_> {
     /// pollers need one per operation even for registered targets, since
     /// they key registrations by descriptor number. A registered target's
     /// registration is held too, so it cannot be unregistered meanwhile.
+    ///
+    /// On Windows only an unregistered target gets here, and a socket is
+    /// [`ErrorKind::Unsupported`]: `DuplicateHandle` on a socket bypasses
+    /// its provider, so Windows sockets are registered instead.
     pub(crate) fn duplicate(&self) -> Result<HeldDescriptor, Error> {
         Ok(HeldDescriptor::Owned {
-            // On Windows only an unregistered target, a handle, gets here.
             descriptor: core::cfg_select! {
                 unix => { self.descriptor.try_clone_to_owned()? }
-                windows => { OwnedDescriptor::Handle(self.descriptor.try_clone_to_owned()?) }
+                windows => {{
+                    if os::is_socket(self.descriptor) {
+                        return Err(Error::new(ErrorKind::Unsupported));
+                    }
+                    OwnedDescriptor::Handle(self.descriptor.try_clone_to_owned()?)
+                }}
             },
             _registration: self.registered.map(|registered| Arc::clone(&registered.descriptor)),
         })
@@ -1622,20 +1630,29 @@ impl<'env> Primary<'env> {
     ///
     /// If the kernel refuses; the descriptor then stays registered.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", windows)),
         expect(
             clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
-            reason = "only io_uring's fixed-file table is undone"
+            reason = "only io_uring's fixed-file table and completion ports are undone"
         )
     )]
-    pub(crate) fn unregister(&mut self, attachment: Attachment) -> Result<(), Error> {
+    pub(crate) fn unregister(
+        &mut self,
+        attachment: Attachment,
+        descriptor: &OwnedDescriptor,
+    ) -> Result<(), Error> {
         match (self, attachment) {
             #[cfg(target_os = "linux")]
             (Self::Uring(driver), Attachment::Fixed(slot)) => driver.detach(slot),
-            // A completion-port association is permanent; nothing else
-            // holds anything.
-            _ => Ok(()),
+            // So that the handle can be registered again, here or with
+            // another engine.
+            #[cfg(windows)]
+            (Self::Iocp(_), Attachment::Associated) => os::dissociate(descriptor.as_handle()),
+            _ => {
+                let _: &OwnedDescriptor = descriptor;
+                Ok(())
+            }
         }
     }
 }

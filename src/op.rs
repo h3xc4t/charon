@@ -31,7 +31,7 @@ pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
 /// handle or a socket, each closed the way it needs (`CloseHandle`,
 /// `closesocket`).
 ///
-/// `std`'s files, pipes, child streams and sockets convert into it.
+/// `std`'s files, pipes, child streams and TCP sockets convert into it.
 /// [`Engine::unregister`](crate::engine::Engine::unregister) hands back the
 /// variant that was registered.
 #[cfg(windows)]
@@ -84,8 +84,7 @@ descriptor_from!(Handle:
 descriptor_from!(Socket:
     std::os::windows::io::OwnedSocket,
     std::net::TcpStream,
-    std::net::TcpListener,
-    std::net::UdpSocket
+    std::net::TcpListener
 );
 
 /// Maximum number of buffer segments in a single vectored transfer
@@ -712,7 +711,7 @@ pub enum TargetDescriptor<'e, 'fd> {
     /// closed once `submit` has returned.
     Borrowed(BorrowedDescriptor<'fd>),
     /// A descriptor the engine owns. Required for completion ports on
-    /// Windows, where associating a handle with a port is permanent.
+    /// Windows, which associate the handle with the engine's port.
     Registered(ResourceId<'e>),
 }
 
@@ -999,7 +998,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
-    /// [`Done::Socket`]. Unix only so far.
+    /// [`Done::Socket`]. Windows creates IPv4 and IPv6 stream (TCP)
+    /// sockets, overlapped and not inherited by child processes, and
+    /// rejects any other with [`ErrorKind::Unsupported`], intact.
     ///
     /// With a `setup`, the socket is created and set up during `submit`
     /// (`socket(2)` and `setsockopt(2)` never wait), before anything else
@@ -1078,7 +1079,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local
     /// interface has with
     /// [`ErrorKind::AddressNotAvailable`](crate::error::ErrorKind); a
-    /// failed bind leaves the socket as it was. Unix only so far.
+    /// failed bind leaves the socket as it was. Windows binds IPv4 and
+    /// IPv6 stream sockets to an IP address only.
     Bind {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1093,8 +1095,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
     /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
-    /// it would listen under the kind it was registered as. Unix only so
-    /// far.
+    /// it would listen under the kind it was registered as. Windows
+    /// listens on IPv4 and IPv6 stream sockets only.
     Listen {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,

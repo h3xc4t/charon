@@ -20,7 +20,7 @@ names its exceptions and the caller's obligations in [Operating-system quirks](q
 | P6 | The engine thread performs bounded work apart from explicit waits. Inline accepts only targets known to finish promptly. Readiness drivers check nonblocking status or bound transfers using the platform's guarantees. A blocking kqueue descriptor needs exclusive access or nonblocking mode if another reader can drain it. |
 | P7 | Check access mode before a readiness wait. A transfer incompatible with the descriptor fails immediately. |
 | P8 | Workers accept terminating work by default. Operations that may block indefinitely require a documented opt-in. |
-| P9 | Permanent associations require explicit registration, including Windows pipes and sockets attached to an IOCP. |
+| P9 | Kernel associations require explicit registration, including Windows pipes and sockets attached to an IOCP; unregistering removes the association. |
 | P10 | Execute the requested semantics, including the mechanism when named. Reject incompatible inputs and unavailable routes. Any weaker route requires an explicit opt-in. |
 
 ### Outcomes and limits
