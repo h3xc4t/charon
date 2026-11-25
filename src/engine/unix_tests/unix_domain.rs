@@ -111,12 +111,14 @@ fn a_path_in_use_refuses_the_bind() {
         let first = unix_socket(engine, SocketType::Datagram);
         assert_eq!(bind_unix(engine, &first, &taken), TerminalOutcome::Completed(0));
         let second = unix_socket(engine, SocketType::Datagram);
+        let unbound = rustix::net::getsockname(&second).expect("unbound address");
         core::assert_matches!(
             bind_unix(engine, &second, &taken),
             TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
                 if error.kind() == ErrorKind::AddressInUse
         );
-        assert_eq!(local_path(&second), None, "still unbound");
+        // Darwin can return a padded empty path that rustix's decoder rejects.
+        assert_eq!(rustix::net::getsockname(&second).expect("getsockname"), unbound);
         let free = UnixAddress::path(&scratch.path.join("free.sock")).expect("address");
         assert_eq!(bind_unix(engine, &second, &free), TerminalOutcome::Completed(0));
     });
@@ -228,9 +230,13 @@ fn an_abstract_name_binds_inline() {
 
 /// A listener whose backlog is full fails a non-blocking connect at once
 /// rather than leaving it in progress: Linux with `EAGAIN`, after which
-/// the same socket connects once a slot frees up, FreeBSD with
+/// the same socket connects once a slot frees up, macOS and FreeBSD with
 /// `ECONNREFUSED`. Like any failed connect its effect is `Uncertain`.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    all(target_os = "macos", darwin_msg_nosignal)
+))]
 #[test]
 fn a_full_backlog_fails_the_connect_at_once() {
     each_q12(&pollers(), |engine| {
@@ -238,8 +244,9 @@ fn a_full_backlog_fails_the_connect_at_once() {
         let path = scratch.path.join("full.sock");
         let address = UnixAddress::path(&path).expect("address");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-        rustix::net::listen(&listener, 0).expect("listen");
-        // Backlog 0 admits one connection; the next fills nothing more.
+        // Darwin permits further connects with a zero backlog.
+        let backlog = if cfg!(target_os = "macos") { 1 } else { 0 };
+        rustix::net::listen(&listener, backlog).expect("listen");
         let mut queued = Vec::new();
         loop {
             let client = unix_socket(engine, SocketType::Stream);
