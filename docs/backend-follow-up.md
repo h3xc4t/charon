@@ -22,9 +22,9 @@ This plan covers the remaining core and macOS/BSD work. The
   because UFS can allocate blocks before returning `EFBIG`. See
   [the file-size contract](quirks.md#file-size) and the
   [native reservation results](https://github.com/h3xc4t/charon/pull/13).
-- `CopyFileRange` has an operation and blocking-pool route on Linux.
-  The [syscall wrapper](../src/sys/unix.rs) and
-  [pool dispatch](../src/pool.rs) are Linux-gated. `WatchVnode` is listed
+- `CopyFileRange` has blocking-pool routes on Linux and FreeBSD. The
+  [syscall wrapper](../src/sys/unix.rs) and
+  [pool dispatch](../src/pool.rs) gate it to those two. `WatchVnode` is listed
   as planned for both kqueue columns and has no submittable variant.
 - Hosted CI did not start jobs on the
   [latest audited main run](https://github.com/h3xc4t/charon/actions/runs/45623862082)
