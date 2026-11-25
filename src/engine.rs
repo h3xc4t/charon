@@ -120,8 +120,9 @@ pub struct Config {
     /// this engine starts for itself besides the process's (default zero).
     /// They take the work the process's workers decline, which may wait
     /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
-    /// and raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11). All
-    /// other pool work still goes to the process's queue. Ignored on other
+    /// and raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), and
+    /// any other pool work the process's queue rejects because it is full.
+    /// Other pool work goes to the process's queue first. Ignored on other
     /// blocks, where [`workers`](Self::workers) are the engine's own.
     pub local_workers: usize,
     /// Backends the engine may use. Each one is used only if this build has

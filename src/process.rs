@@ -111,7 +111,9 @@ impl ProcessControlBlock {
     ///
     /// - A full queue rejects a submit with
     ///   [`ErrorKind::Busy`](crate::error::ErrorKind::Busy), also when the
-    ///   engine has free slots: the other engines' jobs fill it too.
+    ///   engine has free slots: the other engines' jobs fill it too. An
+    ///   engine with [`Config::local_workers`](crate::engine::Config::local_workers)
+    ///   runs the job on those instead.
     /// - Jobs of one engine wait behind those of the others.
     /// - The shared workers never run work that may wait without bound,
     ///   even under
