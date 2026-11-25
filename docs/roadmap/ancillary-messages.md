@@ -32,6 +32,13 @@ When the caller requests no control data, report it as unrequested. For
 a requested control buffer, surface the kernel's truncation flag
 independently of payload truncation.
 
+When control storage ends inside IPv4 packet info, both kernels set
+`MSG_CTRUNC`. Linux shortens `cmsg_len` to fit the bytes written. Darwin
+keeps the full length, which can exceed the returned `msg_controllen`.
+Publish packet info only from a complete record within the returned
+bytes and with the full ABI payload size. The datagram payload remains
+available when control data is incomplete.
+
 Admit the exact family, socket type and protocol before staging a
 receive. On Linux use `SO_DOMAIN`, `SO_TYPE` and `SO_PROTOCOL`. macOS can
 reuse the existing `socket_info` call to `PROC_PIDFDSOCKETINFO`. A
