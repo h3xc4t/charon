@@ -93,7 +93,8 @@ provides a kernel address and protection. `HandleSource` names an object
 range by descriptor. CPU reads require initialized memory with no concurrent
 writer. CPU writes require exclusive writable access. Pass kernel-only ranges
 as raw addresses. Buffer sets use a closed enum-like type list. Fixed-buffer
-registration and fixed-file indices are internal lowerings.
+registration and fixed-file indices are internal lowerings. See the planned
+[buffer allocation experiment](buffer-allocation.md) for graph handoffs.
 
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns
 address space and tracks the mapping state of each granule. Operations on a
