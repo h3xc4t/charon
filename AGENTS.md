@@ -1,6 +1,8 @@
 # Charon agent guide
 
-Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md). Search symbols with `rg`; source defines signatures and tables.
+Charon routes completion-based syscalls. Read [architecture](docs/architecture.md) before changing behaviour and update it with the change. Follow [Rust guidelines](docs/rust-guidelines.md) subject to §0. Use the relevant catalogue: [OS quirks and promises](docs/quirks.md), [typed options](docs/options.md), [socket families and handle passing](docs/sockets.md), [backend coverage](docs/coverage.md), [proofs](docs/verification.md), [release](docs/releasing.md). Source defines signatures and tables.
+
+Prefer the language server (LSP) for code navigation, including definitions, references and symbol searches. When the LSP is unavailable or cannot answer the query, use `rg` for text or `rg --files` for paths. Skip `grep`.
 
 ## 0. Project overrides
 Use std for OS resources and threads, core/alloc paths where available. Size Box/Vec/VecDeque at engine startup; heapless for constant bounds. No hash collections for operation state. Arc only for shared descriptor lifetime, remote state or task wakers; single-thread task drivers may use Rc/RefCell. Unwind through scoped teardown. Use the crate's normalized Error. Stable rustfmt, Clippy nesting threshold four, scoped test expectations with reasons.
