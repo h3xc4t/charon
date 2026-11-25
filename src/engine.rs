@@ -4974,7 +4974,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// On Linux `io_uring`, uses `IORING_OP_ACCEPT` with
     /// `IORING_ACCEPT_MULTISHOT` (transparently falling back to single-shot
     /// re-arming if the kernel returns `EINVAL` or the opcode is declined). On
-    /// readiness backends, transparently re-arms single-shot `Accept`
+    /// readiness backends and the Windows completion port, transparently
+    /// re-arms single-shot `Accept`
     /// operations while delivering events through [`next_stream_event`](Self::next_stream_event)
     /// and [`wait_stream_event`](Self::wait_stream_event).
     ///

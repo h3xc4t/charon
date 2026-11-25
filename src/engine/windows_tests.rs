@@ -1101,6 +1101,7 @@ fn a_pending_connect_cancels_and_drains() {
         let ticket = engine
             .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
             .expect("connect");
+        assert!(engine.reap().is_none(), "the refusal takes seconds");
         let ticket = engine.cancel(ticket);
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
@@ -1124,6 +1125,11 @@ fn an_accept_stream_runs_on_the_completion_port() {
     each(&POLLERS, |engine| {
         let listener = std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind");
         let address = listener.local_addr().expect("address");
+        let borrowed =
+            OwnedDescriptor::from(std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind"));
+        let error =
+            engine.submit_accept_stream(borrowed.as_handle().into(), None).expect_err("borrowed");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
         let id = engine.register_as::<crate::resource::Listener>(listener).expect("listener").id();
         let ticket = engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
         assert_eq!(ticket.kind(), StreamKind::Accept);
