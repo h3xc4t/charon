@@ -79,6 +79,12 @@ This plan covers the remaining core and macOS/BSD work. The
 - [ ] Define the typed `WatchVnode` request and completion, including
   event flags, coalescing and what happens when watched access is revoked.
   Use `EVFILT_VNODE` for the initial native macOS and FreeBSD routes.
+- [ ] Reserve each active `(kevent.ident, EVFILT_VNODE)` key before registration.
+  Reject a second request for the same key with `Busy` and return it intact.
+  Keep the key reserved through terminal watch cleanup. Test that a duplicate
+  cannot replace the first watch and that canceling an accepted watch on a
+  different key leaves the other accepted watch deliverable. Verify that a
+  new request for the original key succeeds after cleanup.
 - [ ] Retain the watched descriptor through completion. Test that event
   delivery, cancellation and teardown release the watch exactly once and
   that stale events cannot complete a reused slot. Exercise rename, delete
