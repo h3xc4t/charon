@@ -733,6 +733,13 @@ mod unix {
             return;
         }
         #[cfg(target_os = "freebsd")]
+        if let Ok(arg) = std::env::var("CHARON_TEST_COPY_PRIMARY") {
+            let (name, backends) =
+                primaries.into_iter().find(|(name, _)| *name == arg).expect("child primary");
+            copy_at_limit(name, backends);
+            return;
+        }
+        #[cfg(target_os = "freebsd")]
         if let Ok(arg) = std::env::var("CHARON_TEST_RESERVE_PRIMARY") {
             let (name, backends) =
                 primaries.into_iter().find(|(name, _)| *name == arg).expect("child primary");
@@ -754,6 +761,12 @@ mod unix {
                 "{name}: default disposition"
             );
             #[cfg(target_os = "freebsd")]
+            assert_eq!(
+                child("CHARON_TEST_COPY_PRIMARY", name).signal(),
+                Some(libc::SIGXFSZ),
+                "{name}: file-range copy with default disposition"
+            );
+            #[cfg(target_os = "freebsd")]
             if ufs {
                 assert_eq!(
                     child("CHARON_TEST_RESERVE_PRIMARY", name).signal(),
@@ -767,6 +780,11 @@ mod unix {
             assert!(
                 child("CHARON_TEST_FSIZE_PRIMARY", name).success(),
                 "{name}: inherited ignored disposition"
+            );
+            #[cfg(target_os = "freebsd")]
+            assert!(
+                child("CHARON_TEST_COPY_PRIMARY", name).success(),
+                "{name}: file-range copy with inherited ignored disposition"
             );
             #[cfg(target_os = "freebsd")]
             if ufs {
@@ -795,6 +813,59 @@ mod unix {
             let buf = write_at_limit(engine, &target, name);
             set_limit(libc::RLIMIT_FSIZE, old);
             write_after_limit(engine, &target, name, buf);
+        })
+        .expect("engine");
+    }
+
+    /// A file-range copy crossing `RLIMIT_FSIZE` completes short at the
+    /// limit; one starting at the limit fails with `LimitReached` and
+    /// `NoEffect`. With `SIGXFSZ` at its default, the crossing copy ends
+    /// the process, as a write does.
+    #[cfg(target_os = "freebsd")]
+    fn copy_at_limit(name: &str, backends: BackendMask) {
+        use std::io::Write as _;
+        let scratch = |tag: &str| {
+            let path = std::env::temp_dir().join(format!("charon-{tag}-{}", std::process::id()));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect("scratch file");
+            std::fs::remove_file(&path).expect("unlink scratch file");
+            file
+        };
+        let (mut source, target) = (scratch("copy-from"), scratch("copy-to"));
+        source.write_all(b"abcdefgh").expect("seed source");
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+            let copy = |to_offset| SyscallOp::CopyFileRange {
+                from: source.as_fd().into(),
+                from_offset: Some(0),
+                to: target.as_fd().into(),
+                to_offset: Some(to_offset),
+                len: 8,
+            };
+            let old = set_limit(libc::RLIMIT_FSIZE, 4);
+            let _ticket = engine.submit(copy(0)).expect("submit crossing copy");
+            let crossing = engine.wait().expect("wait").expect("in flight").outcome;
+            let _ticket = engine.submit(copy(4)).expect("submit copy at the limit");
+            let at_limit = engine.wait().expect("wait").expect("in flight").outcome;
+            set_limit(libc::RLIMIT_FSIZE, old);
+            // UFS copies up to the limit; ZFS refuses the whole crossing copy.
+            let expected_len = if temp_is_ufs() {
+                assert_eq!(crossing, TerminalOutcome::Completed(4), "{name} crossing copy");
+                4
+            } else {
+                assert!(limited(crossing), "{name} crossing copy: {crossing:?}");
+                0
+            };
+            assert!(limited(at_limit), "{name} copy at limit: {at_limit:?}");
+            assert_eq!(
+                target.metadata().expect("meta").len(),
+                expected_len,
+                "{name} copied length"
+            );
         })
         .expect("engine");
     }

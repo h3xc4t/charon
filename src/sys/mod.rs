@@ -613,6 +613,11 @@ pub(crate) enum Request<'a> {
         )]
         how: std::net::Shutdown,
     },
+    WatchVnode {
+        target: Target<'a>,
+        #[cfg_attr(not(kqueue), expect(dead_code, reason = "only kqueue watches vnodes"))]
+        events: crate::op::VnodeEvents,
+    },
     OpenAt {
         #[cfg_attr(
             windows,
@@ -797,24 +802,24 @@ pub(crate) enum Request<'a> {
     },
     CopyFileRange {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         from: Target<'a>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         from_offset: Option<u64>,
         to: Target<'a>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         to_offset: Option<u64>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run it")
         )]
         len: u32,
     },
@@ -940,6 +945,7 @@ impl<'a> Request<'a> {
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
+            | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
             | Self::Statx { .. }
@@ -991,6 +997,7 @@ impl<'a> Request<'a> {
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,

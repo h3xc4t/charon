@@ -483,7 +483,7 @@ pub(crate) unsafe fn unmap(address: NonNull<u8>, len: usize) -> Result<(), Error
 
 /// Whether `fd` is a regular file, the only kind `copy_file_range(2)`
 /// takes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn is_regular_file(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     let file_type = FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode);
     Ok(file_type == FileType::RegularFile)
@@ -890,6 +890,7 @@ pub(crate) fn perform_blocking(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendZeroCopy { .. }
@@ -928,6 +929,44 @@ pub(crate) fn copy_file_range(
         to_offset.as_mut(),
         crate::num::usize_from(len),
     )?;
+    // At most `len`, which is a `u32`.
+    Ok(u32::try_from(copied).unwrap_or(u32::MAX))
+}
+
+/// Copies up to `len` bytes from `from` to `to` (`copy_file_range(2)`),
+/// at the given offsets or each file's position, and returns the count.
+/// An offset past `off_t` is `EINVAL`, as the kernel answers a negative one.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn copy_file_range(
+    from: BorrowedFd<'_>,
+    from_offset: Option<u64>,
+    to: BorrowedFd<'_>,
+    to_offset: Option<u64>,
+    len: u32,
+) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd;
+    let offset =
+        |at: Option<u64>| at.map(libc::off_t::try_from).transpose().map_err(|_| Errno::INVAL);
+    let (mut from_offset, mut to_offset) = (offset(from_offset)?, offset(to_offset)?);
+    let pointer = |at: &mut Option<libc::off_t>| {
+        at.as_mut().map_or(core::ptr::null_mut(), core::ptr::from_mut)
+    };
+    // SAFETY: both descriptors are borrowed for the call; each offset
+    // pointer is null or points at a local `off_t` that outlives it.
+    let copied = unsafe {
+        libc::copy_file_range(
+            from.as_raw_fd(),
+            pointer(&mut from_offset),
+            to.as_raw_fd(),
+            pointer(&mut to_offset),
+            crate::num::usize_from(len),
+            0,
+        )
+    };
+    let Ok(copied) = usize::try_from(copied) else {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
+    };
     // At most `len`, which is a `u32`.
     Ok(u32::try_from(copied).unwrap_or(u32::MAX))
 }
@@ -2122,6 +2161,7 @@ pub(crate) fn perform_ready(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

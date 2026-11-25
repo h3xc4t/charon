@@ -1018,6 +1018,24 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Which side.
         how: std::net::Shutdown,
     },
+    /// Wait once for any of `events` to happen to the file, directory or
+    /// FIFO `target` refers to (`EVFILT_VNODE`). Completes with the events
+    /// seen, as bits of [`VnodeEvents`]; [`Done::WatchVnode`] decodes
+    /// them. Every change between registration and delivery is coalesced
+    /// into that one completion; a change before submission is not
+    /// reported, so check the file's state after the watch is accepted.
+    ///
+    /// [`VnodeEvents::REVOKE`] ends every watch whether requested or not:
+    /// the file system was unmounted or access was revoked. An empty
+    /// `events` is rejected with [`ErrorKind::InvalidInput`], as is a
+    /// socket or anonymous pipe, which the kernel cannot watch. Available
+    /// on FreeBSD and macOS.
+    WatchVnode {
+        /// The watched file, directory or FIFO.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The events that end the watch.
+        events: VnodeEvents,
+    },
     /// Open the file at `path`. The new descriptor comes back in
     /// [`Done::OpenAt`]. It is closed on `exec`, never becomes a
     /// controlling terminal, and is non-blocking: opening never waits (for
@@ -1244,10 +1262,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// have written part of the range (a server-side copy on a network
     /// file system reports no count), so its effect is `Uncertain`, except
     /// at the file-size limit (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]):
-    /// a copy crossing it completes short, and one starting at or past it
-    /// fails with [`FailureEffect::NoEffect`] or may end the process with
-    /// `SIGXFSZ`, as for [`Write`](Self::Write).
-    /// Offsets must not exceed `i64::MAX`. Linux only so far, through the
+    /// a copy crossing it completes short (FreeBSD ZFS refuses it whole),
+    /// and one starting at or past it fails with
+    /// [`FailureEffect::NoEffect`] or may end the process with `SIGXFSZ`,
+    /// as for [`Write`](Self::Write).
+    /// Offsets must not exceed `i64::MAX`. Linux and FreeBSD, through the
     /// blocking pool: io_uring has no such operation.
     CopyFileRange {
         /// The file to read.
@@ -1730,6 +1749,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
                 SyscallOp::Shutdown { target: t, how }
             }
+            Self::WatchVnode { target, events } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::WatchVnode { target, events });
+                };
+                SyscallOp::WatchVnode { target: t, events }
+            }
             Self::OpenAt { dir, path, access, disposition, setup } => {
                 let Ok(d) = unbranded_dir(dir) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
@@ -1859,6 +1884,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Bind { .. }
             | Self::Listen { .. }
             | Self::Shutdown { .. }
+            | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
             | Self::Statx { .. }
@@ -1903,6 +1929,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }
             | Self::Shutdown { target, .. }
+            | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
             | Self::RawFcntl { target, .. }
             | Self::RawIoctl { target, .. }
@@ -1967,6 +1994,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -1992,6 +2020,34 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
         }
+    }
+}
+
+bitflags::bitflags! {
+    /// What can happen to a watched file ([`SyscallOp::WatchVnode`]). The
+    /// bits are the `NOTE_*` values of `sys/event.h`, which FreeBSD and
+    /// Apple share. `docs/quirks.md` says which change reports which
+    /// event.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct VnodeEvents: u32 {
+        /// A name of the file was removed (`NOTE_DELETE`); it may still
+        /// have others.
+        const DELETE = 0x1;
+        /// The contents changed (`NOTE_WRITE`), or for a directory, an
+        /// entry was added or removed.
+        const WRITE = 0x2;
+        /// A write grew the file (`NOTE_EXTEND`).
+        const EXTEND = 0x4;
+        /// The attributes changed (`NOTE_ATTRIB`), including the size set
+        /// by a truncation in either direction.
+        const ATTRIB = 0x8;
+        /// The link count went up (`NOTE_LINK`).
+        const LINK = 0x10;
+        /// The file was renamed (`NOTE_RENAME`).
+        const RENAME = 0x20;
+        /// The file system was unmounted or access revoked
+        /// (`NOTE_REVOKE`).
+        const REVOKE = 0x40;
     }
 }
 
@@ -2040,6 +2096,10 @@ pub enum Done<S: KernelSource> {
     Listen,
     /// Nothing to return.
     Shutdown,
+    /// The events that ended the watch, never empty, or `None` if it
+    /// failed or was cancelled. Only requested events and
+    /// [`VnodeEvents::REVOKE`] appear.
+    WatchVnode(Option<VnodeEvents>),
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {

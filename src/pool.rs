@@ -170,7 +170,7 @@ enum Work {
         mode: crate::op::Allocation,
     },
     /// Both are regular files, held for the job.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     CopyFileRange {
         from: HeldDescriptor,
         from_offset: Option<u64>,
@@ -373,7 +373,7 @@ impl Work {
                 let path = unsafe { path.as_c_str() };
                 sys::os::unlink_at(borrow(dir.as_ref()), path, kind).map(|()| 0)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
                 sys::os::copy_file_range(from.borrow(), from_offset, to.borrow(), to_offset, len)
             }
@@ -495,10 +495,10 @@ impl Work {
             | Self::RenameAt { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::CopyFileRange { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
-            Self::CopyFileRange { .. } | Self::MemMap { .. } | Self::MemUnmap { .. } => {
-                return Err(invalid());
-            }
+            Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
@@ -657,7 +657,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => return None,
+        | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. } => return None,
     };
     Some(work)
 }
@@ -665,7 +666,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
 /// The work for `copy_file_range(2)` between two regular files, or `None`
 /// if either is something else: the kernel refuses anything else, and a
 /// pipe or socket could make the pool wait.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn copy_work(
     from: Target<'_>,
     from_offset: Option<u64>,
@@ -1148,12 +1149,12 @@ impl Driver for Pool {
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Request::CopyFileRange { from, from_offset, to, to_offset, len } => {
                 let work = copy_work(from, from_offset, to, to_offset, len).transpose();
                 return self.offer(cookie, work);
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             Request::CopyFileRange { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::MemAdvise { buf, advice } => {
@@ -1214,6 +1215,7 @@ impl Driver for Pool {
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1279,6 +1281,7 @@ impl Driver for Pool {
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }

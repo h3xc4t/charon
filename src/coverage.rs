@@ -233,10 +233,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
             K::RawUringCmd,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
+        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[K::Send, K::SignalWait])),
+        // `WatchVnode` on FreeBSD only: DragonFly declines it until a
+        // native run verifies its `EVFILT_VNODE`.
+        (Backend::BsdKqueue, Os::Bsd) => {
+            READINESS.union(KindSet::of(&[K::Send, K::SignalWait, K::WatchVnode]))
         }
-        (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[K::Send])),
+        (Backend::DarwinKqueue, Os::Apple) => {
+            READINESS.union(KindSet::of(&[K::Send, K::WatchVnode]))
+        }
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which pends and cancels.
@@ -287,6 +292,10 @@ const fn lowered_pool(os: Os) -> KindSet {
     }
     if matches!(os, Os::Apple) {
         set = set.union(KindSet::of(&[K::Fallocate]));
+    }
+    // FreeBSD only: DragonFly has no `copy_file_range(2)` and declines it.
+    if matches!(os, Os::Bsd) {
+        set = set.union(KindSet::of(&[K::CopyFileRange]));
     }
     if os.is_unix() {
         set = set.union(KindSet::of(&[
@@ -725,6 +734,14 @@ mod tests {
         );
         assert_eq!(
             cell(K::SignalWait, B::BsdKqueue, Os::Bsd),
+            Cell { route: Route::Native, opt_in: None }
+        );
+        assert_eq!(
+            cell(K::WatchVnode, B::BsdKqueue, Os::Bsd),
+            Cell { route: Route::Native, opt_in: None }
+        );
+        assert_eq!(
+            cell(K::WatchVnode, B::DarwinKqueue, Os::Apple),
             Cell { route: Route::Native, opt_in: None }
         );
         assert_eq!(

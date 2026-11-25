@@ -71,6 +71,7 @@ impl Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::FsSync { .. }
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
@@ -225,6 +226,7 @@ impl Driver for Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             // One that can wait goes to the pool, behind Q11.
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }

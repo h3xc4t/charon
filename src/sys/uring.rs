@@ -989,6 +989,7 @@ impl<'env> Driver<'env> {
             // `Bind` and `Listen` run `Inline` (their opcodes are planned).
             // `fcntl(2)` has no opcode.
             Request::ResolveDns { .. }
+            | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
             | Request::Vm { .. }
@@ -1708,7 +1709,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // Never linked: `submit_chain` refuses it, since `terminal` may
         // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => false,
+        | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. } => false,
     }
 }
 
@@ -1871,7 +1873,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => return Err(Start::Declined),
+        | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }
@@ -1949,7 +1952,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => return Err(Start::Declined),
+        | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
     Ok(dirs)
 }

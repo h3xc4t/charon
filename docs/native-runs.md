@@ -1,0 +1,87 @@
+# Native test runs
+
+Run native tests on each kernel before claiming that a route works there.
+Use the exact tested commit, record the toolchain and filesystem, and
+choose the primary explicitly where the test harness supports it.
+
+## FreeBSD VM
+
+Needs `qemu-system-x86_64` with KVM, `xorriso` and an SSH client. Keep the VM
+outside the repository.
+
+1. Download `FreeBSD-<version>-RELEASE-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz`
+   and `CHECKSUM.SHA256` from
+   `https://download.freebsd.org/releases/VM-IMAGES/<version>-RELEASE/amd64/Latest/`.
+   Check the image with `sha256sum -c`, decompress it, then
+   `qemu-img resize root.qcow2 40G`.
+2. Create a second disk for UFS: `qemu-img create -f qcow2 ufs.qcow2 8G`.
+3. Make a throwaway key (`ssh-keygen -t ed25519 -N '' -f vmkey`). Build a
+   NoCloud seed (`xorriso -as mkisofs -o seed.iso -V cidata -J -r seed`) whose
+   `user-data` installs `vmkey.pub` for root and enables `sshd` from `runcmd`,
+   and whose `meta-data` names an `instance-id`.
+4. Boot:
+
+   ```sh
+   qemu-system-x86_64 -enable-kvm -cpu host -smp 16 -m 16G -nographic \
+     -drive file=root.qcow2,if=virtio -drive file=ufs.qcow2,if=virtio \
+     -drive file=seed.iso,media=cdrom \
+     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2251-:22 \
+     -device virtio-net-pci,netdev=n0
+   ```
+
+5. In the guest, as root: partition and format the second disk
+   (`gpart create -s gpt vtbd1`, `gpart add -t freebsd-ufs vtbd1`,
+   `newfs -U /dev/vtbd1p1`), mount it on `/ufs`, and create
+   `/ufs/tmp` and `/zfs-tmp` with mode `1777`. Install `git` with `pkg` and
+   Rust with `rustup`, which ships a FreeBSD host toolchain for the MSRV.
+6. Build from a known commit, not a copy of a working tree: on the host,
+   `git bundle create charon.bundle <branch>`; in the guest,
+   `git clone -b <branch> charon.bundle charon`.
+7. Run the suite once per filesystem and profile. `TMPDIR` picks the
+   filesystem; `tests/limits.rs` detects UFS from it:
+
+   ```sh
+   for fs in /ufs/tmp /zfs-tmp; do
+     TMPDIR=$fs cargo test --no-fail-fast
+     TMPDIR=$fs cargo test --no-fail-fast --release
+   done
+   cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']" \
+     test --lib -- raw_fcntl hazmat
+   ```
+
+   The engine tests run each case on kqueue with the pool and on pool-only.
+   The `limits`, `sigterm` and `sigpipe` binaries run as part of
+   `cargo test`.
+
+### Apple Silicon host
+
+Boot a FreeBSD arm64 cloud image with Lima and its VZ driver. The default
+ZFS image supplies a ZFS fixture at `/tmp`. To add UFS inside the guest,
+create a scratch `mdconfig -a -t swap -s 2g` disk, format that new device
+with `newfs -U`, mount it separately and create a writable temporary
+directory on it. Run Cargo as an unprivileged user with `TMPDIR` set to
+each fixture. Unmount and detach the scratch disk after use.
+
+When the packaged Rust is below the MSRV, install the official arm64
+FreeBSD `rustc`, `rust-std` and `cargo` distributions into a user prefix.
+Verify each archive against its published SHA-256 and run its installer
+with Bash. Add the prefix's `bin` to `PATH` and confirm `rustc -vV`
+reports a FreeBSD host.
+[Official Rust distributions](https://static.rust-lang.org/dist/channel-rust-1.100.0.toml)
+
+## macOS
+
+Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
+with the pool and pool-only. Use the same commands as for FreeBSD. To
+check revocation, arm an `ATTRIB` watch on a file in a disposable APFS
+disk image and force-detach that image after the watch is accepted. The
+watch should complete once with `REVOKE`.
+
+## Recorded runs
+
+| Rust source commit | Kernel and architecture | Filesystems | Results |
+| --- | --- | --- | --- |
+| `9a829bc` | macOS 27.2.1 (26B131), arm64, Rust 1.100.0 | APFS | Debug and release each passed 353 library, 12 integration and 77 doc tests plus the standalone binaries. Focused raw-control and hazmat tests passed in both profiles. APFS forced-detach delivered `REVOKE` to the engine. |
+| `9a829bc` | FreeBSD 15.1-RELEASE-p7, arm64 (Lima/VZ), Rust 1.100.0, ZFS 2.4.2 | UFS, ZFS | Each filesystem passed 359 library, 12 integration and 77 doc tests, the standalone binaries, and focused hazmat tests in both profiles. Native Clippy passed. |
+| `0c40574` implementation | FreeBSD 15.1-RELEASE-p7, amd64 (KVM), ZFS 2.4.2 | UFS, ZFS | Debug and release each passed 358 library, 12 integration and 77 doc tests on both filesystems. Vnode tests passed 20 repeats on UFS. Forced unmount was probed on both filesystems. |
+| `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |

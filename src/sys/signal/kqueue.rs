@@ -2,8 +2,8 @@
 //! reports that a signal came (`EVFILT_SIGNAL`), and the driver then takes
 //! it here so that it is delivered once, to the wait.
 //!
-//! Type-checked for macOS and FreeBSD; not executed by the test suite,
-//! which runs on Linux.
+//! Exercised on macOS by `sys::kqueue`'s tests and on FreeBSD by
+//! `engine::unix_tests::signals`, in native runs.
 
 use super::{Realtime, number, sigset};
 use crate::error::Error;

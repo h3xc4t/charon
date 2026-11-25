@@ -41,7 +41,8 @@ Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
 older macOS deployment or another Apple OS. The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
-support is determined by the operation's completion.
+support is determined by the operation's completion. `WatchVnode` runs on
+macOS and FreeBSD.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -71,7 +72,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
-| `WatchVnode` | – | – | P | P | – | – | P | P | – | – | P | – |
+| `WatchVnode` | – | – | P | P | – | – | N | N | – | – | P | – |
 | `Socket` | N | P | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
@@ -86,7 +87,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | P | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
 | `Tee` | – | – | N | P | – | P | – | – | P | P | – | P |
-| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | P T1? | – | P T1? |
+| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | N T1? | – | P T1? |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | P T2? |

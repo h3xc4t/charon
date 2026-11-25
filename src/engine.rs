@@ -67,7 +67,7 @@ use crate::num::usize_from;
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
     Endpoint, FailureEffect, FileAccess, MAX_IOV, OwnedDescriptor, SignalInfo, SyscallOp,
-    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket,
+    SyscallOpKind, TargetDescriptor, TerminalOutcome, Ticket, VnodeEvents,
 };
 use crate::options::AcceptSetup;
 use crate::parcel;
@@ -398,6 +398,7 @@ enum Held<S: KernelSource, P: Phase> {
     Bind,
     Listen,
     Shutdown,
+    WatchVnode,
     OpenAt {
         path: KernelPath,
         disposition: Disposition,
@@ -501,6 +502,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
+            SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
             SyscallOp::Close { descriptor } => Self::Close(ManuallyDrop::new(descriptor)),
             SyscallOp::Statx { path, buf, .. } => Self::Statx { path, buf },
@@ -577,6 +579,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
             | SyscallOp::Shutdown { .. }
+            | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
             | SyscallOp::Statx { .. }
@@ -631,6 +634,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
             Self::Shutdown => Held::Shutdown,
+            Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
             Self::Close(descriptor) => Held::Close(descriptor),
             Self::Statx { path, buf } => Held::Statx { path, buf },
@@ -697,6 +701,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
+            | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
             | Self::Statx { .. }
@@ -749,6 +754,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
             Self::Shutdown => SyscallOpKind::Shutdown,
+            Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close(_) => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
@@ -800,6 +806,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
+            | Self::WatchVnode
             | Self::Close(_)
             | Self::Statx { .. }
             | Self::MkdirAt(_)
@@ -871,6 +878,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
+            | Self::WatchVnode
             | Self::Statx { .. }
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
@@ -947,6 +955,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Bind
             | Self::Listen
             | Self::Shutdown
+            | Self::WatchVnode
             | Self::OpenAt { .. }
             | Self::Close(_)
             | Self::Statx { .. }
@@ -1043,6 +1052,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
             Self::Shutdown => Done::Shutdown,
+            // Failures and cancellations move nothing; a delivery never is empty.
+            Self::WatchVnode => Done::WatchVnode(
+                Some(VnodeEvents::from_bits_truncate(transferred)).filter(|e| !e.is_empty()),
+            ),
             Self::OpenAt { path, .. } => Done::OpenAt { file: adopt(), path },
             // Only a cancellation reported before the close leaves the
             // descriptor open; otherwise the wrapper goes without closing.
@@ -1348,6 +1361,7 @@ impl Expect {
             | Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Shutdown { .. }
+            | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
             | Request::Statx { .. }
@@ -1746,6 +1760,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Bind { .. } => Done::Bind,
         SyscallOp::Listen { .. } => Done::Listen,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
+        SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
         SyscallOp::Close { descriptor } => Done::Close(Some(descriptor)),
         SyscallOp::Statx { path, buf, .. } => Done::Statx { metadata: None, path, buf },
@@ -6167,6 +6182,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Bind
             | Done::Listen
             | Done::Shutdown
+            | Done::WatchVnode(_)
             | Done::OpenAt { .. }
             | Done::Close(_)
             | Done::Statx { .. }
@@ -6791,6 +6807,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
         | Request::Shutdown { target, .. }
+        | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
@@ -6915,6 +6932,12 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
+        }
+        SyscallOp::WatchVnode { target, events } => {
+            if events.is_empty() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::WatchVnode { target: resolve(files, target)?, events }
         }
         SyscallOp::OpenAt { dir, ref path, access, disposition, setup } => {
             open_at(resolve_dir(files, dir)?, path, access, disposition, setup)?
@@ -7939,6 +7962,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
             | SyscallOp::Shutdown { .. }
+            | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
             | SyscallOp::Close { .. }
             | SyscallOp::Statx { .. }

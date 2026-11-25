@@ -516,6 +516,7 @@ pub(crate) fn perform_blocking(
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
+        | Request::WatchVnode { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

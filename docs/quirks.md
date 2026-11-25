@@ -229,7 +229,9 @@ and its default action ends the process.
   file system: shmem (`mm/shmem.c`, `shmem_fallocate`) calls
   `inode_newsize_ok` (`fs/attr.c`) before allocating; tested on memfd
   only, other file systems unverified. The macOS and FreeBSD limit tests
-  cover writes with kqueue and with the pool alone.
+  cover writes with kqueue and with the pool alone; the FreeBSD tests also
+  cover `CopyFileRange`, which on 15.1 completes short at the limit on UFS
+  and is refused whole on ZFS.
   Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
 - **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
   per transfer without the call (killed or refused as above) and with it
@@ -283,6 +285,12 @@ and on some virtual file systems reported success without copying; charon
 cannot detect that and does not try. Pinned by
 `copy_file_range_reports_crossing_file_systems` (a memfd to `/dev/shm`;
 control: without the `EXDEV` mapping the kind is `Other`).
+
+FreeBSD's kernel copies across file systems itself
+(`vn_generic_copy_file_range`): on 15.1, copies between UFS and ZFS
+succeeded in both directions with the right bytes. The copy stays one
+kernel call, so charon does not copy through user space there either.
+[FreeBSD `copy_file_range(2)`](https://man.freebsd.org/cgi/man.cgi?query=copy_file_range&sektion=2).
 
 ### Memory advice on part of a page, or on pinned pages
 
@@ -390,6 +398,12 @@ real-time range are invalid. DragonFly and Apple targets reject real-time waits.
 Kqueue shares one `EVFILT_SIGNAL` registration across waits for each signal.
 It also checks pending signals at submission. FreeBSD consumes a pending
 signal with zero-timeout `sigtimedwait`. Its real-time range is 65–126.
+A wait takes only signals pending for the engine thread or the process:
+one sent to another thread stays pending there, and the wait goes on.
+Real-time signals are taken lowest number first, and each number's queue in
+the order sent, with the sender's code, process ID and whole `sigval`.
+Canceling a wait whose signal is already pending ends it as canceled with
+`NoEffect` and leaves the signal pending for the next wait.
 Apple's consumption rule is Q2. Kqueue rejects ignored signals at submit,
 including default-ignored `Child`, `WindowChange`, `Urgent` and `Io`.
 Changing a disposition to `SIG_IGN` later may strand a wait until cancellation.
@@ -406,9 +420,12 @@ service status and handlers registered later can prevent delivery.
 
 `tests/sigterm.rs` exercises process-directed delivery on Linux, macOS
 and FreeBSD. Linux checks standard coalescing, real-time values, and
-submitting-thread masks. Kani proves signal-number round trips.
+submitting-thread masks. On FreeBSD 15.1, `unix_tests/signals.rs` checks
+thread-directed delivery to the engine thread and to another thread,
+real-time values and order, and cancellation with a pending signal.
+Kani proves signal-number round trips.
 The console loom models check wakeups and port lifetime. Native Windows
-handling and FreeBSD thread-directed and real-time delivery need verification.
+handling needs verification.
 
 ### Signal waits in chains
 
@@ -426,6 +443,40 @@ fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 (control: without the cancel mark the wait is submitted again and the
 engine never finishes) and `a_wait_cannot_be_linked` (control: without the
 check the chain without a link timeout is accepted).
+
+### Vnode watches
+
+`WatchVnode` registers `EVFILT_VNODE` with `EV_ONESHOT`. The kernel
+and filesystem choose the event flags. These flags were observed on
+FreeBSD 15.1 (UFS and ZFS) and macOS 27.2.1 (APFS).
+
+| Change | UFS and ZFS | APFS |
+| --- | --- | --- |
+| Append | `WRITE`, `EXTEND` | `WRITE`, `EXTEND` |
+| Overwrite existing bytes | `WRITE` | `WRITE` |
+| Grow with `ftruncate` | `ATTRIB` | `ATTRIB`, `EXTEND` |
+| Shrink with `ftruncate` | `ATTRIB` | `ATTRIB` |
+| `chmod` | `ATTRIB` | `ATTRIB` |
+| Add hard link | `LINK` | `LINK` |
+| Unlink a name | `DELETE` | `DELETE`, `LINK` |
+| Rename | `RENAME` | `RENAME` |
+| Add an entry to a watched directory | `WRITE` | `WRITE` |
+
+Watch for `ATTRIB` to include truncation. Charon returns the requested
+flags, plus `REVOKE` if access is revoked. Changes before collection can
+coalesce into one completion. Check the target's state after acceptance
+to account for changes before registration. Both kernels refuse sockets
+and anonymous pipes with `EINVAL` (`InvalidInput`).
+
+Each watch registers its own duplicate of the target. Two watches on one
+descriptor have distinct keys, and canceling one leaves the other armed.
+The native suite covers event delivery, masking, coalescing, cancellation,
+slot reuse, teardown and refusal. Forced unmount reported `REVOKE` with
+`EV_EOF` on md-backed UFS, a ZFS dataset and a detachable APFS image. The
+macOS engine delivered `REVOKE` to a watch that asked only for `ATTRIB`.
+DragonFly declines this route pending a native run.
+[Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
+[FreeBSD `kqueue(2)`](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2).
 
 ### Socket families and privileges
 
