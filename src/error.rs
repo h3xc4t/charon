@@ -77,8 +77,9 @@ pub enum ErrorKind {
     /// [`ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
     /// was called); of descriptors (`EMFILE`, `ENFILE`) for any operation.
     /// A failure has [`NoEffect`](crate::op::FailureEffect::NoEffect) by
-    /// default. An opted-in FreeBSD creating or truncating open reports
-    /// [`Uncertain`](crate::op::FailureEffect::Uncertain) on `EMFILE`.
+    /// default. On FreeBSD, opted-in creating or truncating opens on
+    /// `EMFILE` and file reservations on `EFBIG` report
+    /// [`Uncertain`](crate::op::FailureEffect::Uncertain).
     /// At `submit`, where a
     /// backend could not take the reference it needs (a duplicate of the
     /// descriptor), the operation comes back rejected, intact. Apart from

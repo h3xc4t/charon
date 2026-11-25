@@ -204,9 +204,10 @@ impl ProcessControlBlock {
     /// whose default action ends the process (`docs/quirks.md`,
     /// "Limits"). After this call it fails with
     /// [`ErrorKind::LimitReached`](crate::error::ErrorKind::LimitReached)
-    /// and [`NoEffect`](crate::op::FailureEffect::NoEffect) instead.
-    /// A transfer that crosses the limit completes short
-    /// at it either way.
+    /// and [`NoEffect`](crate::op::FailureEffect::NoEffect) by default.
+    /// An opted-in FreeBSD file reservation can fail with
+    /// [`Uncertain`](crate::op::FailureEffect::Uncertain).
+    /// A write that crosses the limit can complete short at it.
     ///
     /// **The change is the whole process's, and outlives it:** the
     /// ignored action is inherited by children started with `fork` and

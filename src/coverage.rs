@@ -352,6 +352,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
             | (SyscallOpKind::ResolveDns, Backend::BlockingPool)
     ) || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
         && matches!(os, Os::Apple | Os::Bsd))
+        || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
 const fn built(tier: OptInTier) -> OptIn {
@@ -416,8 +417,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
-        // Q9: FreeBSD can create or truncate before open fails with EMFILE (P10).
-        (K::OpenAt, B::BlockingPool) if matches!(os, Os::Bsd) => Some(built(OptInTier::T1)),
+        // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
+        (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8), and lookups on Windows'
         // pool (Q5); copying across file systems through user space (P10).
@@ -694,6 +697,10 @@ mod tests {
         assert_eq!(
             at(K::MemAdvise, B::BlockingPool),
             Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
+        );
+        assert_eq!(
+            cell(K::Fallocate, B::BlockingPool, Os::Bsd),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
         assert_eq!(

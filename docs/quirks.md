@@ -24,6 +24,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
+| FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -196,7 +197,7 @@ can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
 refuse the whole write with `EFBIG`. A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
-`NoEffect`. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
+`NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
 and its default action ends the process.
 
 - **Default:** charon leaves `SIGXFSZ` alone. Where the kernel raises it
@@ -207,8 +208,8 @@ and its default action ends the process.
   not a promise.
 - **Opt-in:** `ProcessControlBlock::ignore_file_size_signal(&'static self)`
   sets `SIGXFSZ` to `SIG_IGN` if its action is `SIG_DFL` (a handler the
-  process installed stays), so every such transfer fails with
-  `LimitReached` and `NoEffect`. The cost: the action belongs to the
+  process installed stays). Limit failures return `LimitReached` with
+  `NoEffect` by default. The cost: the action belongs to the
   process and is inherited across `fork` and `exec`, so programs it
   starts afterwards get `EFBIG` at their limit instead of ending.
   The action is read on every call, never cached; reading and setting
@@ -231,6 +232,25 @@ and its default action ends the process.
   the call, `Fallocate`, `Write`, `CopyFileRange` and `Splice` (io_uring)
   at and across the limit; and a program started with `exec` before the
   call (`SIGXFSZ` at its default) and after it (in its `SigIgn` mask).
+
+**Q10 (FreeBSD).** `Fallocate(Reserve)` uses `posix_fallocate` on the
+blocking pool. UFS can back blocks in an existing sparse file before
+`RLIMIT_FSIZE` fails the request, even though the file length stays fixed.
+By default the pool rejects the operation intact with `Unsupported`.
+With `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`, `EFBIG` completes as
+`LimitReached` with `Uncertain` (P10). Signal disposition is independent.
+The default `SIGXFSZ` action can still end the process.
+
+On FreeBSD 15.1, the tested UFS volume backed the requested range and
+preserved the existing bytes. The tested ZFS dataset failed with
+`EOPNOTSUPP`, reported as `Unsupported` with its raw code. Older kernels
+can report `EINVAL` for filesystem refusal, which stays `InvalidInput`.
+The engine test covers both filesystems. On UFS, `tests/limits.rs` pins
+default signal termination, failure after allocating blocks in an
+existing sparse file, and failure without growth or block allocation
+when extending an empty file. Both tests exercise kqueue plus pool and
+pool-only. [FreeBSD `posix_fallocate(2)`](https://man.freebsd.org/cgi/man.cgi?query=posix_fallocate)
+and [the default vnode allocation path](https://cgit.freebsd.org/src/tree/sys/kern/vfs_default.c?h=releng/15.1#n815).
 
 ### io_uring ring size
 

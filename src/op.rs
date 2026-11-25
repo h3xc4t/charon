@@ -1109,7 +1109,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
     /// not exceed `i64::MAX`. On Apple systems only
     /// [`Allocation::PunchHole`] is available, and the range must be
-    /// aligned to the file system's block size.
+    /// aligned to the file system's block size. FreeBSD offers only
+    /// [`Allocation::Reserve`], through the blocking pool with
+    /// [`Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`](crate::quirks::Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT).
+    /// That route reports `EFBIG` as [`ErrorKind::LimitReached`] with
+    /// [`FailureEffect::Uncertain`] because part of the range can be backed.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,
