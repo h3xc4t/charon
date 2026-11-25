@@ -1,0 +1,97 @@
+# Backend follow-up plan
+
+This plan covers the remaining core and macOS/BSD work. The
+[coverage matrix](coverage.md) records which routes callers can use today.
+
+## Current baseline
+
+- Table-backed `RawFcntl`, hazmat fcntl and ioctl, and the 16-byte io_uring
+  command path are implemented. The raw-control suite ran on Linux.
+  macOS and FreeBSD were cross-checked for that change. The existing
+  [raw-control tests](../src/engine/unix_tests/raw_fcntl.rs) cover admission,
+  refusal and engine-owned descriptor state. See the
+  [raw-control contract](options.md#raw-controls) and
+  [verification record](https://github.com/h3xc4t/charon/pull/14).
+- The handoff allocation experiment is complete. Uninitialized boxed storage
+  saved 3.5% of startup at the default configuration, below the 10% gate.
+  The pool uses initialized storage and has a regression test for stale
+  bytes after a short producer. The [allocation study](buffer-allocation.md)
+  records the results and the current contract.
+- macOS and FreeBSD have native kqueue and pool coverage. The FreeBSD
+  reservation tests cover UFS and ZFS. The reservation route remains opt-in
+  because UFS can allocate blocks before returning `EFBIG`. See
+  [the file-size contract](quirks.md#file-size) and the
+  [native reservation results](https://github.com/h3xc4t/charon/pull/13).
+- `CopyFileRange` has an operation and blocking-pool route on Linux.
+  The [syscall wrapper](../src/sys/unix.rs) and
+  [pool dispatch](../src/pool.rs) are Linux-gated. `WatchVnode` is listed
+  as planned for both kqueue columns and has no submittable variant.
+- Hosted CI did not start jobs on the
+  [latest audited main run](https://github.com/h3xc4t/charon/actions/runs/45623862082)
+  because of an account billing or spending-limit block. The workflow
+  includes macOS runtime jobs and FreeBSD cross-checks.
+  [Workflow](../.github/workflows/ci.yml)
+
+## Remaining work
+
+### 1. Make native verification repeatable
+
+- [ ] Resolve the Actions billing or spending-limit block with the account
+  owner. Get a current main workflow run to execute its Linux and macOS
+  jobs and the FreeBSD cross-checks.
+- [ ] Document a repeatable FreeBSD VM run with UFS and ZFS fixtures.
+  Record the tested commit, OS and architecture, filesystem, active backend
+  mask and test profile. Run kqueue with the pool and pool-only, including
+  the standalone limit and signal binaries. Compare fixture behavior
+  against the reservation tests.
+- [ ] Run the existing raw-control suite on native macOS and FreeBSD in
+  debug and release. Check safe queries, intact refusal of guarded changes,
+  and pool admission under the blocking opt-in where applicable. Include
+  the engine-local and shared-pool paths where the suite exercises them.
+  Run the applicable hazmat cases with `cfg(charon_hazmat)`.
+
+### 2. Probe FreeBSD file-range copy
+
+- [ ] Probe `copy_file_range` on UFS and ZFS. Cover explicit offsets and
+  current file positions, EOF and short copies, sparse ranges, copies
+  between filesystems and `RLIMIT_FSIZE`. Record return counts, raw
+  errors, cursor changes, destination extent and content. Use an isolated
+  process for `SIGXFSZ` cases.
+- [ ] If the results fit Charon's completion contract, wire the FreeBSD
+  blocking-pool route. Keep both regular-file descriptors alive until
+  terminal completion. Report short counts and classify failures by
+  observed effect. If a kernel failure can change the destination and
+  the effect cannot be made safe by default, document the required tier
+  or keep the route unsupported.
+- [ ] Update coverage and add native regression tests for successful,
+  unsupported and limit cases. Give any graph lowering the same completed
+  byte-count and failure guarantees as the existing Linux route.
+
+[FreeBSD copy_file_range(2)](https://man.freebsd.org/cgi/man.cgi?query=copy_file_range&sektion=2)
+
+### 3. Add one-shot kqueue vnode watches
+
+- [ ] Define the typed `WatchVnode` request and completion, including
+  event flags, coalescing and what happens when watched access is revoked.
+  Use `EVFILT_VNODE` for the initial native macOS and FreeBSD routes.
+- [ ] Retain the watched descriptor through completion. Test that event
+  delivery, cancellation and teardown release the watch exactly once and
+  that stale events cannot complete a reused slot. Exercise rename, delete
+  and at least one content or attribute change on both systems.
+- [ ] Record platform differences and update the coverage matrix after
+  native verification.
+
+[Apple vnode notifications](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html) ·
+[FreeBSD kqueue(2)](https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2)
+
+### 4. Close the signal and DragonFly verification gaps
+
+- [ ] Extend native FreeBSD signal tests beyond the process-directed
+  baseline. Isolate thread-directed delivery, real-time signal numbers,
+  queued values and ordering, and cancellation with a pending signal.
+  Update the [signal contract](quirks.md#signal-waits-and-other-threads-signal-masks)
+  with the observed guarantees and any required refusal.
+- [ ] Establish a native DragonFly baseline. Build and exercise kqueue
+  and pool-only in a VM, covering readiness, cancellation, teardown,
+  signal delivery and basic file I/O. Record platform-specific failures
+  and qualify coverage claims to match the results.

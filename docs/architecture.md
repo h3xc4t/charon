@@ -228,6 +228,9 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
+The [backend follow-up plan](backend-follow-up.md) covers native verification,
+FreeBSD file-range copy and one-shot kqueue vnode watches.
+
 - Offer `RawUringCmd` commands that need 128-byte entries
   (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
   Windows (`DeviceIoControl`); see [raw controls](options.md#raw-controls).
