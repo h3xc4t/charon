@@ -1,7 +1,6 @@
 //! Native Windows checks for the first buffered device control.
 #![cfg(all(windows, charon_hazmat, not(miri)))]
 #![allow(unsafe_code, reason = "direct Win32 baseline and the T3 fixture")]
-#![expect(clippy::expect_used, reason = "test failures identify the failed fixture step")]
 
 use core::ptr;
 use std::fs::{self, File, OpenOptions};
@@ -85,8 +84,7 @@ fn control<'e, 'fd>(
 fn reject(rejected: Rejected<'_, '_, Heap>, kind: ErrorKind, code: u32, before: &[u8]) {
     assert_eq!(rejected.error.kind(), kind);
     let SyscallOp::DeviceIoControl(call) = rejected.op else {
-        assert!(false, "expected intact DeviceIoControl operation");
-        return;
+        panic!("expected intact DeviceIoControl operation");
     };
     let (_, actual, buf) = call.into_parts();
     assert_eq!(actual, code);
@@ -121,8 +119,7 @@ fn compression_matches_win32_and_reuses_a_slot() {
             assert_eq!(completion.cookie, ticket.cookie());
             assert_eq!(completion.outcome, TerminalOutcome::Completed(2));
             let Done::DeviceIoControl(out) = completion.done else {
-                assert!(false, "expected output buffer");
-                return;
+                panic!("expected output buffer");
             };
             assert_eq!(out.as_slice(), expected);
             assert!(engine.reap().is_none());

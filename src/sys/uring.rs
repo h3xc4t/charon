@@ -2189,6 +2189,7 @@ mod tests {
     }
 
     #[cfg(charon_hazmat)]
+    #[expect(clippy::expect_used, reason = "an 80-byte command always splits at 16")]
     fn assert_wide_staging(
         driver: &mut Driver<'_>,
         request: &Request<'_>,
