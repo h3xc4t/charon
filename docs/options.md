@@ -67,8 +67,10 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   side; the peer saw a connection open and close).
 - **`ConnectSetup`.** On Linux, `SyscallOp::ConnectWithSetup` accepts
   `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive timing on registered IPv4
-  and IPv6 TCP sockets. The engine applies options after connect and before
-  reporting success. It rejects other fields before connecting. If an option
+  and IPv6 TCP stream sockets. Admission checks the socket family, protocol
+  and type, and rejects raw TCP sockets and unsupported fields before
+  connecting. The engine applies options after connect and before reporting
+  success. If an option
   fails, the socket stays connected and earlier options may remain applied,
   reported as `FailureEffect::Uncertain`. Empty setup uses the plain connect
   route. Use an operation graph for dependencies that wait for setup.

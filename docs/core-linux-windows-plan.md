@@ -3,13 +3,17 @@
 ## Linux connect setup
 
 `ConnectWithSetup` applies TCP nodelay and keepalive after a registered
-socket connects. The engine retains the socket until setup ends. See the
+stream socket connects. Admission checks `SO_TYPE` before connect.
+The engine retains the socket until setup ends. See the
 [option catalogue](options.md#after-creation) for the failure contract.
 
 - [ ] On io_uring and epoll, run `registered_connect_applies_setup_before_completion`,
-  `connect_setup_refuses_unsupported_options_before_connect` and
+  `connect_setup_refuses_unsupported_options_before_connect`,
   `connect_setup_failure_reports_the_live_connection` and
   `canceled_connect_setup_only_applies_on_success`.
+- [ ] With `CAP_NET_RAW`, run
+  `connect_setup_refuses_raw_tcp_before_connect`. Check intact rejection
+  and an unchanged peer on both primaries.
 - [ ] Run `graph_waits_for_connect_setup_before_starting_dependents`
   to check that setup failure prevents dependent graph nodes from starting.
 
@@ -20,7 +24,11 @@ Winsock's optional cancel handle expires at callback entry. The engine
 keeps the lookup record until the packet arrives and frees the result list
 before returning a terminal event.
 
-- [ ] Run `canceled_lookup_cannot_discard_another_slots_result` on Windows.
+- [ ] On Windows, run `pending_lookup_cancellation_discards_only_its_own_result`.
+  Keep a successful numeric lookup pending until cancel, then release its
+  callback. Require one canceled event with no addresses and one successful
+  result for the other slot. Run the engine-level
+  `canceled_lookup_cannot_discard_another_slots_result` as well.
 - [ ] With a controlled resolver, exercise synchronous return, a delayed
   callback, a callback already queued when cancellation arrives, a timeout
   and scope teardown with work pending. Check one terminal event per lookup,
@@ -34,8 +42,14 @@ The hazmat constructor `uring_cmd128` uses `IORING_OP_URING_CMD128` when a
 mixed-width ring and the opcode are available. Ring-wide
 `IORING_SETUP_SQE128` also marks short commands as wide for the target
 driver. Mixed width preserves the original command ABI. A wide submission
-reserves two adjacent slots and pads at wrap with a completion-free NOP.
+reserves two adjacent slots and pads at wrap with an internal NOP.
+The NOP skips its success CQE. A failure CQE carries an internal cookie
+and stays inside the driver.
 
+- [ ] With `--cfg charon_hazmat`, run
+  `mixed_width_staging_keeps_all_bytes_and_filters_failed_padding`.
+  Inspect a distinct 80-byte pattern across both SQ slots before and
+  after wrap, and feed a failed padding CQE through driver dispatch.
 - [ ] With `--cfg charon_hazmat`, run
   `uring_mixed_width_commands_keep_their_own_completions` on a kernel with
   the mixed-width opcode. The read-only socket command must return the

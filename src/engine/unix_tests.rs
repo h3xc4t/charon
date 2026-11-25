@@ -1585,6 +1585,40 @@ fn connect_setup_refuses_unsupported_options_before_connect() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn connect_setup_refuses_raw_tcp_before_connect() {
+    use crate::options::ConnectFlags;
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, getpeername, ipproto, socket_with};
+
+    let raw_socket = || {
+        socket_with(AddressFamily::INET, SocketType::RAW, SocketFlags::CLOEXEC, Some(ipproto::TCP))
+    };
+    // Raw sockets require CAP_NET_RAW.
+
+    each(&POLLERS, |engine| {
+        let socket = match raw_socket() {
+            Ok(socket) => socket,
+            Err(Errno::PERM | Errno::ACCESS) => return,
+            other => other.expect("raw TCP socket"),
+        };
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(socket).expect("register");
+        let (_listener, address) = listener();
+        let before = getpeername(&retained);
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup { target: id.into(), address, setup: &setup })
+            .expect_err("raw TCP socket must be rejected before connect");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(getpeername(&retained), before);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn connect_setup_failure_reports_the_live_connection() {
     use crate::options::KeepAlive;
 

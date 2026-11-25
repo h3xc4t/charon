@@ -1961,7 +1961,7 @@ pub(crate) fn validate_connect(
     }
     #[cfg(target_os = "linux")]
     {
-        use rustix::net::{AddressFamily, ipproto, sockopt};
+        use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
 
         let supported = ConnectSetup {
             common: CommonConnectSetup {
@@ -1977,9 +1977,11 @@ pub(crate) fn validate_connect(
         target.registered.is_some().ok_or(Error::new(ErrorKind::InvalidInput))?;
         let domain = sockopt::socket_domain(target.descriptor).map_err(Error::from)?;
         let protocol = sockopt::socket_protocol(target.descriptor).map_err(Error::from)?;
+        let socket_type = sockopt::socket_type(target.descriptor).map_err(Error::from)?;
         (matches!(domain, AddressFamily::INET | AddressFamily::INET6)
-            && protocol == Some(ipproto::TCP))
-        .ok_or(Error::new(ErrorKind::InvalidInput))
+            && protocol == Some(ipproto::TCP)
+            && socket_type == SocketType::STREAM)
+            .ok_or(Error::new(ErrorKind::InvalidInput))
     }
     #[cfg(not(target_os = "linux"))]
     {

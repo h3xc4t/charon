@@ -884,6 +884,9 @@ mod tests {
     #![expect(clippy::expect_used, clippy::excessive_nesting, reason = "native IOCP test fixture")]
 
     use alloc::ffi::CString;
+    use arbitrary_int::u24;
+
+    use super::*;
 
     use crate::backend::BackendMask;
     use crate::buf::Heap;
@@ -899,6 +902,87 @@ mod tests {
             family: Some(SocketDomain::Ipv4),
             buf: AddrBuf::new(),
         }
+    }
+
+    /// Store a real Winsock result and hold its callback until the test releases it.
+    fn pending_lookup(
+        driver: &mut Driver<'_>,
+        cookie: CompletionCookie,
+        out: &AddrBuf,
+        host: &str,
+    ) -> *const OVERLAPPED {
+        let host = CString::new(host).expect("numeric host");
+        let host = lookup::wide_host(&host).expect("UTF-16 host");
+        let mut lookup = Lookup::default();
+        lookup.hints.ai_family = lookup::AF_INET;
+        lookup.hints.ai_socktype = SOCK_STREAM;
+        // SAFETY: a synchronous numeric lookup. The terminated host, hints and
+        // output are valid through the call. Winsock owns the returned list.
+        let result = unsafe {
+            GetAddrInfoExW(
+                host.as_ptr(),
+                ptr::null(),
+                NS_ALL,
+                ptr::null(),
+                &raw const lookup.hints,
+                &raw mut lookup.result,
+                ptr::null(),
+                ptr::null_mut(),
+                None,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert!(!lookup.result.is_null());
+        assert!(
+            driver
+                .resolving
+                .insert(cookie, Resolving { out: out.raw(), port: 443, discard: Cell::new(false) },)
+                .is_ok()
+        );
+        lookup.port = Arc::into_raw(driver.routine_port().expect("lookup port"));
+        let record = driver.lookups.get(usize_from(cookie.slot().value())).expect("lookup slot");
+        // SAFETY: this is the first use of the slot and no provider is accessing it.
+        unsafe { record.write(lookup) };
+        record.cast::<OVERLAPPED>()
+    }
+
+    #[test]
+    fn pending_lookup_cancellation_discards_only_its_own_result() {
+        use std::os::windows::io::AsHandle as _;
+
+        let pcb = ProcessControlBlock::new();
+        pcb.winsock().start().expect("Winsock");
+        let port = notifier().expect("completion port");
+        let first = AddrBuf::new();
+        let second = AddrBuf::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 2, Quirks::empty(), pcb.console(), pcb.winsock());
+        let first_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(0), 0);
+        let second_cookie = CompletionCookie::for_slot(SyscallOpKind::ResolveDns, u24::new(1), 0);
+        let first_callback = pending_lookup(&mut driver, first_cookie, &first, "127.0.0.1");
+        let second_callback = pending_lookup(&mut driver, second_cookie, &second, "127.0.0.2");
+
+        driver.cancel(first_cookie);
+        let mut events = VecDeque::new();
+        driver.poll(&mut events, Wait::No).expect("poll before callback");
+        assert!(events.is_empty());
+        // SAFETY: both records are initialized and have yet to run their callback.
+        unsafe { resolved(0, 0, first_callback) };
+        // SAFETY: as above, for the other slot.
+        unsafe { resolved(0, 0, second_callback) };
+        driver.poll(&mut events, Wait::No).expect("poll after callbacks");
+        let canceled = events.pop_front().expect("canceled completion");
+        assert_eq!(canceled.cookie, first_cookie);
+        assert_eq!(canceled.result.expect_err("canceled").kind(), ErrorKind::Canceled);
+        assert_eq!(canceled.moved, Moved::Nothing);
+        core::assert_matches!(first.addresses(), []);
+        let completed = events.pop_front().expect("successful completion");
+        assert_eq!(completed.cookie, second_cookie);
+        core::assert_matches!(completed.result, Ok(count) if count > 0);
+        assert_eq!(second.addresses().first(), Some(&SocketAddr::from(([127, 0, 0, 2], 443))));
+        driver.poll(&mut events, Wait::No).expect("poll after reap");
+        assert!(events.is_empty());
     }
 
     #[test]
