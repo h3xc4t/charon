@@ -39,3 +39,12 @@ rustflags = [
 # Apple's Mach-O linker rejects the ELF -z relro and -z now switches.
 [target.'cfg(all(unix, not(target_vendor = "apple")))']
 rustflags = ["-Crelro-level=full"]
+
+# Dependency cooldown: the resolver skips registry versions published in the
+# last seven days unless `Cargo.lock` already holds them. A new or raised
+# requirement in `Cargo.toml` must name a version at least that old.
+[registry]
+global-min-publish-age = "7 days"
+
+[resolver]
+incompatible-publish-age = "deny"

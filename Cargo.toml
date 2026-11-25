@@ -113,6 +113,9 @@ missing_copy_implementations = "warn"
 # `cfg(loom)`: the model-checked build of `crate::sync` users.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)", "cfg(charon_hazmat)"] }
 
+[lints.cargo]
+unused_dependencies = "deny"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 # Panics

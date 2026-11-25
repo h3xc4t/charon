@@ -143,7 +143,7 @@ pub(crate) type StatStorage = u8;
 /// the buffer back in [`Done::Statx`](crate::op::Done::Statx), so it can be
 /// reused without another allocation.
 pub struct MetadataBuf {
-    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// From `Box::into_non_null`; freed by `Box::from_non_null` exactly once, in
     /// `drop`.
     ptr: NonNull<core::mem::MaybeUninit<StatStorage>>,
 }
@@ -160,9 +160,8 @@ impl MetadataBuf {
     /// Allocates an empty buffer.
     #[must_use]
     pub fn new() -> Self {
-        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::<StatStorage>::uninit()));
-        // SAFETY: `Box::into_raw` never returns null.
-        Self { ptr: unsafe { NonNull::new_unchecked(ptr) } }
+        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::<StatStorage>::uninit()));
+        Self { ptr }
     }
 
     /// Where the kernel writes.
@@ -195,8 +194,8 @@ impl Default for MetadataBuf {
 
 impl Drop for MetadataBuf {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
-        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+        // SAFETY: `ptr` came from `Box::into_non_null` and is reclaimed only here.
+        drop(unsafe { Box::from_non_null(self.ptr) });
     }
 }
 
@@ -253,7 +252,7 @@ impl RawMetadata {
 pub struct SignalBuf {
     #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
-    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// From `Box::into_non_null`; freed by `Box::from_non_null` exactly once, in
     /// `drop`.
     #[cfg(any(target_os = "linux", kqueue, windows))]
     ptr: NonNull<core::mem::MaybeUninit<crate::sys::signal::Record>>,
@@ -287,9 +286,8 @@ impl SignalBuf {
     #[cfg(target_os = "linux")]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         let fd = crate::sys::signal::open(signals)?;
-        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::uninit()));
-        // SAFETY: `Box::into_raw` never returns null.
-        Ok(Self { fd, ptr: unsafe { NonNull::new_unchecked(ptr) }, signals })
+        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        Ok(Self { fd, ptr, signals })
     }
 
     /// A buffer for waiting on `signals`.
@@ -302,9 +300,8 @@ impl SignalBuf {
     #[cfg(kqueue)]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         crate::sys::signal::check(signals)?;
-        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::uninit()));
-        // SAFETY: `Box::into_raw` never returns null.
-        Ok(Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, signals })
+        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        Ok(Self { ptr, signals })
     }
 
     /// A buffer for waiting on `signals`: those a console control event
@@ -320,9 +317,8 @@ impl SignalBuf {
     #[cfg(windows)]
     pub fn new(signals: crate::op::SignalSet) -> Result<Self, crate::error::Error> {
         crate::sys::signal::check(signals)?;
-        let ptr = Box::into_raw(Box::new(core::mem::MaybeUninit::uninit()));
-        // SAFETY: `Box::into_raw` never returns null.
-        Ok(Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, signals })
+        let ptr = Box::into_non_null(Box::new(core::mem::MaybeUninit::uninit()));
+        Ok(Self { ptr, signals })
     }
 
     /// A buffer for waiting on `signals`.
@@ -397,8 +393,8 @@ impl SignalBuf {
 #[cfg(any(target_os = "linux", kqueue, windows))]
 impl Drop for SignalBuf {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
-        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+        // SAFETY: `ptr` came from `Box::into_non_null` and is reclaimed only here.
+        drop(unsafe { Box::from_non_null(self.ptr) });
     }
 }
 
@@ -450,7 +446,7 @@ impl Addrs {
 /// the lookup found if it succeeded and nothing otherwise, so it can be
 /// reused.
 pub struct AddrBuf {
-    /// From `Box::into_raw`; freed by `Box::from_raw` exactly once, in
+    /// From `Box::into_non_null`; freed by `Box::from_non_null` exactly once, in
     /// `drop`.
     ptr: NonNull<Addrs>,
 }
@@ -472,9 +468,8 @@ impl AddrBuf {
     /// Allocates an empty buffer.
     #[must_use]
     pub fn new() -> Self {
-        let ptr = Box::into_raw(Box::new(Addrs::default()));
-        // SAFETY: `Box::into_raw` never returns null.
-        Self { ptr: unsafe { NonNull::new_unchecked(ptr) } }
+        let ptr = Box::into_non_null(Box::new(Addrs::default()));
+        Self { ptr }
     }
 
     const fn addrs(&self) -> &Addrs {
@@ -526,8 +521,8 @@ impl Default for AddrBuf {
 
 impl Drop for AddrBuf {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `Box::into_raw` and is reclaimed only here.
-        drop(unsafe { Box::from_raw(self.ptr.as_ptr()) });
+        // SAFETY: `ptr` came from `Box::into_non_null` and is reclaimed only here.
+        drop(unsafe { Box::from_non_null(self.ptr) });
     }
 }
 

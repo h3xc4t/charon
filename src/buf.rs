@@ -547,9 +547,7 @@ impl Heap {
     /// Allocates `capacity` zeroed bytes.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        let memory = Box::into_raw(vec![0_u8; capacity].into_boxed_slice());
-        // SAFETY: `Box::into_raw` never returns null.
-        let memory = unsafe { NonNull::new_unchecked(memory) };
+        let memory = Box::into_non_null(vec![0_u8; capacity].into_boxed_slice());
         Self { memory, backing: Backing::Boxed }
     }
 
@@ -569,14 +567,11 @@ impl Heap {
     /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
     /// the allocator returns null.
     pub fn aligned(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
-        let Some(align_nz) = core::num::NonZeroUsize::new(align) else {
-            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
-        };
         let Ok(layout) = core::alloc::Layout::from_size_align(capacity, align) else {
             return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
         };
         if capacity == 0 {
-            let ptr = NonNull::without_provenance(align_nz);
+            let ptr = layout.dangling_ptr();
             return Ok(Self {
                 memory: NonNull::slice_from_raw_parts(ptr, 0),
                 backing: Backing::Empty,
@@ -598,8 +593,8 @@ impl Drop for Heap {
     fn drop(&mut self) {
         match self.backing {
             Backing::Boxed => {
-                // SAFETY: `memory` came from `Box::into_raw` and is freed only here.
-                drop(unsafe { Box::from_raw(self.memory.as_ptr()) });
+                // SAFETY: `memory` came from `Box::into_non_null` and is freed only here.
+                drop(unsafe { Box::from_non_null(self.memory) });
             }
             Backing::Aligned(layout) => {
                 // SAFETY: `memory` came from `alloc_zeroed(layout)` with
@@ -635,7 +630,7 @@ mod heap_aligned_tests {
     fn aligned_zero_capacity_retains_alignment_without_allocating() {
         let mut buf = IoBuf::new(Heap::aligned(0, 4096).expect("empty aligned heap"));
         assert_eq!(buf.len(), 0);
-        assert_eq!(buf.as_slice().as_ptr().addr() & 4095, 0);
+        assert_eq!(buf.as_slice().as_ptr().addr(), 4096);
         assert_eq!(buf.as_slice(), []);
         assert_eq!(buf.as_mut_slice(), []);
     }

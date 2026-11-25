@@ -72,7 +72,7 @@ Wrap FFI with safe ownership and lifetime contracts. Model MMIO access permissio
 
 ## 13. Dependencies
 
-Prefer existing language, library and repository facilities. Add a dependency for a specific gap and document it. Enable only required features. Keep optional integrations additive and disabled by default. Check duplicates with `cargo tree -d --target all` and apply repository license and advisory policy.
+Prefer existing language, library and repository facilities. Add a dependency for a specific gap and document it. Enable only required features. Keep optional integrations additive and disabled by default. Check duplicates with `cargo tree -d --target all` and apply repository license and advisory policy. `[lints.cargo]` denies unused dependencies. `.cargo/config.toml` sets a seven-day publish-age cooldown, so add or raise a requirement only to a version published at least seven days earlier.
 
 ## 14. Public APIs
 
