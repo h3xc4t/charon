@@ -171,7 +171,9 @@ Without any opt-in (no flag set, no `unsafe` opt-in call, no opt-in
   cannot starve other slots. `Busy` is also the backpressure signal.
 - **P6. The engine thread does not block on I/O.** Readiness drivers only attempt
   transfers that should not wait: `RWF_NOWAIT` on Linux, transfers bounded by
-  the reported amount on kqueue. Storage goes to the pool. Caveat for kqueue:
+  the reported amount on kqueue. FreeBSD blocking pipe writes are also capped
+  at 512 bytes (`PIPE_BUF`) to avoid direct writes that wait for a reader.
+  Storage goes to the pool. Caveat for kqueue:
   if another process drains a blocking descriptor between the event and the
   read, the read blocks; give such descriptors `O_NONBLOCK`. `Inline`
   execution only accepts operations and targets proven to never block and to
@@ -241,10 +243,30 @@ position is priority. Drivers exist today for these:
 | `Inline` | `inline.rs` | read/write on registered Linux `/dev/null`, `/dev/zero`, `/dev/full` up to 64 KiB (an unmeasured limit); zero-length timeouts | Runs during `submit`; `register` identifies devices by number (1:3, 1:5, 1:7), not path, so submission makes no probe syscall; declines borrowed descriptors and everything else, including other character devices |
 | `LinuxIoUring` | `sys/uring.rs` | read, write, send, recv, socket, accept, connect, shutdown, open, close, statx, mkdir, unlink, rename, fsync, timeout, cancel | Opcodes probed with `IORING_REGISTER_PROBE`; sends carry `MSG_NOSIGNAL`; a connect address lives in a per-slot array, like a timeout's timespec; path operations' directories are held per slot (see **Paths**) |
 | `LinuxEpoll` | `sys/epoll.rs` | read/write/send/recv on pollable descriptors, accept/connect on non-blocking sockets, timeout, cancel | Used when io_uring is unavailable; declines regular files |
-| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send except on macOS, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly; declines storage; macOS has no `MSG_NOSIGNAL`, so `Send` is unsupported there rather than able to raise `SIGPIPE` |
+| `DarwinKqueue` / `BsdKqueue` | `sys/kqueue.rs` | read/write/recv on pollable descriptors, send on BSD and macOS 11+ deployments, accept/connect on non-blocking sockets, timeout, cancel | macOS, FreeBSD, DragonFly. Declines storage |
 | `WinIocp` | `sys/iocp.rs` | read/write/send/recv on registered overlapped handles, timeout, cancel | Declines unregistered handles; send/recv are `WriteFile`/`ReadFile` on the socket handle; no socket creation, accept, connect or shutdown yet (`AcceptEx`/`ConnectEx` are open) |
 | `CpuBound` | `cpu.rs` (`CpuPool`) | copies between two buffers above `INLINE_COPY_MAX` | `rayon` feature only; rayon's global pool, shared by every engine; declines everything else to the next backend (step 7) |
-| `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix; statx on Linux | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
+| `BlockingPool` | `pool.rs` | read, write, fsync on storage; socket creation, shutdown, open, close, mkdir, unlink and rename on Unix; file metadata on Linux and kqueue targets | Every platform; never a socket transfer or a wait for a connection, since those can block forever (`socket` and `shutdown` return at once; creating, removing and renaming an entry touch no file contents; `open` is non-blocking, so it never waits for a FIFO's other end; `close` waits at most for a bounded flush or linger) |
+
+**Darwin sends.** The build queries rustc's deployment target for the
+crate. On macOS 11 or later, XNU honours `MSG_NOSIGNAL` on the socket
+send path. This is part of the deployment ABI, which Apple Silicon
+builds already require. Intel builds may also target that ABI by setting
+`MACOSX_DEPLOYMENT_TARGET`. Builds targeting earlier releases or other
+Apple systems decline `Send`. The checked route keeps the socket's
+`SO_NOSIGPIPE` setting and the process signal disposition intact.
+`tests/sigpipe.rs` checks a live send and a closed peer with the process
+at the default `SIGPIPE` disposition. Socket reads and writes using
+`MSG_DONTWAIT` use the caller's length, so kqueue's readiness byte
+estimate cannot shorten a datagram.
+[Rust platform support](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html),
+[XNU send implementation](https://raw.githubusercontent.com/apple-oss-distributions/xnu/xnu-7195.50.7.100.1/bsd/kern/uipc_syscalls.c).
+
+**Durability.** On Apple systems the pool uses `F_FULLFSYNC` for
+`FsSync`, including data-only syncs. Its error is a failed completion
+with uncertain effect. `file_write_sync_read` covers both sync modes,
+and `a_sync_refuses_when_the_drive_flush_is_unavailable` distinguishes
+the route from a host-only flush on macOS.
 
 **Sockets.** `Socket` and `Accept` create descriptors that are always
 non-blocking and close-on-exec (on macOS the flags are set right after the
@@ -294,7 +316,7 @@ umask, and is adopted like a created socket. Its failure is `Uncertain`
 when the disposition may create or empty a file; truncating without write
 access is rejected with `InvalidInput`.
 
-**Statx.** `Statx` asks for the basic fields (`STATX_BASIC_STATS`) into a
+**Statx.** On Linux, `Statx` asks for the basic fields (`STATX_BASIC_STATS`) into a
 caller-allocated `path::MetadataBuf` (a raw-pointer owner, like
 `KernelPath`), which comes back in `Done::Statx` for reuse. The engine
 decodes it in `Held::complete`, only after a success, into `op::Metadata`:
@@ -303,7 +325,8 @@ type goes through rustix's `FileType` (unknown types become
 `FileKind::Other`), and a nanosecond count of a billion or more is dropped
 (`decodes_only_fields_the_kernel_marked_valid`, which runs under Miri). An
 empty path with `AT_EMPTY_PATH` describes the directory descriptor itself.
-Linux only: other targets decline.
+On kqueue targets the pool fills the same metadata through `fstatat`, or
+`fstat` when an empty path names the descriptor.
 
 **Close.** `Close` takes an `OwnedDescriptor`; the engine keeps it in a
 `ManuallyDrop` while in flight, so an abandoned slot never closes a number
@@ -314,16 +337,20 @@ usually runs a close during submission, so its cancel path is not pinned);
 every other outcome counts as closed, since
 Linux releases the descriptor even when `close` fails (`Uncertain`). The
 pool reports `close`'s error through rustix's `try_close`.
-Windows declines path operations so far; macOS and the BSDs run them on
-the pool (type-checked only).
+macOS and the BSDs run these operations on the pool. Tests run natively
+on macOS and FreeBSD. Windows path operations are planned.
 
 **Fallocate.** `Fallocate` takes an `op::Allocation` (`Reserve`,
 `ReserveKeepSize`, `PunchHole`, `ZeroRange`) instead of raw
 `FALLOC_FL_*` flags, and a `NonZeroU64` length. A range ending past
 `i64::MAX` is rejected with `InvalidInput` before any backend sees it,
-since both backends hand the kernel signed offsets. A failure may have
-allocated part of the range, so it is `Uncertain`. io_uring and the pool
-(storage descriptors only, like `FsSync`) run it; Linux only.
+since the kernel takes signed offsets. A failure may have changed part
+of the range, so it is `Uncertain`. On Linux, io_uring and the blocking
+pool run all modes. On Apple systems the pool uses `F_PUNCHHOLE` for
+`PunchHole` and rejects other modes at submission. The file system checks
+alignment and may reject the command. Darwin runs
+`punch_hole_preserves_length_and_neighbouring_blocks` against the file system
+and checks that other modes return the operation intact.
 
 **Zero-copy sends.** `SendZeroCopy` is `Send` with the kernel reading the
 buffer in place (`IORING_OP_SEND_ZC`, `MSG_NOSIGNAL`). The kernel posts
@@ -434,6 +461,8 @@ Pinned by `transfer_lowers_by_kind_and_medium`,
 buffer's whole capacity (`madvise(2)`) and returns the buffer, `len`
 unchanged, completing with zero: through `IORING_OP_MADVISE` on io_uring,
 or a pool worker (the work touches only the buffer's pages, so it ends).
+On kqueue systems the pool accepts `WillNeed` for whole pages. Other advice
+returns `Unsupported` at submission with the original buffer intact.
 `Advice` is a closed set that never changes bytes after the completion
 (`WillNeed`, `DontNeed`, `Cold`, `PageOut`, `PopulateRead`,
 `PopulateWrite`, `HugePage`, `NoHugePage`); `MADV_FREE`, which lets the
@@ -472,7 +501,7 @@ A failed `DontNeed` is `Uncertain`
 (`only_dont_need_fails_uncertainly`); a cancelled advice never ran and is
 `NoEffect`, its bytes intact (`mem_advise_cancel_returns_the_buffer`, which
 sees both a cancel in time and a completion first on every primary).
-Linux only; capacities above `u32::MAX` are rejected rather than cut short
+Capacities above `u32::MAX` are rejected rather than cut short
 to io_uring's 32-bit length (`mem_advise_rejects_more_than_u32_bytes`, on
 a 4 GiB-and-a-page mapping).
 
@@ -780,8 +809,9 @@ the caller creates it, before the scope, as a slab's free list is.
   it is closed. Timers are a deadline queue driving the `epoll_wait` timeout.
 - **kqueue:** one-shot `EVFILT_READ`/`EVFILT_WRITE` on a per-transfer
   duplicate descriptor, with the operation's slot in `udata` so an event
-  leads straight to its state; transfers are bounded by the event's reported
-  amount. `EVFILT_TIMER` timers use the slot as identifier (rounded up to
+  leads straight to its state. Pipe transfers are bounded by the event's reported
+  amount, and FreeBSD blocking pipe writes are further capped at `PIPE_BUF`.
+  Socket I/O uses `MSG_DONTWAIT`. `EVFILT_TIMER` timers use the slot as identifier (rounded up to
   whole milliseconds, because rustix encodes a duration with a zero
   millisecond part as whole seconds); wakeups are `EVFILT_USER`.
 - **IOCP:** serves only handles registered with the engine, because
@@ -1114,14 +1144,17 @@ allocator metadata from backing memory:
 
 | What | How | Where it runs |
 |---|---|---|
-| Engine and futures | Every test once per Linux primary: io_uring, epoll, pool-only | Linux |
-| Races | Stress loops for pool wakeups and cancel-versus-start | Linux |
-| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux |
-| Type-level rules | `compile_fail` doctests with error codes | Linux |
+| Engine and futures | File and pipe I/O, graph ordering and cancellation, socket registration and connection, descriptor lifetime, wakeups, timers and future mapping on each applicable primary | Linux, macOS and FreeBSD |
+| Linux-specific engine operations | io_uring, epoll and pool-only | Linux |
+| System limits | Open rejection, retries and socket setup cleanup at `RLIMIT_NOFILE`. Short writes or refusal, retry and child signal disposition at `RLIMIT_FSIZE` | Linux, macOS and FreeBSD |
+| Races | Stress loops for pool wakeups and cancel-versus-start | Linux, macOS and FreeBSD |
+| Kernel claims soundness depends on | `target_may_be_closed_once_submitted` and similar | Linux, macOS and FreeBSD |
+| Type-level rules | `compile_fail` doctests with error codes | Linux and macOS |
 | Table shape | `const` assertions; pinned unroutable sets per active set | Build |
-| `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux |
+| `unsafe` outside syscalls | `cargo +nightly miri test --lib` | Linux and macOS |
 | Cookies, slot table, slab offsets, metadata buffer, numeric helpers | Kani proofs for every input within stated bounds (`docs/verification.md`) | Linux, `cargo kani --lib` |
-| kqueue, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
+| kqueue timers and signals | Timer cancellation, slot reuse and process-directed signals. macOS also checks thread-directed signals while waiting | macOS and FreeBSD |
+| Intel macOS, x86-64 FreeBSD, IOCP, Windows pool | Type-checked and linted (`cargo check-targets`) | Not executed |
 
 ## Not built yet
 
@@ -1348,7 +1381,7 @@ Each phase unlocks the next without breaking earlier invariants:
       io_uring, absorbing `IORING_CQE_F_NOTIF` in the driver, *open
       there:* registered buffers and `IORING_SEND_ZC_REPORT_USAGE`;
       `CopyFileRange` on the Linux pool, with `ErrorKind::CrossesDevices`,
-      *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool,
+      *open there:* FreeBSD; `MemAdvise` on io_uring and the Linux pool, and `WillNeed` on the kqueue pools,
       *open there:* `MADV_COLLAPSE`, other systems; `LinkTimeout` on
       io_uring, *open there:* a deadline for worker-only operations, timers
       on the other primaries; `SignalWait` on io_uring, epoll, kqueue
@@ -1540,8 +1573,10 @@ it needs:
      in `Progress` but offered to no backend until its lane is released;
      cancelling it ends it without effect. Each freed slot and graph
      record goes back to the reserve while the repeater lives, so
-     occupied plus reserved stays what admission held. Teardown cancels
-     every repeater through its lanes, then retires it.
+     occupied plus reserved stays what admission held. If a sink fails
+     before the next waiter starts, the engine must arm and cancel that
+     waiter in the same pass. Teardown cancels every repeater through its
+     lanes, then retires it.
    - *Stages, one commit each:* (1) *(done)* a pure model `src/graph/repeat.rs`
      (lanes, one waiter, the per-target order gate, phases) with Kani
      proofs: in flight ≤ cap, at most one waiter, the order gate, nothing
@@ -1549,7 +1584,8 @@ it needs:
      reservation in `Slots` and the proven admission arithmetic
      (`repeat::need`); (3) *(done)* engine wiring (`submit_repeat`, `RepeatTicket`,
      `RepeatEvent`, the repeater's own instances exempt from its claim),
-     tested on every Linux primary. Stage 3 must not lower a gated sink
+     tested on io_uring (native and emulated receives), epoll, and kqueue
+     on macOS and FreeBSD. Stage 3 must not lower a gated sink
      into an `io_uring` link: the link would bypass the order gate.
 7. `CpuBound` with `HardwareCaps` wired into `Engine::scope` (items 8
    and 9). Ruled (journal `COMPLETION-ENGINE:0154`; branch
@@ -1671,8 +1707,8 @@ Decisions 35, 36 and 45 are built (see item 7).
   `fcntl(F_KINFO)` (`kf_sock_pcb`) and macOS's
   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`soi_so`) return unique,
   non-zero keys across non-IP families (`AF_ROUTE`, `AF_BLUETOOTH`,
-  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Unverified until charon executes
-  on FreeBSD and macOS.
+  `AF_VSOCK`, `AF_SYSTEM`, `AF_NDRV`). Native macOS and FreeBSD tests
+  cover IPv4 and Unix-domain sockets. The listed families remain unverified.
 - **Non-IP Winsock extension support on IOCP.** Which IOCP socket
   extensions (`AcceptEx`, `ConnectEx`, `RIO`) support Windows' non-IP
   families (`AF_UNIX` stream, `AF_BTH`, `AF_HYPERV`) versus falling back
@@ -2259,19 +2295,20 @@ The questions previously open here are settled by Design decisions 6,
 
     Descriptors (built): `EMFILE` and `ENFILE` are `LimitReached`
     wherever they come from (`ERROR_TOO_MANY_OPEN_FILES` and
-    `WSAEMFILE` on Windows). A failure of that kind with nothing moved
-    is `NoEffect` whatever the operation, since Linux takes the new
-    descriptor's number and file before it opens, accepts or creates
-    anything (`get_unused_fd_flags`, `alloc_empty_file`); a creating
-    open is no longer uncertain there. Where a backend duplicates the
+    `WSAEMFILE` on Windows). Linux takes the new descriptor's number
+    and file before it opens, accepts or creates anything
+    (`get_unused_fd_flags`, `alloc_empty_file`). FreeBSD installs the
+    descriptor after creating or truncating a file. Those `OpenAt`
+    dispositions require Q9 and report `Uncertain` on `EMFILE`
+    (`docs/quirks.md`, "Descriptors"). Where a backend duplicates the
     target at `submit` (`Target::persist`, `Target::duplicate`), the
     limit is met before the operation is accepted, so it comes back as
     `Rejected` with `LimitReached`, intact: an amendment of the rule
     above, which made every limit a failure; returning the operation is
     the stronger form of `NoEffect`. Pinned by `tests/limits.rs` on each
     primary (`RLIMIT_NOFILE` at the lowest free number: an open beside a
-    held directory is rejected, an open by absolute path fails with no
-    file created). At a soft limit of 3 or less, `std`'s duplicate
+    held directory is rejected. An open by absolute path can create a
+    file with Q9 on FreeBSD). At a soft limit of 3 or less, `std`'s duplicate
     (`F_DUPFD_CLOEXEC` from 3) gets `EINVAL`, reported as
     `InvalidInput`.
 
@@ -2310,8 +2347,9 @@ The questions previously open here are settled by Design decisions 6,
     mapping the error is `OutOfMemory`).
 
     File size (built): a write, `CopyFileRange` or `Splice` into a
-    file that starts below `RLIMIT_FSIZE` and crosses it completes short
-    at the limit (`Completed(n)`). One starting at or past the limit (or
+    file that starts below `RLIMIT_FSIZE` and crosses it can complete short
+    at the limit (`Completed(n)`). FreeBSD ZFS can refuse the whole write
+    with `EFBIG`. A transfer starting at or past the limit (or
     the file system's maximum), or a `Fallocate` reaching past it, fails
     with `EFBIG` (`ERROR_FILE_TOO_LARGE` on Windows), mapped to
     `LimitReached` with `NoEffect`, since Linux checks the limit before
@@ -2357,8 +2395,14 @@ The questions previously open here are settled by Design decisions 6,
     `register` returns `Resource<'e>`, an enum of the typed ids;
     `register_as::<K>` checks for one kind and hands the descriptor
     back with `InvalidInput` on a mismatch. Apple systems lack
-    `SO_ACCEPTCONN`: a stream socket is `Sequential` there, and
-    `register_as::<Listener>` takes one with no peer. Windows sockets
+    the `SO_ACCEPTCONN` socket option. macOS reads the listener flag from
+    `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`. On Apple systems a stream
+    socket is classified as `Sequential` when this query is unavailable.
+    `registration_classifies_descriptors` exercises TCP and Unix-domain
+    listeners against the native kernel.
+    [XNU socket metadata](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/proc_info.h).
+    `register_as::<Listener>` also accepts a stream socket with no peer
+    on Apple systems. Windows sockets
     have no route into `OwnedHandle` and close with `closesocket`,
     not `CloseHandle`, so they cannot be registered yet: that needs a
     descriptor type that owns a socket and closes it as one. Ruled by the user ("Both", "Fifth kind",
@@ -2868,8 +2912,8 @@ The questions previously open here are settled by Design decisions 6,
     Windows. At registration, `Engine` probes non-zero power-of-two
     `DirectAlign` (`STATX_DIOALIGN` / `BLKSSZGET` / `fstatvfs` on Linux;
     `fstatvfs` on BSD/Apple; `FileModeInformation` + `FileStorageInfo` +
-    `FileAlignmentInformation` on Windows; Apple `OpenAt(Direct)` tracked
-    by `(fd, st_dev, st_ino)`), preserves `Option<DirectAlign>` across
+    `FileAlignmentInformation` on Windows; Apple cache mode read
+    from the open file description with `F_GETFL`), preserves `Option<DirectAlign>` across
     `detach` / `adopt` via `parcel::Contents`, and exposes
     `Engine::direct_align`. `ReadDirect` and `WriteDirect` validate direct
     mode, writable buffer protection, `offset <= i64::MAX`, `len <= u32::MAX`,

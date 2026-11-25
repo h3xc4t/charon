@@ -1017,8 +1017,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// `0o666`, less the process's umask. A failure is
     /// [`FailureEffect::Uncertain`] when the disposition may create or
     /// empty a file, except at the limit of descriptors
-    /// ([`ErrorKind::LimitReached`]): the kernel takes the descriptor
-    /// before it opens anything. Unix only so far.
+    /// ([`ErrorKind::LimitReached`]). FreeBSD can create or truncate a
+    /// file before returning `EMFILE`, so those dispositions require
+    /// [`Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`](crate::quirks::Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT)
+    /// there and report [`FailureEffect::Uncertain`] on `EMFILE`.
+    /// Unix only so far.
     ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].
@@ -1047,7 +1050,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet (decision 38). The result comes back in
-    /// [`Done::Statx`]. Linux only so far.
+    /// [`Done::Statx`]. Available on Linux and the kqueue targets.
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -1089,11 +1092,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Its new name.
         to: KernelPath,
     },
-    /// Flush to stable storage.
+    /// Flush to stable storage. On Apple systems the backing filesystem
+    /// must support `F_FULLFSYNC`.
     FsSync {
         /// The file to flush.
         target: TargetDescriptor<'e, 'fd>,
-        /// Skip metadata that is not needed to read the data back.
+        /// Skip metadata that is not needed to read the data back where
+        /// the platform provides a data-only durable flush.
         data_only: bool,
     },
     /// Allocate, zero or free storage for `len` bytes of `target` from
@@ -1102,7 +1107,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// (`RLIMIT_FSIZE`, [`ErrorKind::LimitReached`]), which refuses before
     /// changing storage ([`FailureEffect::NoEffect`]) or may end the
     /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
-    /// not exceed `i64::MAX`. Linux only so far.
+    /// not exceed `i64::MAX`. On Apple systems only
+    /// [`Allocation::PunchHole`] is available, and the range must be
+    /// aligned to the file system's block size.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,
@@ -1241,8 +1248,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// rejected with [`ErrorKind::InvalidInput`]; `DontNeed` on one drops
     /// only the mapping, and the sealed file keeps its bytes. A
     /// failed `DontNeed` may have emptied part of the buffer, so its
-    /// effect is `Uncertain`; every other advice changes no byte. Linux
-    /// only so far, on io_uring (`IORING_OP_MADVISE`) or the blocking pool.
+    /// effect is `Uncertain`; every other advice changes no byte. Linux uses
+    /// io_uring or the blocking pool. On kqueue systems the pool supports
+    /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,

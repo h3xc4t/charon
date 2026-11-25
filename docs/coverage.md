@@ -30,12 +30,15 @@ on `MemAdvise` is a native route whose planned `DontNeed` opt-ins are T2,
 and `R T1?` on `Recv` for the pool is a route that only a planned T1
 opt-in will open.
 
-Each column is the backend as built for the system named. Only the Linux
-columns run in tests; the kqueue and IOCP columns, and the pool on other
-systems, are type-checked, not executed. `CpuBound` is the same on
+Each column is the backend as built for the system named. Native tests exercise
+Linux, macOS and FreeBSD. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
+
+Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
+`Engine::supports` reports it as unavailable on builds targeting an
+older macOS deployment or another Apple OS.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -43,59 +46,59 @@ allows, clamped) are in `docs/quirks.md` only.
 ## Matrix
 
 <!-- matrix:begin -->
-| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple, BSD) | IOCP | pool (Windows) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N | N T1? |
-| `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N | N T1? |
-| `ReadFixed` | – | – | P | – | – | P | – | – | P | – | P |
-| `WriteFixed` | – | – | P | – | – | P | – | – | P | – | P |
-| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | – | P T1? |
-| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | – | P T1? |
-| `ReadvFixed` | – | – | P | – | – | P | – | – | P | – | P |
-| `WritevFixed` | – | – | P | – | – | P | – | – | P | – | P |
-| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N |
-| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N |
-| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N |
-| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N |
-| `FsSync` | – | – | N | – | – | N | – | – | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | P | – | P |
-| `OpenAt` | – | – | N | – | – | N | – | – | N | – | P |
-| `Close` | – | – | N | – | – | N | – | – | N | – | P |
-| `Statx` | – | – | N | – | – | N | – | – | P | – | P |
-| `UnlinkAt` | – | – | N | – | – | N | – | – | N | – | P |
-| `RenameAt` | – | – | N | – | – | N | – | – | N | – | P |
-| `MkdirAt` | – | – | N | – | – | N | – | – | N | – | P |
-| `WatchVnode` | – | – | P | P | – | – | P | P | – | P | – |
-| `Socket` | N | P | N | – | – | N | – | – | N | – | P |
-| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | P | R T1? |
-| `AcceptMultishot` | – | – | N | P | – | – | P | P | – | P | – |
-| `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | P | R T1? |
-| `Bind` | N | P | P | – | – | – | – | – | – | – | – |
-| `Listen` | N | P | P | – | – | – | – | – | – | – | – |
-| `Send` | – | – | N | N | – | R T1? | P | N | R T1? | N | R T1? |
-| `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | N | R T1? |
-| `RecvMultishot` | – | – | N | P | – | – | P | P | – | P | – |
-| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
-| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – |
-| `Shutdown` | – | – | N | – | – | N | – | – | N | P | P |
-| `Splice` | – | – | N | P | – | P | – | – | P | – | P |
-| `Tee` | – | – | N | P | – | P | – | – | P | – | P |
-| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | – | P T1? |
-| `MemCopy` | N | N | – | – | N | N | – | – | N | – | N |
-| `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N | N T1? |
-| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | P T2? | – | P T2? |
-| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | – | P T2? |
-| `MemUnmap` | – | – | – | – | – | N | – | – | P | – | P |
-| `MsgRing` | – | – | P | P | – | – | P | P | – | P | – |
-| `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | N | R T1? |
-| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – |
-| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | N T1 | – |
-| `FutexWait` | – | – | P | – | – | P | – | – | P | – | P |
-| `FutexWake` | – | – | P | – | – | P | – | – | P | – | P |
-| `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N |
-| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | N | R T1? |
+| Operation | Inline (Unix) | Inline (Windows) | io_uring | epoll | CpuBound (all) | pool (Linux) | kqueue (Apple) | kqueue (BSD) | pool (Apple) | pool (BSD) | IOCP | pool (Windows) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Read` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
+| `Write` | N | N | N | N | – | N T1? | N | N | N T1? | N T1? | N | N T1? |
+| `ReadFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `WriteFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `Readv` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
+| `Writev` | – | – | N | N | – | N T1? | N | N | N T1? | N T1? | – | P T1? |
+| `ReadvFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `WritevFixed` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `ReadDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
+| `WriteDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
+| `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
+| `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
+| `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
+| `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `UnlinkAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `RenameAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `MkdirAt` | – | – | N | – | – | N | – | – | N | N | – | P |
+| `WatchVnode` | – | – | P | P | – | – | P | P | – | – | P | – |
+| `Socket` | N | P | N | – | – | N | – | – | N | N | – | P |
+| `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
+| `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
+| `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
+| `Bind` | N | P | P | – | – | – | – | – | – | – | – | – |
+| `Listen` | N | P | P | – | – | – | – | – | – | – | – | – |
+| `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
+| `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
+| `Shutdown` | – | – | N | – | – | N | – | – | N | N | P | P |
+| `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
+| `Tee` | – | – | N | P | – | P | – | – | P | P | – | P |
+| `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | P T1? | – | P T1? |
+| `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
+| `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
+| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | P T2? |
+| `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | P | P | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | P T2? | – | P T2? |
+| `MemUnmap` | – | – | – | – | – | N | – | – | P | P | – | P |
+| `MsgRing` | – | – | P | P | – | – | P | P | – | – | P | – |
+| `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
+| `SignalWait` | – | – | N | N | – | – | R T1 | N | – | – | N T1 | – |
+| `FutexWait` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `FutexWake` | – | – | P | – | – | P | – | – | P | P | – | P |
+| `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N | N |
+| `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -285,8 +288,9 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 ### kqueue
 
-Filters from `libc` 0.2.191, for the systems charon has a kqueue driver
-for. Not checked by a test: no kqueue test runs here.
+Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
+the driver's readiness, timer and opted-in signal paths. This inventory
+also lists filters that charon has yet to use.
 
 | Filter | Apple | FreeBSD | DragonFly | Kind |
 |---|---|---|---|---|

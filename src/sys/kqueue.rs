@@ -2,8 +2,10 @@
 //!
 //! A reactor adapted to the completion contract, like the epoll driver.
 //! Reads and writes on pollable descriptors wait with a one-shot
-//! `EVFILT_READ`/`EVFILT_WRITE` registration and then transfer at most the
-//! amount the event reports available, so the call cannot block. Storage
+//! `EVFILT_READ`/`EVFILT_WRITE` registration. Pipe I/O is limited to the
+//! amount the event reports available, with a further cap for blocking
+//! pipe writes on FreeBSD. Socket I/O uses `MSG_DONTWAIT` so
+//! readiness byte estimates cannot cut datagrams short. Storage
 //! descriptors always report ready and would block on the disk instead, so
 //! they are declined and go to the blocking pool.
 //!
@@ -12,13 +14,15 @@
 //! the slot-indexed state. Signal waits are the exception: one
 //! `EVFILT_SIGNAL` registration per signal serves every wait for it, and
 //! its event, which only says the signal came, wakes the waits for it,
-//! which take it with `sigtimedwait` (`sys::signal::take`). Timers are `EVFILT_TIMER` registrations and
-//! wakeups an `EVFILT_USER` trigger: neither uses a descriptor. kqueue
+//! which take it through `sys::signal::take`. Apple also checks pending
+//! signals periodically while a wait is active because `EVFILT_SIGNAL`
+//! does not report thread-directed delivery there. Timers are `EVFILT_TIMER`
+//! registrations and wakeups an `EVFILT_USER` trigger: neither uses a
+//! descriptor. kqueue
 //! removes a descriptor's registrations when it is closed, so dropping an
 //! operation's duplicate descriptor also deregisters it.
 //!
-//! Type-checked for macOS and FreeBSD; not executed by the test suite,
-//! which runs on Linux.
+//! The native timer test exercises cancellation and slot reuse on kqueue hosts.
 #![allow(unsafe_code, reason = "kevent system calls")]
 
 use alloc::collections::VecDeque;
@@ -29,6 +33,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use rustix::event::kqueue::{
     Event as KEvent, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent, kqueue,
 };
+use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
 use super::signal::{self, Taken};
@@ -139,6 +144,7 @@ fn write_record(out: RawBuf, info: Option<SignalInfo>) -> u32 {
 struct Pending<'env> {
     descriptor: HeldDescriptor,
     attempt: Attempt,
+    max_transfer: usize,
     /// An accept's or connect's share in the socket's non-blocking mode,
     /// released when the operation ends, however it ends.
     hold: Option<super::unix::Hold<'env>>,
@@ -166,8 +172,26 @@ impl Pending<'_> {
     fn attempt(&self, available: usize) -> Result<u32, Errno> {
         // A read with nothing available but end-of-file still has to run
         // once to report it, so never limit below one byte.
-        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), Some(available.max(1)))
+        let limit = available.max(1).min(self.max_transfer);
+        super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), Some(limit))
     }
+}
+
+fn max_transfer(
+    fd: BorrowedFd<'_>,
+    file_type: FileType,
+    direction: Direction,
+) -> Result<usize, Error> {
+    if cfg!(target_os = "freebsd")
+        && file_type == FileType::Fifo
+        && direction == Direction::Write
+        && !super::unix::is_nonblocking(fd)?
+    {
+        // FreeBSD's sys/kern/sys_pipe.c may wait for a reader during a direct
+        // write above PIPE_BUF, even if kevent reports enough buffered space.
+        return Ok(512);
+    }
+    Ok(usize::MAX)
 }
 
 /// The kqueue driver.
@@ -386,13 +410,14 @@ impl<'env> Driver<'env> {
         Some(Event::new(cookie, result))
     }
 
-    /// Lets every wait for one of the signals `woken` take one.
-    fn on_signals(&mut self, woken: SignalSet, out: &mut VecDeque<Event>) {
+    /// Lets waits take a pending signal. A kqueue signal event limits
+    /// the check to its reported set. Apple also checks all active waits.
+    fn on_signals(&mut self, woken: Option<SignalSet>, out: &mut VecDeque<Event>) {
         for index in 0..self.waiters.capacity() {
             let Some((cookie, waiter)) = self.waiters.get_slot(index) else {
                 continue;
             };
-            if !waiter.signals.intersects(woken) {
+            if woken.is_some_and(|woken| !waiter.signals.intersects(woken)) {
                 continue;
             }
             if let Some(event) = self.take(cookie) {
@@ -408,8 +433,12 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        // Apple's set leaves out `Send`, which could raise `SIGPIPE` there,
-        // and `SignalWait`, which there needs an opt-in.
+        // Older Apple deployment ABIs cannot suppress SIGPIPE on a send.
+        if kind == SyscallOpKind::Send
+            && cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))
+        {
+            return false;
+        }
         coverage::native(self.backend(), Os::CURRENT).contains(kind)
             || (kind == SyscallOpKind::SignalWait && self.waits_for_signals())
     }
@@ -429,11 +458,18 @@ impl DriverTrait for Driver<'_> {
             return Start::Declined;
         };
         // Storage always reports ready; it belongs to the blocking pool.
-        match super::unix::is_disk(target.descriptor) {
-            Ok(false) => {}
-            Ok(true) => return Start::Declined,
-            Err(error) => return Start::Rejected(error),
+        let stat = match fstat(target.descriptor) {
+            Ok(stat) => stat,
+            Err(error) => return Start::Rejected(error.into()),
+        };
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
+            return Start::Declined;
         }
+        let max_transfer = match max_transfer(target.descriptor, file_type, attempt.direction()) {
+            Ok(limit) => limit,
+            Err(error) => return Start::Rejected(error),
+        };
         let descriptor = match target.duplicate() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
@@ -448,7 +484,7 @@ impl DriverTrait for Driver<'_> {
             }
             Err(error) => return Start::Rejected(error),
         };
-        let pending = Pending { descriptor, attempt, hold };
+        let pending = Pending { descriptor, attempt, max_transfer, hold };
         let filter = pending.filter();
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
@@ -488,7 +524,15 @@ impl DriverTrait for Driver<'_> {
     )]
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
-        let timeout = if wait == Wait::Yes && out.is_empty() { None } else { Some(Duration::ZERO) };
+        let check_pending = cfg!(target_vendor = "apple")
+            && self.waits_for_signals()
+            && self.watched.iter().any(|&count| count != 0);
+        let timeout = if wait == Wait::No || !out.is_empty() {
+            Some(Duration::ZERO)
+        } else {
+            // pthread_kill makes a signal pending without waking kqueue on Apple.
+            check_pending.then_some(Duration::from_millis(10))
+        };
         // On the stack, so the handlers can borrow the driver mutably.
         let mut buffer = [const { core::mem::MaybeUninit::<KEvent>::uninit() }; EVENTS];
         // SAFETY: as in `apply`.
@@ -513,9 +557,115 @@ impl DriverTrait for Driver<'_> {
                 _ => {}
             }
         }
-        if !woken.is_empty() {
-            self.on_signals(woken, out);
+        if check_pending {
+            self.on_signals(None, out);
+        } else if !woken.is_empty() {
+            self.on_signals(Some(woken), out);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd as _;
+    use std::time::Instant;
+
+    #[test]
+    fn canceled_timer_slot_can_deliver_its_successor() -> Result<(), Error> {
+        let kq = notifier()?;
+        let modes = super::super::modes::Lock::new(super::super::modes::Shared::new());
+        let mut driver = Driver::new(kq.as_fd(), 1, Quirks::empty(), &modes);
+        let cookie = |generation| {
+            CompletionCookie::for_slot(
+                SyscallOpKind::Timeout,
+                arbitrary_int::u24::new(0),
+                generation,
+            )
+        };
+        let first = cookie(1);
+        let next = cookie(2);
+        let mut events = VecDeque::new();
+        assert!(driver.supports(SyscallOpKind::Timeout));
+        assert!(matches!(
+            driver.start(first, &Request::Timeout { duration: Duration::from_secs(60) }),
+            Start::Accepted
+        ));
+        driver.cancel(first);
+        assert!(matches!(
+            driver.start(next, &Request::Timeout { duration: Duration::from_millis(1) }),
+            Start::Accepted
+        ));
+        driver.cancel(first);
+        let started = Instant::now();
+        while events.len() < 2 && started.elapsed() < Duration::from_secs(5) {
+            driver.poll(&mut events, Wait::No)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            events.pop_front().map(|e| (e.cookie, e.result)),
+            Some((first, Err(Error::new(ErrorKind::Canceled))))
+        );
+        assert_eq!(events.pop_front().map(|e| (e.cookie, e.result)), Some((next, Ok(0))));
+        driver.poll(&mut events, Wait::No)?;
+        assert!(events.is_empty());
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_thread_directed_signal_completes_a_blocking_wait() {
+        use std::os::unix::thread::JoinHandleExt as _;
+
+        use crate::backend::BackendMask;
+        use crate::buf::Heap;
+        use crate::engine::{Config, Engine};
+        use crate::op::{Done, Signal, SyscallOp, TerminalOutcome};
+        use crate::path::SignalBuf;
+        use crate::process::ProcessControlBlock;
+
+        static PCB: ProcessControlBlock = ProcessControlBlock::new();
+        let signals = SignalSet::of(Signal::User1);
+        let (ready, started) = std::sync::mpsc::channel();
+        let (finished, keep_alive) = std::sync::mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            PCB.block_signals(signals).expect("block on this thread");
+            let config = Config::default()
+                .with_backends(BackendMask::DARWIN_KQUEUE)
+                .with_quirks(Quirks::SIGNAL_WAIT_MAY_BLOCK);
+            let result = Engine::<Heap>::scope(&PCB, &config, |engine| {
+                let buf = SignalBuf::new(signals).expect("buffer");
+                let ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("wait");
+                let watchdog = engine
+                    .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
+                    .expect("watchdog");
+                ready.send(()).expect("armed");
+                let done = engine.wait().expect("wait").expect("completion");
+                let _canceling = engine.cancel(watchdog);
+                (ticket.cookie(), done)
+            });
+            keep_alive.recv().expect("signal sent");
+            result.expect("engine")
+        });
+        started.recv().expect("armed");
+        // Give the engine time to sleep in kevent after arming the wait.
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: the thread waits for the finished message before exiting.
+        let sent = unsafe { libc::pthread_kill(receiver.as_pthread_t(), libc::SIGUSR1) };
+        finished.send(()).expect("receiver alive");
+        let (cookie, done) = receiver.join().expect("receiver");
+        assert_eq!(sent, 0);
+        assert_eq!(done.cookie, cookie, "signal must arrive before the watchdog");
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(
+                u32::try_from(size_of::<SignalInfo>()).expect("record length")
+            )
+        );
+        core::assert_matches!(
+            done.done,
+            Done::SignalWait { info: Some(info), .. }
+                if info.signal == Signal::User1.into() && info.origin.is_none()
+        );
     }
 }

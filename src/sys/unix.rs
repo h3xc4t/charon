@@ -14,9 +14,11 @@ use rustix::io::Errno;
 
 use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
-#[cfg(target_os = "linux")]
-use crate::op::{Allocation, FileKind, Symlinks, Timestamp};
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use crate::op::Allocation;
 use crate::op::{Disposition, FileAccess, Metadata, SocketDomain, SocketType, UnlinkKind};
+#[cfg(any(target_os = "linux", kqueue))]
+use crate::op::{FileKind, Symlinks, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
@@ -612,13 +614,18 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
-/// Probes whether `fd` is in direct I/O mode on FreeBSD or DragonFly.
-#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+/// Reads the cache mode of this open file description.
+#[cfg(kqueue)]
 pub(crate) fn probe_direct(
     fd: BorrowedFd<'_>,
 ) -> Result<Option<crate::direct::DirectAlign>, Error> {
     let flags = rustix::fs::fcntl_getfl(fd)?;
-    if !flags.contains(direct_open_flag()) {
+    let direct = core::cfg_select! {
+        // XNU bsd/sys/fcntl.h: F_NOCACHE sets FNOCACHE in the file status flags.
+        target_vendor = "apple" => rustix::fs::OFlags::from_bits_retain(0x0004_0000),
+        _ => direct_open_flag(),
+    };
+    if !flags.contains(direct) {
         return Ok(None);
     }
     let stat = rustix::fs::fstat(fd)?;
@@ -627,39 +634,6 @@ pub(crate) fn probe_direct(
         return Ok(None);
     }
     fallback_direct_align(fd, &stat).map(Some)
-}
-
-/// XNU exposes no `F_GETFL` bit or getter for `F_NOCACHE`, so probing an
-/// external descriptor cannot prove direct mode; `Engine` tracks
-/// descriptors opened via `OpenSetup::direct` separately.
-#[cfg(target_vendor = "apple")]
-#[expect(clippy::unnecessary_wraps, reason = "same signature as the other Unix systems'")]
-pub(crate) const fn probe_direct(
-    _fd: BorrowedFd<'_>,
-) -> Result<Option<crate::direct::DirectAlign>, Error> {
-    Ok(None)
-}
-
-/// Block alignment for an Apple descriptor opened via
-/// [`OpenSetup::direct`](crate::options::OpenSetup::direct).
-#[cfg(target_vendor = "apple")]
-pub(crate) fn probe_direct_align(
-    fd: BorrowedFd<'_>,
-) -> Result<Option<crate::direct::DirectAlign>, Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    let file_type = FileType::from_raw_mode(stat.st_mode);
-    if !matches!(file_type, FileType::RegularFile | FileType::BlockDevice) {
-        return Ok(None);
-    }
-    fallback_direct_align(fd, &stat).map(Some)
-}
-
-/// `(st_dev, st_ino)` identity for tracking Apple `OpenAt(Direct)` opens.
-#[cfg(target_vendor = "apple")]
-pub(crate) fn file_identity(fd: BorrowedFd<'_>) -> Result<(u64, u64), Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    let dev = u64::try_from(stat.st_dev).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    Ok((dev, stat.st_ino))
 }
 
 /// Whether `fd` is a character device whose transfers the kernel finishes
@@ -700,11 +674,8 @@ pub(crate) fn medium(fd: BorrowedFd<'_>) -> Result<super::Medium, Error> {
 }
 
 /// What `fd` is, for registration (decision 38): `fstat`, then for a
-/// socket `SO_TYPE` and, outside Apple systems, `SO_ACCEPTCONN`.
-///
-/// Apple systems do not implement `SO_ACCEPTCONN`, so a stream socket is
-/// [`Sequential`](ResourceKind::Sequential) there unless
-/// [`accepts`] lets the caller name it a listener.
+/// socket `SO_TYPE` and the listener flag. macOS reads the flag through
+/// `proc_pidfdinfo` because it has no `SO_ACCEPTCONN` socket option.
 pub(crate) fn classify(fd: BorrowedFd<'_>) -> Result<ResourceKind, Error> {
     let stat = rustix::fs::fstat(fd)?;
     match FileType::from_raw_mode(stat.st_mode) {
@@ -759,16 +730,25 @@ fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
 }
 
-/// Apple systems do not implement `SO_ACCEPTCONN`: unknown, so no.
-#[cfg(target_vendor = "apple")]
+/// macOS exposes the kernel listener flag in its descriptor metadata.
+#[cfg(target_os = "macos")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    Ok(socket_info(fd).is_ok_and(|info| {
+        AppleSocketOptions::from_bits_retain(info.options).contains(AppleSocketOptions::ACCEPT_CONN)
+    }))
+}
+
+/// Other Apple systems have no listener query.
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
 #[expect(clippy::unnecessary_wraps, reason = "same signature as the other systems'")]
 const fn listening(_fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(false)
 }
 
 /// Whether `fd`, classified as `found`, may be registered as `wanted`:
-/// the same kind, or on Apple systems, which cannot tell, a stream socket
-/// with no peer named a listener.
+/// the same kind, or on Apple systems a stream socket with no peer
+/// explicitly named a listener.
 #[cfg_attr(
     not(target_vendor = "apple"),
     expect(clippy::unnecessary_wraps, reason = "Apple systems ask the socket")
@@ -860,8 +840,13 @@ pub(crate) fn perform_blocking(
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
             0
         }
+        #[cfg(target_vendor = "apple")]
+        Request::Fallocate { offset, len, mode: Allocation::PunchHole, .. } => {
+            punch_hole(fd, offset, len.get())?;
+            0
+        }
         #[cfg(not(target_os = "linux"))]
-        Request::Fallocate { .. } => return Err(Errno::INVAL.into()),
+        Request::Fallocate { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         // Pipes can wait forever; the pool takes neither. It copies file
         // ranges with `copy_file_range`, which takes two descriptors.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
@@ -963,17 +948,33 @@ pub(crate) const fn advice(advice: crate::op::Advice) -> rustix::mm::Advice {
 /// The operation must be in flight (the engine keeps the memory alive),
 /// `buf` must span whole pages, and its memory must belong to the
 /// operation alone: [`Advice::DontNeed`](crate::op::Advice) empties it.
-#[cfg(target_os = "linux")]
-pub(crate) unsafe fn madvise(buf: RawBuf, advice: crate::op::Advice) -> Result<u32, Error> {
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<u32, Error> {
     // SAFETY: the caller's contract; the range is exactly the buffer's.
     unsafe {
-        rustix::mm::madvise(
-            buf.ptr.as_ptr().cast(),
-            crate::num::usize_from(buf.len),
-            self::advice(advice),
-        )
+        rustix::mm::madvise(buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len), advice)
     }?;
     Ok(0)
+}
+
+/// Frees storage for a byte range without changing the file size.
+#[cfg(target_vendor = "apple")]
+fn punch_hole(fd: BorrowedFd<'_>, offset: u64, len: u64) -> Result<(), Error> {
+    use std::os::fd::AsRawFd;
+
+    let invalid = Error::new(ErrorKind::InvalidInput);
+    let mut range = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: i64::try_from(offset).map_err(|_| invalid)?,
+        fp_length: i64::try_from(len).map_err(|_| invalid)?,
+    };
+    // SAFETY: fd is borrowed for the call and F_PUNCHHOLE reads a live fpunchhole_t.
+    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_PUNCHHOLE, &raw mut range) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// `fallocate(2)`'s mode for `mode`.
@@ -1119,16 +1120,7 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     let valid = StatxFlags::from_bits_retain(statx.stx_mask);
     let has = |flag| valid.contains(flag).then_some(());
     let mode = u32::from(statx.stx_mode);
-    let kind = has(StatxFlags::TYPE).map(|()| match FileType::from_raw_mode(mode) {
-        FileType::RegularFile => FileKind::File,
-        FileType::Directory => FileKind::Directory,
-        FileType::Symlink => FileKind::Symlink,
-        FileType::Fifo => FileKind::Fifo,
-        FileType::Socket => FileKind::Socket,
-        FileType::CharacterDevice => FileKind::CharDevice,
-        FileType::BlockDevice => FileKind::BlockDevice,
-        FileType::Unknown => FileKind::Other,
-    });
+    let kind = has(StatxFlags::TYPE).map(|()| file_kind(FileType::from_raw_mode(mode)));
     let mtime = statx.stx_mtime;
     Some(Metadata {
         kind,
@@ -1142,12 +1134,72 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     })
 }
 
+#[cfg(any(target_os = "linux", kqueue))]
+const fn file_kind(ty: FileType) -> FileKind {
+    match ty {
+        FileType::RegularFile => FileKind::File,
+        FileType::Directory => FileKind::Directory,
+        FileType::Symlink => FileKind::Symlink,
+        FileType::Fifo => FileKind::Fifo,
+        FileType::Socket => FileKind::Socket,
+        FileType::CharacterDevice => FileKind::CharDevice,
+        FileType::BlockDevice => FileKind::BlockDevice,
+        FileType::Unknown => FileKind::Other,
+    }
+}
+
+/// Reports the same basic metadata through the BSD stat family.
+#[cfg(kqueue)]
+pub(crate) fn statx_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    symlinks: Symlinks,
+) -> Result<rustix::fs::Stat, Error> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    if path.is_empty() {
+        return Ok(match dir {
+            Some(fd) => fstat(fd)?,
+            None => statat(rustix::fs::CWD, c".", AtFlags::empty())?,
+        });
+    }
+    let flags = match symlinks {
+        Symlinks::Follow => AtFlags::empty(),
+        Symlinks::DoNotFollow => AtFlags::SYMLINK_NOFOLLOW,
+    };
+    Ok(statat(base(dir), path, flags)?)
+}
+
+/// # Safety
+///
+/// As for [`MetadataBuf::read`].
+#[cfg(kqueue)]
+#[expect(clippy::unnecessary_wraps, reason = "shared completion decoder signature")]
+pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
+    // SAFETY: the worker wrote a complete stat before reporting success.
+    let stat = unsafe { buf.read() };
+    Some(Metadata {
+        kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
+        permissions: Some(stat.st_mode & 0o7777),
+        size: u64::try_from(stat.st_size).ok(),
+        links: core::cfg_select! {
+            target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
+            target_vendor = "apple" => Some(u32::from(stat.st_nlink)),
+            _ => Some(stat.st_nlink),
+        },
+        inode: Some(stat.st_ino),
+        modified: u32::try_from(stat.st_mtime_nsec)
+            .ok()
+            .filter(|&ns| ns < 1_000_000_000)
+            .map(|nanoseconds| Timestamp { seconds: stat.st_mtime, nanoseconds }),
+    })
+}
+
 /// No backend fills a metadata buffer here yet.
 ///
 /// # Safety
 ///
 /// None needed; `unsafe` only to match Linux.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", kqueue)))]
 pub(crate) const unsafe fn decode_metadata(_buf: &MetadataBuf) -> Option<Metadata> {
     None
 }
@@ -1492,8 +1544,8 @@ fn socket_key(
 /// first 64 bits of a SHA-256 of the address under a salt fixed at boot
 /// (`vm_kernel_addrhash_internal`), so a socket keeps its handle while it
 /// is open and two open sockets share one only by a hash collision, about
-/// `n² / 2⁶⁵` among `n` of them; no test can pin that. Type-checked only:
-/// not run on macOS here.
+/// `n² / 2⁶⁵` among `n` of them; no test can rule out collisions. Native macOS tests cover
+/// duplicates and distinct IPv4 and Unix-domain sockets.
 ///
 /// # Errors
 ///
@@ -1505,6 +1557,13 @@ fn socket_key(
     fd: BorrowedFd<'_>,
     _stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
+    let info = socket_info(fd)?;
+    (info.so != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+}
+
+#[cfg(target_os = "macos")]
+fn socket_info(fd: BorrowedFd<'_>) -> Result<SocketFdinfo, Error> {
     use std::os::fd::AsRawFd as _;
     let mut info = SocketFdinfo::new();
     // 792: fits.
@@ -1525,8 +1584,8 @@ fn socket_key(
         let code = std::io::Error::last_os_error().raw_os_error();
         return Err(Errno::from_raw_os_error(code.unwrap_or(libc::EIO)).into());
     }
-    (written == size && info.so != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
-    Ok(super::modes::SocketKey { device: 0, inode: info.so })
+    (written == size).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(info)
 }
 
 /// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
@@ -1549,8 +1608,17 @@ fn socket_key(
 #[cfg(target_os = "macos")]
 const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
 
-/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the field
-/// read named: `libc` describes neither it nor `struct socket_info`.
+#[cfg(target_os = "macos")]
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct AppleSocketOptions: u16 {
+        // XNU bsd/sys/socket.h, SO_ACCEPTCONN in the kernel's so_options.
+        const ACCEPT_CONN = 0x0002;
+    }
+}
+
+/// XNU's `struct socket_fdinfo` (`sys/proc_info.h`), with only the
+/// fields we read named. `libc` describes neither it nor `struct socket_info`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct SocketFdinfo {
@@ -1561,9 +1629,12 @@ struct SocketFdinfo {
     stat: libc::vinfo_stat,
     /// `psi.soi_so`: the socket's handle.
     so: u64,
-    /// The rest of `psi`, `soi_pcb` to the end of `soi_proto`, whose
-    /// largest member is `un_sockinfo` (two `SOCK_MAXADDRLEN` addresses).
-    tail: [u64; 78],
+    pcb: u64,
+    kind_protocol_family: [u32; 3],
+    /// `psi.soi_options`, including the kernel's listener flag.
+    options: u16,
+    /// Remaining bytes up to the end of `soi_proto`.
+    tail: [u16; 301],
 }
 
 #[cfg(target_os = "macos")]
@@ -1571,6 +1642,7 @@ const _: () = {
     // `struct vinfo_stat`, as the header lays it out.
     assert!(size_of::<libc::vinfo_stat>() == 136);
     assert!(core::mem::offset_of!(SocketFdinfo, so) == 160);
+    assert!(core::mem::offset_of!(SocketFdinfo, options) == 188);
     // `PROC_PIDFDSOCKETINFO_SIZE`: the kernel refuses a smaller buffer
     // (`ENOMEM`). 24 for the file, 768 for `socket_info`: 240 to the
     // union, 528 for `un_sockinfo` (16 + 2 × 255, aligned to 8).
@@ -1582,7 +1654,15 @@ impl SocketFdinfo {
     const fn new() -> Self {
         // SAFETY: `vinfo_stat` is integers only, for which zero is valid.
         let stat = unsafe { core::mem::zeroed::<libc::vinfo_stat>() };
-        Self { file: [0; 3], stat, so: 0, tail: [0; 78] }
+        Self {
+            file: [0; 3],
+            stat,
+            so: 0,
+            pcb: 0,
+            kind_protocol_family: [0; 3],
+            options: 0,
+            tail: [0; 301],
+        }
     }
 }
 
@@ -1893,14 +1973,36 @@ fn write_once(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<us
     counted(result)
 }
 
+#[cfg(target_vendor = "apple")]
+fn fsync(fd: BorrowedFd<'_>, _data_only: bool) -> Result<(), Errno> {
+    // XNU fsync(2) flushes the host cache. F_FULLFSYNC also flushes the drive.
+    rustix::fs::fcntl_fullfsync(fd)
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
-    #[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
+    #[cfg(not(target_os = "dragonfly"))]
     if data_only {
         return rustix::fs::fdatasync(fd);
     }
-    #[cfg(any(target_vendor = "apple", target_os = "dragonfly"))]
+    #[cfg(target_os = "dragonfly")]
     let _ = data_only;
     rustix::fs::fsync(fd)
+}
+
+#[cfg(all(test, target_os = "macos", not(miri)))]
+#[test]
+fn a_sync_refuses_when_the_drive_flush_is_unavailable() {
+    use rustix::fd::AsFd as _;
+
+    let file = std::fs::File::open("/dev/null").expect("open null device");
+    // devfs accepts a host sync but cannot flush a drive cache.
+    assert_eq!(rustix::fs::fsync(&file), Ok(()));
+    let full_sync = rustix::fs::fcntl_fullfsync(&file);
+    assert!(full_sync.is_err());
+    for data_only in [false, true] {
+        assert_eq!(fsync(file.as_fd(), data_only), full_sync);
+    }
 }
 
 /// Performs a read or write on a descriptor a readiness poller reported
@@ -1924,8 +2026,10 @@ pub(crate) fn perform_ready(
         Request::Write { buf, offset, .. } => write_nowait(fd, buf.prefix(limit), offset)?,
         Request::Readv { ref bufs, offset, .. } => readv_nowait(fd, bufs, offset, limit)?,
         Request::Writev { ref bufs, offset, .. } => writev_nowait(fd, bufs, offset, limit)?,
-        Request::Recv { buf, .. } => recv_nowait(fd, buf.prefix(limit))?,
-        Request::Send { buf, .. } => send_nowait(fd, buf.prefix(limit))?,
+        // MSG_DONTWAIT makes the socket calls bounded. A readiness byte
+        // estimate must never shorten a datagram on either side.
+        Request::Recv { buf, .. } => recv_nowait(fd, buf)?,
+        Request::Send { buf, .. } => send_nowait(fd, buf)?,
         Request::FsSync { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
@@ -1977,7 +2081,7 @@ fn recv_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
 }
 
 /// Sends without waiting and without `SIGPIPE` (`MSG_NOSIGNAL`).
-#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple"))))]
+#[cfg(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")), darwin_msg_nosignal))]
 fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     use std::os::fd::AsRawFd;
     let (ptr, len) = (buf.ptr.as_ptr().cast_const().cast(), crate::num::usize_from(buf.len));
@@ -1988,9 +2092,13 @@ fn send_nowait(fd: BorrowedFd<'_>, buf: RawBuf) -> Result<usize, Errno> {
     })
 }
 
-/// No `MSG_NOSIGNAL` here, so no send: the drivers decline `Send` before
-/// this could run.
-#[cfg(not(any(target_os = "linux", all(kqueue, not(target_vendor = "apple")))))]
+/// The readiness drivers decline `Send` where supported deployments can
+/// ignore `MSG_NOSIGNAL`, including older Darwin kernels.
+#[cfg(not(any(
+    target_os = "linux",
+    all(kqueue, not(target_vendor = "apple")),
+    darwin_msg_nosignal
+)))]
 const fn send_nowait(_fd: BorrowedFd<'_>, _buf: RawBuf) -> Result<usize, Errno> {
     Err(Errno::NOTSUP)
 }
@@ -2152,6 +2260,34 @@ fn writev_nowait(
     retry(|| vectored_transfer_once(fd, bufs, offset, Direction::Write, limit))
 }
 
+#[cfg(all(
+    test,
+    not(miri),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "dragonfly")
+))]
+mod socket_tests {
+    use super::*;
+    /// The key that counts a socket's registrations names its open file
+    /// description: duplicates share it, another socket, even of another
+    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
+    #[test]
+    fn socket_keys_name_the_open_file_description() {
+        use rustix::net::{AddressFamily, SocketType};
+        let key = |fd: &std::os::fd::OwnedFd| {
+            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
+                .expect("key")
+        };
+        let socket =
+            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
+        let first = socket(AddressFamily::INET);
+        let duplicate = first.try_clone().expect("dup");
+        assert_eq!(key(&first), key(&duplicate));
+        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
+            assert_ne!(key(&first), key(&other));
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use rustix::fs::{Statx, StatxFlags};
@@ -2211,27 +2347,6 @@ mod tests {
         assert!(intact(whole), "named again when reserved again");
         // SAFETY: as above.
         unsafe { unmap(base, 3 * page) }.expect("release");
-    }
-
-    /// The key that counts a socket's registrations names its open file
-    /// description: duplicates share it, another socket, even of another
-    /// family, has its own (journal `COMPLETION-ENGINE:0108`).
-    #[test]
-    #[cfg(not(miri))]
-    fn socket_keys_name_the_open_file_description() {
-        use rustix::net::{AddressFamily, SocketType};
-        let key = |fd: &std::os::fd::OwnedFd| {
-            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
-                .expect("key")
-        };
-        let socket =
-            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
-        let first = socket(AddressFamily::INET);
-        let duplicate = first.try_clone().expect("dup");
-        assert_eq!(key(&first), key(&duplicate));
-        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
-            assert_ne!(key(&first), key(&other));
-        }
     }
 
     #[test]
@@ -2406,4 +2521,30 @@ mod zero_read_tests {
         let (read, _write) = rustix::pipe::pipe().expect("pipe");
         assert_eq!(zero_read(read.as_fd()), ZeroRead::EndOfStream);
     }
+}
+
+#[cfg(all(test, kqueue, any(not(target_vendor = "apple"), darwin_msg_nosignal), not(miri)))]
+#[test]
+fn readiness_byte_estimates_do_not_shorten_datagrams() {
+    use rustix::fd::AsFd as _;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    let (tx, rx) = socketpair(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::empty(), None)
+        .expect("datagram pair");
+    let input = b"styx";
+    let mut output = [0; 4];
+    let tx = tx.as_fd();
+    let rx = rx.as_fd();
+    let send = Request::Send {
+        target: Target { descriptor: tx, registered: None },
+        buf: RawBuf::new(NonNull::from_ref(input).cast(), input.len()),
+    };
+    let recv = Request::Recv {
+        target: Target { descriptor: rx, registered: None },
+        buf: RawBuf::new(NonNull::from_mut(&mut output).cast(), output.len()),
+    };
+
+    assert_eq!(perform_ready(&send, tx, Some(1)), Ok(4));
+    assert_eq!(perform_ready(&recv, rx, Some(1)), Ok(4));
+    assert_eq!(&output, input);
 }

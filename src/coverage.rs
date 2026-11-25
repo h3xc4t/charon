@@ -234,7 +234,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait]))
         }
-        (Backend::DarwinKqueue, Os::Apple) => READINESS,
+        (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[K::Send])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which pends and cancels.
@@ -277,15 +277,14 @@ const fn lowered_pool(os: Os) -> KindSet {
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
+        set = set.union(KindSet::of(&[K::Statx, K::MemAdvise]));
+    }
     if matches!(os, Os::Linux) {
-        set = set.union(KindSet::of(&[
-            K::Statx,
-            K::Fallocate,
-            K::CopyFileRange,
-            K::MemAdvise,
-            K::MemMap,
-            K::MemUnmap,
-        ]));
+        set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
+    }
+    if matches!(os, Os::Apple) {
+        set = set.union(KindSet::of(&[K::Fallocate]));
     }
     if os.is_unix() {
         set = set.union(KindSet::of(&[
@@ -304,8 +303,8 @@ const fn lowered_pool(os: Os) -> KindSet {
 }
 
 /// What the Unix readiness drivers take on every system. `Send` is added
-/// where it cannot raise `SIGPIPE` (not on Apple systems, which lack
-/// `MSG_NOSIGNAL`).
+/// where `MSG_NOSIGNAL` suppresses `SIGPIPE`. The Darwin driver checks the
+/// build's deployment ABI before advertising this route.
 const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Read,
     SyscallOpKind::Write,
@@ -417,6 +416,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
+        // Q9: FreeBSD can create or truncate before open fails with EMFILE (P10).
+        (K::OpenAt, B::BlockingPool) if matches!(os, Os::Bsd) => Some(built(OptInTier::T1)),
         // A copying send where `SEND_ZC` is missing (P10); work that can
         // wait on another party, on the pool (P8), and lookups on Windows'
         // pool (Q5); copying across file systems through user space (P10).
@@ -574,7 +575,7 @@ mod tests {
 
     /// The columns of the matrix: each backend with a driver, and the
     /// system it is shown for.
-    const COLUMNS: [(&str, Backend, Os); 11] = [
+    const COLUMNS: [(&str, Backend, Os); 12] = [
         ("Inline (Unix)", Backend::Inline, Os::Linux),
         ("Inline (Windows)", Backend::Inline, Os::Windows),
         ("io_uring", Backend::LinuxIoUring, Os::Linux),
@@ -583,7 +584,8 @@ mod tests {
         ("pool (Linux)", Backend::BlockingPool, Os::Linux),
         ("kqueue (Apple)", Backend::DarwinKqueue, Os::Apple),
         ("kqueue (BSD)", Backend::BsdKqueue, Os::Bsd),
-        ("pool (Apple, BSD)", Backend::BlockingPool, Os::Bsd),
+        ("pool (Apple)", Backend::BlockingPool, Os::Apple),
+        ("pool (BSD)", Backend::BlockingPool, Os::Bsd),
         ("IOCP", Backend::WinIocp, Os::Windows),
         ("pool (Windows)", Backend::BlockingPool, Os::Windows),
     ];

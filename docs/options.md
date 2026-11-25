@@ -292,11 +292,12 @@ and `WriteDirect`.
 | On stable storage | `fsync`, `fdatasync` | same | `F_FULLFSYNC` | `FlushFileBuffers` | libc |
 | Ordered, not flushed | — | — | `F_BARRIERFSYNC` | — | libc |
 
-**Finding:** `Sync` promises "flush to stable storage", but on macOS
-`fsync(2)` does not flush the drive's cache; `F_FULLFSYNC` does. The
-pool's `fsync` (`src/sys/unix.rs`) calls `fsync` there today. To fix
-before the kqueue backend ships, with an opt-in for the cheaper call if
-users want it (a T1 quirk).
+The Apple pool issues `F_FULLFSYNC` for both values of `data_only`.
+On these systems `fsync` flushes to the drive, and `F_FULLFSYNC` also
+requests that the drive flush its cache. Filesystem errors from
+`F_FULLFSYNC` reach the caller as failed completions.
+[Apple's `fsync` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fsync.2),
+[Apple's `fcntl` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fcntl.2).
 
 ### Access advice and allocation
 
@@ -304,7 +305,12 @@ users want it (a T1 quirk).
 |---|---|---|---|---|---|---|
 | Read-ahead advice | `posix_fadvise`, `readahead` | `posix_fadvise`, `F_RDAHEAD` | `F_RDADVISE`, `F_RDAHEAD` | `FILE_FLAG_SEQUENTIAL_SCAN` / `RANDOM_ACCESS` at open | 1 | libc; Windows *unverified* |
 | Preallocate | `fallocate`, `posix_fallocate` | `posix_fallocate` | `F_PREALLOCATE` | `FileAllocationInfo` | 1 | libc; Windows *unverified* |
+| Deallocate a range in place | `FALLOC_FL_PUNCH_HOLE` with `FALLOC_FL_KEEP_SIZE` | — | `F_PUNCHHOLE` | — | 1 | libc |
 | Clone or copy extents | `FICLONE`, `copy_file_range` | `copy_file_range` | `clonefile`, `fcopyfile` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 1 (decision 39, `Transfer`) | libc, windows-sys |
+
+Charon uses `F_PUNCHHOLE` for `Fallocate(PunchHole)` on Apple systems.
+The file system checks alignment and keeps the file's logical length.
+[Apple's `fcntl` manual](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fcntl.2).
 
 ### Memory (`Reservation`, `VmCommit`, `MemMap`, `Slab`)
 

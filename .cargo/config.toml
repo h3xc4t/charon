@@ -1,11 +1,15 @@
 [alias]
 # Type-check and lint every target with a driver. Needs the targets
-# installed: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
+# installed with rustup target add: x86_64-pc-windows-msvc,
+# aarch64-apple-darwin, x86_64-apple-darwin, aarch64-unknown-freebsd,
+# x86_64-unknown-freebsd and x86_64-unknown-linux-gnu.
 check-targets = [
     "clippy", "--all-targets",
     "--target", "x86_64-unknown-linux-gnu",
     "--target", "x86_64-pc-windows-msvc",
     "--target", "aarch64-apple-darwin",
+    "--target", "x86_64-apple-darwin",
+    "--target", "aarch64-unknown-freebsd",
     "--target", "x86_64-unknown-freebsd",
 ]
 
@@ -28,9 +32,10 @@ rustflags = [
     # PIE relocation model
     "-Crelocation-model=pic",
 
-    # RELRO full (ignored on unsupported targets)
-    "-Crelro-level=full",
-
     # Control Flow Guard (ignored on unsupported targets)
     "-Ccontrol-flow-guard=true",
 ]
+
+# Apple's Mach-O linker rejects the ELF -z relro and -z now switches.
+[target.'cfg(all(unix, not(target_vendor = "apple")))']
+rustflags = ["-Crelro-level=full"]

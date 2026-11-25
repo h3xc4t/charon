@@ -75,9 +75,11 @@ pub enum ErrorKind {
     /// [`Splice`](crate::op::SyscallOp::Splice) (on Unix, the kernel may
     /// end the process with `SIGXFSZ` instead, unless
     /// [`ignore_file_size_signal`](crate::process::ProcessControlBlock::ignore_file_size_signal)
-    /// was called); of descriptors (`EMFILE`, `ENFILE`) for any operation. As a failure, always with
-    /// [`NoEffect`](crate::op::FailureEffect::NoEffect): what the
-    /// operation would have changed is as it was. At `submit`, where a
+    /// was called); of descriptors (`EMFILE`, `ENFILE`) for any operation.
+    /// A failure has [`NoEffect`](crate::op::FailureEffect::NoEffect) by
+    /// default. An opted-in FreeBSD creating or truncating open reports
+    /// [`Uncertain`](crate::op::FailureEffect::Uncertain) on `EMFILE`.
+    /// At `submit`, where a
     /// backend could not take the reference it needs (a duplicate of the
     /// descriptor), the operation comes back rejected, intact. Apart from
     /// [`Busy`](Self::Busy), charon's own capacity, and from

@@ -34,14 +34,14 @@ use crate::coverage::{self, Os};
 use crate::cpu;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
 use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 use crate::sys::RawMetadata;
 #[cfg(unix)]
 use crate::sys::RawPath;
@@ -127,7 +127,7 @@ enum Work {
         descriptor: HeldDescriptor,
         data_only: bool,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Fallocate {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -146,10 +146,10 @@ enum Work {
     /// `madvise(2)` on the operation's buffer. It touches only that memory:
     /// populating faults in the same pages a `Read` into the buffer would,
     /// and the other advice only marks or drops pages, so it ends.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     MemAdvise {
         buf: RawBuf,
-        advice: crate::op::Advice,
+        advice: rustix::mm::Advice,
     },
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
@@ -215,7 +215,7 @@ enum Work {
         descriptor: sys::RawDescriptor,
     },
     /// The buffer belongs to the engine's slot, like a read buffer.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     Statx {
         dir: Option<HeldDescriptor>,
         path: RawPath,
@@ -269,7 +269,16 @@ impl Work {
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
-        (self.run(local), Moved::Nothing)
+        let result = self.run(local);
+        #[cfg(target_os = "freebsd")]
+        if let Self::OpenAt { disposition, .. } = *self
+            && disposition.modifies()
+            && result.is_err_and(|error| error.os_code() == rustix::io::Errno::MFILE.raw_os_error())
+        {
+            // FreeBSD installs the fd after it creates or truncates the file.
+            return (result, Moved::Unknown);
+        }
+        (result, Moved::Nothing)
     }
 
     /// Runs the work on this worker's thread, reusing `local`.
@@ -291,7 +300,7 @@ impl Work {
                 // withdrawn, in which case it never runs.
                 unsafe { sys::os::close(descriptor) }.map(|()| 0)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::Statx { ref dir, path, symlinks, out } => {
                 // SAFETY: as for `OpenAt`.
                 let path = unsafe { path.as_c_str() };
@@ -317,7 +326,7 @@ impl Work {
             Self::CopyFileRange { ref from, from_offset, ref to, to_offset, len } => {
                 sys::os::copy_file_range(from.borrow(), from_offset, to.borrow(), to_offset, len)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemAdvise { buf, advice } => {
                 // SAFETY: the operation is in flight, so the engine keeps
                 // the buffer alive and to itself; it spans whole pages
@@ -368,7 +377,7 @@ impl Work {
             | Self::ReadvDirect { .. }
             | Self::WritevDirect { .. }
             | Self::FsSync { .. } => self.run_on_descriptor(local),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Fallocate { .. } => self.run_on_descriptor(local),
             #[cfg(unix)]
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
@@ -411,7 +420,7 @@ impl Work {
             Self::FsSync { ref descriptor, data_only } => {
                 (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Self::Fallocate { ref descriptor, offset, len, mode } => {
                 (descriptor, Request::Fallocate { target: target(descriptor), offset, len, mode })
             }
@@ -426,12 +435,12 @@ impl Work {
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. } => return Err(invalid()),
+            #[cfg(any(target_os = "linux", kqueue))]
+            Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
-            Self::Statx { .. }
-            | Self::CopyFileRange { .. }
-            | Self::MemAdvise { .. }
-            | Self::MemMap { .. }
-            | Self::MemUnmap { .. } => return Err(invalid()),
+            Self::CopyFileRange { .. } | Self::MemMap { .. } | Self::MemUnmap { .. } => {
+                return Err(invalid());
+            }
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
@@ -542,12 +551,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
             persist(dir).map(|dir| Work::OpenAt { dir, path, access, disposition, setup })
         }
         Request::Close { descriptor } => Ok(Work::Close { descriptor }),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", kqueue))]
         Request::Statx { dir, path, symlinks, out } => {
             persist(dir).map(|dir| Work::Statx { dir, path, symlinks, out })
         }
-        // `statx` is Linux's.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", kqueue)))]
         Request::Statx { .. } => return None,
         Request::MkdirAt { dir, path } => persist(dir).map(|dir| Work::MkdirAt { dir, path }),
         Request::UnlinkAt { dir, path, kind } => {
@@ -879,9 +887,9 @@ impl Driver for Pool<'_> {
             Request::FsSync { target, .. } => (target, Some(0)),
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Request::Fallocate { target, .. } => (target, Some(0)),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
             Request::Fallocate { .. } => return Start::Declined,
             // A pipe end can wait forever for its peer.
             Request::Splice { .. } | Request::Tee { .. } => return Start::Declined,
@@ -894,7 +902,15 @@ impl Driver for Pool<'_> {
             Request::CopyFileRange { .. } => return Start::Declined,
             #[cfg(target_os = "linux")]
             Request::MemAdvise { buf, advice } => {
-                return self.enqueue(cookie, Work::MemAdvise { buf, advice });
+                return self
+                    .enqueue(cookie, Work::MemAdvise { buf, advice: sys::os::advice(advice) });
+            }
+            #[cfg(kqueue)]
+            Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
+                return self.enqueue(
+                    cookie,
+                    Work::MemAdvise { buf, advice: rustix::mm::Advice::WillNeed },
+                );
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,
@@ -902,6 +918,13 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            #[cfg(target_os = "freebsd")]
+            Request::OpenAt { disposition, .. }
+                if disposition.modifies()
+                    && !self.quirks.contains(Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT) =>
+            {
+                return Start::Declined;
+            }
             Request::Socket { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
@@ -964,11 +987,11 @@ impl Driver for Pool<'_> {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             Request::Fallocate { offset, len, mode, .. } => {
                 Work::Fallocate { descriptor, offset, len, mode }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
             Request::Fallocate { .. } => return Start::Declined,
             Request::Splice { .. }
             | Request::MemMap { .. }

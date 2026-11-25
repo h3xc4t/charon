@@ -41,7 +41,10 @@ bitflags! {
         /// therefore refused there.
         ///
         /// With this flag the kqueue driver takes the signal with
-        /// `sigpending` and then `sigwait`. If another thread takes it
+        /// `sigpending` and then `sigwait`. Active waits also check pending
+        /// signals at intervals of up to 10 ms while waiting in kqueue
+        /// because thread-directed signals do not wake its signal filter.
+        /// If another thread takes the signal
         /// between the two calls, `sigwait` blocks the engine's thread
         /// until another signal of the set comes (P6). The sender is not
         /// reported: [`SignalInfo::origin`](crate::op::SignalInfo::origin)
@@ -141,6 +144,14 @@ bitflags! {
         /// [`Uncertain`](crate::op::FailureEffect::Uncertain), never
         /// mapped again (P10). No effect where the mapping can be named.
         const MAP_MAY_LOSE_GRANULES = 1 << 6;
+
+        /// Q9: FreeBSD may create or truncate a file before `openat(2)`
+        /// fails with `EMFILE`. By default such dispositions are refused.
+        ///
+        /// With this flag the pool runs these opens, and `EMFILE` completes
+        /// with [`FailureEffect::Uncertain`](crate::op::FailureEffect::Uncertain)
+        /// (P10). No effect on other systems.
+        const OPEN_MAY_MODIFY_AT_FD_LIMIT = 1 << 7;
     }
 }
 

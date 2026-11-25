@@ -648,13 +648,25 @@ pub(crate) enum Request<'a> {
         descriptor: RawDescriptor,
     },
     Statx {
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         dir: Option<Target<'a>>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         path: RawPath,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         symlinks: Symlinks,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux has `statx`"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no metadata route on this target")
+        )]
         out: RawMetadata,
     },
     MkdirAt {
@@ -715,18 +727,18 @@ pub(crate) enum Request<'a> {
     Fallocate {
         target: Target<'a>,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "only Linux and Apple backends run it")
         )]
         offset: u64,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "only Linux and Apple backends run it")
         )]
         len: core::num::NonZeroU64,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "only Linux and Apple backends run it")
         )]
         mode: crate::op::Allocation,
     },
@@ -791,13 +803,13 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,
     },

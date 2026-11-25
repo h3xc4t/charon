@@ -37,7 +37,10 @@ jobs:
       - run: cargo fmt --check
 
   clippy:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,22 +57,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-unknown-freebsd
+      - run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-freebsd x86_64-unknown-freebsd
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check-targets --locked -- -D warnings
       - run: cargo check-targets --locked --features rayon -- -D warnings
+
+      - run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
 
   # Engine tests run on every Linux primary and assert that exactly the
   # requested backends passed their probes, so a runner without io_uring
   # fails here instead of skipping it.
   test:
-    name: test (${{ matrix.profile }})
-    runs-on: ubuntu-24.04
+    name: test (${{ matrix.os }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         profile: [dev, release]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
@@ -81,12 +89,15 @@ jobs:
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
       - if: matrix.profile == 'release'
         run: cargo build --locked --release
 
   doc:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,7 +112,10 @@ jobs:
 
   # Stable rustdoc does not check compile_fail error codes; nightly does.
   doctest-nightly:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,7 +124,10 @@ jobs:
       - run: cargo +nightly test --locked --doc
 
   miri:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +142,10 @@ jobs:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
   loom:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,20 +158,28 @@ jobs:
   # The declared floor, on every target with a driver. Warnings are allowed:
   # older toolchains differ in which lint expectations they fulfil.
   msrv:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: >-
-          rustup toolchain install ${{ env.MSRV }} --profile minimal
-          --target x86_64-pc-windows-msvc,aarch64-apple-darwin,x86_64-unknown-freebsd
+      - run: rustup toolchain install ${{ env.MSRV }} --profile minimal
+      - if: runner.os == 'Linux'
+        run: >-
+          rustup target add --toolchain ${{ env.MSRV }}
+          x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-freebsd x86_64-unknown-freebsd
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +${{ env.MSRV }} check --locked --all-targets
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
-      - run: >-
+      - if: runner.os == 'Linux'
+        run: >-
           cargo +${{ env.MSRV }} check --locked --lib
           --target x86_64-pc-windows-msvc
           --target aarch64-apple-darwin
+          --target x86_64-apple-darwin
+          --target aarch64-unknown-freebsd
           --target x86_64-unknown-freebsd
 
   # Licences, advisories, duplicate versions and sources (deny.toml).
@@ -168,7 +196,10 @@ jobs:
   # What crates.io would receive: the include list, the metadata, and a
   # build of the packaged sources.
   package:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

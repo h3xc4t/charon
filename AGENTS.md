@@ -72,6 +72,7 @@ completions, with buffer ownership tracked in the type system.
 | `src/sys/console.rs` | Windows console control events as signals: the mapping, the opt-ins a set needs, the `Block` of the `ProcessControlBlock` (blocked and pending sets, armed waits, ports to wake; tested, proven and loom-modelled on every target), the console handler (Windows) |
 | `src/sys/fcntl.rs` | Closed per-system command table, argument shapes and engine-state guards for `RawFcntl` (decision 44), compiled on every target; unwired until `RawFcntl` lands (ruling 0096) |
 | `tests/limits.rs` | `LimitReached` on each Linux primary, in its own process (`harness = false`): `MemMap` at the address-space limit, and at `vm.max_map_count` where reachable; opens at the limit of descriptors, and a failed `SocketSetup` closing its socket there; `VmCommit` past the data limit; writes, preallocations, copies and splices at the file-size limit (`RLIMIT_FSIZE`), in forked children with and without `ignore_file_size_signal`; on io_uring, `SendZeroCopy` and `register_slab` at the locked-memory limit |
+| `tests/sigpipe.rs` | Native socket sends with the default `SIGPIPE` disposition, in a standalone process (`harness = false`) |
 | `tests/sigterm.rs` | `SignalWait` on a process-directed `SIGTERM`, in its own process (`harness = false`) |
 | `src/inline.rs` | `Inline` backend: proven never-blocking work run during `submit`, plus `Inline::handles` predicate so graph link lowering preserves inline priority |
 | `src/pool.rs` | Blocking pool: scoped threads, `crossbeam-channel` |
@@ -126,18 +127,16 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 
 - `cargo check` alone is not enough: monomorphised const assertions are only
   evaluated by `build`, `clippy` and `test` (guide §4.2).
-- Engine and task tests issue real syscalls and are compiled out under Miri
-  (`#[cfg(all(test, target_os = "linux", not(miri)))]`). Everything else must
-  pass Miri.
-- Engine and task tests run once per Linux primary (io_uring, epoll,
-  pool-only). A new engine behaviour is tested on every primary it applies
-  to.
+- Engine and task tests issue real syscalls and are compiled out under Miri.
+  Everything else must pass Miri.
+- Shared engine and task tests run on each applicable Linux primary
+  (io_uring, epoll, pool-only) and macOS primary (kqueue, pool-only).
 - Kani proofs (`#[cfg(kani)] mod proofs`) are compiled only by
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  Tests only run on Linux: report kqueue and IOCP code as *type-checked, not
-  executed*.
+  CI runs engine, task, kqueue and signal tests on Apple Silicon. Intel
+  macOS, FreeBSD and IOCP receive cross-target checks.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at
   the target baseline; set `-Ctarget-cpu` in your own cargo config.
@@ -561,6 +560,7 @@ states why it cannot lose information.
   identity, `sys/user.h`'s `kinfo_file` mirrored in `unix.rs`),
   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` on macOS (the same, XNU's
   `socket_fdinfo` mirrored in `unix.rs`),
+  `fcntl(F_PUNCHHOLE)` on Apple systems for `Fallocate(PunchHole)`,
   `prctl(PR_SET_VMA_ANON_NAME)`, whose
   `rustix` wrapper takes the range as a slice, and `read`, `pread`, `write`, `pwrite`,
   `preadv2`, `pwritev2`, `recv`, `send`, where `rustix` takes only slices
@@ -899,8 +899,8 @@ When a lint's setting changes, update this section and the override table
       before the async/executor layer (§11).
 - [ ] New dependencies name the gap they close and keep optional backends or
       runtime integrations feature-gated (§12).
-- [ ] Every engine behaviour is tested on each Linux primary, in both
-      profiles; kqueue and IOCP changes are type-checked for their targets
+- [ ] Every engine behaviour is tested on each applicable Linux and macOS
+      primary in both profiles. FreeBSD and IOCP receive cross-target checks
       (§15).
 - [ ] `docs/architecture.md`, `docs/quirks.md`, `docs/options.md`,
       `docs/sockets.md` and the lint section (§14) are up to date.
