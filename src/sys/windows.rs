@@ -491,8 +491,8 @@ pub(super) fn new_event() -> Option<OwnedHandle> {
 }
 
 /// What carries `handle`'s bytes: [`Other`](super::Medium::Other) for
-/// everything, since nothing splices on Windows and sockets do not
-/// register yet.
+/// everything: nothing splices on Windows, and a socket reads and writes
+/// as the file handle it is.
 #[expect(clippy::unnecessary_wraps, reason = "same signature as Unix's")]
 pub(crate) const fn medium(_handle: BorrowedHandle<'_>) -> Result<super::Medium, Error> {
     Ok(super::Medium::Other)
@@ -589,9 +589,8 @@ pub(crate) const unsafe fn decode_metadata(
 }
 
 /// A handle's value, for an operation that takes over its ownership.
-pub(crate) fn raw(handle: &OwnedHandle) -> super::RawDescriptor {
-    use std::os::windows::io::AsRawHandle as _;
-    handle.as_raw_handle()
+pub(crate) fn raw(descriptor: &crate::op::OwnedDescriptor) -> super::RawDescriptor {
+    descriptor.as_handle().as_raw_handle()
 }
 
 /// Takes ownership of a descriptor an operation created. No backend
@@ -600,7 +599,7 @@ pub(crate) fn raw(handle: &OwnedHandle) -> super::RawDescriptor {
 /// # Safety
 ///
 /// As on Unix: `raw` is the result of a successful `Socket`, `Accept` or `OpenAt`.
-pub(crate) const unsafe fn adopt(_raw: u32) -> Option<OwnedHandle> {
+pub(crate) const unsafe fn adopt(_raw: u32) -> Option<crate::op::OwnedDescriptor> {
     None
 }
 

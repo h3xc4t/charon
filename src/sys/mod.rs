@@ -315,7 +315,7 @@ pub(crate) struct RegisteredFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     windows,
-    expect(dead_code, reason = "Windows registers no socket and splices nothing yet")
+    expect(dead_code, reason = "Windows splices nothing, and its sockets read and write as files")
 )]
 pub(crate) enum Medium {
     /// A socket: `Send` and `Recv`, never `SIGPIPE`.
@@ -323,8 +323,8 @@ pub(crate) enum Medium {
     /// A pipe or FIFO: one end of a splice.
     Pipe,
     /// A file, a character device, or a descriptor with no type (an
-    /// eventfd). On Windows, everything, since nothing there splices and
-    /// no socket registers yet.
+    /// eventfd). On Windows, everything: nothing there splices, and a
+    /// socket reads and writes as the file handle it is.
     Other,
 }
 
@@ -397,7 +397,7 @@ impl RegisteredFile {
     pub(crate) fn classify(descriptor: &OwnedDescriptor) -> bool {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(descriptor) }
-            windows => { std::os::windows::io::AsHandle::as_handle(descriptor) }
+            windows => { descriptor.as_handle() }
         };
         os::is_inline_device(borrowed).unwrap_or(false)
     }
@@ -427,7 +427,11 @@ impl Target<'_> {
     /// registration is held too, so it cannot be unregistered meanwhile.
     pub(crate) fn duplicate(&self) -> Result<HeldDescriptor, Error> {
         Ok(HeldDescriptor::Owned {
-            descriptor: self.descriptor.try_clone_to_owned()?,
+            // On Windows only an unregistered target, a handle, gets here.
+            descriptor: core::cfg_select! {
+                unix => { self.descriptor.try_clone_to_owned()? }
+                windows => { OwnedDescriptor::Handle(self.descriptor.try_clone_to_owned()?) }
+            },
             _registration: self.registered.map(|registered| Arc::clone(&registered.descriptor)),
         })
     }
@@ -450,8 +454,6 @@ impl HeldDescriptor {
     pub(crate) fn borrow(&self) -> BorrowedDescriptor<'_> {
         #[cfg(unix)]
         use std::os::fd::AsFd as _;
-        #[cfg(windows)]
-        use std::os::windows::io::AsHandle as _;
 
         match self {
             #[cfg(unix)]
@@ -1152,7 +1154,7 @@ pub(crate) enum Notifier {
     Kqueue(OwnedDescriptor),
     /// The completion port itself.
     #[cfg(windows)]
-    Port(OwnedDescriptor),
+    Port(std::os::windows::io::OwnedHandle),
 }
 
 impl Notifier {

@@ -1537,7 +1537,7 @@ fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::io::AsHandle::as_handle(fd)
+        fd.as_handle()
     }
 }
 
@@ -2526,11 +2526,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`Directory`](Resource::Directory). The id is branded with this
     /// engine: it names nothing in another, and cannot leave the scope.
     ///
-    /// Anything with a route into `OwnedFd` (`OwnedHandle` on Windows) is
-    /// accepted: `std`'s files, sockets and pipes, and through them
-    /// socket2, mio and tokio (`into_std`). Windows sockets cannot be
-    /// registered yet: they have no route into `OwnedHandle`, and closing
-    /// one needs `closesocket`, not `CloseHandle`. macOS reads the listener
+    /// Anything with a route into [`OwnedDescriptor`] is accepted: `std`'s
+    /// files, sockets and pipes, and through them socket2, mio and tokio
+    /// (`into_std`). On Windows that is an `OwnedHandle` or an
+    /// `OwnedSocket`; a socket must be overlapped, as `std`'s are, and
+    /// closes with `closesocket`. macOS reads the listener
     /// flag from the socket's process metadata. Where that query is
     /// unavailable on Apple, a stream socket is classified as `Sequential`.
     /// [`register_as`](Self::register_as) also accepts a stream socket with
@@ -2587,7 +2587,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
-            windows => { std::os::windows::io::AsHandle::as_handle(&descriptor) }
+            windows => { descriptor.as_handle() }
         };
         let found = core::cfg_select! {
             unix => { crate::sys::os::classify(borrowed) }
@@ -6734,8 +6734,6 @@ fn resolve<'a>(
         TargetDescriptor::Registered(id) => {
             #[cfg(unix)]
             use std::os::fd::AsFd as _;
-            #[cfg(windows)]
-            use std::os::windows::io::AsHandle as _;
 
             let registered =
                 files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;

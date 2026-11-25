@@ -465,3 +465,116 @@ fn a_console_break_ends_a_signal_wait() {
     let rest: Vec<String> = lines.collect();
     assert!(child.wait().expect("wait for child").success(), "{rest:?}");
 }
+
+/// A connected loopback TCP pair: the side to register and its peer.
+fn tcp_pair(ip: core::net::IpAddr) -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+    let peer =
+        std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    (accepted, peer)
+}
+
+const LOOPBACKS: [core::net::IpAddr; 2] = [
+    core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+    core::net::IpAddr::V6(core::net::Ipv6Addr::LOCALHOST),
+];
+
+#[test]
+fn registered_sockets_are_typed() {
+    each(&ALL, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        engine.register_as::<crate::resource::Sequential>(stream).expect("stream is Sequential");
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        engine.register_as::<crate::resource::Listener>(listener).expect("listener is Listener");
+    });
+}
+
+#[test]
+fn socket_send_recv_round_trip() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            std::io::Write::write_all(&mut peer, b"obol").expect("peer write");
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(16)) })
+                .expect("submit recv");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"obol");
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: id.into(), buf: filled(b"styx") })
+                .expect("submit send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut back = [0; 4];
+            std::io::Read::read_exact(&mut peer, &mut back).expect("peer read");
+            assert_eq!(&back, b"styx");
+            // The peer's orderly close reads as zero bytes.
+            drop(peer);
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(4)) })
+                .expect("submit recv at end");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            // Unregistering hands the socket back as a socket.
+            core::assert_matches!(engine.unregister(id), Ok(OwnedDescriptor::Socket(_)));
+        });
+    }
+}
+
+/// A pool receive may wait without bound (P8): the pool refuses it intact.
+#[test]
+fn the_pool_refuses_a_socket_recv() {
+    each(&[POOL], |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("may block");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::Recv { buf, .. } = rejected.op else { panic!("returned intact") };
+        assert_eq!(buf.capacity(), 8);
+    });
+}
+
+#[test]
+fn cancelled_socket_recv_returns_its_buffer() {
+    each(&POLLERS, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let ticket = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(32)) })
+            .expect("submit");
+        assert!(engine.reap().is_none(), "the peer sent nothing");
+        assert_eq!(engine.unregister(id).expect_err("in flight").kind(), ErrorKind::Busy);
+
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::Recv(buf) = done.done else { panic!("not a receive") };
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 32);
+        drop(engine.unregister(id).expect("unregister"));
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("stale id");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// The scope ends with a receive pending: teardown cancels it and drains
+/// the port before `closesocket`.
+#[test]
+fn teardown_drains_a_pending_socket_recv() {
+    for &backends in &POLLERS {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[1]);
+        Engine::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register(stream).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+                .expect("submit");
+            assert_eq!(engine.in_flight(), 1);
+        })
+        .expect("teardown drains");
+    }
+}

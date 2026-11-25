@@ -27,10 +27,64 @@ pub type OwnedDescriptor = std::os::fd::OwnedFd;
 /// `BorrowedHandle` on Windows.
 #[cfg(windows)]
 pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
-/// An owned operating-system descriptor: `OwnedFd` on Unix, `OwnedHandle`
-/// on Windows.
+/// An owned operating-system descriptor: `OwnedFd` on Unix; on Windows a
+/// handle or a socket, each closed the way it needs (`CloseHandle`,
+/// `closesocket`).
+///
+/// `std`'s files, pipes, child streams and sockets convert into it.
+/// [`Engine::unregister`](crate::Engine::unregister) hands back the
+/// variant that was registered.
 #[cfg(windows)]
-pub type OwnedDescriptor = std::os::windows::io::OwnedHandle;
+#[derive(Debug)]
+pub enum OwnedDescriptor {
+    /// A file, pipe or device handle.
+    Handle(std::os::windows::io::OwnedHandle),
+    /// A Winsock socket.
+    Socket(std::os::windows::io::OwnedSocket),
+}
+
+#[cfg(windows)]
+impl OwnedDescriptor {
+    /// The descriptor as the file handle it is: a socket's value is a
+    /// handle of its provider.
+    pub(crate) fn as_handle(&self) -> BorrowedDescriptor<'_> {
+        use std::os::windows::io::{AsHandle as _, AsSocket as _};
+        match self {
+            Self::Handle(handle) => handle.as_handle(),
+            Self::Socket(socket) => crate::sys::os::socket_as_handle(socket.as_socket()),
+        }
+    }
+}
+
+/// Conversions into [`OwnedDescriptor`] for each `std` type that owns a
+/// handle or a socket.
+#[cfg(windows)]
+macro_rules! descriptor_from {
+    ($variant:ident: $($source:ty),+) => {$(
+        impl From<$source> for OwnedDescriptor {
+            fn from(source: $source) -> Self {
+                Self::$variant(source.into())
+            }
+        }
+    )+};
+}
+#[cfg(windows)]
+descriptor_from!(Handle:
+    std::os::windows::io::OwnedHandle,
+    std::fs::File,
+    std::io::PipeReader,
+    std::io::PipeWriter,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+    std::process::ChildStderr
+);
+#[cfg(windows)]
+descriptor_from!(Socket:
+    std::os::windows::io::OwnedSocket,
+    std::net::TcpStream,
+    std::net::TcpListener,
+    std::net::UdpSocket
+);
 
 /// Maximum number of buffer segments in a single vectored transfer
 /// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of

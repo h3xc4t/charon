@@ -77,7 +77,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{IpFamily, SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{IpFamily, OwnedDescriptor, SignalInfo, SignalSet, SyscallOpKind};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -308,7 +308,7 @@ pub(crate) struct Driver<'env> {
     overlapped: RawArray<OVERLAPPED>,
     segments: RawArray<SegmentList>,
     /// Handles kept open for operations in flight, by engine slot.
-    pending: BySlot<Arc<OwnedHandle>>,
+    pending: BySlot<Arc<OwnedDescriptor>>,
     /// A valid event for buffered control requests. Only the port is waited on.
     #[cfg(charon_hazmat)]
     control_event: Option<ManuallyDrop<OwnedHandle>>,
@@ -468,7 +468,7 @@ impl<'env> Driver<'env> {
     fn issue_control(
         &mut self,
         cookie: CompletionCookie,
-        descriptor: &Arc<OwnedHandle>,
+        descriptor: &Arc<OwnedDescriptor>,
         issue: impl FnOnce(*mut OVERLAPPED) -> Result<(), u32>,
     ) -> Start {
         let Some(event) = self.control_event.as_ref() else {
@@ -523,8 +523,8 @@ impl<'env> Driver<'env> {
 
     /// Associates a registered handle with the port if it was opened for
     /// overlapped I/O. Returns whether it was associated.
-    pub(crate) fn associate(&mut self, handle: &OwnedHandle) -> Result<bool, Error> {
-        let raw = handle.as_raw_handle();
+    pub(crate) fn associate(&mut self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
+        let raw = descriptor.as_handle().as_raw_handle();
         // Only a handle known to be overlapped; one whose mode cannot be
         // read is not associated either.
         if super::windows::is_synchronous(raw) != Some(false) {
@@ -936,7 +936,7 @@ impl DriverTrait for Driver<'_> {
             };
             // SAFETY: the handle is open and the entry is in use by this
             // operation until its packet is processed.
-            let canceled = unsafe { CancelIoEx(handle.as_raw_handle(), entry) };
+            let canceled = unsafe { CancelIoEx(handle.as_handle().as_raw_handle(), entry) };
             // Not found means the operation is already completing; its
             // packet arrives either way.
             check(canceled).ok();

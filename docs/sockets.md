@@ -116,9 +116,9 @@ planned.
 - **Registration and non-emulation boundary (P10):**
   - `ResourceKind` classifies `Stream` sockets as `Sequential` (or
     `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
-    sockets as `Datagram` (or `Listener` for listening `SeqPacket`), and
-    will carry Windows `OwnedSocket` alongside `OwnedHandle` in
-    `OwnedDescriptor` (`docs/architecture.md`). Blocking-mode
+    sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
+    Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
+    so a registered socket closes with `closesocket`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
     `Netmap` on FreeBSD, STREAMS `DLPI` on Solaris/illumos) are never
