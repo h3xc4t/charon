@@ -1537,7 +1537,7 @@ fn borrow_descriptor(fd: &OwnedDescriptor) -> BorrowedDescriptor<'_> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::io::AsHandle::as_handle(fd)
+        fd.as_handle()
     }
 }
 
@@ -2343,6 +2343,10 @@ impl<'env> Parts<'env> {
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
         if inline.is_some() {
             active |= BackendMask::INLINE;
+            // `Inline` creates Windows sockets. Should Winsock not start,
+            // each `Socket` fails with `WSANOTINITIALISED` instead.
+            #[cfg(windows)]
+            self.pcb.winsock().start().ok();
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
@@ -2526,11 +2530,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`Directory`](Resource::Directory). The id is branded with this
     /// engine: it names nothing in another, and cannot leave the scope.
     ///
-    /// Anything with a route into `OwnedFd` (`OwnedHandle` on Windows) is
-    /// accepted: `std`'s files, sockets and pipes, and through them
-    /// socket2, mio and tokio (`into_std`). Windows sockets cannot be
-    /// registered yet: they have no route into `OwnedHandle`, and closing
-    /// one needs `closesocket`, not `CloseHandle`. macOS reads the listener
+    /// Anything with a route into [`OwnedDescriptor`] is accepted: `std`'s
+    /// files, sockets and pipes, and through them socket2, mio and tokio
+    /// (`into_std`). On Windows that is an `OwnedHandle` or an
+    /// `OwnedSocket`; a socket must be an overlapped IPv4 or IPv6 stream
+    /// socket, as `std`'s TCP sockets are, and closes with `closesocket`.
+    /// macOS reads the listener
     /// flag from the socket's process metadata. Where that query is
     /// unavailable on Apple, a stream socket is classified as `Sequential`.
     /// [`register_as`](Self::register_as) also accepts a stream socket with
@@ -2547,15 +2552,18 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// found, as readiness primaries do for pipes and terminals.
     ///
     /// On Windows this associates the handle with the engine's completion
-    /// port, which is what lets that port serve it; the association is
-    /// permanent, even after [`unregister`](Self::unregister).
+    /// port, which is what lets that port serve it, until
+    /// [`unregister`](Self::unregister) or [`detach`](Self::detach)
+    /// removes the association (Windows 8.1 or later), so the handle can
+    /// be registered again, here or with another engine.
     ///
     /// # Errors
     ///
     /// Returns the descriptor if the table is full ([`ErrorKind::Busy`]),
     /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
     /// link opened with `O_PATH`, say), the system refuses to say what it
-    /// is, or the backend refuses it.
+    /// is, or the backend refuses it. On Windows any socket other than an
+    /// IPv4 or IPv6 stream socket is [`ErrorKind::Unsupported`].
     pub fn register(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
@@ -2587,7 +2595,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
-            windows => { std::os::windows::io::AsHandle::as_handle(&descriptor) }
+            windows => { descriptor.as_handle() }
         };
         let found = core::cfg_select! {
             unix => { crate::sys::os::classify(borrowed) }
@@ -2669,8 +2677,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight or while staged operations could not all be handed to the
     /// kernel (see [`flush`](Self::flush)), or the kernel's error if it
-    /// refuses to let go of the descriptor (io_uring's fixed-file table),
-    /// or `fcntl` refuses to restore the mode registration found. It then
+    /// refuses to let go of the descriptor (io_uring's fixed-file table, a
+    /// Windows completion-port association), or `fcntl` refuses to restore the mode registration found. It then
     /// stays registered.
     pub fn unregister(
         &mut self,
@@ -2689,10 +2697,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // `Arc`, and it is not doing so concurrently.
         Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
         // Restore the mode first, so a failure leaves it registered as
-        // it was. The primary's step can fail only on io_uring, which
-        // changes no mode, so nothing restored ever needs making again.
+        // it was. The primary's step can fail only on io_uring and
+        // completion ports, which change no mode, so nothing restored ever
+        // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
-        self.primary.unregister(registered.attachment)?;
+        self.primary.unregister(registered.attachment, &registered.descriptor)?;
         self.files
             .remove(id.index, id.generation)
             .and_then(|registered| Arc::into_inner(registered.descriptor))
@@ -2718,9 +2727,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// primary (io_uring's hold the kernel's reference, which
     /// `unregister` does not wait for; a detach does, so no operation of
     /// this engine runs on it once another engine has it), or the
-    /// kernel's error. On Windows, a handle associated with
-    /// the completion port stays with it ([`ErrorKind::Unsupported`]):
-    /// the association is permanent. The descriptor then stays registered.
+    /// kernel's error. The descriptor then stays registered.
     pub fn detach<'p, K: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -2738,10 +2745,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // engine's, so the count is what sees them.
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
-        #[cfg(windows)]
-        (registered.attachment != crate::sys::Attachment::Associated)
-            .ok_or(Error::new(ErrorKind::Unsupported))?;
-        self.primary.unregister(registered.attachment)?;
+        self.primary.unregister(registered.attachment, &registered.descriptor)?;
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
         let (mode, inline, medium, direct) =
@@ -4970,7 +4974,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// On Linux `io_uring`, uses `IORING_OP_ACCEPT` with
     /// `IORING_ACCEPT_MULTISHOT` (transparently falling back to single-shot
     /// re-arming if the kernel returns `EINVAL` or the opcode is declined). On
-    /// readiness backends, transparently re-arms single-shot `Accept`
+    /// readiness backends and the Windows completion port, transparently
+    /// re-arms single-shot `Accept`
     /// operations while delivering events through [`next_stream_event`](Self::next_stream_event)
     /// and [`wait_stream_event`](Self::wait_stream_event).
     ///
@@ -6734,8 +6739,6 @@ fn resolve<'a>(
         TargetDescriptor::Registered(id) => {
             #[cfg(unix)]
             use std::os::fd::AsFd as _;
-            #[cfg(windows)]
-            use std::os::windows::io::AsHandle as _;
 
             let registered =
                 files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;

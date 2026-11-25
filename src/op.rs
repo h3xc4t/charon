@@ -27,10 +27,65 @@ pub type OwnedDescriptor = std::os::fd::OwnedFd;
 /// `BorrowedHandle` on Windows.
 #[cfg(windows)]
 pub type BorrowedDescriptor<'fd> = std::os::windows::io::BorrowedHandle<'fd>;
-/// An owned operating-system descriptor: `OwnedFd` on Unix, `OwnedHandle`
-/// on Windows.
+/// An owned operating-system descriptor: `OwnedFd` on Unix; on Windows a
+/// handle or a socket, each closed the way it needs (`CloseHandle`,
+/// `closesocket`).
+///
+/// `std`'s files, pipes, child streams and TCP sockets convert into it.
+/// [`Engine::unregister`](crate::engine::Engine::unregister) hands back the
+/// variant that was registered.
 #[cfg(windows)]
-pub type OwnedDescriptor = std::os::windows::io::OwnedHandle;
+#[derive(Debug)]
+pub enum OwnedDescriptor {
+    /// A file, pipe or device handle.
+    Handle(std::os::windows::io::OwnedHandle),
+    /// A Winsock socket.
+    Socket(std::os::windows::io::OwnedSocket),
+}
+
+#[cfg(windows)]
+impl OwnedDescriptor {
+    /// The descriptor as the file handle it is, to name it in an
+    /// operation without registering it: a socket's value is a handle of
+    /// its provider: never `CloseHandle` or duplicate it as one.
+    #[must_use]
+    pub fn as_handle(&self) -> BorrowedDescriptor<'_> {
+        use std::os::windows::io::{AsHandle as _, AsSocket as _};
+        match self {
+            Self::Handle(handle) => handle.as_handle(),
+            Self::Socket(socket) => crate::sys::os::socket_as_handle(socket.as_socket()),
+        }
+    }
+}
+
+/// Conversions into [`OwnedDescriptor`] for each `std` type that owns a
+/// handle or a socket.
+#[cfg(windows)]
+macro_rules! descriptor_from {
+    ($variant:ident: $($source:ty),+) => {$(
+        impl From<$source> for OwnedDescriptor {
+            fn from(source: $source) -> Self {
+                Self::$variant(source.into())
+            }
+        }
+    )+};
+}
+#[cfg(windows)]
+descriptor_from!(Handle:
+    std::os::windows::io::OwnedHandle,
+    std::fs::File,
+    std::io::PipeReader,
+    std::io::PipeWriter,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+    std::process::ChildStderr
+);
+#[cfg(windows)]
+descriptor_from!(Socket:
+    std::os::windows::io::OwnedSocket,
+    std::net::TcpStream,
+    std::net::TcpListener
+);
 
 /// Maximum number of buffer segments in a single vectored transfer
 /// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
@@ -656,7 +711,7 @@ pub enum TargetDescriptor<'e, 'fd> {
     /// closed once `submit` has returned.
     Borrowed(BorrowedDescriptor<'fd>),
     /// A descriptor the engine owns. Required for completion ports on
-    /// Windows, where associating a handle with a port is permanent.
+    /// Windows, which associate the handle with the engine's port.
     Registered(ResourceId<'e>),
 }
 
@@ -943,7 +998,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
-    /// [`Done::Socket`]. Unix only so far.
+    /// [`Done::Socket`]. Windows creates IPv4 and IPv6 stream (TCP)
+    /// sockets, overlapped and not inherited by child processes, and
+    /// rejects any other with [`ErrorKind::Unsupported`], intact.
     ///
     /// With a `setup`, the socket is created and set up during `submit`
     /// (`socket(2)` and `setsockopt(2)` never wait), before anything else
@@ -971,7 +1028,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking listener, since the connection a readiness event
     /// announced may be gone by the time `accept` runs: a blocking one is
     /// rejected with [`ErrorKind::InvalidInput`](crate::error::ErrorKind).
-    /// io_uring takes either. Unix only so far.
+    /// io_uring takes either. On Windows the completion port accepts on a
+    /// registered IPv4 or IPv6 listener (`AcceptEx`), into a socket it
+    /// creates; any other target is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     Accept {
         /// The listening socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -991,7 +1051,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind) and returned
     /// intact unless [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
     /// (Q12) lets the primary look the path up during `submit`; an
-    /// abstract name needs no flag. Unix only so far.
+    /// abstract name needs no flag. On Windows the completion port
+    /// connects a registered IPv4 or IPv6 stream socket to an IP address
+    /// (`ConnectEx`), first binding one never bound to its family's
+    /// wildcard address, as `connect` does ("Windows completion-port
+    /// sockets" in `docs/quirks.md`).
     Connect {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1005,6 +1069,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// If applying setup fails, the socket is connected and some options may
     /// have changed. The outcome is [`FailureEffect::Uncertain`].
     /// Nonempty setup cannot run in a directly submitted kernel chain.
+    /// Elsewhere nonempty setup is rejected with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind), intact.
     ConnectWithSetup {
         /// The socket, registered when setup is nonempty.
         target: TargetDescriptor<'e, 'fd>,
@@ -1022,7 +1088,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local
     /// interface has with
     /// [`ErrorKind::AddressNotAvailable`](crate::error::ErrorKind); a
-    /// failed bind leaves the socket as it was. Unix only so far.
+    /// failed bind leaves the socket as it was. Windows binds IPv4 and
+    /// IPv6 stream sockets to an IP address only.
     Bind {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1037,8 +1104,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
     /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
-    /// it would listen under the kind it was registered as. Unix only so
-    /// far.
+    /// it would listen under the kind it was registered as. Windows
+    /// listens on IPv4 and IPv6 stream sockets only.
     Listen {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
@@ -1046,7 +1113,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         backlog: u32,
     },
     /// Shut down the receiving side, the sending side or both of a
-    /// connection. Unix only so far.
+    /// connection. On Windows the completion port runs it at once on a
+    /// registered IPv4 or IPv6 stream socket; any other target is
+    /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind),
+    /// intact.
     Shutdown {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,

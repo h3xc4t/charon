@@ -465,3 +465,713 @@ fn a_console_break_ends_a_signal_wait() {
     let rest: Vec<String> = lines.collect();
     assert!(child.wait().expect("wait for child").success(), "{rest:?}");
 }
+
+/// A connected loopback TCP pair: the side to register and its peer.
+fn tcp_pair(ip: core::net::IpAddr) -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+    let peer =
+        std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    (accepted, peer)
+}
+
+const LOOPBACKS: [core::net::IpAddr; 2] = [
+    core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+    core::net::IpAddr::V6(core::net::Ipv6Addr::LOCALHOST),
+];
+
+#[test]
+fn registered_sockets_are_typed() {
+    each(&ALL, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        engine.register_as::<crate::resource::Sequential>(stream).expect("stream is Sequential");
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        engine.register_as::<crate::resource::Listener>(listener).expect("listener is Listener");
+    });
+}
+
+#[test]
+fn socket_send_recv_round_trip() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            std::io::Write::write_all(&mut peer, b"obol").expect("peer write");
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(16)) })
+                .expect("submit recv");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"obol");
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: id.into(), buf: filled(b"styx") })
+                .expect("submit send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut back = [0; 4];
+            std::io::Read::read_exact(&mut peer, &mut back).expect("peer read");
+            assert_eq!(&back, b"styx");
+            // The peer's orderly close reads as zero bytes.
+            drop(peer);
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(4)) })
+                .expect("submit recv at end");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            // Unregistering hands the socket back as a socket.
+            core::assert_matches!(engine.unregister(id), Ok(OwnedDescriptor::Socket(_)));
+        });
+    }
+}
+
+/// A pool receive may wait without bound (P8): the pool refuses it intact.
+#[test]
+fn the_pool_refuses_a_socket_recv() {
+    each(&[POOL], |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("may block");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::Recv { buf, .. } = rejected.op else { panic!("returned intact") };
+        assert_eq!(buf.capacity(), 8);
+    });
+}
+
+#[test]
+fn cancelled_socket_recv_returns_its_buffer() {
+    each(&POLLERS, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let ticket = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(32)) })
+            .expect("submit");
+        assert!(engine.reap().is_none(), "the peer sent nothing");
+        assert_eq!(engine.unregister(id).expect_err("in flight").kind(), ErrorKind::Busy);
+
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::Recv(buf) = done.done else { panic!("not a receive") };
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 32);
+        drop(engine.unregister(id).expect("unregister"));
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("stale id");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// The scope ends with a receive pending: teardown cancels it and drains
+/// the port before `closesocket`.
+#[test]
+fn teardown_drains_a_pending_socket_recv() {
+    for &backends in &POLLERS {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[1]);
+        Engine::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register(stream).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+                .expect("submit");
+            assert_eq!(engine.in_flight(), 1);
+        })
+        .expect("teardown drains");
+    }
+}
+
+fn with_inline() -> [BackendMask; ALL.len()] {
+    ALL.map(|primary| primary | BackendMask::INLINE)
+}
+
+const fn socket_op<'e>(
+    domain: crate::op::SocketDomain,
+    setup: Option<&'static crate::options::SocketSetup<'static>>,
+) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::Socket { domain, kind: crate::op::SocketType::Stream, setup }
+}
+
+/// The socket a `Socket` completion carries.
+#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+fn created(completion: Completion<Heap>) -> OwnedDescriptor {
+    assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no socket value as a count");
+    let Done::Socket(Some(socket)) = completion.done else {
+        panic!("no socket: {:?}", completion.done)
+    };
+    socket
+}
+
+fn bind(
+    engine: &mut Engine<'_, Heap>,
+    socket: &OwnedDescriptor,
+    address: SocketAddr,
+) -> TerminalOutcome {
+    let _ticket = engine
+        .submit(SyscallOp::Bind { target: socket.as_handle().into(), address: address.into() })
+        .expect("bind");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Bind);
+    done.outcome
+}
+
+use core::net::SocketAddr;
+
+/// `Socket`, `Bind` and `Listen` build an IPv4 or IPv6 listener inside
+/// the engine, which registers as one and takes a connection.
+#[test]
+fn a_listener_is_built_inside_the_engine() {
+    use crate::op::SocketDomain;
+    static SETUP: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::RestartSafe);
+        setup
+    };
+    for (domain, ip, setup) in
+        [(SocketDomain::Ipv4, LOOPBACKS[0], None), (SocketDomain::Ipv6, LOOPBACKS[1], Some(&SETUP))]
+    {
+        each(&with_inline(), |engine| {
+            let _ticket = engine.submit(socket_op(domain, setup)).expect("socket");
+            let socket = created(only(engine));
+            assert_eq!(
+                bind(engine, &socket, SocketAddr::new(ip, 0)),
+                TerminalOutcome::Completed(0)
+            );
+            let _ticket = engine
+                .submit(SyscallOp::Listen { target: socket.as_handle().into(), backlog: 16 })
+                .expect("listen");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Listen);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let OwnedDescriptor::Socket(socket) = socket else { panic!("a socket") };
+            let listener = std::net::TcpListener::from(socket);
+            let address = listener.local_addr().expect("address");
+            assert_ne!(address.port(), 0, "the system picked a port");
+            engine.register_as::<crate::resource::Listener>(listener).expect("a listener");
+            drop(std::net::TcpStream::connect(address).expect("connect"));
+        });
+    }
+}
+
+/// An address another socket holds fails the bind and leaves the socket
+/// unbound.
+#[test]
+fn a_taken_address_fails_the_bind() {
+    each(&with_inline(), |engine| {
+        let holder = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("holder");
+        let taken = holder.local_addr().expect("address");
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let outcome = bind(engine, &socket, taken);
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::AddressInUse,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            bind(engine, &socket, SocketAddr::new(LOOPBACKS[0], 0)),
+            TerminalOutcome::Completed(0)
+        );
+    });
+}
+
+/// What no Windows backend creates or runs comes back intact before any
+/// socket exists: a datagram socket, a setup that fails, and `Listen` on a
+/// registered socket, whose kind would change.
+#[test]
+fn socket_setup_refusals_come_back_intact() {
+    static SHARED: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::SharedPort);
+        setup
+    };
+    each(&with_inline(), |engine| {
+        let rejected = engine
+            .submit(SyscallOp::Socket {
+                domain: crate::op::SocketDomain::Ipv4,
+                kind: crate::op::SocketType::Datagram,
+                setup: None,
+            })
+            .expect_err("no datagram route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::Socket { kind: crate::op::SocketType::Datagram, .. }
+        );
+
+        let rejected = engine
+            .submit(socket_op(crate::op::SocketDomain::Ipv4, Some(&SHARED)))
+            .expect_err("no shared port on Windows");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(_), .. });
+
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Listen { target: id.into(), backlog: 1 })
+            .expect_err("a registered socket keeps its kind");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
+        assert!(engine.reap().is_none(), "nothing in flight");
+    });
+}
+
+/// Windows registers IPv4 and IPv6 stream sockets only: a UDP socket
+/// comes back intact.
+#[test]
+fn a_datagram_socket_is_refused_at_registration() {
+    each(&ALL, |engine| {
+        let udp = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("bind");
+        let Err((error, back)) = engine.register(std::os::windows::io::OwnedSocket::from(udp))
+        else {
+            panic!("a datagram socket registered")
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(back, OwnedDescriptor::Socket(_));
+    });
+}
+
+/// A socket named by its handle without registering is never duplicated
+/// as a handle, whose close would bypass its provider.
+#[test]
+fn an_unregistered_socket_is_not_duplicated() {
+    let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+    PCB.winsock().start().expect("winsock");
+    let socket = OwnedDescriptor::from(stream);
+    let target = Target { descriptor: socket.as_handle(), registered: None };
+    let error = target.duplicate().expect_err("a socket");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+/// The receive a re-registered socket runs, for the retry tests.
+fn recv_round_trip<'e>(
+    engine: &mut Engine<'e, Heap>,
+    id: ResourceId<'e>,
+    peer: &mut std::net::TcpStream,
+) {
+    std::io::Write::write_all(peer, b"lethe").expect("peer write");
+    let _ticket = engine
+        .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(16)) })
+        .expect("submit recv");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"lethe");
+}
+
+/// An unregistered socket registers again with the same engine, whose
+/// port it stays associated with.
+#[test]
+fn a_socket_registers_again_after_unregister() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let socket = engine.unregister(id).expect("unregister");
+            let id = engine.register(socket).expect("register again").id();
+            recv_round_trip(engine, id, &mut peer);
+        });
+    }
+}
+
+/// A socket the caller associated with a port of its own is refused,
+/// handed back intact, and registers once that port lets go of it.
+#[test]
+fn a_socket_on_a_foreign_port_is_refused() {
+    use std::os::windows::io::{AsRawHandle as _, AsSocket as _, FromRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+    each(&POLLERS, |engine| {
+        let (stream, mut peer) = tcp_pair(LOOPBACKS[0]);
+        // SAFETY: creates a new port; the arguments are plain values.
+        let port =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, core::ptr::null_mut(), 0, 1) };
+        assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: CreateIoCompletionPort returned a new handle that nothing else owns.
+        let port = unsafe { OwnedHandle::from_raw_handle(port) };
+        // SAFETY: both handles are valid; associating transfers nothing.
+        let associated = unsafe {
+            CreateIoCompletionPort(
+                crate::sys::os::socket_as_handle(stream.as_socket()).as_raw_handle(),
+                port.as_raw_handle(),
+                0,
+                0,
+            )
+        };
+        assert!(!associated.is_null(), "{}", std::io::Error::last_os_error());
+        let (error, socket) = engine.register(stream).expect_err("bound to another port");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        crate::sys::os::dissociate(socket.as_handle()).expect("dissociate");
+        let id = engine.register(socket).expect("register").id();
+        recv_round_trip(engine, id, &mut peer);
+    });
+}
+
+/// Adopts `parcel` into an engine of `backends` on another thread, which
+/// receives on it where it can.
+fn adopt_elsewhere(
+    backends: BackendMask,
+    parcel: parcel::Descriptor<'static, crate::resource::Sequential>,
+    mut peer: std::net::TcpStream,
+) {
+    thread::spawn(move || {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let id = engine.adopt(parcel).expect("adopt");
+            if backends == POLLERS[0] {
+                recv_round_trip(engine, id.into(), &mut peer);
+            }
+        })
+        .expect("engine");
+    })
+    .join()
+    .expect("thread");
+}
+
+/// A registered socket leaves one engine as a parcel and serves the
+/// engine on another thread that adopts it.
+#[test]
+fn a_detached_socket_moves_between_engines() {
+    for (from, to) in ALL.into_iter().flat_map(|from| ALL.map(|to| (from, to))) {
+        let (stream, peer) = tcp_pair(LOOPBACKS[0]);
+        let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+            let id = engine.register_as::<crate::resource::Sequential>(stream).expect("register");
+            engine.detach(&PCB, id).expect("detach")
+        })
+        .expect("engine");
+        adopt_elsewhere(to, parcel, peer);
+    }
+}
+
+/// `Shutdown` of the sending side reads as the end at the peer, on IPv4
+/// and IPv6; an unconnected socket fails, and a borrowed one comes back
+/// intact.
+#[test]
+fn shutdown_ends_the_stream_at_the_peer() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let how = std::net::Shutdown::Write;
+            let _ticket =
+                engine.submit(SyscallOp::Shutdown { target: id.into(), how }).expect("submit");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Shutdown);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut peer, &mut rest).expect("peer read");
+            assert_eq!(rest.len(), 0, "the peer read only the end");
+        });
+    }
+    each(&with_inline(), |engine| {
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let rejected = engine
+            .submit(SyscallOp::Shutdown {
+                target: socket.as_handle().into(),
+                how: std::net::Shutdown::Both,
+            })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let id = engine.register(socket).expect("register").id();
+        if engine.supports(SyscallOpKind::Shutdown) {
+            let _ticket = engine
+                .submit(SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both })
+                .expect("submit");
+            let outcome = only(engine).outcome;
+            core::assert_matches!(
+                outcome,
+                TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::NotConnected,
+                "{outcome:?}"
+            );
+        }
+    });
+}
+
+/// The completion port with `Inline`, which creates sockets.
+const IOCP_INLINE: [BackendMask; 1] = [BackendMask::WIN_IOCP.union(BackendMask::INLINE)];
+
+/// A new, unbound socket of `ip`'s family, registered.
+fn unbound<'e>(engine: &mut Engine<'e, Heap>, ip: core::net::IpAddr) -> ResourceId<'e> {
+    let domain =
+        if ip.is_ipv4() { crate::op::SocketDomain::Ipv4 } else { crate::op::SocketDomain::Ipv6 };
+    let _ticket = engine.submit(socket_op(domain, None)).expect("socket");
+    let socket = created(only(engine));
+    engine.register(socket).expect("register").id()
+}
+
+/// The two completions of an accept and a connect, in submission order.
+fn both(engine: &mut Engine<'_, Heap>) -> [Completion<Heap>; 2] {
+    let first = only(engine);
+    let second = only(engine);
+    if matches!(first.done, Done::Connect) { [second, first] } else { [first, second] }
+}
+
+/// `Connect` from a socket never bound, and `Accept` on a registered
+/// listener, meet over IPv4 and IPv6; both sockets then carry data and
+/// shut down, which needs the context each update gives them.
+#[test]
+fn accept_meets_connect() {
+    for ip in LOOPBACKS {
+        each(&IOCP_INLINE, |engine| {
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let listener =
+                engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+            let client = unbound(engine, ip);
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+                .expect("accept");
+            let _connect = engine
+                .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+                .expect("connect");
+            let [accepted, connected] = both(engine);
+            assert_eq!(connected.outcome, TerminalOutcome::Completed(0), "{connected:?}");
+            assert_eq!(accepted.outcome, TerminalOutcome::Completed(0), "{accepted:?}");
+            let Done::Accept(Some(server)) = accepted.done else { panic!("no socket") };
+            let OwnedDescriptor::Socket(ref raw) = server else { panic!("a socket") };
+            let peer = std::net::TcpStream::from(raw.try_clone().expect("clone"));
+            assert_eq!(peer.peer_addr().expect("peer").ip(), ip, "the accept context is set");
+            drop(peer);
+            let server = engine.register(server).expect("register accepted").id();
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: client.into(), buf: filled(b"obol") })
+                .expect("send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: server.into(), buf: IoBuf::new(Heap::new(8)) })
+                .expect("recv");
+            core::assert_matches!(only(engine).done, Done::Recv(ref buf) if buf.as_slice() == b"obol");
+            for id in [client, server] {
+                let _ticket = engine
+                    .submit(SyscallOp::Shutdown {
+                        target: id.into(),
+                        how: std::net::Shutdown::Write,
+                    })
+                    .expect("shutdown");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            }
+        });
+    }
+}
+
+/// A connect to a port nothing listens on fails as refused.
+#[test]
+fn a_refused_connect_fails() {
+    each(&IOCP_INLINE, |engine| {
+        let address = std::net::TcpListener::bind((LOOPBACKS[0], 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let client = unbound(engine, LOOPBACKS[0]);
+        let _ticket = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        let outcome = only(engine).outcome;
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::ConnectionRefused,
+            "{outcome:?}"
+        );
+    });
+}
+
+/// A pending accept is cancelled, closing the socket made for it; the
+/// listener then accepts again, and a scope ending with one pending
+/// drains it.
+#[test]
+fn a_pending_accept_cancels_and_drains() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        assert!(engine.reap().is_none(), "nobody connected");
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_), "{:?}", done.outcome);
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        let _client = std::net::TcpStream::connect(address).expect("connect");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _pending = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        assert_eq!(engine.in_flight(), 1);
+    });
+}
+
+/// Accept and connect need a registered IP stream socket: a borrowed one
+/// comes back intact.
+#[test]
+fn accept_and_connect_refuse_a_borrowed_socket() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = OwnedDescriptor::from(listener);
+        let rejected = engine
+            .submit(SyscallOp::Accept { target: listener.as_handle().into(), setup: None })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Accept { .. });
+        let rejected = engine
+            .submit(SyscallOp::Connect {
+                target: listener.as_handle().into(),
+                address: address.into(),
+            })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Connect { .. });
+    });
+}
+
+/// An accept's setup reaches the accepted socket; a connect setup has no
+/// Windows route yet and comes back intact.
+#[test]
+fn accept_setup_applies_and_connect_setup_is_refused() {
+    use crate::options::{AcceptFlags, AcceptSetup, ConnectFlags, ConnectSetup};
+    static NODELAY: ConnectSetup = {
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        setup
+    };
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: Some(&setup) })
+            .expect("accept");
+        let _client = std::net::TcpStream::connect(address).expect("connect");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{done:?}");
+        let Done::Accept(Some(OwnedDescriptor::Socket(socket))) = done.done else {
+            panic!("no socket")
+        };
+        assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
+
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &NODELAY,
+            })
+            .expect_err("no connect setup route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::ConnectWithSetup { .. });
+    });
+}
+
+/// An accept submitted after the client connected takes the connection
+/// already waiting in the backlog.
+#[test]
+fn an_accept_takes_a_waiting_connection() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{done:?}");
+        let Done::Accept(Some(OwnedDescriptor::Socket(socket))) = done.done else {
+            panic!("no socket")
+        };
+        let server = std::net::TcpStream::from(socket);
+        assert_eq!(server.peer_addr().expect("peer"), client.local_addr().expect("local"));
+    });
+}
+
+/// A connect still waiting on a refused loopback port, which Windows
+/// retries for about two seconds, is cancelled; a scope ending with one
+/// pending drains it.
+#[test]
+fn a_pending_connect_cancels_and_drains() {
+    each(&IOCP_INLINE, |engine| {
+        let address = std::net::TcpListener::bind((LOOPBACKS[0], 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let client = unbound(engine, LOOPBACKS[0]);
+        let ticket = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        assert!(engine.reap().is_none(), "the refusal takes seconds");
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_), "{:?}", done.outcome);
+        let client = unbound(engine, LOOPBACKS[0]);
+        let _pending = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        assert_eq!(engine.in_flight(), 1);
+    });
+}
+
+/// The accept stream re-arms single-shot accepts on the completion port,
+/// applies its setup to each socket and ends on cancel; the pool has no
+/// accept.
+#[test]
+fn an_accept_stream_runs_on_the_completion_port() {
+    use crate::options::AcceptFlags;
+    let mut setup = AcceptSetup::new();
+    setup.common.flags = AcceptFlags::NODELAY;
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let borrowed =
+            OwnedDescriptor::from(std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind"));
+        let error =
+            engine.submit_accept_stream(borrowed.as_handle().into(), None).expect_err("borrowed");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let id = engine.register_as::<crate::resource::Listener>(listener).expect("listener").id();
+        let ticket = engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
+        assert_eq!(ticket.kind(), StreamKind::Accept);
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(std::net::TcpStream::connect(address).expect("connect"));
+            let event = engine.wait_stream_event().expect("wait").expect("event");
+            assert_eq!(event.id, ticket.id());
+            assert!(event.more && !event.is_terminal());
+            let StreamItem::Accept(OwnedDescriptor::Socket(socket)) = event.item else {
+                panic!("an accepted socket")
+            };
+            assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
+        }
+        let _canceling = engine.cancel_stream(ticket);
+        {
+            let end = engine.wait_stream_event().expect("wait").expect("terminal");
+            assert!(end.is_terminal() && !end.more);
+            core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+        }
+        drop(engine.unregister(id).expect("unregister after the stream ended"));
+    });
+    each(&[POOL], |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let id = engine.register_as::<crate::resource::Listener>(listener).expect("listener").id();
+        let error = engine.submit_accept_stream(id.into(), None).expect_err("no pool accept");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// Pending accepts fill the engine; the next comes back `Busy` and intact,
+/// and the scope drains every socket made for them.
+#[test]
+fn a_full_engine_refuses_an_accept() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let accept = || SyscallOp::Accept { target: listener.into(), setup: None };
+        let tickets: Vec<_> = (0..8).map(|_| engine.submit(accept()).expect("room")).collect();
+        let rejected = engine.submit(accept()).expect_err("full");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        core::assert_matches!(rejected.op, SyscallOp::Accept { .. });
+        assert_eq!(engine.in_flight(), tickets.len());
+    });
+}

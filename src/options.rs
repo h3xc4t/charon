@@ -1879,7 +1879,6 @@ fn map_last_os_error() -> Error {
 /// [`ErrorKind::InvalidInput`] for invalid option values or mismatched socket
 /// families/protocols, [`ErrorKind::PermissionDenied`] if privilege is lacking,
 /// or the underlying OS error.
-#[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
 pub(crate) fn apply_socket(
     fd: BorrowedDescriptor<'_>,
     setup: &SocketSetup<'_>,
@@ -1908,7 +1907,6 @@ pub(crate) fn apply_socket(
 /// # Errors
 ///
 /// [`ErrorKind::Unsupported`] for such a setup.
-#[cfg_attr(windows, expect(dead_code, reason = "no Windows backend creates sockets yet"))]
 #[cfg_attr(
     not(target_os = "linux"),
     expect(

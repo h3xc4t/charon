@@ -1,8 +1,8 @@
 //! Windows I/O completion port driver.
 //!
 //! A completion port only receives packets for handles associated with it,
-//! and that association is permanent. So the driver only serves handles the
-//! engine owns: those registered with
+//! and the association lasts until it is removed, which unregistering
+//! does. So the driver only serves handles the engine owns: those registered with
 //! [`Engine::register`](crate::engine::Engine::register) that were opened
 //! for overlapped I/O. Handles opened for synchronous I/O would block in
 //! `ReadFile`, so they are registered without association, and unregistered
@@ -11,8 +11,8 @@
 //! The driver allocates one `OVERLAPPED` per engine slot when it is created.
 //! An operation uses its slot's entry, so a packet's `OVERLAPPED` pointer
 //! leads straight to the slot; packets whose `OVERLAPPED` lies outside the
-//! array (an application still using a handle after unregistering it) are
-//! ignored.
+//! array are ignored: unregistering removes the association, so none
+//! should come.
 //!
 //! Timers are a queue of deadlines driving the wait timeout; wakeups are
 //! posted packets. Neither uses a handle.
@@ -64,8 +64,8 @@ use windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
 use windows_sys::Win32::System::Threading::INFINITE;
 
 use super::windows::{
-    MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments, issue_scatter_gather, last_error,
-    split_offset,
+    AddressRoom, MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments,
+    issue_scatter_gather, last_error, split_offset,
 };
 use super::{
     Attachment, Direction, Driver as DriverTrait, Event, Moved, RawBuf, RawBufs, Request, Start,
@@ -77,7 +77,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{IpFamily, SignalInfo, SignalSet, SyscallOpKind};
+use crate::op::{IpFamily, OwnedDescriptor, SignalInfo, SignalSet, SyscallOpKind};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -302,13 +302,28 @@ impl Default for SegmentList {
     }
 }
 
+/// What an `AcceptEx` or `ConnectEx` in flight needs when its packet
+/// comes.
+#[derive(Debug)]
+enum SocketCall {
+    /// The socket the connection is accepted into, closed unless the
+    /// accept succeeds.
+    Accept(std::os::windows::io::OwnedSocket),
+    /// A connect, whose socket `pending` holds.
+    Connect,
+}
+
 /// The completion-port driver.
 pub(crate) struct Driver<'env> {
     port: BorrowedHandle<'env>,
     overlapped: RawArray<OVERLAPPED>,
     segments: RawArray<SegmentList>,
+    /// Socket addresses `AcceptEx` writes and `ConnectEx` reads, by slot.
+    addresses: RawArray<AddressRoom>,
+    /// Accepts and connects in flight, by slot.
+    socket_calls: BySlot<SocketCall>,
     /// Handles kept open for operations in flight, by engine slot.
-    pending: BySlot<Arc<OwnedHandle>>,
+    pending: BySlot<Arc<OwnedDescriptor>>,
     /// A valid event for buffered control requests. Only the port is waited on.
     #[cfg(charon_hazmat)]
     control_event: Option<ManuallyDrop<OwnedHandle>>,
@@ -468,7 +483,7 @@ impl<'env> Driver<'env> {
     fn issue_control(
         &mut self,
         cookie: CompletionCookie,
-        descriptor: &Arc<OwnedHandle>,
+        descriptor: &Arc<OwnedDescriptor>,
         issue: impl FnOnce(*mut OVERLAPPED) -> Result<(), u32>,
     ) -> Start {
         let Some(event) = self.control_event.as_ref() else {
@@ -505,6 +520,8 @@ impl<'env> Driver<'env> {
             port,
             overlapped: RawArray::new(capacity),
             segments: RawArray::new(capacity),
+            addresses: RawArray::new(capacity),
+            socket_calls: BySlot::new(capacity),
             pending: BySlot::new(capacity),
             #[cfg(charon_hazmat)]
             control_event: super::windows::new_event().map(ManuallyDrop::new),
@@ -523,8 +540,8 @@ impl<'env> Driver<'env> {
 
     /// Associates a registered handle with the port if it was opened for
     /// overlapped I/O. Returns whether it was associated.
-    pub(crate) fn associate(&mut self, handle: &OwnedHandle) -> Result<bool, Error> {
-        let raw = handle.as_raw_handle();
+    pub(crate) fn associate(&mut self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
+        let raw = descriptor.as_handle().as_raw_handle();
         // Only a handle known to be overlapped; one whose mode cannot be
         // read is not associated either.
         if super::windows::is_synchronous(raw) != Some(false) {
@@ -537,6 +554,167 @@ impl<'env> Driver<'env> {
             return Err(Error::from_win32(last_error()));
         }
         Ok(true)
+    }
+
+    /// The registered, associated IP stream socket `target` names, with
+    /// its domain, and the slot's `OVERLAPPED` and address room; `Err`
+    /// is the start to return.
+    fn socket_target<'t>(
+        &self,
+        cookie: CompletionCookie,
+        target: super::Target<'t>,
+    ) -> Result<
+        (&'t Arc<OwnedDescriptor>, crate::op::SocketDomain, *mut OVERLAPPED, *mut AddressRoom),
+        Start,
+    > {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Err(Start::Declined);
+        };
+        let Some(domain) = super::windows::ip_stream_domain(target.descriptor) else {
+            return Err(Start::Declined);
+        };
+        let index = usize_from(cookie.slot().value());
+        let (Some(entry), Some(room)) = (self.overlapped.get(index), self.addresses.get(index))
+        else {
+            return Err(Start::Rejected(Error::new(ErrorKind::Busy)));
+        };
+        Ok((&registered.descriptor, domain, entry, room))
+    }
+
+    /// Reserves the slot for an accept or connect: `false` if it is taken.
+    fn reserve_socket_call(
+        &mut self,
+        cookie: CompletionCookie,
+        descriptor: &Arc<OwnedDescriptor>,
+        call: SocketCall,
+    ) -> bool {
+        if self.pending.insert(cookie, Arc::clone(descriptor)).is_err() {
+            return false;
+        }
+        if self.socket_calls.insert(cookie, call).is_err() {
+            self.pending.remove(cookie);
+            return false;
+        }
+        true
+    }
+
+    /// Ends an accept or connect that failed without a packet: closes
+    /// what it holds and reports `error`.
+    fn fail_socket_call(&mut self, cookie: CompletionCookie, error: Error) {
+        self.pending.remove(cookie);
+        self.socket_calls.remove(cookie);
+        self.ready.push_back(Event::new(cookie, Err(error)));
+    }
+
+    /// `AcceptEx` on a registered listener, into a socket of its domain
+    /// created here; the packet reports it ([`Self::on_socket_call`]).
+    fn start_accept(&mut self, cookie: CompletionCookie, target: super::Target<'_>) -> Start {
+        let (listener, domain, entry, room) = match self.socket_target(cookie, target) {
+            Ok(found) => found,
+            Err(start) => return start,
+        };
+        let socket = match super::windows::new_socket(domain, crate::op::SocketType::Stream) {
+            Some(Ok(socket)) => socket,
+            Some(Err(error)) => return Start::Rejected(error),
+            None => return Start::Declined,
+        };
+        let raw = std::os::windows::io::AsRawSocket::as_raw_socket(&socket);
+        if !self.reserve_socket_call(cookie, listener, SocketCall::Accept(socket)) {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        // SAFETY: `socket_calls` keeps the socket open until the packet.
+        let accepted = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(raw) };
+        // SAFETY: the slot's entry is not in use and lies inside the array.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: the room and entry are the slot's, untouched until the
+        // packet; `pending` and `socket_calls` keep both sockets open.
+        let started =
+            unsafe { super::windows::accept_ex(target.descriptor, accepted, room, entry) };
+        if let Err(error) = started {
+            self.fail_socket_call(cookie, error);
+        }
+        Start::Accepted
+    }
+
+    /// `ConnectEx` of a registered socket. One never bound is first bound
+    /// to its domain's wildcard address, as `connect` does; that bind is
+    /// part of the connect's effect, so its failure is the connect's.
+    fn start_connect(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        address: SocketAddr,
+    ) -> Start {
+        let (socket, domain, entry, room) = match self.socket_target(cookie, target) {
+            Ok(found) => found,
+            Err(start) => return start,
+        };
+        if !self.reserve_socket_call(cookie, socket, SocketCall::Connect) {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        if !super::windows::is_bound(target.descriptor) {
+            let wildcard = match domain {
+                crate::op::SocketDomain::Ipv4 => SocketAddr::from(([0; 4], 0)),
+                crate::op::SocketDomain::Ipv6 => SocketAddr::from(([0_u16; 8], 0)),
+            };
+            if let Err(error) = super::windows::bind(target.descriptor, wildcard) {
+                self.fail_socket_call(cookie, error);
+                return Start::Accepted;
+            }
+        }
+        // SAFETY: the slot's entry is not in use and lies inside the array.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: the room and entry are the slot's, untouched until the
+        // packet; `pending` keeps the socket open.
+        let started =
+            unsafe { super::windows::connect_ex(target.descriptor, address, room, entry) };
+        if let Err(error) = started {
+            self.fail_socket_call(cookie, error);
+        }
+        Start::Accepted
+    }
+
+    /// The result of an accept's or connect's packet: the accepted
+    /// socket's value, handed to the engine, or 0 for a connect, once
+    /// the socket has its context. Any failure closes an accepted socket.
+    fn on_socket_call(
+        call: SocketCall,
+        descriptor: &OwnedDescriptor,
+        status: i32,
+    ) -> Result<u32, Error> {
+        if status < 0 {
+            // SAFETY: a pure status conversion.
+            return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(status) }));
+        }
+        match call {
+            SocketCall::Accept(socket) => {
+                let accepted = super::windows::socket_as_handle(
+                    std::os::windows::io::AsSocket::as_socket(&socket),
+                );
+                super::windows::update_context(accepted, Some(descriptor.as_handle()))?;
+                super::windows::release(socket)
+            }
+            SocketCall::Connect => {
+                super::windows::update_context(descriptor.as_handle(), None).map(|()| 0)
+            }
+        }
+    }
+
+    /// `shutdown` on a registered IP stream socket, which never waits.
+    fn shutdown(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        how: std::net::Shutdown,
+    ) -> Start {
+        if target.registered.is_none() || !super::windows::ip_stream(target.descriptor) {
+            return Start::Declined;
+        }
+        let result = super::windows::shutdown(target.descriptor, how).map(|()| 0);
+        self.ready.push_back(Event::new(cookie, result));
+        Start::Accepted
     }
 
     fn start_timer(&mut self, cookie: CompletionCookie, duration: core::time::Duration) -> Start {
@@ -778,7 +956,7 @@ impl<'env> Driver<'env> {
         let Some(index) = self.overlapped.index_of(entry.lpOverlapped) else {
             return;
         };
-        let Some((cookie, _handle)) = self.pending.remove_slot(index) else {
+        let Some((cookie, handle)) = self.pending.remove_slot(index) else {
             return;
         };
         // SAFETY: the packet ends the operation, so the kernel has finished
@@ -786,6 +964,10 @@ impl<'env> Driver<'env> {
         let internal = unsafe { (*entry.lpOverlapped).Internal };
         // The NTSTATUS sits in the low 32 bits of `Internal`.
         let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
+        if let Some((_, call)) = self.socket_calls.remove_slot(index) {
+            out.push_back(Event::new(cookie, Self::on_socket_call(call, &handle, status)));
+            return;
+        }
         #[cfg(charon_hazmat)]
         if cookie.kind() == Some(SyscallOpKind::RawIoctl) {
             let bytes = entry.dwNumberOfBytesTransferred;
@@ -827,6 +1009,8 @@ impl Drop for Driver<'_> {
         if (0..self.overlapped.len).all(|index| self.pending.get_slot(index).is_none()) {
             // SAFETY: no operation is in flight.
             unsafe { self.overlapped.free() };
+            // SAFETY: as above; only accepts and connects use it.
+            unsafe { self.addresses.free() };
             #[cfg(charon_hazmat)]
             if let Some(event) = self.control_event.take() {
                 drop(ManuallyDrop::into_inner(event));
@@ -889,8 +1073,13 @@ impl DriverTrait for Driver<'_> {
             #[cfg(charon_hazmat)]
             Request::DeviceIoControl { target, out } => self.start_device_control(cookie, target, out),
             Request::Timeout { duration } => self.start_timer(cookie, duration),
-            // AcceptEx and ConnectEx are not wired up yet; socket
-            // creation, shutdown and path operations would need the pool.
+            Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
+            Request::Accept { target } => self.start_accept(cookie, target),
+            Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
+                self.start_connect(cookie, target, address)
+            }
+            // Socket creation and path operations would need the pool;
+            // a Unix-domain connect has no route here.
             Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
@@ -904,13 +1093,11 @@ impl DriverTrait for Driver<'_> {
             | Request::MemAdvise { .. }
             | Request::Vm { .. } | Request::MemMap { .. }
             | Request::Socket { .. }
-            | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
-            | Request::Shutdown { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -936,7 +1123,7 @@ impl DriverTrait for Driver<'_> {
             };
             // SAFETY: the handle is open and the entry is in use by this
             // operation until its packet is processed.
-            let canceled = unsafe { CancelIoEx(handle.as_raw_handle(), entry) };
+            let canceled = unsafe { CancelIoEx(handle.as_handle().as_raw_handle(), entry) };
             // Not found means the operation is already completing; its
             // packet arrives either way.
             check(canceled).ok();
@@ -1006,7 +1193,7 @@ mod tests {
     use crate::process::ProcessControlBlock;
 
     #[cfg(charon_hazmat)]
-    fn control_pipe() -> (Arc<OwnedHandle>, std::fs::File) {
+    fn control_pipe() -> (Arc<OwnedDescriptor>, std::fs::File) {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND};
         use windows_sys::Win32::System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS,
@@ -1037,7 +1224,7 @@ mod tests {
         // connected. The call reports ERROR_PIPE_CONNECTED without pending.
         let connected = unsafe { ConnectNamedPipe(raw, &raw mut entry) };
         assert_eq!(check(connected), Err(windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED));
-        (Arc::new(handle), client)
+        (Arc::new(OwnedDescriptor::Handle(handle)), client)
     }
 
     #[cfg(charon_hazmat)]
@@ -1056,7 +1243,7 @@ mod tests {
         assert!(driver.associate(&handle).expect("associate overlapped pipe"));
         let mut bytes = RawArray::<[u8; 2]>::new(1);
         let out = bytes.get(0).expect("two output bytes");
-        let raw = handle.as_raw_handle();
+        let raw = handle.as_handle().as_raw_handle();
         let mut events = VecDeque::new();
         let event = driver.control_event.as_ref().expect("control event").as_raw_handle();
         let mut observed = Ok(());

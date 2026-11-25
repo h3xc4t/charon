@@ -598,6 +598,29 @@ Pinned by `recv_stream_delivers_empty_datagrams_and_goes_on`,
 `recv_stream_seqpacket_ends_at_zero_bytes` and
 `zero_read_tells_message_sockets_from_the_rest`.
 
+### Windows completion-port sockets
+
+The completion port runs `Accept` through `AcceptEx` and `Connect` through
+`ConnectEx`, each fetched from the socket's provider with
+`SIO_GET_EXTENSION_FUNCTION_POINTER`. Neither leaves the socket usable on
+its own: the driver sets `SO_UPDATE_ACCEPT_CONTEXT` on an accepted socket
+and `SO_UPDATE_CONNECT_CONTEXT` on a connected one before reporting
+success, and a failed update fails the operation (an accepted socket is
+then closed). `AcceptEx` needs a socket of the listener's family, which
+the driver creates for each accept and closes unless it succeeds.
+
+| Behaviour | Windows | Charon |
+|---|---|---|
+| `ConnectEx` on a socket never bound | Fails with `WSAEINVAL` | Binds it to its family's wildcard address and port 0 first, as `connect` does; the bind stays if the connect fails, which `Connect`'s `Uncertain` failure effect already covers |
+| A handle's completion-port association | Lasts until removed | `Engine::unregister` and `Engine::detach` remove it (`FileReplaceCompletionInformation`, Windows 8.1 and later), so the handle registers again, here or with another engine |
+| A connect to a loopback port nothing listens on | Retries the handshake before reporting refusal | Fails with `ConnectionRefused` after about two seconds |
+
+Tested on Windows Server 2025 over IPv4 and IPv6 loopback
+(`accept_meets_connect`, `a_refused_connect_fails`,
+`a_pending_accept_cancels_and_drains`,
+`a_socket_registers_again_after_unregister`,
+`a_detached_socket_moves_between_engines`).
+
 ## Q7: a map refused at the limit may lose its granules
 
 **Behaviour.** `mremap(2)` refuses a move at the limit of mappings
