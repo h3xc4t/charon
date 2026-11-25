@@ -253,8 +253,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // io_uring has no fcntl opcode. A command that cannot wait runs
         // during `submit`; one that can only on the pool, behind Q11.
         K::RawFcntl => B::INLINE.union(B::BLOCKING_POOL),
-        // Any request may wait: the pool only, behind Q11.
-        K::RawIoctl => B::BLOCKING_POOL,
+        // Unix ioctl uses the pool behind Q11. Windows uses overlapped I/O.
+        K::RawIoctl => B::WIN_IOCP.union(B::BLOCKING_POOL),
         // `IORING_OP_URING_CMD`: io_uring only.
         K::RawUringCmd => B::LINUX_IO_URING,
 

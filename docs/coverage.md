@@ -104,7 +104,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
-| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3? |
+| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
@@ -279,7 +279,7 @@ not operations.
 | `ReadDirectoryChangesExW` | no kind yet |
 | `ReadFileScatter`, `WriteFileGather` | no kind yet |
 | `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |
-| `DeviceIoControl` | no kind yet |
+| `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
 | `LockFileEx`, `UnlockFileEx` | no kind yet |
 | `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
 | `WaitCommEvent` | no kind yet |

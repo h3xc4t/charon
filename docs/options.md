@@ -324,10 +324,14 @@ control operations require the gates below. `RawFcntl` (`FcntlCall`,
 - **Blocking commands** (`F_SETLKW`, any command not in the table)
   never run `Inline`; they reach the pool only behind
   `Quirks::RAW_CONTROL_MAY_BLOCK` (P8), on a registered target. So does
-  every `RawIoctl` request.
+  every Unix `RawIoctl` request.
 
-Windows `DeviceIoControl` is planned. See the
-[Windows raw device control plan](windows-raw-ioctl-plan.md).
+On Windows, use `charon::hazmat::device_io_control` to construct
+`SyscallOp::DeviceIoControl` under the same T3 gate. IOCP accepts
+`FSCTL_GET_COMPRESSION` on registered overlapped disk handles that post
+packets on immediate success. The control takes no input and writes two
+bytes into an engine-owned output buffer. See the [Windows control
+contract and verification commands](windows-raw-ioctl-plan.md).
 
 What a raw control reaches on several systems is a typed, safe
 operation or setup instead, in the tiers above:

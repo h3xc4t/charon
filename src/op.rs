@@ -1188,6 +1188,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The request and its argument.
         call: IoctlCall,
     },
+    #[cfg(all(windows, charon_hazmat))]
+    /// Query a file or directory's compression format through a registered
+    /// overlapped disk handle. Submit accepts only `FSCTL_GET_COMPRESSION`
+    /// and a writable buffer with room for the two-byte result. The engine
+    /// keeps the handle and output until terminal completion.
+    ///
+    /// The call requires the T3 constructor in `charon::hazmat`.
+    DeviceIoControl(crate::hazmat::DeviceControl<'e, 'fd, S>),
     /// Run one io_uring driver command on `target`
     /// (`IORING_OP_URING_CMD` or `IORING_OP_URING_CMD128`), an opt-in of
     /// tier T3 (`docs/quirks.md`). The constructors in `charon::hazmat`
@@ -1826,6 +1834,17 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RawIoctl { target: t, call }
             }
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(call) => {
+                let Some(target) = unbranded(call.target) else {
+                    return Err(Self::DeviceIoControl(call));
+                };
+                SyscallOp::DeviceIoControl(crate::hazmat::DeviceControl {
+                    target,
+                    code: call.code,
+                    out: call.out,
+                })
+            }
             Self::RawUringCmd { target, cmd, buf } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::RawUringCmd { target, cmd, buf });
@@ -1884,6 +1903,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             return [to.registration(), from.registration()];
         }
         let second = match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -1938,6 +1959,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     #[must_use]
     pub const fn target(&self) -> Option<TargetDescriptor<'e, 'fd>> {
         match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(call) => Some(call.target),
             Self::Read { target, .. }
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
@@ -2029,6 +2052,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => SyscallOpKind::RawIoctl,
             Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
             Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
@@ -2166,6 +2191,10 @@ pub enum Done<S: KernelSource> {
     /// Nothing to return; the outcome's count is the request's return
     /// value.
     RawIoctl,
+    #[cfg(all(windows, charon_hazmat))]
+    /// The output buffer with two initialized bytes on success. Failure
+    /// and cancellation return the buffer with zero initialized bytes.
+    DeviceIoControl(IoBuf<S, Completed>),
     /// The buffer, if there was one, its `len` unchanged; the outcome's
     /// count is the command's result.
     RawUringCmd(Option<IoBuf<S, Completed>>),

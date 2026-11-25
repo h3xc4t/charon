@@ -624,6 +624,8 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 Ok(Work::RenameAt { from_dir, from, to_dir: persist(to_dir)?, to })
             })
         }
+        #[cfg(all(windows, charon_hazmat))]
+        Request::DeviceIoControl { .. } => return None,
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
@@ -1180,6 +1182,8 @@ impl Driver for Pool {
                 });
                 return self.offer(cookie, work);
             }
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => return Start::Declined,
             Request::RawIoctl { target, call } => {
                 let work = self
                     .raw_control(target, true)
@@ -1253,6 +1257,8 @@ impl Driver for Pool {
             }
             #[cfg(unix)]
             Request::Readv { bufs, offset, .. } => Work::Readv { descriptor, bufs, offset },
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => return Start::Declined,
             #[cfg(unix)]
             Request::Writev { bufs, offset, .. } => Work::Writev { descriptor, bufs, offset },
             #[cfg(not(unix))]

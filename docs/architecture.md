@@ -194,6 +194,13 @@ the relevant opt-in. IOCP uses asynchronous Winsock lookup and posts the
 result to its completion port. Cancellation marks a pending result for discard
 and retains the lookup until the packet arrives. See [signal and lookup quirks](quirks.md).
 
+On Windows, `RawIoctl` currently covers `FSCTL_GET_COMPRESSION` through
+`SyscallOp::DeviceIoControl` and IOCP. The unsafe constructor ties its
+driver contract to the target and output. A registered overlapped disk
+handle must post completion packets even on immediate success. IOCP holds
+the handle, output and `OVERLAPPED` until terminal completion, including
+after a cancel request. See [raw controls](options.md#raw-controls).
+
 ## Graphs and streams
 
 A branded builder produces a bounded DAG. Separate its topological shape from
@@ -240,8 +247,6 @@ The [Linux and Windows verification plan](core-linux-windows-plan.md)
 covers typed connect setup, IOCP DNS cancellation and mixed-width io_uring
 commands.
 
-- Offer `RawIoctl` on Windows (`DeviceIoControl`).
-  See [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated

@@ -407,6 +407,36 @@ pub(crate) fn is_synchronous(handle: HANDLE) -> Option<bool> {
         .then_some(info.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0)
 }
 
+/// Number of bytes in the `USHORT` returned by `FSCTL_GET_COMPRESSION`.
+#[cfg(charon_hazmat)]
+pub(crate) const COMPRESSION_SIZE: u32 = 2;
+
+/// Whether an immediate success still posts a completion packet.
+#[cfg(charon_hazmat)]
+pub(super) fn posts_control_completion(handle: HANDLE) -> bool {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileIoCompletionNotificationInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Wdk::System::SystemServices::FILE_IO_COMPLETION_NOTIFICATION_INFORMATION;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
+
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut info = FILE_IO_COMPLETION_NOTIFICATION_INFORMATION::default();
+    let len = u32::try_from(size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()).unwrap_or(0);
+    // SAFETY: both out-parameters are writable for the size the query expects.
+    let result = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &raw mut status,
+            (&raw mut info).cast(),
+            len,
+            FileIoCompletionNotificationInformation,
+        )
+    };
+    result == 0 && info.Flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS == 0
+}
+
 /// Whether the pool may run a transfer with this position: "the current
 /// position" exists only on handles opened for synchronous I/O. Without an
 /// `OVERLAPPED`, Windows does not wait for a transfer on an overlapped
@@ -450,7 +480,7 @@ impl Local {
     }
 }
 
-fn new_event() -> Option<OwnedHandle> {
+pub(super) fn new_event() -> Option<OwnedHandle> {
     // SAFETY: no security attributes, no name.
     let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if event.is_null() {
@@ -504,6 +534,8 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
+        #[cfg(all(windows, charon_hazmat))]
+        Request::DeviceIoControl { .. } => Err(Error::new(ErrorKind::Unsupported)),
         // No `fcntl(2)` on Windows: refused at submit (the table is empty).
         Request::RawFcntl { .. } | Request::RawIoctl { .. } | Request::RawUringCmd { .. } => {
             Err(Error::new(ErrorKind::Unsupported))
