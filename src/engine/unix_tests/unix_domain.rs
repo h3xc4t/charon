@@ -245,7 +245,7 @@ fn a_full_backlog_fails_the_connect_at_once() {
         let address = UnixAddress::path(&path).expect("address");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
         // Darwin permits further connects with a zero backlog.
-        let backlog = if cfg!(target_os = "macos") { 1 } else { 0 };
+        let backlog = i32::from(cfg!(target_os = "macos"));
         rustix::net::listen(&listener, backlog).expect("listen");
         let mut queued = Vec::new();
         loop {
