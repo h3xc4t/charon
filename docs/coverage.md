@@ -31,7 +31,7 @@ and `R T1?` on `Recv` for the pool is a route that only a planned T1
 opt-in will open.
 
 Each column is the backend as built for the system named. Native tests exercise
-Linux, macOS and FreeBSD. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
+Linux, macOS, FreeBSD and Windows. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).

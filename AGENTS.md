@@ -113,7 +113,8 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 - Engine and task tests issue real syscalls and are compiled out under Miri.
   Everything else must pass Miri.
 - Shared engine and task tests run on each applicable Linux primary
-  (io_uring, epoll, pool-only) and macOS primary (kqueue, pool-only).
+  (io_uring, epoll, pool-only), macOS primary (kqueue, pool-only) and
+  Windows primary (IOCP, pool-only).
 - Kani proofs (`#[cfg(kani)] mod proofs`) are compiled only by
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.

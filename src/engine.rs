@@ -14482,5 +14482,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+mod shared_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 mod unix_tests;
+#[cfg(all(test, windows, not(miri)))]
+mod windows_tests;
