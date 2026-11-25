@@ -982,9 +982,15 @@ impl<'env> Driver<'env> {
             }
             Request::MemAdvise { buf, advice } => set_advice(&mut sqe, buf, advice),
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
+            Request::RawUringCmd { target, cmd_op, cmd, buf } => {
+                set_uring_cmd(&mut sqe, target, cmd_op, cmd, buf);
+            }
             // No opcode: the resolver runs in user space; none maps.
             // `Bind` and `Listen` run `Inline` (their opcodes are planned).
+            // `fcntl(2)` has no opcode.
             Request::ResolveDns { .. }
+            | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
             | Request::Vm { .. }
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
@@ -1685,6 +1691,9 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1714,6 +1723,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Readv | K::ReadvDirect => Some(IoringOp::Readv),
         K::Writev | K::WritevDirect => Some(IoringOp::Writev),
         K::FsSync => Some(IoringOp::Fsync),
+        K::RawUringCmd => Some(IoringOp::UringCmd),
         K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
         K::SendZeroCopy => Some(IoringOp::SendZc),
@@ -1752,6 +1762,9 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::MemUnmap
         // No opcode; the pool copies.
         | K::CopyFileRange
+        // No opcode; `Inline` or the pool calls `fcntl(2)`.
+        | K::RawFcntl
+        | K::RawIoctl
         // A CPU copy: `Inline` or the pool.
         | K::MemCopy
         // Lowered at submit to one of the kinds above.
@@ -1844,6 +1857,9 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1922,6 +1938,9 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::CopyFileRange { .. }
         | Request::MemCopy { .. }
         | Request::MemAdvise { .. }
@@ -1982,11 +2001,71 @@ fn set_target(sqe: &mut io_uring_sqe, target: Target<'_>) {
     }
 }
 
+/// Fills an `IORING_OP_URING_CMD` entry: the command number, its 16 bytes
+/// (`addr3` and the pad after it, as the kernel's `cmd` area), and the
+/// buffer, if any, in `addr` and `len`.
+fn set_uring_cmd(
+    sqe: &mut io_uring_sqe,
+    target: Target<'_>,
+    cmd_op: u32,
+    cmd: [u8; 16],
+    buf: Option<RawBuf>,
+) {
+    sqe.opcode = IoringOp::UringCmd;
+    set_target(sqe, target);
+    sqe.off_or_addr2.cmd_op.cmd_op = cmd_op;
+    if let Some(buf) = buf {
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(buf.ptr.as_ptr().cast());
+        sqe.len.len = buf.len;
+    }
+    let [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = cmd;
+    let mut area = rustix::io_uring::addr3_struct::default();
+    area.addr3 = u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+    area.__pad2 = [u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7])];
+    sqe.addr3_or_cmd.addr3 = area;
+}
+
 fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: Option<u64>) {
     sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(address.as_ptr().cast());
     sqe.len.len = len;
     // An offset of -1 means "use and advance the file position".
     sqe.off_or_addr2.off = offset.unwrap_or(u64::MAX);
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    /// The command number goes in `cmd_op`, the 16 command bytes in the
+    /// kernel's `cmd` area (`addr3` and the pad after it) in order, and the
+    /// buffer in `addr` and `len`.
+    #[test]
+    fn uring_cmd_entries_place_every_field() {
+        let file = std::fs::File::open("/dev/null").expect("open");
+        let target = Target { descriptor: std::os::fd::AsFd::as_fd(&file), registered: None };
+        let mut memory = [0_u8; 4];
+        let buf = RawBuf::new(NonNull::from(&mut memory).cast(), memory.len());
+        let cmd: [u8; 16] =
+            core::array::from_fn(|i| u8::try_from(i).expect("small").wrapping_add(1));
+        let mut sqe = io_uring_sqe::default();
+        set_uring_cmd(&mut sqe, target, 0xdead_beef, cmd, Some(buf));
+        assert_eq!(sqe.opcode, IoringOp::UringCmd);
+        assert_eq!(sqe.fd, file.as_raw_fd());
+        // SAFETY: plain integers, written above (also for the reads below).
+        let cmd_op = unsafe { sqe.off_or_addr2.cmd_op.cmd_op };
+        // SAFETY: as above.
+        let addr = unsafe { sqe.addr_or_splice_off_in.addr };
+        // SAFETY: as above.
+        let len = unsafe { sqe.len.len };
+        // SAFETY: as above.
+        let area = unsafe { sqe.addr3_or_cmd.addr3 };
+        assert_eq!(cmd_op, 0xdead_beef);
+        assert_eq!(addr.ptr, NonNull::from(&mut memory).cast::<c_void>().as_ptr());
+        assert_eq!(len, 4);
+        let mut bytes = area.addr3.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&area.__pad2[0].to_ne_bytes());
+        assert_eq!(bytes, cmd);
+    }
 }
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).

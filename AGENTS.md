@@ -95,6 +95,11 @@ crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
 threads never exit, which `-Zmiri-ignore-leaks` allows.
 
+With `--config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"`,
+run `clippy --all-targets`, `check-targets` and
+`test --lib -- raw_fcntl hazmat` once more: `charon::hazmat` (T3) is
+compiled only with that cfg; CI does.
+
 CI (`.github/workflows/ci.yml`) runs every one of these on Linux except
 `cargo kani`, whose proofs need more memory than a hosted runner has. It
 runs on the development machine: a commit that

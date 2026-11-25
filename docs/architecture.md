@@ -214,10 +214,9 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-- Add opt-in raw descriptor controls. A closed per-system command table and
-  engine-state guards constrain `RawFcntl`. Unknown commands, raw ioctls and
-  io_uring commands need the stronger unsafe gate. Expose portable results
-  through typed operations when available.
+- Offer `RawUringCmd` commands that need 128-byte entries
+  (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
+  Windows (`DeviceIoControl`); see [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated

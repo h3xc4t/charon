@@ -87,6 +87,8 @@ pub mod direct;
 pub mod engine;
 pub mod error;
 pub mod graph;
+#[cfg(charon_hazmat)]
+pub mod hazmat;
 mod inline;
 mod num;
 pub mod op;

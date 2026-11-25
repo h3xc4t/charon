@@ -127,6 +127,18 @@ enum Work {
         descriptor: HeldDescriptor,
         data_only: bool,
     },
+    /// Always the registered descriptor itself: closing a duplicate would
+    /// release the process's record locks on the file (`F_SETLK`).
+    RawFcntl {
+        descriptor: HeldDescriptor,
+        call: sys::fcntl::RawCall,
+        may_block: bool,
+    },
+    /// As for `RawFcntl`.
+    RawIoctl {
+        descriptor: HeldDescriptor,
+        call: sys::fcntl::RawIoctlCall,
+    },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
     Fallocate {
         descriptor: HeldDescriptor,
@@ -388,6 +400,7 @@ impl Work {
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
                 self.run_on_descriptor(local)
             }
+            Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
         }
     }
 
@@ -432,6 +445,12 @@ impl Work {
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
+            }
+            Self::RawFcntl { ref descriptor, call, may_block } => {
+                (descriptor, Request::RawFcntl { target: target(descriptor), call, may_block })
+            }
+            Self::RawIoctl { ref descriptor, call } => {
+                (descriptor, Request::RawIoctl { target: target(descriptor), call })
             }
             #[cfg(unix)]
             Self::Socket { .. }
@@ -590,6 +609,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Bind { .. }
         | Request::Listen { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
+        | Request::RawUringCmd { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -637,7 +659,9 @@ struct Job {
 }
 
 // SAFETY: the raw buffer and path pointers inside `Work` refer to memory
-// the engine keeps alive and untouched until the job's result is reported.
+// the engine keeps alive and untouched until the job's result is reported;
+// a `RawFcntl` argument is the caller's, kept so by `FcntlCall::pointer`'s
+// contract, until the terminal completion that follows the report.
 // The `KernelSource` contract allows a buffer's address to be passed to
 // the kernel from any thread, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
@@ -779,6 +803,28 @@ impl<'env> Pool<'env> {
         }
     }
 
+    /// Whether the pool takes raw controls that may wait: on Unix, with
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11, P8).
+    const fn raw_may_block(&self) -> bool {
+        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK)
+    }
+
+    /// The descriptor for a raw control (`fcntl(2)`, `ioctl(2)`), or `None`
+    /// where the pool does not run it: one that can wait without
+    /// [`raw_may_block`](Self::raw_may_block), and any on a borrowed
+    /// descriptor, whose duplicate's close would release the process's
+    /// record locks on the file.
+    fn raw_control(
+        &self,
+        target: Target<'_>,
+        may_block: bool,
+    ) -> Option<Result<HeldDescriptor, Error>> {
+        if !cfg!(unix) || target.registered.is_none() || (may_block && !self.raw_may_block()) {
+            return None;
+        }
+        Some(target.persist())
+    }
+
     /// Hands `work` to the workers if there is any: `None` declines, an
     /// error from preparing it rejects.
     fn offer(&self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
@@ -874,6 +920,8 @@ impl Driver for Pool<'_> {
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
+            || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
+            || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
     }
 
     #[expect(
@@ -936,6 +984,18 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            Request::RawFcntl { target, call, may_block } => {
+                let work = self.raw_control(target, may_block).map(|held| {
+                    held.map(|descriptor| Work::RawFcntl { descriptor, call, may_block })
+                });
+                return self.offer(cookie, work);
+            }
+            Request::RawIoctl { target, call } => {
+                let work = self
+                    .raw_control(target, true)
+                    .map(|held| held.map(|descriptor| Work::RawIoctl { descriptor, call }));
+                return self.offer(cookie, work);
+            }
             #[cfg(target_os = "freebsd")]
             Request::OpenAt { disposition, .. }
                 if disposition.modifies()
@@ -959,7 +1019,9 @@ impl Driver for Pool<'_> {
             }
             // Transfers on sockets, and waiting for a connection, can block
             // forever; the pool takes none. Nor a lookup, without Q5.
-            Request::Timeout { .. }
+            // `RawUringCmd` is io_uring's only.
+            Request::RawUringCmd { .. }
+            | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
@@ -1017,10 +1079,14 @@ impl Driver for Pool<'_> {
             | Request::CopyFileRange { .. }
             | Request::MemCopy { .. }
             | Request::MemAdvise { .. }
-            | Request::Vm { .. } => {
+            | Request::Vm { .. }
+            | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. } => {
                 return Start::Declined;
             }
-            Request::Timeout { .. }
+            // `RawUringCmd` is io_uring's only.
+            Request::RawUringCmd { .. }
+            | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
