@@ -3200,6 +3200,7 @@ mod copies;
 mod handoffs;
 #[cfg(charon_hazmat)]
 mod hazmat;
+mod process_pool;
 mod raw_fcntl;
 mod repeaters;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]

@@ -128,7 +128,10 @@ Missing names or addresses for the requested family map to `NotFound`,
 temporary failures to `TryAgain`. `EAI_SYSTEM` preserves errno. Linux tests
 cover default refusal, numeric addresses, localhost and failed buffer reuse.
 `addresses_are_kept_in_order_and_all_counted` proves truncation bookkeeping.
-A hung resolver remains untested.
+A hung resolver remains untested. Workers shared through
+`ProcessControlBlock::with_shared_pool` decline lookups even with the flag:
+a hung one would hold a worker that engines without the opt-in rely on
+(`work_that_may_wait_is_declined`).
 
 ## Q6: a commit may give access without memory
 
@@ -610,4 +613,6 @@ The pool takes `RawFcntl` only on a registered target and calls it on the
 engine's own descriptor. A borrowed one would be duplicated, and closing
 the duplicate releases every record lock the process holds on the file.
 The default refusal and the opt-in, with a lock held through a second open
-file description, are tested on every Linux primary.
+file description, are tested on every Linux primary. As for Q5, workers
+shared through `ProcessControlBlock::with_shared_pool` decline calls that
+may wait even with the flag (`work_that_may_wait_is_declined`).
