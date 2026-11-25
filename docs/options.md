@@ -326,6 +326,9 @@ control operations require the gates below. `RawFcntl` (`FcntlCall`,
   `Quirks::RAW_CONTROL_MAY_BLOCK` (P8), on a registered target. So does
   every `RawIoctl` request.
 
+Windows `DeviceIoControl` is planned. See the
+[Windows raw device control plan](windows-raw-ioctl-plan.md).
+
 What a raw control reaches on several systems is a typed, safe
 operation or setup instead, in the tiers above:
 
