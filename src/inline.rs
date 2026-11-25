@@ -49,6 +49,8 @@ impl Inline {
     /// next backend (so linked graph lowering preserves `Inline` priority).
     pub(crate) const fn handles(request: &Request<'_>) -> bool {
         match *request {
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => false,
             Request::Timeout { duration } => duration.is_zero(),
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => {
                 buf.len <= MAX_BYTES
@@ -102,8 +104,9 @@ impl Inline {
 }
 
 impl Inline {
-    /// `bind` or `listen`, run at once on an IP socket and declined on
-    /// anything else ([`sys::os::ip_socket`]). Borrowed sockets are asked
+    /// `bind` or `listen`, run at once on an IP or Unix-domain socket and
+    /// declined on anything else ([`sys::os::inline_socket`]), and for a
+    /// bind that would create a socket file. Borrowed sockets are asked
     /// too: one `getsockname` costs little beside the call itself, which
     /// a socket makes once.
     #[cfg(unix)]
@@ -113,7 +116,9 @@ impl Inline {
         request: &Request<'_>,
         target: sys::Target<'_>,
     ) -> Start {
-        if !sys::os::ip_socket(target.descriptor) {
+        if matches!(request, Request::Bind { address, .. } if address.names_a_path())
+            || !sys::os::inline_socket(target.descriptor)
+        {
             return Start::Declined;
         }
         // A registered socket keeps the kind it was registered as; one
@@ -193,6 +198,8 @@ impl Driver for Inline {
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf) = match *request {
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { .. } => return Start::Declined,
             Request::Timeout { duration } if duration.is_zero() => {
                 self.ready.push_back(Event::new(cookie, Ok(0)));
                 return Start::Accepted;

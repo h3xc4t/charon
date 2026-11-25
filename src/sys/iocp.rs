@@ -37,6 +37,8 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::cell::Cell;
+#[cfg(charon_hazmat)]
+use core::mem::ManuallyDrop;
 use core::mem::offset_of;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
@@ -51,10 +53,14 @@ use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, FreeAddrInfoExW, GetAddrInfoExW, NS_ALL, SOCK_STREAM, TIMEVAL, WSA_IO_PENDING,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_SEGMENT_ELEMENT, ReadFile, WriteFile};
+#[cfg(charon_hazmat)]
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY,
     PostQueuedCompletionStatus,
 };
+#[cfg(charon_hazmat)]
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
 use windows_sys::Win32::System::Threading::INFINITE;
 
 use super::windows::{
@@ -71,7 +77,7 @@ use crate::cookie::CompletionCookie;
 use crate::coverage::{self, Os};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
-use crate::op::{SignalInfo, SignalSet, SocketDomain, SyscallOpKind};
+use crate::op::{IpFamily, SignalInfo, SignalSet, SyscallOpKind};
 use crate::path::{Addrs, RawAddrs, RawPath};
 use crate::quirks::Quirks;
 use crate::slots::BySlot;
@@ -303,6 +309,9 @@ pub(crate) struct Driver<'env> {
     segments: RawArray<SegmentList>,
     /// Handles kept open for operations in flight, by engine slot.
     pending: BySlot<Arc<OwnedHandle>>,
+    /// A valid event for buffered control requests. Only the port is waited on.
+    #[cfg(charon_hazmat)]
+    control_event: Option<ManuallyDrop<OwnedHandle>>,
     timers: Timers,
     /// Signal waits, by engine slot.
     waiters: BySlot<Waiter>,
@@ -418,6 +427,73 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
+    #[cfg(charon_hazmat)]
+    fn start_device_control(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        out: RawBuf,
+    ) -> Start {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Start::Declined;
+        };
+        let handle = target.descriptor.as_raw_handle();
+        if !super::windows::is_disk(target.descriptor).unwrap_or(false)
+            || !super::windows::posts_control_completion(handle)
+        {
+            return Start::Declined;
+        }
+        self.issue_control(cookie, &registered.descriptor, |entry| {
+            // SAFETY: the engine retains two writable output bytes until
+            // completion. issue_control retains the handle, event and entry.
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_GET_COMPRESSION,
+                    ptr::null(),
+                    0,
+                    out.ptr.as_ptr().cast(),
+                    out.len,
+                    ptr::null_mut(),
+                    entry,
+                )
+            };
+            check(ok)
+        })
+    }
+
+    #[cfg(charon_hazmat)]
+    fn issue_control(
+        &mut self,
+        cookie: CompletionCookie,
+        descriptor: &Arc<OwnedHandle>,
+        issue: impl FnOnce(*mut OVERLAPPED) -> Result<(), u32>,
+    ) -> Start {
+        let Some(event) = self.control_event.as_ref() else {
+            return Start::Declined;
+        };
+        let Some(entry) = self.overlapped.get(usize_from(cookie.slot().value())) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        if self.pending.insert(cookie, Arc::clone(descriptor)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+
+        // SAFETY: the reserved slot's OVERLAPPED is idle and in the array.
+        unsafe {
+            entry.write(OVERLAPPED { hEvent: event.as_raw_handle(), ..OVERLAPPED::default() });
+        }
+        if let Err(code) = issue(entry)
+            && code != ERROR_IO_PENDING
+        {
+            self.pending.remove(cookie);
+            self.ready.push_back(Event::new(cookie, Err(Error::from_win32(code))));
+        }
+        Start::Accepted
+    }
+
     pub(crate) fn new(
         port: BorrowedHandle<'env>,
         capacity: usize,
@@ -430,6 +506,8 @@ impl<'env> Driver<'env> {
             overlapped: RawArray::new(capacity),
             segments: RawArray::new(capacity),
             pending: BySlot::new(capacity),
+            #[cfg(charon_hazmat)]
+            control_event: super::windows::new_event().map(ManuallyDrop::new),
             timers: Timers::new(capacity),
             waiters: BySlot::new(capacity),
             waits: 0,
@@ -559,7 +637,7 @@ impl<'env> Driver<'env> {
         cookie: CompletionCookie,
         host: RawPath,
         port: u16,
-        family: Option<SocketDomain>,
+        family: Option<IpFamily>,
         out: RawAddrs,
     ) -> Start {
         // SAFETY: the engine keeps the host alive and unchanged while the
@@ -591,8 +669,8 @@ impl<'env> Driver<'env> {
         let mut lookup = Lookup::default();
         lookup.hints.ai_family = match family {
             None => 0,
-            Some(SocketDomain::Ipv4) => lookup::AF_INET,
-            Some(SocketDomain::Ipv6) => lookup::AF_INET6,
+            Some(IpFamily::Ipv4) => lookup::AF_INET,
+            Some(IpFamily::Ipv6) => lookup::AF_INET6,
         };
         // One socket type, so each address comes back once rather than once
         // per type, as on Unix (`sys::resolve`).
@@ -708,6 +786,20 @@ impl<'env> Driver<'env> {
         let internal = unsafe { (*entry.lpOverlapped).Internal };
         // The NTSTATUS sits in the low 32 bits of `Internal`.
         let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
+        #[cfg(charon_hazmat)]
+        if cookie.kind() == Some(SyscallOpKind::RawIoctl) {
+            let bytes = entry.dwNumberOfBytesTransferred;
+            let result = if status < 0 {
+                // SAFETY: a pure status conversion.
+                Err(Error::from_win32(unsafe { RtlNtStatusToDosError(status) }))
+            } else if bytes == super::windows::COMPRESSION_SIZE {
+                Ok(bytes)
+            } else {
+                Err(Error::new(ErrorKind::Other))
+            };
+            out.push_back(Event::new(cookie, result));
+            return;
+        }
         let result = if status >= 0 {
             Ok(entry.dwNumberOfBytesTransferred)
         } else {
@@ -735,6 +827,10 @@ impl Drop for Driver<'_> {
         if (0..self.overlapped.len).all(|index| self.pending.get_slot(index).is_none()) {
             // SAFETY: no operation is in flight.
             unsafe { self.overlapped.free() };
+            #[cfg(charon_hazmat)]
+            if let Some(event) = self.control_event.take() {
+                drop(ManuallyDrop::into_inner(event));
+            }
         }
         // Likewise for the lookups' records, which their routines may yet
         // reach; each routine holds its own reference to the port.
@@ -751,6 +847,10 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        #[cfg(charon_hazmat)]
+        if kind == SyscallOpKind::RawIoctl {
+            return self.control_event.is_some();
+        }
         coverage::native(Backend::WinIocp, Os::Windows).contains(kind)
     }
 
@@ -786,6 +886,8 @@ impl DriverTrait for Driver<'_> {
             Request::Send { target, buf } => {
                 self.start_transfer(cookie, target, TransferKind::Single(buf), None, false)
             }
+            #[cfg(charon_hazmat)]
+            Request::DeviceIoControl { target, out } => self.start_device_control(cookie, target, out),
             Request::Timeout { duration } => self.start_timer(cookie, duration),
             // AcceptEx and ConnectEx are not wired up yet; socket
             // creation, shutdown and path operations would need the pool.
@@ -899,15 +1001,120 @@ mod tests {
     use crate::backend::BackendMask;
     use crate::buf::Heap;
     use crate::engine::{Config, Engine};
-    use crate::op::{CancelEffect, Done, SocketDomain, SyscallOp, TerminalOutcome};
+    use crate::op::{CancelEffect, Done, IpFamily, SyscallOp, TerminalOutcome};
     use crate::path::AddrBuf;
     use crate::process::ProcessControlBlock;
+
+    #[cfg(charon_hazmat)]
+    fn control_pipe() -> (Arc<OwnedHandle>, std::fs::File) {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND};
+        use windows_sys::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS,
+        };
+
+        let path = format!(r"\\.\pipe\charon-control-{}", std::process::id());
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: the path is terminated, and default security is requested.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                FILE_FLAG_OVERLAPPED | PIPE_ACCESS_INBOUND,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                4096,
+                0,
+                ptr::null(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE);
+        // SAFETY: CreateNamedPipeW returned an owned server handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let client = std::fs::OpenOptions::new().write(true).open(path).expect("connect pipe");
+        let event = super::super::windows::new_event().expect("connect event");
+        let mut entry = OVERLAPPED { hEvent: event.as_raw_handle(), ..OVERLAPPED::default() };
+        // SAFETY: the client opened this server instance, so it is already
+        // connected. The call reports ERROR_PIPE_CONNECTED without pending.
+        let connected = unsafe { ConnectNamedPipe(raw, &raw mut entry) };
+        assert_eq!(check(connected), Err(windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED));
+        (Arc::new(handle), client)
+    }
+
+    #[cfg(charon_hazmat)]
+    #[test]
+    fn buffered_control_pending_slot_survives_cancel_and_completion_races() {
+        use std::io::Write as _;
+        use std::os::windows::io::AsHandle as _;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+
+        let (handle, mut writer) = control_pipe();
+        let port = notifier().expect("completion port");
+        let pcb = ProcessControlBlock::new();
+        let mut driver =
+            Driver::new(port.as_handle(), 1, Quirks::empty(), pcb.console(), pcb.winsock());
+        assert!(driver.associate(&handle).expect("associate overlapped pipe"));
+        let mut bytes = RawArray::<[u8; 2]>::new(1);
+        let out = bytes.get(0).expect("two output bytes");
+        let raw = handle.as_raw_handle();
+        let mut events = VecDeque::new();
+        let event = driver.control_event.as_ref().expect("control event").as_raw_handle();
+        let mut observed = Ok(());
+
+        for generation in 0..2 {
+            // SAFETY: the driver keeps this event alive between operations.
+            assert_ne!(unsafe { ResetEvent(event) }, 0);
+            let cookie =
+                CompletionCookie::for_slot(SyscallOpKind::RawIoctl, u24::new(0), generation);
+            // The fixed compression query is usually immediate. An empty
+            // connected pipe forces the same IOCP submit path to pend.
+            let start = driver.issue_control(cookie, &handle, |entry| {
+                // SAFETY: the fixture keeps its stable two-byte allocation
+                // until completion and issue_control keeps the entry.
+                observed = check(unsafe { ReadFile(raw, out.cast(), 2, ptr::null_mut(), entry) });
+                observed
+            });
+            assert!(matches!(start, Start::Accepted));
+            assert_eq!(observed, Err(ERROR_IO_PENDING));
+            assert_eq!(Arc::strong_count(&handle), 2);
+            driver.poll(&mut events, Wait::No).expect("pending poll");
+            assert!(events.is_empty());
+
+            if generation == 1 {
+                writer.write_all(&[7, 9]).expect("release reader");
+                // SAFETY: the driver's event is valid and only this fixture waits on it.
+                assert_eq!(unsafe { WaitForSingleObject(event, 5_000) }, WAIT_OBJECT_0);
+            }
+            driver.cancel(cookie);
+            driver.poll(&mut events, Wait::Yes).expect("terminal poll");
+            let terminal = events.pop_front().expect("one terminal packet");
+            assert_eq!(terminal.cookie, cookie);
+            if generation == 0 {
+                let error = terminal.result.expect_err("cancel before releasing the reader");
+                assert_eq!(error.kind(), ErrorKind::Canceled);
+                assert_eq!(
+                    error.os_code(),
+                    windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED.cast_signed()
+                );
+                assert!(matches!(terminal.moved, Moved::Nothing));
+            } else {
+                assert_eq!(terminal.result, Ok(2));
+                // SAFETY: the successful packet confirms both bytes are initialized.
+                assert_eq!(unsafe { out.read() }, [7, 9]);
+            }
+            assert_eq!(Arc::strong_count(&handle), 1);
+            driver.poll(&mut events, Wait::No).expect("poll after completion");
+            assert!(events.is_empty());
+        }
+        // SAFETY: both fixture requests have reached terminal completion.
+        unsafe { bytes.free() };
+    }
 
     fn lookup<'e>(host: &str) -> SyscallOp<'e, 'static, Heap> {
         SyscallOp::ResolveDns {
             host: CString::new(host).expect("host").into(),
             port: 443,
-            family: Some(SocketDomain::Ipv4),
+            family: Some(IpFamily::Ipv4),
             buf: AddrBuf::new(),
         }
     }

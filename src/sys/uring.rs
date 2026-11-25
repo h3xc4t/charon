@@ -40,6 +40,8 @@ use rustix::io_uring::{
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
+use crate::net::SocketAddress;
+
 use super::pbuf::{self, KernelPbufRing};
 use super::{
     Attachment, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, RawPath, Request, Start,
@@ -1003,12 +1005,19 @@ impl<'env> Driver<'env> {
                 let Some(cell) = self.addresses.get(usize_from(cookie.slot().value())) else {
                     return Err(Start::Rejected(Errno::BUSY.into()));
                 };
-                // SAFETY: as for the timespec below: the slot is this
-                // operation's, and the previous occupant's entry was
-                // prepared (the kernel copied its address) before it
-                // completed. `write_sockaddr` writes at most the storage's
-                // size.
-                let len = unsafe { address.write_sockaddr(cell.get().cast()) };
+                let len = match address {
+                    // SAFETY: as for the timespec below: the slot is this
+                    // operation's, and the previous occupant's entry was
+                    // prepared (the kernel copied its address) before it
+                    // completed. `write_sockaddr` writes at most the
+                    // storage's size.
+                    SocketAddress::Ip(ip) => unsafe { ip.write_sockaddr(cell.get().cast()) },
+                    SocketAddress::Unix(unix) => {
+                        let unix = unix.to_rustix().map_err(|e| Start::Rejected(e.into()))?;
+                        // SAFETY: as above.
+                        unsafe { unix.write_sockaddr(cell.get().cast()) }
+                    }
+                };
                 sqe.opcode = IoringOp::Connect;
                 set_target(&mut sqe, target);
                 sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(cell.get().cast());
@@ -2180,6 +2189,7 @@ mod tests {
     }
 
     #[cfg(charon_hazmat)]
+    #[expect(clippy::expect_used, reason = "an 80-byte command always splits at 16")]
     fn assert_wide_staging(
         driver: &mut Driver<'_>,
         request: &Request<'_>,

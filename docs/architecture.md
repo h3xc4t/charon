@@ -60,7 +60,10 @@ results before notifying, and the engine resets the notifier before draining.
 
 `OP_BACKEND_TABLE` intersects the operation's candidate mask with the enabled,
 implemented, successfully probed backends. Visit bits in priority order.
-Inline handles bounded work during submission. One primary owns the wait
+Inline handles bounded work during submission. It binds and listens on IP and
+Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
+on the pool; the primary connects to a path only with Q12, since the lookup runs
+on the engine thread ([sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). Optional
 Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible configuration.
@@ -194,6 +197,13 @@ the relevant opt-in. IOCP uses asynchronous Winsock lookup and posts the
 result to its completion port. Cancellation marks a pending result for discard
 and retains the lookup until the packet arrives. See [signal and lookup quirks](quirks.md).
 
+On Windows, `RawIoctl` currently covers `FSCTL_GET_COMPRESSION` through
+`SyscallOp::DeviceIoControl` and IOCP. The unsafe constructor ties its
+driver contract to the target and output. A registered overlapped disk
+handle must post completion packets even on immediate success. IOCP holds
+the handle, output and `OVERLAPPED` until terminal completion, including
+after a cancel request. See [raw controls](options.md#raw-controls).
+
 ## Graphs and streams
 
 A branded builder produces a bounded DAG. Separate its topological shape from
@@ -240,8 +250,6 @@ The [Linux and Windows verification plan](core-linux-windows-plan.md)
 covers typed connect setup, IOCP DNS cancellation and mixed-width io_uring
 commands.
 
-- Offer `RawIoctl` on Windows (`DeviceIoControl`).
-  See [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated

@@ -29,9 +29,9 @@
 //!
 //! The mapping, the predicates and the [`Block`] are plain code, tested and
 //! proven on every target, and the `Block`'s wakeup race is model-checked
-//! with `loom` (`--cfg loom`); the handler itself is Windows-only,
-//! type-checked for Windows and not executed by the test suite, which runs
-//! on Linux.
+//! with `loom` (`--cfg loom`); the handler itself is Windows-only, and
+//! `engine::windows_tests::a_console_break_ends_a_signal_wait` delivers a
+//! real Ctrl-Break to it.
 #![cfg_attr(windows, allow(unsafe_code, reason = "the console handler and its port wakeups"))]
 #![cfg_attr(
     kani,

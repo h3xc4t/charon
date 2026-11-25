@@ -82,7 +82,7 @@ fn sockets_connect_accept_send_and_shut_down() {
             .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: None })
             .expect("accept");
         let _connect = engine
-            .submit(SyscallOp::Connect { target: client.as_fd().into(), address })
+            .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
             .expect("connect");
         let mut server = None;
         while let Some(done) = engine.wait().expect("wait") {

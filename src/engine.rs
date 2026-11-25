@@ -419,6 +419,8 @@ enum Held<S: KernelSource, P: Phase> {
     },
     FsSync,
     RawFcntl,
+    #[cfg(all(windows, charon_hazmat))]
+    DeviceIoControl(IoBuf<S, InFlight<P>>),
     RawIoctl,
     RawUringCmd(Option<IoBuf<S, InFlight<P>>>),
     Fallocate,
@@ -514,6 +516,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::RawFcntl { .. } => Self::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            SyscallOp::DeviceIoControl(call) => Self::DeviceIoControl(call.out.submit()),
             SyscallOp::RawIoctl { .. } => Self::RawIoctl,
             SyscallOp::RawUringCmd { buf, .. } => Self::RawUringCmd(buf.map(IoBuf::submit)),
             SyscallOp::Fallocate { .. } => Self::Fallocate,
@@ -569,6 +573,8 @@ impl<S: KernelSource> Held<S, Running> {
                 bufs: bufs.into_iter().map(IoBuf::submit).collect(),
                 vectored: carrier,
             },
+            #[cfg(all(windows, charon_hazmat))]
+            op @ SyscallOp::DeviceIoControl(_) => Self::submit(op),
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -647,6 +653,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
             Self::FsSync => Held::FsSync,
             Self::RawFcntl => Held::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(out) => Held::DeviceIoControl(out.cancel()),
             Self::RawIoctl => Held::RawIoctl,
             Self::RawUringCmd(buf) => Held::RawUringCmd(buf.map(IoBuf::cancel)),
             Self::Fallocate => Held::Fallocate,
@@ -684,6 +692,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
             Self::VmDecommit(range) => Some((range, Change::Decommit)),
             Self::MemMap(range) => Some((range, Change::Map)),
@@ -767,6 +777,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::RawFcntl => SyscallOpKind::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => SyscallOpKind::RawIoctl,
             Self::RawIoctl => SyscallOpKind::RawIoctl,
             Self::RawUringCmd(_) => SyscallOpKind::RawUringCmd,
             Self::Fallocate => SyscallOpKind::Fallocate,
@@ -794,6 +806,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
@@ -854,6 +868,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// `connect` (some systems refuse to retry on it).
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => FailureEffect::NoEffect,
             // As for the operation it lowered to.
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
@@ -941,6 +957,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// in the network stack, which the cancel does not stop.
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
             Self::Connect(_) | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
@@ -1009,6 +1027,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// is a descriptor that operation created, owned by nothing else. A
     /// `Close` reports a cancellation only if it did not close the
     /// descriptor.
+    #[expect(clippy::too_many_lines, reason = "one completion arm per held operation")]
     unsafe fn complete(self, outcome: TerminalOutcome, created: Option<u32>) -> Done<S> {
         let transferred = outcome.transferred();
         // SAFETY: forwarded from the caller.
@@ -1082,6 +1101,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
             Self::FsSync => Done::FsSync,
             Self::RawFcntl => Done::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(out) => {
+                // SAFETY: forwarded from the caller. IOCP validates the initialized count.
+                Done::DeviceIoControl(unsafe { out.complete_with_len(usize_from(transferred)) })
+            }
             Self::RawIoctl => Done::RawIoctl,
             // SAFETY: forwarded from the caller.
             Self::RawUringCmd(buf) => Done::RawUringCmd(buf.map(|buf| unsafe { buf.complete() })),
@@ -1352,6 +1376,8 @@ impl Expect {
             | Request::ReadvDirect { bufs, .. }
             | Request::WritevDirect { bufs, .. } => Self::Bytes(bufs.total_bytes()),
             Request::Splice { len, .. } | Request::Tee { len, .. } => Self::Bytes(len),
+            #[cfg(all(windows, charon_hazmat))]
+            Request::DeviceIoControl { out, .. } => Self::Bytes(out.len),
             Request::MemCopy { copy } => Self::Bytes(copy.len()),
             Request::Timeout { .. } => Self::Never,
             Request::Recv { .. }
@@ -1773,6 +1799,8 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
         SyscallOp::FsSync { .. } => Done::FsSync,
         SyscallOp::RawFcntl { .. } => Done::RawFcntl,
+        #[cfg(all(windows, charon_hazmat))]
+        SyscallOp::DeviceIoControl(call) => Done::DeviceIoControl(call.out.unread()),
         SyscallOp::RawIoctl { .. } => Done::RawIoctl,
         SyscallOp::RawUringCmd { buf, .. } => Done::RawUringCmd(buf.map(IoBuf::unsent)),
         SyscallOp::Fallocate { .. } => Done::Fallocate,
@@ -2964,7 +2992,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
             *deadline == Deadline::Linked && !self.primary.bounds(request)
-        }) {
+        }) || requests.iter().any(|request| path_connect_refused(self.quirks, request))
+        {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
         let Some(cookies) = self.slots.next_keys::<N>().and_then(|keys| chain_cookies(&ops, keys))
@@ -4112,6 +4141,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
@@ -4164,6 +4194,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => backend,
@@ -4596,6 +4627,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         if let Some(Flight {
@@ -4655,6 +4687,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         let backend = lanes.offer_all(self.active, cookie, &request, Entry::Now)?;
         let GraphMemory::Heap(memory) = self
@@ -6189,6 +6222,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Done::Writev(bufs) => (VectoredMode::CachedWrite, bufs),
             Done::ReadvDirect(bufs) => (VectoredMode::DirectRead, bufs),
             Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
+            #[cfg(all(windows, charon_hazmat))]
+            other @ Done::DeviceIoControl(_) => return (outcome, other),
             other @ (Done::Read(_)
             | Done::Write(_)
             | Done::ReadDirect(_)
@@ -6306,6 +6341,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             primary: &mut self.primary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
+            quirks: self.quirks,
         };
         lanes.offer_all(self.active, cookie, &request, Entry::Now)
     }
@@ -6593,6 +6629,7 @@ struct Lanes<'a, 'env> {
     primary: &'a mut Primary<'env>,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
+    quirks: Quirks,
 }
 
 impl Lanes<'_, '_> {
@@ -6609,6 +6646,7 @@ impl Lanes<'_, '_> {
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
+            Lane::Primary if path_connect_refused(self.quirks, request) => Start::Declined,
             Lane::Primary => match entry {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
@@ -6643,6 +6681,14 @@ impl Lanes<'_, '_> {
         }
         Err(error)
     }
+}
+
+/// Whether the primary must decline `request`: a Unix-domain connect to a
+/// path, whose lookup runs on the engine thread, without
+/// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`] (Q12, P6).
+const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
+    matches!(request, Request::Connect { address, .. } if address.names_a_path())
+        && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
 }
 
 /// When an accepted operation reaches the kernel.
@@ -6809,6 +6855,10 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
 /// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
+        #[cfg(all(windows, charon_hazmat))]
+        Request::DeviceIoControl { target, .. } => {
+            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+        }
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -7005,6 +7055,17 @@ fn describe<'a, S: KernelSource>(
                 crate::sys::fcntl::admit(FcntlOs::CURRENT, call.cmd, call.arg, call.vetting)
                     .map_err(Error::new)?;
             Request::RawFcntl { target: resolve(files, target)?, call, may_block }
+        }
+        #[cfg(all(windows, charon_hazmat))]
+        SyscallOp::DeviceIoControl(ref call) => {
+            if call.code != windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let target = resolve(files, call.target)?;
+            let out = raw(&call.out, Flow::In)?
+                .subrange(0, crate::sys::windows::COMPRESSION_SIZE)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            Request::DeviceIoControl { target, out }
         }
         SyscallOp::RawIoctl { target, ref call } => {
             Request::RawIoctl { target: resolve(files, target)?, call: call.0 }
@@ -7976,6 +8037,8 @@ fn extract_vectored_member<'e, S: KernelSource>(
                 len: u32::try_from(used).ok()?,
             })
         }
+        #[cfg(all(windows, charon_hazmat))]
+        (_, SyscallOp::DeviceIoControl(_)) => None,
         (
             _,
             SyscallOp::Read { .. }
@@ -9395,6 +9458,7 @@ mod tests {
                     K::Accept,
                     K::AcceptMultishot,
                     K::Connect,
+                    K::Bind,
                     K::Send,
                     K::Recv,
                     K::SendZeroCopy,
@@ -9443,6 +9507,7 @@ mod tests {
                     K::Accept,
                     K::AcceptMultishot,
                     K::Connect,
+                    K::Bind,
                     K::Send,
                     K::Recv,
                     K::Shutdown,
@@ -9480,6 +9545,7 @@ mod tests {
                     K::RenameAt,
                     K::MkdirAt,
                     K::Socket,
+                    K::Bind,
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemCopy,
@@ -14416,5 +14482,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+mod shared_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 mod unix_tests;
+#[cfg(all(test, windows, not(miri)))]
+mod windows_tests;

@@ -31,7 +31,7 @@ and `R T1?` on `Recv` for the pool is a route that only a planned T1
 opt-in will open.
 
 Each column is the backend as built for the system named. Native tests exercise
-Linux, macOS and FreeBSD. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
+Linux, macOS, FreeBSD and Windows. CI cross-checks FreeBSD and Windows. `CpuBound` is the same on
 every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
@@ -43,6 +43,9 @@ opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
 macOS and FreeBSD.
+
+The `Connect` T1 on io_uring, epoll and kqueue is Q12 and covers only a
+Unix-domain path; IP addresses and abstract names connect without it.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -76,8 +79,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Socket` | N | P | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
-| `Connect` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | P | R T1? |
-| `Bind` | N | P | P | – | – | – | – | – | – | – | – | – |
+| `Connect` | – | – | N T1 | N T1 | – | R T1? | N T1 | N T1 | R T1? | R T1? | P | R T1? |
+| `Bind` | N | P | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | P | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
@@ -104,7 +107,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
-| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3? |
+| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
@@ -279,7 +282,7 @@ not operations.
 | `ReadDirectoryChangesExW` | no kind yet |
 | `ReadFileScatter`, `WriteFileGather` | no kind yet |
 | `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |
-| `DeviceIoControl` | no kind yet |
+| `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
 | `LockFileEx`, `UnlockFileEx` | no kind yet |
 | `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
 | `WaitCommEvent` | no kind yet |

@@ -7,6 +7,7 @@ use core::time::Duration;
 use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
+use crate::net::SocketAddress;
 use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
@@ -169,11 +170,21 @@ flat_enum! {
 }
 
 /// The address family of a socket [`SyscallOp::Socket`] creates.
-///
-/// Only the families [`SyscallOp::Connect`] can reach; Unix-domain
-/// addresses are not supported yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SocketDomain {
+    /// IPv4 (`AF_INET`).
+    Ipv4,
+    /// IPv6 (`AF_INET6`).
+    Ipv6,
+    /// Unix-domain (`AF_UNIX`), addressed by a
+    /// [`UnixAddress`](crate::net::UnixAddress).
+    #[cfg(unix)]
+    Unix,
+}
+
+/// The address family [`SyscallOp::ResolveDns`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpFamily {
     /// IPv4 (`AF_INET`).
     Ipv4,
     /// IPv6 (`AF_INET6`).
@@ -972,12 +983,20 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// non-blocking socket, as for [`Accept`](Self::Accept). A cancelled
     /// connect may still have connected, or still be connecting, and a
     /// failed one leaves the socket in an unspecified state (POSIX): both
-    /// effects are `Uncertain`. Unix only so far.
+    /// effects are `Uncertain`. On Linux a Unix-domain stream connect to a
+    /// listener whose backlog is full fails at once with
+    /// [`ErrorKind::WouldBlock`](crate::error::ErrorKind) ("Full
+    /// Unix-domain backlog" in `docs/quirks.md`). A connect to a
+    /// Unix-domain path is refused with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind) and returned
+    /// intact unless [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`](crate::quirks::Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
+    /// (Q12) lets the primary look the path up during `submit`; an
+    /// abstract name needs no flag. Unix only so far.
     Connect {
         /// The socket.
         target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to. Copied into the engine at submission.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
     },
     /// Connect as in [`Self::Connect`] and apply setup before reporting success.
     ///
@@ -990,13 +1009,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The socket, registered when setup is nonempty.
         target: TargetDescriptor<'e, 'fd>,
         /// Where to connect to.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
         /// Options to apply after connect. Copied into the engine at submission.
         setup: &'fd ConnectSetup,
     },
     /// Give a socket its local address (`bind(2)`). Runs during `submit`
-    /// on an IP socket, which `bind` never blocks; any other socket has no
-    /// route yet and is rejected with
+    /// on an IP or Unix-domain socket unless the address is a Unix-domain
+    /// path, whose socket file the blocking pool creates; any other socket
+    /// has no route yet and is rejected with
     /// [`ErrorKind::Unsupported`](crate::error::ErrorKind). An address
     /// another socket holds fails with
     /// [`ErrorKind::AddressInUse`](crate::error::ErrorKind), one no local
@@ -1008,12 +1028,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The local address; port 0 lets the system pick one. Copied into
         /// the engine at submission.
-        address: core::net::SocketAddr,
+        address: SocketAddress<'fd>,
     },
     /// Make a stream socket accept connections (`listen(2)`), queueing up
     /// to `backlog` of them; the system lowers a larger backlog to its own
     /// limit (`net.core.somaxconn` on Linux). Runs during `submit` on an
-    /// IP socket, as [`Bind`](Self::Bind) does. A listening socket can then
+    /// IP or Unix-domain socket. A listening socket can then
     /// be registered as a
     /// [`Listener`](crate::resource::Listener). A registered socket is
     /// rejected with [`ErrorKind::Unsupported`](crate::error::ErrorKind):
@@ -1188,6 +1208,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The request and its argument.
         call: IoctlCall,
     },
+    #[cfg(all(windows, charon_hazmat))]
+    /// Query a file or directory's compression format through a registered
+    /// overlapped disk handle. Submit accepts only `FSCTL_GET_COMPRESSION`
+    /// and a writable buffer with room for the two-byte result. The engine
+    /// keeps the handle and output until terminal completion.
+    ///
+    /// The call requires the T3 constructor in `charon::hazmat`.
+    DeviceIoControl(crate::hazmat::DeviceControl<'e, 'fd, S>),
     /// Run one io_uring driver command on `target`
     /// (`IORING_OP_URING_CMD` or `IORING_OP_URING_CMD128`), an opt-in of
     /// tier T3 (`docs/quirks.md`). The constructors in `charon::hazmat`
@@ -1628,7 +1656,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The port every address gets.
         port: u16,
         /// Only addresses of this family, or `None` for both.
-        family: Option<SocketDomain>,
+        family: Option<IpFamily>,
         /// Where the addresses go. Comes back in [`Done::ResolveDns`].
         buf: AddrBuf,
     },
@@ -1826,6 +1854,17 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RawIoctl { target: t, call }
             }
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(call) => {
+                let Some(target) = unbranded(call.target) else {
+                    return Err(Self::DeviceIoControl(call));
+                };
+                SyscallOp::DeviceIoControl(crate::hazmat::DeviceControl {
+                    target,
+                    code: call.code,
+                    out: call.out,
+                })
+            }
             Self::RawUringCmd { target, cmd, buf } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::RawUringCmd { target, cmd, buf });
@@ -1884,6 +1923,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             return [to.registration(), from.registration()];
         }
         let second = match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -1938,6 +1979,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     #[must_use]
     pub const fn target(&self) -> Option<TargetDescriptor<'e, 'fd>> {
         match self {
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(call) => Some(call.target),
             Self::Read { target, .. }
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
@@ -2029,6 +2072,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl(_) => SyscallOpKind::RawIoctl,
             Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
             Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
@@ -2166,6 +2211,10 @@ pub enum Done<S: KernelSource> {
     /// Nothing to return; the outcome's count is the request's return
     /// value.
     RawIoctl,
+    #[cfg(all(windows, charon_hazmat))]
+    /// The output buffer with two initialized bytes on success. Failure
+    /// and cancellation return the buffer with zero initialized bytes.
+    DeviceIoControl(IoBuf<S, Completed>),
     /// The buffer, if there was one, its `len` unchanged; the outcome's
     /// count is the command's result.
     RawUringCmd(Option<IoBuf<S, Completed>>),

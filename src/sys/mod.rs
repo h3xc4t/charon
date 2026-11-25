@@ -592,13 +592,12 @@ pub(crate) enum Request<'a> {
     },
     Connect {
         target: Target<'a>,
-        #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend connects yet"))]
-        address: core::net::SocketAddr,
+        address: crate::net::SocketAddress<'a>,
     },
     Bind {
         target: Target<'a>,
         #[cfg_attr(windows, expect(dead_code, reason = "no Windows backend binds yet"))]
-        address: core::net::SocketAddr,
+        address: crate::net::SocketAddress<'a>,
     },
     Listen {
         target: Target<'a>,
@@ -739,6 +738,11 @@ pub(crate) enum Request<'a> {
     RawIoctl {
         target: Target<'a>,
         call: fcntl::RawIoctlCall,
+    },
+    #[cfg(all(windows, charon_hazmat))]
+    DeviceIoControl {
+        target: Target<'a>,
+        out: RawBuf,
     },
     /// An `IORING_OP_URING_CMD` command `charon::hazmat::uring_cmd`'s
     /// caller vouched for, with the operation's buffer, if any.
@@ -899,7 +903,7 @@ pub(crate) enum Request<'a> {
     ResolveDns {
         host: RawPath,
         port: u16,
-        family: Option<SocketDomain>,
+        family: Option<crate::op::IpFamily>,
         out: crate::path::RawAddrs,
     },
 }
@@ -937,6 +941,8 @@ impl<'a> Request<'a> {
             #[cfg(not(target_os = "linux"))]
             Self::SignalWait { .. } => return None,
             Self::Connect { target, .. } => (target, Attempt::Connect),
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl { .. } => return None,
             Self::Socket { .. }
             | Self::ReadDirect { .. }
             | Self::WriteDirect { .. }
@@ -1006,6 +1012,8 @@ impl<'a> Request<'a> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            #[cfg(all(windows, charon_hazmat))]
+            Self::DeviceIoControl { .. } => SyscallOpKind::RawIoctl,
             Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
             Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
