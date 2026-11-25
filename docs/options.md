@@ -292,15 +292,17 @@ engine can wait on, and wait for a spawn operation.
 
 ## Raw controls
 
-On a socket or file charon holds, the caller has no
-descriptor. The planned raw control operations require the gates below.
-Each currently returns `Unsupported`.
+On a socket or file charon holds, the caller has no descriptor. The raw
+control operations require the gates below. `RawFcntl` (`FcntlCall`,
+`charon::hazmat::unchecked_fcntl` for commands outside the table) and
+`RawIoctl` (`charon::hazmat::ioctl`) and `RawUringCmd`
+(`charon::hazmat::uring_cmd`, io_uring only) are built.
 
 | Operation | Tier | Gate | Why |
 |---|---|---|---|
 | `RawIoctl` | T3 | `unsafe`, `charon_hazmat`, `charon::hazmat` | The driver defines what the argument means, outside charon's view; unverified claim: it touches only the memory the request names, and keeps no pointer |
 | `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | as `RawIoctl`; io_uring only | Same claim, asynchronous: an attached buffer stays engine-owned until the terminal completion; unverified claim: the driver touches only the memory the command names, and none after it completes |
-| `RawFcntl`, command in charon's table | T2 | `unsafe fn` | The command set is closed per system; the table gives each pointer argument's size, checked at submit (Kani over the table); the caller vouches the memory is valid for the call |
+| `RawFcntl`, command in charon's table | T2 | `unsafe fn` for a pointer argument (`FcntlCall::pointer`); none and integer arguments are safe | The command set is closed per system; the table gives each pointer argument's direction and size, checked at submit (Kani over the table); the caller vouches the memory stays valid until the terminal completion |
 | `RawFcntl`, command not in the table | T3 | as `RawIoctl` | Same reason as `RawIoctl` |
 
 - **Engine state is guarded.** Through the table charon refuses
@@ -312,7 +314,9 @@ Each currently returns `Unsupported`.
   and `RawUringCmd` (`FIONBIO`) not doing so is part of the `# Safety`
   obligation.
 - **Blocking commands** (`F_SETLKW`, any command not in the table)
-  never run `Inline`; they reach the pool only behind the P8 flag.
+  never run `Inline`; they reach the pool only behind
+  `Quirks::RAW_CONTROL_MAY_BLOCK` (P8), on a registered target. So does
+  every `RawIoctl` request.
 
 What a raw control reaches on several systems is a typed, safe
 operation or setup instead, in the tiers above:

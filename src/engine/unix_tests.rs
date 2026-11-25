@@ -1269,6 +1269,9 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::UnlinkAt(_)
         | Done::RenameAt { .. }
         | Done::FsSync
+        | Done::RawFcntl
+        | Done::RawIoctl
+        | Done::RawUringCmd(_)
         | Done::Fallocate
         | Done::Splice
         | Done::Tee
@@ -3195,6 +3198,10 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 
 mod copies;
 mod handoffs;
+#[cfg(charon_hazmat)]
+mod hazmat;
+mod process_pool;
+mod raw_fcntl;
 mod repeaters;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;
@@ -3803,6 +3810,110 @@ fn punch_hole_preserves_length_and_neighbouring_blocks() {
         assert_eq!(hole, vec![0; bytes]);
         assert_eq!(right, vec![b'x'; bytes]);
     });
+}
+
+#[cfg(target_os = "freebsd")]
+#[test]
+fn freebsd_file_reserve_uses_the_pool_only_when_opted_in() {
+    use crate::op::Allocation;
+    use core::num::NonZeroU64;
+
+    for backends in ALL {
+        let file = scratch_file();
+        put(&file, b"seed");
+        rustix::fs::fsync(&file).expect("sync fixture");
+        let len = NonZeroU64::new(65536).expect("nonempty");
+        let cfg = config(backends);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            assert!(!engine.supports(SyscallOpKind::Fallocate));
+            let rejected = engine
+                .submit(SyscallOp::Fallocate {
+                    target: file.as_fd().into(),
+                    offset: 0,
+                    len,
+                    mode: Allocation::Reserve,
+                })
+                .expect_err("opt-in");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            core::assert_matches!(
+                rejected.op,
+                SyscallOp::Fallocate { offset: 0, len: returned, mode: Allocation::Reserve, .. }
+                    if returned == len
+            );
+            assert_eq!(engine.in_flight(), 0);
+        })
+        .expect("engine");
+
+        let cfg = cfg.with_quirks(Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            assert!(engine.supports(SyscallOpKind::Fallocate));
+            let target = file.as_fd().into();
+            let reserve = |offset, mode| SyscallOp::Fallocate { target, offset, len, mode };
+            for mode in [Allocation::ReserveKeepSize, Allocation::PunchHole, Allocation::ZeroRange]
+            {
+                let rejected = engine.submit(reserve(0, mode)).expect_err("only Reserve");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(
+                    rejected.op,
+                    SyscallOp::Fallocate { offset: 0, len: returned, mode: m, .. }
+                        if returned == len && m == mode
+                );
+            }
+            for offset in [u64::try_from(i64::MAX).expect("positive"), u64::MAX] {
+                let rejected =
+                    engine.submit(reserve(offset, Allocation::Reserve)).expect_err("signed range");
+                assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+                core::assert_matches!(
+                    rejected.op,
+                    SyscallOp::Fallocate { offset: o, len: returned, mode: Allocation::Reserve, .. }
+                        if o == offset && returned == len
+                );
+            }
+            assert_eq!(engine.in_flight(), 0);
+            let before = rustix::fs::fstat(&file).expect("stat");
+            let ticket = engine.submit(reserve(0, Allocation::Reserve)).expect("reserve");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::BlockingPool));
+            let done = only(engine);
+            assert!(matches!(done.done, Done::Fallocate));
+            check_freebsd_reservation(&file, before, len.get(), done.outcome);
+        })
+        .expect("engine");
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn check_freebsd_reservation(
+    file: &OwnedFd,
+    before: rustix::fs::Stat,
+    len: u64,
+    outcome: TerminalOutcome,
+) {
+    let after = rustix::fs::fstat(file).expect("stat");
+    let fs = rustix::fs::fstatfs(file).expect("statfs");
+    let name = fs.f_fstypename.map(core::ffi::c_char::to_ne_bytes);
+    if name.as_flattened().starts_with(b"ufs\0") || outcome == TerminalOutcome::Completed(0) {
+        assert_eq!(outcome, TerminalOutcome::Completed(0));
+        assert_eq!(after.st_size, i64::try_from(len).expect("file length"));
+        assert!(after.st_blocks > before.st_blocks);
+        let data = file_contents(file, usize::try_from(len).expect("buffer length"));
+        let (seed, added) = data.split_at(4);
+        assert_eq!(seed, b"seed");
+        assert!(added.iter().all(|byte| *byte == 0));
+    } else {
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                if error.os_code() == rustix::io::Errno::OPNOTSUPP.raw_os_error()
+                    && error.kind() == ErrorKind::Unsupported
+                || error.os_code() == rustix::io::Errno::INVAL.raw_os_error()
+                    && error.kind() == ErrorKind::InvalidInput
+        );
+        assert_eq!(after.st_size, before.st_size);
+        assert_eq!(after.st_blocks, before.st_blocks);
+        assert_eq!(file_contents(file, 4), b"seed");
+    }
 }
 
 /// Reads what is waiting in a pipe, up to 64 bytes.

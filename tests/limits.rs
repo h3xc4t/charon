@@ -14,7 +14,8 @@
 //!
 //! The descriptor limit, file-size write limit and failed socket setup cases run on the kqueue
 //! and pool-only primaries on Apple and BSD. FreeBSD also pins the opt-in
-//! for creating or truncating opens that can change a file at the descriptor limit.
+//! for creating or truncating opens that can change a file at the descriptor limit,
+//! and on UFS the opt-in for reservations that can back blocks at the file-size limit.
 //!
 //! It runs as its own process with no test harness (`harness = false` in
 //! `Cargo.toml`): it lowers limits of the whole process, the address
@@ -731,18 +732,49 @@ mod unix {
             file_size(name, backends);
             return;
         }
-        let child = |name| {
+        #[cfg(target_os = "freebsd")]
+        if let Ok(arg) = std::env::var("CHARON_TEST_RESERVE_PRIMARY") {
+            let (name, backends) =
+                primaries.into_iter().find(|(name, _)| *name == arg).expect("child primary");
+            reserve_at_limit(name, backends);
+            return;
+        }
+        #[cfg(target_os = "freebsd")]
+        let ufs = temp_is_ufs();
+        let child = |variable, name| {
             std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .env("CHARON_TEST_FSIZE_PRIMARY", name)
+                .env(variable, name)
                 .status()
                 .expect("file-size child")
         };
         for (name, _) in primaries {
-            assert_eq!(child(name).signal(), Some(libc::SIGXFSZ), "{name}: default disposition");
+            assert_eq!(
+                child("CHARON_TEST_FSIZE_PRIMARY", name).signal(),
+                Some(libc::SIGXFSZ),
+                "{name}: default disposition"
+            );
+            #[cfg(target_os = "freebsd")]
+            if ufs {
+                assert_eq!(
+                    child("CHARON_TEST_RESERVE_PRIMARY", name).signal(),
+                    Some(libc::SIGXFSZ),
+                    "{name}: opted-in reservation with default signal disposition"
+                );
+            }
         }
         PCB.ignore_file_size_signal().expect("ignore SIGXFSZ");
         for (name, backends) in primaries {
-            assert!(child(name).success(), "{name}: inherited ignored disposition");
+            assert!(
+                child("CHARON_TEST_FSIZE_PRIMARY", name).success(),
+                "{name}: inherited ignored disposition"
+            );
+            #[cfg(target_os = "freebsd")]
+            if ufs {
+                assert!(
+                    child("CHARON_TEST_RESERVE_PRIMARY", name).success(),
+                    "{name}: opted-in reservation with inherited ignored disposition"
+                );
+            }
             println!(
                 "limits: writes at the file-size limit with both signal dispositions on {name} ... ok"
             );
@@ -763,6 +795,69 @@ mod unix {
             let buf = write_at_limit(engine, &target, name);
             set_limit(libc::RLIMIT_FSIZE, old);
             write_after_limit(engine, &target, name, buf);
+        })
+        .expect("engine");
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn temp_is_ufs() -> bool {
+        let dir = File::open(std::env::temp_dir()).expect("temp directory");
+        let fs = rustix::fs::fstatfs(&dir).expect("temp filesystem");
+        fs.f_fstypename.map(core::ffi::c_char::to_ne_bytes).as_flattened().starts_with(b"ufs\0")
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn reserve_at_limit(name: &str, backends: BackendMask) {
+        use charon::op::Allocation;
+        use charon::quirks::Quirks;
+        use core::num::NonZeroU64;
+        use std::os::unix::fs::MetadataExt as _;
+
+        const LIMIT: u64 = 256 * 1024;
+        const RANGE: u64 = 2 * LIMIT;
+        const SPARSE_SIZE: u64 = 2 * RANGE;
+        let path = std::env::temp_dir().join(format!("charon-reserve-{}", std::process::id()));
+        let target = File::create_new(&path).expect("scratch file");
+        std::fs::remove_file(&path).expect("unlink scratch file");
+        let cfg = config(backends).with_quirks(Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT);
+        Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+            assert_eq!(engine.active_backends(), backends, "{name} passed its probe");
+            let mut reserve = || {
+                let _ticket = engine
+                    .submit(SyscallOp::Fallocate {
+                        target: target.as_fd().into(),
+                        offset: 0,
+                        len: NonZeroU64::new(RANGE).expect("nonempty"),
+                        mode: Allocation::Reserve,
+                    })
+                    .expect("submit reserve");
+                let done = engine.wait().expect("wait").expect("in flight");
+                core::assert_matches!(done.done, Done::Fallocate);
+                core::assert_matches!(
+                    done.outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                        if error.kind() == ErrorKind::LimitReached
+                            && error.os_code() == libc::EFBIG
+                );
+            };
+
+            target.set_len(SPARSE_SIZE).expect("sparse file");
+            let before = target.metadata().expect("sparse metadata");
+            let old =
+                set_limit(libc::RLIMIT_FSIZE, libc::rlim_t::try_from(LIMIT).expect("limit fits"));
+            reserve();
+            let after = target.metadata().expect("partly allocated metadata");
+            assert_eq!(after.len(), SPARSE_SIZE);
+            assert!(after.blocks() > before.blocks(), "{name}: blocks allocated before EFBIG");
+
+            target.set_len(0).expect("empty file");
+            let before = target.metadata().expect("empty metadata");
+            reserve();
+            let after = target.metadata().expect("refused growth metadata");
+            assert_eq!(after.len(), 0);
+            assert_eq!(after.blocks(), before.blocks());
+            set_limit(libc::RLIMIT_FSIZE, old);
+            println!("limits: FreeBSD reservation effects at the file-size limit on {name} ... ok");
         })
         .expect("engine");
     }

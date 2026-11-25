@@ -1,16 +1,235 @@
-//! Per-system closed command table and classification for `RawFcntl`
-//! (`docs/options.md`).
+//! Per-system closed command table and classification for
+//! [`SyscallOp::RawFcntl`](crate::op::SyscallOp::RawFcntl)
+//! (`docs/options.md`, "Raw controls").
 //!
 //! Compiled on every target so unit tests, Miri and Kani cover every OS
 //! table (`FcntlOs`). Commands in the closed per-system table are T2
 //! (`Allowed`, with each pointer argument's direction and minimum byte
-//! extent checked at submit); commands that mutate engine-owned descriptor
-//! state (`FD_CLOEXEC`, clearing `O_NONBLOCK`, setting `O_APPEND`,
-//! `O_DIRECT` or `O_ASYNC`, duplicating descriptors) or have the kernel
-//! send a signal for it (`F_SETOWN`, `F_SETSIG`, `F_NOTIFY`, `F_SETLEASE`)
-//! are refused (`GuardedEngineState`); anything outside the table is T3
-//! (`UnknownCommand`, `charon_hazmat`).
-#![cfg_attr(not(test), expect(dead_code, reason = "unwired until the RawFcntl operation lands"))]
+//! extent checked at submit by [`admit`]); commands that mutate
+//! engine-owned descriptor state (`FD_CLOEXEC`, clearing `O_NONBLOCK`,
+//! setting `O_APPEND`, `O_DIRECT` or `O_ASYNC`, duplicating descriptors)
+//! or have the kernel send a signal for it (`F_SETOWN`, `F_SETSIG`,
+//! `F_NOTIFY`, `F_SETLEASE`) are refused (`GuardedEngineState`); anything
+//! outside the table is T3 (`UnknownCommand`): refused, unless
+//! `charon::hazmat::unchecked_fcntl` vouches for it. The argument types of
+//! [`SyscallOp::RawIoctl`](crate::op::SyscallOp::RawIoctl), which only
+//! `charon::hazmat` builds, live here too.
+
+use core::ffi::{c_int, c_void};
+use core::ptr::NonNull;
+
+use crate::error::ErrorKind;
+
+/// How the kernel uses the memory a [`FcntlCall`] points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FcntlAccess {
+    /// The command reads the memory.
+    Read,
+    /// The command writes the memory.
+    Write,
+    /// The command reads and writes the memory.
+    ReadWrite,
+}
+
+/// One `fcntl(2)` command and its third argument, for
+/// [`SyscallOp::RawFcntl`](crate::op::SyscallOp::RawFcntl).
+///
+/// Commands in charon's per-system table are accepted (others only through
+/// `charon::hazmat::unchecked_fcntl`); the table
+/// gives each command's argument shape (none, an integer, or memory of at
+/// least a given size read or written), checked at submit, and refuses
+/// commands that change state the engine relies on. Neither `Clone` nor
+/// `Copy`: a pointer argument is vouched for one operation.
+#[derive(Debug)]
+#[expect(missing_copy_implementations, reason = "a vouched pointer covers one operation")]
+pub struct FcntlCall(pub(crate) RawCall);
+
+impl FcntlCall {
+    /// A command that takes no argument (`F_GETFL`, `F_GETFD`, ...).
+    #[must_use]
+    pub const fn void(cmd: c_int) -> Self {
+        Self(RawCall { cmd, third: RawArg::Void, arg: FcntlArg::Void, vetting: Vetting::Table })
+    }
+
+    /// A command that takes an integer (`F_SETFL`, `F_SETPIPE_SZ`, ...).
+    /// The table refuses an integer for a command that takes memory.
+    #[must_use]
+    pub const fn int(cmd: c_int, value: c_int) -> Self {
+        let arg = FcntlArg::Int(crate::num::usize_from(value.cast_unsigned()));
+        Self(RawCall { cmd, third: RawArg::Int(value), arg, vetting: Vetting::Table })
+    }
+
+    /// A command that reads or writes `len` bytes at `ptr` (`F_GETLK`,
+    /// `F_OFD_SETLKW`, ...). The table refuses a length below the
+    /// command's structure and a direction the command does not use.
+    ///
+    /// # Safety
+    ///
+    /// From the operation's submission until its terminal completion,
+    /// `ptr` must be valid for `len` bytes in the direction `access`
+    /// names, and so must any pointer stored in that memory which the
+    /// command follows. No Rust reference may read memory the command
+    /// writes, or write memory it reads, in that time. An `Inline` run
+    /// finishes inside `submit`; a blocking command on the pool runs on
+    /// another thread, later, and cannot be stopped once it starts.
+    #[must_use]
+    pub const unsafe fn pointer(
+        cmd: c_int,
+        ptr: NonNull<u8>,
+        len: usize,
+        access: FcntlAccess,
+    ) -> Self {
+        let arg = match access {
+            FcntlAccess::Read => FcntlArg::ReadPtr(len),
+            FcntlAccess::Write => FcntlArg::WritePtr(len),
+            FcntlAccess::ReadWrite => FcntlArg::ReadWritePtr(len),
+        };
+        Self(RawCall { cmd, third: RawArg::Ptr(ptr.cast()), arg, vetting: Vetting::Table })
+    }
+
+    /// The command number.
+    #[must_use]
+    pub const fn cmd(&self) -> c_int {
+        self.0.cmd
+    }
+
+    /// The same call, admitted for a command outside the table, which is
+    /// then taken to wait (`charon::hazmat::unchecked_fcntl`).
+    #[cfg_attr(not(charon_hazmat), expect(dead_code, reason = "only charon::hazmat calls it"))]
+    pub(crate) const fn unchecked(self) -> Self {
+        Self(RawCall { vetting: Vetting::Hazmat, ..self.0 })
+    }
+}
+
+/// The third argument of a raw control call, as the system call takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawArg {
+    /// None.
+    Void,
+    /// An integer.
+    Int(c_int),
+    /// The caller's memory.
+    Ptr(NonNull<c_void>),
+}
+
+/// Who vouches for a [`RawCall`]'s command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Vetting {
+    /// The table: a command outside it is refused.
+    Table,
+    /// The caller, through `charon::hazmat` (T3): a command outside the
+    /// table is admitted, and taken to wait.
+    Hazmat,
+}
+
+/// A [`FcntlCall`], copied into the driver request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawCall {
+    pub(crate) cmd: c_int,
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "no fcntl(2) binding here; the table is empty")
+    )]
+    pub(crate) third: RawArg,
+    /// What [`admit`] checks against the table.
+    pub(crate) arg: FcntlArg,
+    /// Whether a command outside the table may run.
+    pub(crate) vetting: Vetting,
+}
+
+/// The type of `ioctl(2)`'s request on this system: `libc`'s on Linux,
+/// where glibc and musl differ, `unsigned long` elsewhere.
+#[cfg(target_os = "linux")]
+pub type IoctlRequest = libc::Ioctl;
+/// The type of `ioctl(2)`'s request on this system: `libc`'s on Linux,
+/// where glibc and musl differ, `unsigned long` elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub type IoctlRequest = core::ffi::c_ulong;
+
+/// One `ioctl(2)` request and its argument, for
+/// [`SyscallOp::RawIoctl`](crate::op::SyscallOp::RawIoctl). Only
+/// `charon::hazmat::ioctl` makes one (T3). Neither `Clone` nor `Copy`: the
+/// caller's word covers one operation.
+#[derive(Debug)]
+#[expect(missing_copy_implementations, reason = "the caller's word covers one operation")]
+pub struct IoctlCall(pub(crate) RawIoctlCall);
+
+impl IoctlCall {
+    /// The request number.
+    #[must_use]
+    pub const fn request(&self) -> IoctlRequest {
+        self.0.request
+    }
+}
+
+/// One `IORING_OP_URING_CMD` command for
+/// [`SyscallOp::RawUringCmd`](crate::op::SyscallOp::RawUringCmd): the
+/// command number (`cmd_op`) and the 16 bytes a submission entry holds for
+/// it. Only `charon::hazmat::uring_cmd` makes one (T3). Neither `Clone`
+/// nor `Copy`: the caller's word covers one operation.
+#[derive(Debug)]
+#[expect(missing_copy_implementations, reason = "the caller's word covers one operation")]
+pub struct UringCmd {
+    pub(crate) cmd_op: u32,
+    pub(crate) cmd: [u8; 16],
+}
+
+impl UringCmd {
+    /// The command number.
+    #[must_use]
+    pub const fn cmd_op(&self) -> u32 {
+        self.cmd_op
+    }
+}
+
+/// An [`IoctlCall`], copied into the driver request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawIoctlCall {
+    pub(crate) request: IoctlRequest,
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(dead_code, reason = "no ioctl(2) binding here")
+    )]
+    pub(crate) arg: RawArg,
+}
+
+// SAFETY: as for `RawCall`, under `charon::hazmat::ioctl`'s contract.
+unsafe impl Send for RawIoctlCall {}
+// SAFETY: as for `Send`; shared access only copies the pointer.
+unsafe impl Sync for RawIoctlCall {}
+
+// SAFETY: the only pointer is the caller's argument memory, which
+// `FcntlCall::pointer`'s contract keeps valid until the terminal
+// completion for whichever thread runs the call (the pool's worker).
+unsafe impl Send for RawCall {}
+// SAFETY: as for `Send`; shared access only copies the pointer.
+unsafe impl Sync for RawCall {}
+
+/// The submit check of a [`RawCall`]: whether the command may block, or
+/// why it is refused. Refused: a command that changes engine state, or an
+/// argument of the wrong shape or too short ([`ErrorKind::InvalidInput`]);
+/// a command outside the table ([`ErrorKind::Unsupported`]) unless the
+/// caller vouched for it ([`Vetting::Hazmat`]), which admits it as able to
+/// wait.
+pub(crate) const fn admit(
+    os: FcntlOs,
+    cmd: i32,
+    arg: FcntlArg,
+    vetting: Vetting,
+) -> Result<bool, ErrorKind> {
+    if let (FcntlVerdict::UnknownCommand, Vetting::Hazmat) = (classify(os, cmd, arg), vetting) {
+        return Ok(true);
+    }
+    match classify(os, cmd, arg) {
+        FcntlVerdict::Allowed { shape, may_block } if arg_satisfies_shape(arg, shape) => {
+            Ok(may_block)
+        }
+        FcntlVerdict::Allowed { .. } | FcntlVerdict::GuardedEngineState => {
+            Err(ErrorKind::InvalidInput)
+        }
+        FcntlVerdict::UnknownCommand => Err(ErrorKind::Unsupported),
+    }
+}
 
 /// Operating system whose `fcntl(2)` command table is queried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1124,7 +1343,9 @@ pub(crate) const fn entries_for(os: FcntlOs) -> &'static [FcntlEntry] {
     }
 }
 
-/// `O_NONBLOCK` flag bit for `os`, or `None` for [`FcntlOs::Other`].
+/// `O_NONBLOCK` flag bit for `os`, or `None` for [`FcntlOs::Other`]; the
+/// tables' check of `GuardRule::SetFlags`.
+#[cfg(any(test, kani))]
 #[must_use]
 pub(crate) const fn o_nonblock(os: FcntlOs) -> Option<usize> {
     match os {
@@ -1138,7 +1359,8 @@ pub(crate) const fn o_nonblock(os: FcntlOs) -> Option<usize> {
 
 /// The `F_SETFL` bits `RawFcntl` never sets for `os` (`O_APPEND`,
 /// `O_DIRECT` where the system has it, `O_ASYNC`), or `None` for
-/// [`FcntlOs::Other`].
+/// [`FcntlOs::Other`]; the tables' check of `GuardRule::SetFlags`.
+#[cfg(any(test, kani))]
 #[must_use]
 pub(crate) const fn setfl_forbidden(os: FcntlOs) -> Option<usize> {
     match os {
@@ -1795,6 +2017,43 @@ mod proofs {
             let j: usize = kani::any();
             kani::assume(i < entries.len() && j < entries.len() && i != j);
             assert!(entries[i].cmd != entries[j].cmd);
+        }
+    }
+
+    /// For every OS, command, argument and vetting, the submit check admits
+    /// exactly the calls whose command is in the table, permitted by its
+    /// guard, with an argument of the entry's direction and at least its
+    /// length, and reports the entry's `may_block`; a command outside the
+    /// table only when the caller vouched for it, as able to wait, and
+    /// otherwise `Unsupported`; anything else is `InvalidInput`.
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn admitted_calls_fit_the_table() {
+        let os = any_os();
+        let cmd: i32 = kani::any();
+        let arg = any_arg();
+        let vetting = if kani::any() { Vetting::Table } else { Vetting::Hazmat };
+        match admit(os, cmd, arg, vetting) {
+            Ok(may_block) if lookup(os, cmd).is_none() => {
+                assert!(vetting == Vetting::Hazmat && may_block);
+            }
+            Ok(may_block) => {
+                let entry = lookup(os, cmd).unwrap();
+                assert!(arg_satisfies_shape(arg, entry.shape));
+                assert_eq!(may_block, entry.may_block);
+                assert!(matches!(classify(os, cmd, arg), FcntlVerdict::Allowed { .. }));
+            }
+            Err(ErrorKind::Unsupported) => {
+                assert!(lookup(os, cmd).is_none() && vetting == Vetting::Table);
+            }
+            Err(kind) => {
+                assert_eq!(kind, ErrorKind::InvalidInput);
+                let entry = lookup(os, cmd).unwrap();
+                assert!(
+                    !arg_satisfies_shape(arg, entry.shape)
+                        || classify(os, cmd, arg) == FcntlVerdict::GuardedEngineState
+                );
+            }
         }
     }
 

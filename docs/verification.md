@@ -103,11 +103,11 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 76 harnesses on the development machine
+Run with `cargo kani --lib`: 77 harnesses on the development machine
 (x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
 covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, twelve in `graph/repeat.rs`,
 one in `direct.rs`, one in `cpu.rs`, two in `stream.rs`,
-and 46 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
+and 47 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
 `options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
 `sys::modes`, `sys::signal`, `sys::uring`).
 
@@ -139,6 +139,7 @@ harnesses compile alongside their Linux-only implementation.
 | `sys/uring.rs` | `capacity_leaves_room_for_every_entry` | For every completion queue size, the in-flight cap is at least one and leaves three entries per operation plus two for the wakeup poll |
 | `sys/mod.rs` | `scatter_extend_accepts_only_whole_pages_within_the_limit` | For every page size that is a power of two up to 64 KiB (every one the targets use; the bound keeps division by a symbolic page tractable) and any address, length and starting page count, `scatter_extend` accepts exactly the members that are whole pages at a page boundary and keep a Windows scatter/gather list within `MAX_SCATTER_PAGES`, adding exactly their pages; `fill_scatter_segments` builds lists and graph fusion merges members by it, so a fused direct vectored node is never refused where its members would run. Negative control: admitting `MAX_SCATTER_PAGES + 1` |
 | `sys/signal.rs` | `numbers_round_trip` | For any real-time range above the standard signals, and for an empty one, every signal the range numbers decodes back to itself, so a taken signal is never dropped as unknown |
+| `sys/fcntl.rs` | `admitted_calls_fit_the_table` | For every system, command, argument and vetting, `admit` accepts exactly a command in the table that its guard permits, with an argument of the entry's direction and at least its length, reporting the entry's `may_block`; a command outside the table only when vouched for (`charon::hazmat`), as able to wait, else `Unsupported`; anything else `InvalidInput`. Negative controls: dropping the `arg_satisfies_shape` check in `admit`; admitting a vouched unknown command as unable to wait |
 | `sys/maps.rs` | `intact_means_every_address_is_ours` | Whatever mappings `Cover` is fed, in any order, it says intact only if every address of the range lies in a mapping that was the reservation's own, so a failed map is never taken for one that left the granules reserved |
 | `sys/console.rs` | `each_opt_in_is_required_exactly_for_its_signals` | A Windows signal wait needs `Quirks::CONSOLE_END_NOTIFY_ONLY` exactly when its set holds `Hangup` or `Terminate`, `CONSOLE_INTERRUPT_MAY_NEVER_COME` exactly when it holds `Interrupt`, and no other flag (the predicate checked at submit, §18) |
 | | `events_stand_for_exactly_the_console_signals` | The bits of the process-wide blocked set round-trip, and a set keeps exactly its console signals through them |

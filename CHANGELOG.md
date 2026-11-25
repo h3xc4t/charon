@@ -62,6 +62,17 @@ pushed (docs/releasing.md).
 - Typed setup for files and sockets charon opens, creates, or accepts
   (`OpenSetup`, `SocketSetup`, `AcceptSetup`), and the
   operating-system quirks as opt-ins (`Quirks`, docs/quirks.md).
+- `SyscallOp::RawFcntl` (opt-in tier T2): an `fcntl(2)` command from
+  charon's per-system table on a registered or borrowed descriptor,
+  `FcntlCall` checked at submit; commands that change engine state are
+  refused. Commands that can wait run on the pool only with
+  `Quirks::RAW_CONTROL_MAY_BLOCK` (Q11).
+- `charon::hazmat` behind `--cfg charon_hazmat` (opt-in tier T3,
+  unverified): `unchecked_fcntl` for commands outside the table and
+  `ioctl` for `SyscallOp::RawIoctl`, both on the pool only, with Q11;
+  `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
+  io_uring only), whose buffer the engine holds until the terminal
+  completion.
 - Kani proofs of the bookkeeping (61 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)

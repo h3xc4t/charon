@@ -21,9 +21,10 @@ pinning tests yet; until it lands, its route is refused as described.
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
-| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool, both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
+| `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
 | `VmCommit` that only allows access, its pages coming on first touch (Q6) | T1 | P10 (a commit that does not secure the memory: a shortage later is the system's to handle, on Linux the OOM killer) | `Quirks::LAZY_COMMIT`; built on the Unix pool, both sides tested on Linux; the only commit on macOS, FreeBSD and DragonFly; Windows needs none (`MEM_COMMIT` charges the memory) |
 | FreeBSD `OpenAt` that can create or truncate before failing at the descriptor limit (Q9) | T1 | P10 (a failure at a system limit can modify the file system) | `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`; both sides tested on FreeBSD |
+| FreeBSD `Fallocate(Reserve)` that can back part of a sparse range before failing at the file-size limit (Q10) | T1 | P10 (a failure at a system limit can allocate file blocks) | `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`; both sides tested on FreeBSD |
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
@@ -38,10 +39,11 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit (Q7) | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | `Quirks::MAP_MAY_LOSE_GRANULES`; built; both sides tested on Linux 7.3 without names (`maps_need_names_or_q7`); the named path untested here |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
-| `RawFcntl` with a command in charon's per-system table, on a registered socket or file | T2 | P1 (the argument memory is the caller's to keep valid for the call; sizes checked against the table) | Planned |
-| `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | Planned |
-| `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | Planned |
-| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | Planned |
+| `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
+| `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q11) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
+| `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q11, on a registered target; tested on every Linux primary (`hazmat`) |
+| `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | `charon::hazmat::ioctl` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawIoctl`; pool only behind Q11, on a registered target; built on Unix, tested on every Linux primary (`hazmat`); Windows (`DeviceIoControl`) planned |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: the 16 command bytes of a 64-byte entry (128-byte entries not offered), an optional writable buffer in `addr` and `len`, held by the engine until the terminal completion; io_uring only, `Unsupported` elsewhere; tested on io_uring (`uring_commands_reach_the_driver`, `SOCKET_URING_OP_SIOCINQ`) |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
 does not own, which may be a live Rust value. The pinned-slab case is T2
@@ -126,7 +128,11 @@ Missing names or addresses for the requested family map to `NotFound`,
 temporary failures to `TryAgain`. `EAI_SYSTEM` preserves errno. Linux tests
 cover default refusal, numeric addresses, localhost and failed buffer reuse.
 `addresses_are_kept_in_order_and_all_counted` proves truncation bookkeeping.
-A hung resolver remains untested.
+A hung resolver remains untested. Workers shared through
+`ProcessControlBlock::with_shared_pool` never run lookups: a hung one
+would hold a worker that engines without the opt-in rely on. With the flag
+an engine runs them on its own `Config::local_workers`, and declines them
+without (`work_that_may_wait_needs_local_workers`).
 
 ## Q6: a commit may give access without memory
 
@@ -196,7 +202,7 @@ can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
 refuse the whole write with `EFBIG`. A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
-`NoEffect`. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
+`NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
 and its default action ends the process.
 
 - **Default:** charon leaves `SIGXFSZ` alone. Where the kernel raises it
@@ -207,8 +213,8 @@ and its default action ends the process.
   not a promise.
 - **Opt-in:** `ProcessControlBlock::ignore_file_size_signal(&'static self)`
   sets `SIGXFSZ` to `SIG_IGN` if its action is `SIG_DFL` (a handler the
-  process installed stays), so every such transfer fails with
-  `LimitReached` and `NoEffect`. The cost: the action belongs to the
+  process installed stays). Limit failures return `LimitReached` with
+  `NoEffect` by default. The cost: the action belongs to the
   process and is inherited across `fork` and `exec`, so programs it
   starts afterwards get `EFBIG` at their limit instead of ending.
   The action is read on every call, never cached; reading and setting
@@ -231,6 +237,25 @@ and its default action ends the process.
   the call, `Fallocate`, `Write`, `CopyFileRange` and `Splice` (io_uring)
   at and across the limit; and a program started with `exec` before the
   call (`SIGXFSZ` at its default) and after it (in its `SigIgn` mask).
+
+**Q10 (FreeBSD).** `Fallocate(Reserve)` uses `posix_fallocate` on the
+blocking pool. UFS can back blocks in an existing sparse file before
+`RLIMIT_FSIZE` fails the request, even though the file length stays fixed.
+By default the pool rejects the operation intact with `Unsupported`.
+With `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`, `EFBIG` completes as
+`LimitReached` with `Uncertain` (P10). Signal disposition is independent.
+The default `SIGXFSZ` action can still end the process.
+
+On FreeBSD 15.1, the tested UFS volume backed the requested range and
+preserved the existing bytes. The tested ZFS dataset failed with
+`EOPNOTSUPP`, reported as `Unsupported` with its raw code. Older kernels
+can report `EINVAL` for filesystem refusal, which stays `InvalidInput`.
+The engine test covers both filesystems. On UFS, `tests/limits.rs` pins
+default signal termination, failure after allocating blocks in an
+existing sparse file, and failure without growth or block allocation
+when extending an empty file. Both tests exercise kqueue plus pool and
+pool-only. [FreeBSD `posix_fallocate(2)`](https://man.freebsd.org/cgi/man.cgi?query=posix_fallocate)
+and [the default vnode allocation path](https://cgit.freebsd.org/src/tree/sys/kern/vfs_default.c?h=releng/15.1#n815).
 
 ### io_uring ring size
 
@@ -571,3 +596,25 @@ detach/adopt, parcel drop and borrowed accepts have tests. Kani proves
   `RWF_DONTCACHE` or cached I/O), and registered direct descriptors reject
   cached `Read`, `Write`, `Transfer`, and cached seekable graph transfers
   with `InvalidInput` so callers cannot bypass `DirectAlign` validation.
+
+## Q11: a raw control may wait for another party
+
+`F_SETLKW`, `F_OFD_SETLKW` and Apple's `F_FULLFSYNC` and `F_BARRIERFSYNC`
+can wait without bound: a lock is released only when its holder lets go.
+The table marks them as able to wait, so they never run `Inline`. A
+command outside the table and any `ioctl(2)` request are taken to wait.
+Raw controls go through `RawFcntl` and `RawIoctl`.
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | No backend takes the call: `Unsupported`, returned intact | No waiting locks, unknown commands or `ioctl` requests through the engine |
+| `Quirks::RAW_CONTROL_MAY_BLOCK` | The pool runs the call on a registered target | A command that waits holds a worker, cannot be stopped once running, and holds up teardown |
+
+The pool takes `RawFcntl` only on a registered target and calls it on the
+engine's own descriptor. A borrowed one would be duplicated, and closing
+the duplicate releases every record lock the process holds on the file.
+The default refusal and the opt-in, with a lock held through a second open
+file description, are tested on every Linux primary. As for Q5, workers
+shared through `ProcessControlBlock::with_shared_pool` never run calls that
+may wait; with the flag they go to the engine's `Config::local_workers`
+(`work_that_may_wait_needs_local_workers`).

@@ -504,6 +504,10 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
+        // No `fcntl(2)` on Windows: refused at submit (the table is empty).
+        Request::RawFcntl { .. } | Request::RawIoctl { .. } | Request::RawUringCmd { .. } => {
+            Err(Error::new(ErrorKind::Unsupported))
+        }
         // The pool takes no sockets, paths, pipes or allocations here, and
         // timeouts never reach it.
         Request::Timeout { .. }

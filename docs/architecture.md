@@ -62,7 +62,7 @@ results before notifying, and the engine resets the notifier before draining.
 implemented, successfully probed backends. Visit bits in priority order.
 Inline handles bounded work during submission. One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). Optional
-Rayon handles large memory copies ahead of the scoped blocking pool. A failed
+Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible configuration.
 `active_backends` and `supports` expose the result. The [coverage matrix](coverage.md)
 records native, planned, refused and absent routes and their opt-in tiers.
@@ -77,7 +77,19 @@ until their last dependent operation ends.
 The process block caches hardware capabilities and owns cross-engine socket
 mode accounting, signal state and OS startup state. With the Rayon feature,
 scope startup initializes or adopts the process-wide Rayon pool. Its tasks
-must finish before borrowed buffers leave scope. Hardware capability probes
+must finish before borrowed buffers leave scope. By default each engine
+starts its blocking pool's workers as scoped threads. A block built with
+`ProcessControlBlock::with_shared_pool` starts one set of workers, with one
+bounded job queue, for every engine on it, when the first such engine
+starts, and joins them when it drops. Each job carries its engine's route:
+slot states, results channel and wakeup. An engine's `Pool` waits in `Drop`
+for every result it has not received, so buffers outlive the job either way.
+The shared workers never run work that may wait without bound (Q5, Q11).
+`Config::local_workers` gives an engine scoped threads of its own beside
+them, which take that work. All other pool work goes to the shared queue
+first; when it is full, the job goes to the engine's own threads, and only
+when there are none, or their queue is full too, is it rejected with
+`Busy`. Hardware capability probes
 record actual support. Protocol offloads also require per-descriptor checks.
 
 ## Ownership and memory
@@ -152,8 +164,13 @@ decodes only fields marked valid by the kernel.
 
 **Fallocate.** Linux io_uring and the pool support `Reserve`, `ReserveKeepSize`,
 `PunchHole` and `ZeroRange`. Apple supports `PunchHole` through `F_PUNCHHOLE`.
-Reject a range ending beyond `i64::MAX` before submission. A filesystem failure
-can affect part of the range.
+FreeBSD accepts `Reserve` on writable regular files through the blocking
+pool with `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`. The worker retains the
+descriptor and calls `posix_fallocate` through rustix. Success completes with
+`Completed(0)`. Without the opt-in or for the other modes, FreeBSD returns
+`Unsupported` at submission. A range ending beyond `i64::MAX` is rejected
+before submission. Filesystem errors preserve the OS code and may reflect
+partial allocation. See [FreeBSD reservation limits](quirks.md#file-size).
 
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
@@ -210,10 +227,9 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-- Add opt-in raw descriptor controls. A closed per-system command table and
-  engine-state guards constrain `RawFcntl`. Unknown commands, raw ioctls and
-  io_uring commands need the stronger unsafe gate. Expose portable results
-  through typed operations when available.
+- Offer `RawUringCmd` commands that need 128-byte entries
+  (`IORING_SETUP_SQE128`), such as NVMe passthrough, and `RawIoctl` on
+  Windows (`DeviceIoControl`); see [raw controls](options.md#raw-controls).
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
   support, move-on-success ownership, Windows handle adoption and truncated

@@ -48,6 +48,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features rayon -- -D warnings
+      # `charon::hazmat` (T3), compiled only with its cfg.
+      - run: >-
+          cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+          clippy --locked --all-targets -- -D warnings
 
   # Clippy for every target with a driver: kqueue and IOCP are type-checked
   # here, not executed.
@@ -61,6 +65,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check-targets --locked -- -D warnings
       - run: cargo check-targets --locked --features rayon -- -D warnings
+      - run: >-
+          cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+          check-targets --locked -- -D warnings
 
       - run: cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
         env:
@@ -90,6 +97,9 @@ jobs:
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
+      - run: >-
+          cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+          test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib -- raw_fcntl hazmat
       - if: matrix.profile == 'release'
         run: cargo build --locked --release
 

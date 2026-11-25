@@ -152,6 +152,35 @@ bitflags! {
         /// with [`FailureEffect::Uncertain`](crate::op::FailureEffect::Uncertain)
         /// (P10). No effect on other systems.
         const OPEN_MAY_MODIFY_AT_FD_LIMIT = 1 << 7;
+
+        /// Q10: FreeBSD can back part of a sparse range before a reservation
+        /// fails with `EFBIG`. By default the pool refuses
+        /// [`Fallocate(Reserve)`](crate::op::SyscallOp::Fallocate).
+        ///
+        /// With this flag the pool attempts the reservation and reports
+        /// [`Uncertain`](crate::op::FailureEffect::Uncertain) on `EFBIG`
+        /// (P10). The flag has no effect on other systems and leaves the
+        /// process's signal disposition alone.
+        const RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT = 1 << 8;
+
+        /// Q11: a raw control that can wait may run on the pool
+        /// (`docs/quirks.md`).
+        ///
+        /// [`SyscallOp::RawFcntl`](crate::op::SyscallOp::RawFcntl) runs a
+        /// command that cannot wait `Inline`. One that can (`F_SETLKW`,
+        /// `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) waits as long as another
+        /// holder keeps its lock; a command outside the table and every
+        /// [`RawIoctl`](crate::op::SyscallOp::RawIoctl) request are taken
+        /// to wait. The blocking pool promises to take no work that can
+        /// block indefinitely (P8), so by default they are refused with
+        /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
+        ///
+        /// With this flag the pool runs them, on a registered target only.
+        /// A call that waits holds one pool worker for as long as it
+        /// waits, cancelling it has an effect only before a worker starts
+        /// it, and the engine's teardown waits for it to return. No effect
+        /// on Windows, which has neither call.
+        const RAW_CONTROL_MAY_BLOCK = 1 << 9;
     }
 }
 

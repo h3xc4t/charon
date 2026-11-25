@@ -7,9 +7,11 @@
 //! # Scope
 //!
 //! An engine exists only inside [`Engine::scope`]. The blocking pool's
-//! workers are scoped threads that borrow state living in that scope, and
-//! the scope cannot end before every worker has finished, so no worker can
-//! outlive the memory it was given.
+//! workers are its scoped threads, or the process's, shared by every
+//! engine on a block built
+//! [`with_shared_pool`](crate::process::ProcessControlBlock::with_shared_pool).
+//! Either way the scope cannot end before every job the engine gave them
+//! has reported, so no worker can outlive the memory it was given.
 //!
 //! # Routing
 //!
@@ -81,6 +83,7 @@ use crate::stream::{
     PbufBook, StreamBuf, StreamCanceling, StreamEvent, StreamId, StreamItem, StreamKind,
     StreamRunning, StreamTicket, stream_cq_headroom,
 };
+use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
     Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
@@ -108,8 +111,20 @@ pub struct Config {
     /// the kernel's 65536, so above 16384 entries the in-flight limit
     /// ([`Engine::capacity`]) is below this number.
     pub ring_entries: u32,
-    /// Blocking-pool threads. Zero disables the pool.
+    /// Blocking-pool threads. Zero disables the pool. On a block built
+    /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), any
+    /// other number turns on the process's pool instead.
     pub workers: usize,
+    /// On a block built
+    /// [`with_shared_pool`](ProcessControlBlock::with_shared_pool), threads
+    /// this engine starts for itself besides the process's (default zero).
+    /// They take the work the process's workers decline, which may wait
+    /// without bound: name lookups under [`Quirks::DNS_MAY_BLOCK`] (Q5)
+    /// and raw controls under [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q11), and
+    /// any other pool work the process's queue rejects because it is full.
+    /// Other pool work goes to the process's queue first. Ignored on other
+    /// blocks, where [`workers`](Self::workers) are the engine's own.
+    pub local_workers: usize,
     /// Backends the engine may use. Each one is used only if this build has
     /// a driver for it and its runtime probe passes.
     pub backends: BackendMask,
@@ -165,6 +180,7 @@ impl Default for Config {
             capacity: 256,
             ring_entries: 256,
             workers: 4,
+            local_workers: 0,
             backends: BackendMask::all(),
             registered_files: 1024,
             registered_buffers: 16,
@@ -201,6 +217,13 @@ impl Config {
     #[must_use]
     pub const fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers;
+        self
+    }
+
+    /// Sets [`local_workers`](Self::local_workers).
+    #[must_use]
+    pub const fn with_local_workers(mut self, workers: usize) -> Self {
+        self.local_workers = workers;
         self
     }
 
@@ -394,6 +417,9 @@ enum Held<S: KernelSource, P: Phase> {
         to: KernelPath,
     },
     FsSync,
+    RawFcntl,
+    RawIoctl,
+    RawUringCmd(Option<IoBuf<S, InFlight<P>>>),
     Fallocate,
     Splice,
     Tee,
@@ -482,6 +508,9 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
             SyscallOp::FsSync { .. } => Self::FsSync,
+            SyscallOp::RawFcntl { .. } => Self::RawFcntl,
+            SyscallOp::RawIoctl { .. } => Self::RawIoctl,
+            SyscallOp::RawUringCmd { buf, .. } => Self::RawUringCmd(buf.map(IoBuf::submit)),
             SyscallOp::Fallocate { .. } => Self::Fallocate,
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
@@ -555,6 +584,9 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
             | SyscallOp::FsSync { .. }
+            | SyscallOp::RawFcntl { .. }
+            | SyscallOp::RawIoctl { .. }
+            | SyscallOp::RawUringCmd { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -606,6 +638,9 @@ impl<S: KernelSource> Held<S, Running> {
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
             Self::FsSync => Held::FsSync,
+            Self::RawFcntl => Held::RawFcntl,
+            Self::RawIoctl => Held::RawIoctl,
+            Self::RawUringCmd(buf) => Held::RawUringCmd(buf.map(IoBuf::cancel)),
             Self::Fallocate => Held::Fallocate,
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
@@ -669,6 +704,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
+            | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -718,6 +756,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
+            Self::RawFcntl => SyscallOpKind::RawFcntl,
+            Self::RawIoctl => SyscallOpKind::RawIoctl,
+            Self::RawUringCmd(_) => SyscallOpKind::RawUringCmd,
             Self::Fallocate => SyscallOpKind::Fallocate,
             Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
@@ -765,6 +806,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
+            | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -856,6 +900,9 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A failed unmap could not reserve its granules again.
             | Self::MemUnmap(_)
             | Self::FsSync
+            | Self::RawFcntl
+            | Self::RawIoctl
+            | Self::RawUringCmd(_)
             | Self::Fallocate
             | Self::CopyFileRange
             | Self::FusedCopyFileRange { .. }
@@ -882,7 +929,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// in the network stack, which the cancel does not stop.
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
-            Self::Connect => CancelEffect::Uncertain,
+            // The driver may have acted on a cancelled command.
+            Self::Connect | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
             | Self::Write(_)
             | Self::ReadDirect(_)
@@ -906,6 +954,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
+            | Self::RawIoctl
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -1014,6 +1064,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
             Self::FsSync => Done::FsSync,
+            Self::RawFcntl => Done::RawFcntl,
+            Self::RawIoctl => Done::RawIoctl,
+            // SAFETY: forwarded from the caller.
+            Self::RawUringCmd(buf) => Done::RawUringCmd(buf.map(|buf| unsafe { buf.complete() })),
             Self::Fallocate => Done::Fallocate,
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
@@ -1301,6 +1355,9 @@ impl Expect {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::FsSync { .. }
+            | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
+            | Request::RawUringCmd { .. }
             | Request::Fallocate { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }
@@ -1696,6 +1753,9 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::UnlinkAt { path, .. } => Done::UnlinkAt(path),
         SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
         SyscallOp::FsSync { .. } => Done::FsSync,
+        SyscallOp::RawFcntl { .. } => Done::RawFcntl,
+        SyscallOp::RawIoctl { .. } => Done::RawIoctl,
+        SyscallOp::RawUringCmd { buf, .. } => Done::RawUringCmd(buf.map(IoBuf::unsent)),
         SyscallOp::Fallocate { .. } => Done::Fallocate,
         SyscallOp::Splice { .. } => Done::Splice,
         SyscallOp::Tee { .. } => Done::Tee,
@@ -1994,7 +2054,7 @@ pub struct Engine<'env, S: KernelSource> {
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     primary: Primary<'env>,
-    pool: Option<Pool<'env>>,
+    pool: Option<Pool>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool>,
     /// Scratch staging queue populated by driver polls and sorted by
@@ -2074,6 +2134,12 @@ impl Remote {
 }
 
 impl RemoteShared {
+    /// State for an engine whose primary wakes through `notifier`, and
+    /// which, with no primary, waits on `pool`'s receiver.
+    pub(crate) const fn new(notifier: Notifier, pool: Sender<()>) -> Self {
+        Self { requested: AtomicBool::new(false), notifier, pool }
+    }
+
     /// Wakes the engine's wait: its primary's, or a pool-only one.
     pub(crate) fn notify(&self) {
         self.notifier.notify();
@@ -2113,8 +2179,9 @@ impl<S: KernelSource> Engine<'_, S> {
     /// Creates an engine, runs `f` with it, and tears it down.
     ///
     /// Teardown cancels every operation still in flight and waits for each
-    /// to finish, then joins the pool's workers. This also happens if `f`
-    /// panics.
+    /// to finish, then joins the pool's workers, unless they are the
+    /// process's ([`ProcessControlBlock::with_shared_pool`]). This also
+    /// happens if `f` panics.
     ///
     /// `pcb` holds the state charon keeps for the whole process. Give every
     /// engine of the process the same block: engines on different blocks
@@ -2126,7 +2193,8 @@ impl<S: KernelSource> Engine<'_, S> {
     /// Returns [`ErrorKind::InvalidInput`] if [`Config::ring_entries`] exceeds
     /// the ring maximum while io_uring is allowed or [`Config::handoff_buffers`]
     /// is non-zero with a zero [`Config::handoff_buffer_size`], or the error
-    /// if a notifier or pool threads could not be created, or (`rayon`
+    /// if a notifier or pool threads (the engine's, or the process's when
+    /// it is the first to start them) could not be created, or (`rayon`
     /// feature, `CpuBound` allowed) if rayon's global pool could not start
     /// or an earlier attempt left none. A primary backend
     /// that fails its probe is skipped instead (see
@@ -2157,7 +2225,7 @@ impl<S: KernelSource> Engine<'_, S> {
             pcb.cpu_pool()?;
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
-        let shared = pool::Shared::new(usize_from(limit), Primary::notifier(allowed)?);
+        let shared = pool::Shared::new(Primary::notifier(allowed)?);
         let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
         let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
             .then(|| StreamBufPool::new(config.stream_buffers, config.stream_buffer_size))
@@ -2176,6 +2244,7 @@ impl<S: KernelSource> Engine<'_, S> {
             stream_cq_reserve: config.stream_cq_reserve,
             repeaters: config.repeaters,
             workers: if allowed.contains(BackendMask::BLOCKING_POOL) { config.workers } else { 0 },
+            local_workers: config.local_workers,
             #[cfg(feature = "rayon")]
             cpu: allowed.contains(BackendMask::CPU_BOUND),
             quirks: config.quirks,
@@ -2206,6 +2275,7 @@ struct Parts<'env> {
     stream_cq_reserve: u32,
     repeaters: u32,
     workers: usize,
+    local_workers: usize,
     /// Whether `CpuBound` is allowed.
     #[cfg(feature = "rayon")]
     cpu: bool,
@@ -2222,26 +2292,25 @@ impl<'env> Parts<'env> {
         primary: Primary<'env>,
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
-        let pool = if self.workers > 0 {
-            Some(Pool::start(scope, self.workers, self.shared, self.quirks)?)
-        } else {
-            None
-        };
         let mut active = primary.backend().map_or(BackendMask::empty(), Backend::mask);
-        if pool.is_some() {
-            active |= BackendMask::BLOCKING_POOL;
-        }
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
         if inline.is_some() {
             active |= BackendMask::INLINE;
         }
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
-        let remote = Arc::new(RemoteShared {
-            requested: AtomicBool::new(false),
-            notifier: self.shared.notifier().try_clone()?,
-            pool: wake_sender,
-        });
+        let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
+        let pool = if self.workers > 0 {
+            let remote = Arc::clone(&remote);
+            let process = self.pcb.blocking_pool();
+            let workers = (self.workers, self.local_workers);
+            Some(Pool::start(scope, process, workers, cap_usize, remote, self.quirks)?)
+        } else {
+            None
+        };
+        if pool.is_some() {
+            active |= BackendMask::BLOCKING_POOL;
+        }
         let cpu = core::cfg_select! {
             feature = "rayon" => { self.cpu.then(|| CpuPool::new(cap_usize, Arc::clone(&remote))) }
             _ => { None::<CpuPool> }
@@ -4804,6 +4873,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// and `CpuBound` and the wakeup channel. `false` if no backend could
     /// ever report anything.
     fn wait_any(&mut self) -> Result<bool, Error> {
+        // Taken after the select, which borrows the pool's channel.
+        let mut from_pool = None;
         if self.primary.backend().is_some() {
             self.primary.poll(&mut self.incoming, Wait::Yes)?;
         } else {
@@ -4815,7 +4886,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     let results = pool.as_ref().map_or(&never, |pool| pool.results());
                     crossbeam_channel::select! {
                         recv(results) -> event => {
-                            self.incoming.push_back(event.map_err(|_| Error::new(ErrorKind::Other))?);
+                            from_pool = Some(event.map_err(|_| Error::new(ErrorKind::Other))?);
                         }
                         recv(cpu.results()) -> event => {
                             let event = event.map_err(|_| Error::new(ErrorKind::Other))?;
@@ -4826,6 +4897,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     }
                 }
             }
+        }
+        if let Some(event) = from_pool
+            && let Some(pool) = self.pool.as_mut()
+        {
+            pool.received(event, &mut self.incoming);
         }
         self.sort_incoming();
         Ok(true)
@@ -6098,6 +6174,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
             | Done::FsSync
+            | Done::RawFcntl
+            | Done::RawIoctl
+            | Done::RawUringCmd(_)
             | Done::Fallocate
             | Done::Splice
             | Done::Tee
@@ -6458,10 +6537,12 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             self.slots.leak();
             self.graphs.leak();
         }
-        // Before any field drops: `CpuPool`'s `Drop` waits for every copy
-        // rayon still runs, whose buffers (handoff ones included) must
-        // outlive it even when the drain failed and leaked them.
+        // Before any field drops: `CpuPool`'s and `Pool`'s `Drop` wait for
+        // every copy rayon and every job the workers still run, whose
+        // buffers (handoff ones included) must outlive them even when the
+        // drain failed and leaked them.
         self.cpu = None;
+        self.pool = None;
         // Duplicates the caller kept see the mode registration found.
         // Nothing can report a failure here; the descriptor closes anyway.
         for (_, _, registered) in self.files.iter() {
@@ -6474,7 +6555,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     primary: &'a mut Primary<'env>,
-    pool: Option<&'a mut Pool<'env>>,
+    pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
 }
 
@@ -6711,6 +6792,9 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Listen { target, .. }
         | Request::Shutdown { target, .. }
         | Request::FsSync { target, .. }
+        | Request::RawFcntl { target, .. }
+        | Request::RawIoctl { target, .. }
+        | Request::RawUringCmd { target, .. }
         | Request::Fallocate { target, .. }
         // io_uring holds its own reference to the input.
         | Request::Splice { to: target, .. }
@@ -6859,6 +6943,22 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
         }
+        SyscallOp::RawFcntl { target, ref call } => {
+            let call = call.0;
+            let may_block =
+                crate::sys::fcntl::admit(FcntlOs::CURRENT, call.cmd, call.arg, call.vetting)
+                    .map_err(Error::new)?;
+            Request::RawFcntl { target: resolve(files, target)?, call, may_block }
+        }
+        SyscallOp::RawIoctl { target, ref call } => {
+            Request::RawIoctl { target: resolve(files, target)?, call: call.0 }
+        }
+        SyscallOp::RawUringCmd { target, ref cmd, ref buf } => Request::RawUringCmd {
+            target: resolve(files, target)?,
+            cmd_op: cmd.cmd_op,
+            cmd: cmd.cmd,
+            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+        },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.
             let end = offset.checked_add(len.get()).filter(|&end| i64::try_from(end).is_ok());
@@ -7846,6 +7946,9 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
             | SyscallOp::FsSync { .. }
+            | SyscallOp::RawFcntl { .. }
+            | SyscallOp::RawIoctl { .. }
+            | SyscallOp::RawUringCmd { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -9251,6 +9354,8 @@ mod tests {
                     K::LinkTimeout,
                     K::SignalWait,
                     K::AsyncCancel,
+                    K::RawFcntl,
+                    K::RawUringCmd,
                 ],
             ),
             // fsync and fallocate are not readiness operations; the pool
@@ -9293,6 +9398,7 @@ mod tests {
                     K::Timeout,
                     K::SignalWait,
                     K::AsyncCancel,
+                    K::RawFcntl,
                 ],
             ),
             (
@@ -9325,6 +9431,7 @@ mod tests {
                     K::MemMap,
                     K::MemUnmap,
                     K::AsyncCancel,
+                    K::RawFcntl,
                 ],
             ),
         ];

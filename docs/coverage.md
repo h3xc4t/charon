@@ -38,7 +38,10 @@ the same table (io_uring also asks its probe, so an old kernel shows less).
 
 Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
 `Engine::supports` reports it as unavailable on builds targeting an
-older macOS deployment or another Apple OS.
+older macOS deployment or another Apple OS. The BSD pool's `Fallocate`
+opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
+requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
+support is determined by the operation's completion.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -61,7 +64,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `ReadvDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `WritevDirect` | – | – | N | – | – | N | – | – | N | N | N | N |
 | `FsSync` | – | – | N | – | – | N | – | – | N | N | P | N |
-| `Fallocate` | – | – | N | – | – | N | – | – | N | P | – | P |
+| `Fallocate` | – | – | N | – | – | N | – | – | N | R T1 | – | P |
 | `OpenAt` | – | – | N | – | – | N | – | – | N | N T1 | – | P |
 | `Close` | – | – | N | – | – | N | – | – | N | N | – | P |
 | `Statx` | – | – | N | – | – | N | – | – | N | N | – | P |
@@ -99,6 +102,9 @@ allows, clamped) are in `docs/quirks.md` only.
 | `FutexWake` | – | – | P | – | – | P | – | – | P | P | – | P |
 | `AsyncCancel` | – | – | N | N | – | N | N | N | N | N | N | N |
 | `ResolveDns` | – | – | – | – | – | R T1 | – | – | R T1 | R T1 | N | R T1? |
+| `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
+| `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | – | R T3? |
+| `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -147,7 +153,7 @@ it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
 
 <!-- uring:begin -->
-35 of 63 opcodes have a kind.
+36 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -197,7 +203,7 @@ without it.
 | 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | no kind yet |
 | 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | no kind yet |
 | 45 | `IORING_OP_SOCKET` | create a socket | `Socket` |
-| 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | no kind yet |
+| 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | `RawUringCmd` |
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | `SendZeroCopy` |
 | 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | no kind yet |
 | 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | no kind yet |
@@ -318,7 +324,7 @@ existing "no kind yet" message and control entries in the inventories
 above:
 
 - **Linux io_uring:** `IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
-  `IORING_OP_SENDMSG_ZC`, `IORING_OP_URING_CMD` (`SOCKET_URING_OP_*`),
+  `IORING_OP_SENDMSG_ZC`,
   plus `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and

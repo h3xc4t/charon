@@ -11,6 +11,7 @@ use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
+pub use crate::sys::fcntl::{FcntlAccess, FcntlCall, IoctlCall, IoctlRequest, RawArg, UringCmd};
 use crate::vm::{VmRange, Vouch};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -156,6 +157,14 @@ flat_enum! {
         AsyncCancel,
         /// Resolve a host name.
         ResolveDns,
+        /// Run an `fcntl(2)` command from charon's per-system table on a
+        /// descriptor.
+        RawFcntl,
+        /// Run an `ioctl(2)` request on a descriptor (`charon::hazmat`).
+        RawIoctl,
+        /// Run an io_uring driver command on a descriptor
+        /// (`IORING_OP_URING_CMD`, `charon::hazmat`).
+        RawUringCmd,
     }
 }
 
@@ -1101,6 +1110,72 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// the platform provides a data-only durable flush.
         data_only: bool,
     },
+    /// Run one `fcntl(2)` command on `target`, an opt-in of tier T2
+    /// (`docs/quirks.md`): the command must be in charon's table for this
+    /// system, with an argument of the shape the table gives
+    /// ([`FcntlCall`]). Refused at submit, the operation returned intact:
+    /// a command that changes state the engine relies on (`F_SETFD`,
+    /// `F_SETFL` clearing `O_NONBLOCK` or setting `O_APPEND`, `O_DIRECT` or
+    /// `O_ASYNC`, duplicating the descriptor, `F_SETOWN` and the other
+    /// commands that have the kernel signal the process) or an argument of
+    /// the wrong shape or length, with [`ErrorKind::InvalidInput`]; a
+    /// command outside the table, with [`ErrorKind::Unsupported`], unless
+    /// `charon::hazmat::unchecked_fcntl` (T3) vouched for it, which admits it
+    /// as a command that can wait.
+    ///
+    /// A command that cannot wait runs `Inline`, during `submit`. One that
+    /// can (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) runs only on
+    /// the blocking pool, on a registered target, with
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
+    /// (Q11); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// count is the command's return value, as `u32`
+    /// ([`u32::cast_signed`] gives back a negative one, such as a process
+    /// group from `F_GETOWN`). A failure has no effect the kernel reports,
+    /// but a command that took effect before failing is not excluded, so
+    /// it is `Uncertain`.
+    RawFcntl {
+        /// The descriptor the command acts on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The command and its argument.
+        call: FcntlCall,
+    },
+    /// Run one `ioctl(2)` request on `target`, an opt-in of tier T3
+    /// (`docs/quirks.md`): only `charon::hazmat::ioctl`, behind
+    /// `--cfg charon_hazmat`, makes an [`IoctlCall`], and what the request
+    /// does with its argument is the caller's word, which charon cannot
+    /// check. A request may wait, so it never runs `Inline`: the blocking
+    /// pool runs it, on a registered target, with
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
+    /// (Q11); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// count is the request's return value, as for
+    /// [`RawFcntl`](Self::RawFcntl); a failure is `Uncertain`.
+    RawIoctl {
+        /// The descriptor the request acts on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The request and its argument.
+        call: IoctlCall,
+    },
+    /// Run one io_uring driver command on `target`
+    /// (`IORING_OP_URING_CMD`), an opt-in of tier T3 (`docs/quirks.md`):
+    /// only `charon::hazmat::uring_cmd`, behind `--cfg charon_hazmat`,
+    /// makes a [`UringCmd`], and what the driver does with it is the
+    /// caller's word. io_uring only; [`ErrorKind::Unsupported`] elsewhere.
+    ///
+    /// `buf`, if any, goes in the entry's `addr` and `len`, which the
+    /// command may read and write; it must be writable
+    /// ([`ErrorKind::InvalidInput`] otherwise). The engine keeps it until
+    /// the terminal completion and hands it back with its `len` unchanged.
+    /// The outcome's count is the command's result, as for
+    /// [`RawFcntl`](Self::RawFcntl). A failure and a cancellation are
+    /// `Uncertain`: the driver may have acted.
+    RawUringCmd {
+        /// The descriptor the command acts on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The command.
+        cmd: UringCmd,
+        /// Memory the command may read and write.
+        buf: Option<IoBuf<S, Unsubmitted>>,
+    },
     /// Allocate, zero or free storage for `len` bytes of `target` from
     /// `offset` (`fallocate(2)`). A failure may have allocated part of the
     /// range, so its effect is `Uncertain`, except at the file-size limit
@@ -1109,7 +1184,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// process with `SIGXFSZ`, as for [`Write`](Self::Write). `offset + len` must
     /// not exceed `i64::MAX`. On Apple systems only
     /// [`Allocation::PunchHole`] is available, and the range must be
-    /// aligned to the file system's block size.
+    /// aligned to the file system's block size. FreeBSD offers only
+    /// [`Allocation::Reserve`], through the blocking pool with
+    /// [`Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT`](crate::quirks::Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT).
+    /// That route reports `EFBIG` as [`ErrorKind::LimitReached`] with
+    /// [`FailureEffect::Uncertain`] because part of the range can be backed.
     Fallocate {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,
@@ -1686,6 +1765,24 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::FsSync { target: t, data_only }
             }
+            Self::RawFcntl { target, call } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RawFcntl { target, call });
+                };
+                SyscallOp::RawFcntl { target: t, call }
+            }
+            Self::RawIoctl { target, call } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RawIoctl { target, call });
+                };
+                SyscallOp::RawIoctl { target: t, call }
+            }
+            Self::RawUringCmd { target, cmd, buf } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RawUringCmd { target, cmd, buf });
+                };
+                SyscallOp::RawUringCmd { target: t, cmd, buf }
+            }
             Self::Fallocate { target, offset, len, mode } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::Fallocate { target, offset, len, mode });
@@ -1768,6 +1865,9 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::FsSync { .. }
+            | Self::RawFcntl { .. }
+            | Self::RawIoctl { .. }
+            | Self::RawUringCmd { .. }
             | Self::Fallocate { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit { .. }
@@ -1804,6 +1904,9 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Listen { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. }
+            | Self::RawFcntl { target, .. }
+            | Self::RawIoctl { target, .. }
+            | Self::RawUringCmd { target, .. }
             | Self::Fallocate { target, .. }
             | Self::MemMap { target, .. } => Some(*target),
             // The output: what `splice(2)` and `tee(2)` name first.
@@ -1871,6 +1974,9 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
+            Self::RawUringCmd { .. } => SyscallOpKind::RawUringCmd,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
@@ -1968,6 +2074,15 @@ pub enum Done<S: KernelSource> {
     },
     /// Nothing to return.
     FsSync,
+    /// Nothing to return; the outcome's count is the command's return
+    /// value.
+    RawFcntl,
+    /// Nothing to return; the outcome's count is the request's return
+    /// value.
+    RawIoctl,
+    /// The buffer, if there was one, its `len` unchanged; the outcome's
+    /// count is the command's result.
+    RawUringCmd(Option<IoBuf<S, Completed>>),
     /// Nothing to return.
     Fallocate,
     /// Nothing to return; the outcome counts the bytes moved.
