@@ -2114,13 +2114,6 @@ fn slab_slices_transfer_on_every_primary() {
     }
 }
 
-/// The bytes of a transfer's buffer end.
-#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
-pub(super) fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
-    let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
-    buf.as_slice().to_vec()
-}
-
 /// A buffer and a registered file trade bytes at the file's offset,
 /// as `Write` and `Read`; `len` and the buffer bound the count.
 #[test]
@@ -2142,12 +2135,6 @@ fn transfer_between_a_buffer_and_a_file() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(4), "end of file bounds it");
         assert_eq!(transferred_bytes(done.done), b"char");
     });
-}
-
-pub(super) fn vectored_vec<S: KernelSource>(
-    items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
-) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
-    items.into_iter().collect()
 }
 
 #[test]
@@ -2213,16 +2200,6 @@ fn vectored_readv_writev_across_all_backends() {
 const READINESS: BackendMask = EPOLL;
 #[cfg(kqueue)]
 const READINESS: BackendMask = KQUEUE;
-
-pub(super) fn transfer<'e>(
-    engine: &mut Engine<'e, Heap>,
-    from: Endpoint<'e, Heap>,
-    to: Endpoint<'e, Heap>,
-    len: u32,
-) -> Completion<Heap> {
-    let _ticket = engine.submit(SyscallOp::Transfer { from, to, len }).expect("transfer");
-    only(engine)
-}
 
 pub(super) fn bind(engine: &mut Engine<'_, Heap>, fd: &OwnedFd, address: &str) -> TerminalOutcome {
     let address = address.parse::<core::net::SocketAddr>().expect("address").into();

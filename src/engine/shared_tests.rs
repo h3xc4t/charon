@@ -85,6 +85,29 @@ pub(super) fn read_op<'e, 'fd>(
     SyscallOp::Read { target, buf: IoBuf::new(Heap::new(len)), offset: None }
 }
 
+/// The bytes of a transfer's buffer end.
+#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+pub(super) fn transferred_bytes(done: Done<Heap>) -> Vec<u8> {
+    let Done::Transfer(Some(buf)) = done else { panic!("a buffer end, got {done:?}") };
+    buf.as_slice().to_vec()
+}
+
+pub(super) fn vectored_vec<S: KernelSource>(
+    items: impl IntoIterator<Item = IoBuf<S, Unsubmitted>>,
+) -> heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV> {
+    items.into_iter().collect()
+}
+
+pub(super) fn transfer<'e>(
+    engine: &mut Engine<'e, Heap>,
+    from: Endpoint<'e, Heap>,
+    to: Endpoint<'e, Heap>,
+    len: u32,
+) -> Completion<Heap> {
+    let _ticket = engine.submit(SyscallOp::Transfer { from, to, len }).expect("transfer");
+    only(engine)
+}
+
 #[test]
 fn pending_wakeup_comes_before_idle() {
     each(&ALL, |engine| {
@@ -192,5 +215,28 @@ fn cancelling_a_running_node_ends_its_descendants() {
         }
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(engine.wait().expect("wait").is_none());
+    });
+}
+
+/// A full engine refuses more work as `Busy` and returns it intact; a
+/// freed slot takes the next operation.
+#[test]
+fn a_full_engine_is_busy() {
+    each(&POLLERS, |engine| {
+        let hour = || SyscallOp::Timeout { duration: Duration::from_secs(3600) };
+        let mut tickets = Vec::new();
+        for _ in 0..8 {
+            tickets.push(engine.submit(hour()).expect("room"));
+        }
+        let rejected = engine.submit(hour()).expect_err("full");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        core::assert_matches!(rejected.op, SyscallOp::Timeout { .. });
+        let _canceling = engine.cancel(tickets.pop().expect("eight"));
+        assert_eq!(only(engine).outcome, SKIPPED);
+        tickets.push(engine.submit(hour()).expect("a slot freed"));
+        for ticket in tickets {
+            let _canceling = engine.cancel(ticket);
+            assert_eq!(only(engine).outcome, SKIPPED);
+        }
     });
 }

@@ -271,3 +271,197 @@ fn an_unanswered_lookup_fails_before_the_provider_wait() {
         core::assert_matches!(done.done, Done::ResolveDns { ref buf, .. } if buf.addresses().is_empty());
     });
 }
+
+/// A buffer and a registered file trade bytes at the file's offset, as
+/// `Write` and `Read`; `len` and the buffer bound the count.
+#[test]
+fn transfer_between_a_buffer_and_a_file() {
+    each(&ALL, |engine| {
+        let id = engine.register_as::<Seekable>(scratch_file("transfer", 0)).expect("register");
+        let to = Endpoint::Seekable { file: id, offset: 2 };
+        let done = transfer(engine, Endpoint::Buffer(filled(b"charon")), to, 4);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4), "len bounds it");
+        assert_eq!(transferred_bytes(done.done), b"charon", "the source unchanged");
+
+        let from = Endpoint::Seekable { file: id, offset: 0 };
+        let done = transfer(engine, from, Endpoint::Buffer(IoBuf::new(Heap::new(16))), 64);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(6), "end of file bounds it");
+        assert_eq!(transferred_bytes(done.done), b"\0\0char");
+    });
+}
+
+/// Between two buffers the pool copies: every byte, both buffers back.
+#[test]
+fn transfer_copies_between_buffers() {
+    each(&ALL, |engine| {
+        for len in [0_usize, 5, 1 << 16] {
+            let pattern: Vec<u8> =
+                (0..len).map(|i| u8::try_from(i % 251).expect("below 251")).collect();
+            let from = Endpoint::Buffer(filled(&pattern));
+            let to = Endpoint::Buffer(IoBuf::new(Heap::new(len.saturating_add(8))));
+            let len_u32 = u32::try_from(len).expect("small");
+            let _ticket =
+                engine.submit(SyscallOp::Transfer { from, to, len: len_u32 }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(len_u32));
+            core::assert_matches!(
+                done.done,
+                Done::TransferBuffers { ref from, ref to }
+                    if from.as_slice() == pattern && to.as_slice() == pattern
+            );
+        }
+    });
+}
+
+/// The port's scatter and gather take whole, page-aligned pages; there a
+/// sector-sized segment comes back intact before any I/O.
+#[test]
+fn vectored_direct_round_trip_on_all_primaries() {
+    each(&ALL, |engine| {
+        let id = engine
+            .register_as::<Seekable>(scratch_file("direct-v", FILE_FLAG_NO_BUFFERING))
+            .expect("register Seekable")
+            .id();
+        let align = engine.direct_align(id).expect("lookup").expect("direct");
+        let sector = align.len_align().get().max(align.offset_align().get());
+        let small = vectored_vec([IoBuf::new(
+            Heap::aligned(sector, align.mem_align().get()).expect("aligned heap"),
+        )]);
+        if engine.active_backends().contains(BackendMask::WIN_IOCP)
+            && sector < crate::sys::os::page_size()
+        {
+            let rejected = engine
+                .submit(SyscallOp::ReadvDirect { target: id.into(), bufs: small, offset: 0 })
+                .expect_err("not a whole page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            core::assert_matches!(rejected.op, SyscallOp::ReadvDirect { ref bufs, .. } if bufs.len() == 1);
+        }
+        let chunk = crate::sys::os::page_size().max(sector);
+        let aligned = |byte: u8| {
+            let mut buf = IoBuf::new(Heap::aligned(chunk, chunk).expect("aligned heap"));
+            buf.fill_from(&vec![byte; chunk]);
+            buf
+        };
+        let total = TerminalOutcome::Completed(u32::try_from(2 * chunk).expect("fits u32"));
+        let bufs = vectored_vec([aligned(1), aligned(2)]);
+        let _ticket = engine
+            .submit(SyscallOp::WritevDirect { target: id.into(), bufs, offset: 0 })
+            .expect("submit WritevDirect");
+        assert_eq!(only(engine).outcome, total);
+
+        let empty = || IoBuf::new(Heap::aligned(chunk, chunk).expect("aligned"));
+        let bufs = vectored_vec([empty(), empty()]);
+        let _ticket = engine
+            .submit(SyscallOp::ReadvDirect { target: id.into(), bufs, offset: 0 })
+            .expect("submit ReadvDirect");
+        let done = only(engine);
+        assert_eq!(done.outcome, total);
+        let Done::ReadvDirect(bufs) = done.done else { panic!("expected Done::ReadvDirect") };
+        let bytes: Vec<u8> = bufs.iter().flat_map(|buf| buf.as_slice().iter().copied()).collect();
+        assert_eq!(bytes, [vec![1; chunk], vec![2; chunk]].concat());
+    });
+}
+
+#[test]
+fn fs_sync_flushes_a_registered_file() {
+    each(&ALL, |engine| {
+        let id = engine.register(scratch_file("sync", 0)).expect("register").id();
+        let _ticket = engine.submit(write_at(id.into(), b"obol", 0)).expect("submit write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        for data_only in [false, true] {
+            let _ticket =
+                engine.submit(SyscallOp::FsSync { target: id.into(), data_only }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "data_only {data_only}");
+            core::assert_matches!(done.done, Done::FsSync);
+        }
+    });
+}
+
+/// Windows charges a commit up front, so it needs no opt-in: committed
+/// granules carry transfers, and a decommit frees them.
+#[test]
+fn committed_granules_carry_transfers_and_decommit() {
+    let pattern: Vec<u8> = (0..1_u32 << 16).map(|i| (i % 251).to_le_bytes()[0]).collect();
+    for &backends in &ALL {
+        let reservation = Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4)
+            .expect("reserve");
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let region = engine.register_reservation(&reservation).expect("register");
+            let range =
+                VmRange { region, first: 0, count: core::num::NonZeroU32::new(2).expect("two") };
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("commit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(reservation.is_committed(0) && reservation.is_committed(1));
+
+            let file = engine.register(scratch_file("granules", 0)).expect("register").id();
+            let mut source = IoBuf::new(reservation.take(0).expect("committed"));
+            source.fill_from(&pattern);
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: file.into(), buf: source, offset: Some(0) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1 << 16));
+            let sink = IoBuf::new(reservation.take(1).expect("committed"));
+            let _ticket = engine
+                .submit(SyscallOp::Read { target: file.into(), buf: sink, offset: Some(0) })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16));
+            let Done::Read(sink) = done.done else { panic!("not a read") };
+            assert!(sink.as_slice() == pattern.as_slice(), "{backends:?}");
+            drop(sink);
+
+            let _ticket = engine.submit(SyscallOp::VmDecommit { range }).expect("decommit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+        })
+        .expect("engine");
+    }
+}
+
+/// A real Ctrl-Break ends a `SignalWait` on the port, which takes it in
+/// place of ending the process. The test runs itself again in a new
+/// process group, so the event reaches that child alone.
+#[test]
+fn a_console_break_ends_a_signal_wait() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    use crate::op::{AnySignal, Signal, SignalSet};
+
+    const CHILD: &str = "CHARON_TEST_CONSOLE_BREAK_CHILD";
+    const NAME: &str = "engine::windows_tests::a_console_break_ends_a_signal_wait";
+    let quit = SignalSet::of(Signal::Quit);
+    if std::env::var_os(CHILD).is_some() {
+        PCB.block_signals(quit).expect("block Ctrl-Break");
+        each(&POLLERS, |engine| {
+            let buf = SignalBuf::new(quit).expect("buffer");
+            let _ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("submit");
+            let mut out = std::io::stdout();
+            out.write_all(b"ready\n").and_then(|()| out.flush()).expect("report ready");
+            let done = only(engine);
+            done.outcome.to_result().expect("a signal");
+            let Done::SignalWait { info, .. } = done.done else { panic!("a signal wait") };
+            assert_eq!(info.map(|info| info.signal), Some(AnySignal::Standard(Signal::Quit)));
+        });
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([NAME, "--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    let stdout = child.stdout.take().expect("piped");
+    let mut lines = std::io::BufReader::new(stdout).lines().map_while(Result::ok);
+    assert!(lines.any(|line| line == "ready"), "the child reported its wait");
+    // SAFETY: plain call; the child leads its own process group.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+    assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+    // Keep reading, so the child can report and exit.
+    let rest: Vec<String> = lines.collect();
+    assert!(child.wait().expect("wait for child").success(), "{rest:?}");
+}
