@@ -1270,6 +1270,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::RenameAt { .. }
         | Done::FsSync
         | Done::RawFcntl
+        | Done::RawIoctl
         | Done::Fallocate
         | Done::Splice
         | Done::Tee
@@ -3196,6 +3197,8 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 
 mod copies;
 mod handoffs;
+#[cfg(charon_hazmat)]
+mod hazmat;
 mod raw_fcntl;
 mod repeaters;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]

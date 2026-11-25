@@ -209,18 +209,13 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-Implement the remaining raw descriptor controls. `RawFcntl` for commands
-in `src/sys/fcntl.rs` is built (T2, see [options](options.md#raw-controls)).
-Use typed operations for results available across platforms.
+Implement the remaining raw descriptor control, T3 `RawUringCmd` via
+`IORING_OP_URING_CMD`. Retain its buffer through terminal completion.
+Report `Unsupported` on other backends. `RawFcntl` and `RawIoctl` are
+built (see [options](options.md#raw-controls)). Use typed operations for
+results available across platforms.
 
-1. Gate unknown fcntl commands and `RawIoctl` behind unsafe T3 APIs in
-   `charon::hazmat` and `--cfg charon_hazmat`. Document their unverified
-   contracts and the unsafe boundary. Run Clippy and cross-target checks
-   with the gate enabled.
-2. Implement T3 `RawUringCmd` via `IORING_OP_URING_CMD`. Retain its buffer
-   through terminal completion. Report `Unsupported` on other backends.
-
-Test each stage on every applicable Linux primary and type-check kqueue and IOCP.
+Test it on io_uring and type-check kqueue and IOCP.
 
 - Extend typed socket families, ancillary messages and cross-process handle
   transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension

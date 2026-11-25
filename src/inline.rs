@@ -72,6 +72,7 @@ impl Inline {
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
             | Request::FsSync { .. }
+            | Request::RawIoctl { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }
             | Request::Tee { .. }
@@ -225,6 +226,7 @@ impl Driver for Inline {
             | Request::ResolveDns { .. }
             // One that can wait goes to the pool, behind Q10.
             | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
             | Request::FsSync { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

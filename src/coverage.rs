@@ -352,7 +352,7 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
     matches!(
         (kind, backend),
         (SyscallOpKind::SignalWait, Backend::DarwinKqueue)
-            | (SyscallOpKind::ResolveDns, Backend::BlockingPool)
+            | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
         && matches!(os, Os::Apple | Os::Bsd))
 }
@@ -451,7 +451,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
         // that can wait needs Q10 (T1, P8).
-        (K::RawFcntl, B::Inline | B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T2)),
+        (K::RawFcntl, B::Inline) if os.is_unix() => Some(built(OptInTier::T2)),
+        // A command outside the table, or any `ioctl(2)` request, on the
+        // caller's unverified word (`charon::hazmat`, T3); on the pool
+        // only, behind Q10. Windows' `DeviceIoControl` is planned.
+        (K::RawFcntl | K::RawIoctl, B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T3)),
+        (K::RawIoctl, B::BlockingPool) => Some(planned(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {

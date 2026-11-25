@@ -812,6 +812,7 @@ impl DriverTrait for Driver<'_> {
             // creation, shutdown and path operations would need the pool.
             Request::FsSync { .. }
             | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
             | Request::SendZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

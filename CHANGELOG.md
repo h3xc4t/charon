@@ -66,7 +66,10 @@ pushed (docs/releasing.md).
   charon's per-system table on a registered or borrowed descriptor,
   `FcntlCall` checked at submit; commands that change engine state are
   refused. Commands that can wait run on the pool only with
-  `Quirks::FCNTL_MAY_BLOCK` (Q10).
+  `Quirks::RAW_CONTROL_MAY_BLOCK` (Q10).
+- `charon::hazmat` behind `--cfg charon_hazmat` (opt-in tier T3,
+  unverified): `unchecked_fcntl` for commands outside the table and
+  `ioctl` for `SyscallOp::RawIoctl`, both on the pool only, with Q10.
 - Kani proofs of the bookkeeping (61 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)

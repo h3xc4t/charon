@@ -149,7 +149,7 @@ fn commands_that_can_wait_need_the_opt_in() {
         assert_eq!(rejected_with(engine, call, id.into()), ErrorKind::Unsupported);
     });
     for backends in ALL {
-        let config = config(backends).with_quirks(Quirks::FCNTL_MAY_BLOCK);
+        let config = config(backends).with_quirks(Quirks::RAW_CONTROL_MAY_BLOCK);
         Engine::scope(&PCB, &config, |engine| {
             let file = scratch_file();
             // A second open file description of the same file.

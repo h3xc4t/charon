@@ -836,6 +836,7 @@ pub(crate) fn perform_blocking(
             0
         }
         Request::RawFcntl { call, .. } => return raw_fcntl(fd, call),
+        Request::RawIoctl { call, .. } => return raw_ioctl(fd, call),
         #[cfg(target_os = "linux")]
         Request::Fallocate { offset, len, mode, .. } => {
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
@@ -964,25 +965,56 @@ pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<
 fn raw_fcntl(fd: BorrowedFd<'_>, call: super::fcntl::RawCall) -> Result<u32, Error> {
     use std::os::fd::AsRawFd;
 
-    use super::fcntl::Third;
+    use super::fcntl::RawArg;
 
     let fd = fd.as_raw_fd();
     let result = match call.third {
         // SAFETY: `fd` is borrowed for the call; the table gives this
         // command no argument.
-        Third::Void => unsafe { libc::fcntl(fd, call.cmd) },
+        RawArg::Void => unsafe { libc::fcntl(fd, call.cmd) },
         // SAFETY: as above; the table gives this command an integer.
-        Third::Int(value) => unsafe { libc::fcntl(fd, call.cmd, value) },
+        RawArg::Int(value) => unsafe { libc::fcntl(fd, call.cmd, value) },
         // SAFETY: as above; the table checked the memory's direction and
         // length against the command, and `FcntlCall::pointer`'s caller
         // keeps it valid until the terminal completion, which this call
         // precedes.
-        Third::Ptr(ptr) => unsafe { libc::fcntl(fd, call.cmd, ptr.as_ptr()) },
+        RawArg::Ptr(ptr) => unsafe { libc::fcntl(fd, call.cmd, ptr.as_ptr()) },
     };
     if result == -1 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(result.cast_unsigned())
+}
+
+/// Runs a request `charon::hazmat::ioctl`'s caller vouched for, returning
+/// its result as `u32`.
+#[cfg(any(target_os = "linux", kqueue))]
+fn raw_ioctl(fd: BorrowedFd<'_>, call: super::fcntl::RawIoctlCall) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd;
+
+    use super::fcntl::RawArg;
+
+    let fd = fd.as_raw_fd();
+    let result = match call.arg {
+        // SAFETY: `fd` is borrowed for the call; what the request does with
+        // its argument is `charon::hazmat::ioctl`'s caller's word.
+        RawArg::Void => unsafe { libc::ioctl(fd, call.request) },
+        // SAFETY: as above.
+        RawArg::Int(value) => unsafe { libc::ioctl(fd, call.request, value) },
+        // SAFETY: as above; the caller keeps the memory valid until the
+        // terminal completion, which this call precedes.
+        RawArg::Ptr(ptr) => unsafe { libc::ioctl(fd, call.request, ptr.as_ptr()) },
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(result.cast_unsigned())
+}
+
+/// No `ioctl(2)` binding on this system.
+#[cfg(not(any(target_os = "linux", kqueue)))]
+fn raw_ioctl(_fd: BorrowedFd<'_>, _call: super::fcntl::RawIoctlCall) -> Result<u32, Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// No `fcntl(2)` binding on this system; nothing reaches it, since the
@@ -2065,6 +2097,7 @@ pub(crate) fn perform_ready(
         Request::Send { buf, .. } => send_nowait(fd, buf)?,
         Request::FsSync { .. }
         | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
         | Request::ReadvDirect { .. }

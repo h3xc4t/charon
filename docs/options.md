@@ -293,9 +293,10 @@ engine can wait on, and wait for a spawn operation.
 ## Raw controls
 
 On a socket or file charon holds, the caller has no descriptor. The raw
-control operations require the gates below. `RawFcntl` with a command in
-the table is built (`SyscallOp::RawFcntl`, `FcntlCall`); the other routes
-are planned and return `Unsupported`.
+control operations require the gates below. `RawFcntl` (`FcntlCall`,
+`charon::hazmat::unchecked_fcntl` for commands outside the table) and
+`RawIoctl` (`charon::hazmat::ioctl`) are built; `RawUringCmd` is planned
+and returns `Unsupported`.
 
 | Operation | Tier | Gate | Why |
 |---|---|---|---|
@@ -314,7 +315,8 @@ are planned and return `Unsupported`.
   obligation.
 - **Blocking commands** (`F_SETLKW`, any command not in the table)
   never run `Inline`; they reach the pool only behind
-  `Quirks::FCNTL_MAY_BLOCK` (P8), on a registered target.
+  `Quirks::RAW_CONTROL_MAY_BLOCK` (P8), on a registered target. So does
+  every `RawIoctl` request.
 
 What a raw control reaches on several systems is a typed, safe
 operation or setup instead, in the tiers above:

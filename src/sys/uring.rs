@@ -987,6 +987,7 @@ impl<'env> Driver<'env> {
             // `fcntl(2)` has no opcode.
             Request::ResolveDns { .. }
             | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
             | Request::Vm { .. }
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
@@ -1688,6 +1689,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1757,6 +1759,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::CopyFileRange
         // No opcode; `Inline` or the pool calls `fcntl(2)`.
         | K::RawFcntl
+        | K::RawIoctl
         // A CPU copy: `Inline` or the pool.
         | K::MemCopy
         // Lowered at submit to one of the kinds above.
@@ -1850,6 +1853,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Close { .. }
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1929,6 +1933,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
         | Request::CopyFileRange { .. }
         | Request::MemCopy { .. }
         | Request::MemAdvise { .. }

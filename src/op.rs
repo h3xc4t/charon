@@ -11,7 +11,7 @@ use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
-pub use crate::sys::fcntl::{FcntlAccess, FcntlCall};
+pub use crate::sys::fcntl::{FcntlAccess, FcntlCall, IoctlCall, RawArg};
 use crate::vm::{VmRange, Vouch};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -160,6 +160,8 @@ flat_enum! {
         /// Run an `fcntl(2)` command from charon's per-system table on a
         /// descriptor.
         RawFcntl,
+        /// Run an `ioctl(2)` request on a descriptor (`charon::hazmat`).
+        RawIoctl,
     }
 }
 
@@ -1119,7 +1121,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// A command that cannot wait runs `Inline`, during `submit`. One that
     /// can (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) runs only on
     /// the blocking pool, on a registered target, with
-    /// [`Quirks::FCNTL_MAY_BLOCK`](crate::quirks::Quirks::FCNTL_MAY_BLOCK)
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
     /// (Q10); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
     /// count is the command's return value, as `u32`
     /// ([`u32::cast_signed`] gives back a negative one, such as a process
@@ -1131,6 +1133,22 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The command and its argument.
         call: FcntlCall,
+    },
+    /// Run one `ioctl(2)` request on `target`, an opt-in of tier T3
+    /// (`docs/quirks.md`): only `charon::hazmat::ioctl`, behind
+    /// `--cfg charon_hazmat`, makes an [`IoctlCall`], and what the request
+    /// does with its argument is the caller's word, which charon cannot
+    /// check. A request may wait, so it never runs `Inline`: the blocking
+    /// pool runs it, on a registered target, with
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`](crate::quirks::Quirks::RAW_CONTROL_MAY_BLOCK)
+    /// (Q10); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// count is the request's return value, as for
+    /// [`RawFcntl`](Self::RawFcntl); a failure is `Uncertain`.
+    RawIoctl {
+        /// The descriptor the request acts on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The request and its argument.
+        call: IoctlCall,
     },
     /// Allocate, zero or free storage for `len` bytes of `target` from
     /// `offset` (`fallocate(2)`). A failure may have allocated part of the
@@ -1723,6 +1741,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RawFcntl { target: t, call }
             }
+            Self::RawIoctl { target, call } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RawIoctl { target, call });
+                };
+                SyscallOp::RawIoctl { target: t, call }
+            }
             Self::Fallocate { target, offset, len, mode } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::Fallocate { target, offset, len, mode });
@@ -1806,6 +1830,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::UnlinkAt { .. }
             | Self::FsSync { .. }
             | Self::RawFcntl { .. }
+            | Self::RawIoctl { .. }
             | Self::Fallocate { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit { .. }
@@ -1843,6 +1868,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. }
             | Self::RawFcntl { target, .. }
+            | Self::RawIoctl { target, .. }
             | Self::Fallocate { target, .. }
             | Self::MemMap { target, .. } => Some(*target),
             // The output: what `splice(2)` and `tee(2)` name first.
@@ -1911,6 +1937,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
+            Self::RawIoctl { .. } => SyscallOpKind::RawIoctl,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
@@ -2011,6 +2038,9 @@ pub enum Done<S: KernelSource> {
     /// Nothing to return; the outcome's count is the command's return
     /// value.
     RawFcntl,
+    /// Nothing to return; the outcome's count is the request's return
+    /// value.
+    RawIoctl,
     /// Nothing to return.
     Fallocate,
     /// Nothing to return; the outcome counts the bytes moved.

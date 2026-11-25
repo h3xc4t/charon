@@ -153,23 +153,24 @@ bitflags! {
         /// (P10). No effect on other systems.
         const OPEN_MAY_MODIFY_AT_FD_LIMIT = 1 << 7;
 
-        /// Q10: an `fcntl(2)` command that can wait may run on the pool
+        /// Q10: a raw control that can wait may run on the pool
         /// (`docs/quirks.md`).
         ///
         /// [`SyscallOp::RawFcntl`](crate::op::SyscallOp::RawFcntl) runs a
         /// command that cannot wait `Inline`. One that can (`F_SETLKW`,
         /// `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) waits as long as another
-        /// holder keeps its lock, and the blocking pool promises to take no
-        /// work that can block indefinitely (P8), so by default it is
-        /// refused with
+        /// holder keeps its lock; a command outside the table and every
+        /// [`RawIoctl`](crate::op::SyscallOp::RawIoctl) request are taken
+        /// to wait. The blocking pool promises to take no work that can
+        /// block indefinitely (P8), so by default they are refused with
         /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
         ///
-        /// With this flag the pool runs it, on a registered target only. A
-        /// command that waits holds one pool worker for as long as it
+        /// With this flag the pool runs them, on a registered target only.
+        /// A call that waits holds one pool worker for as long as it
         /// waits, cancelling it has an effect only before a worker starts
         /// it, and the engine's teardown waits for it to return. No effect
-        /// on Windows, which has no `fcntl(2)`.
-        const FCNTL_MAY_BLOCK = 1 << 8;
+        /// on Windows, which has neither call.
+        const RAW_CONTROL_MAY_BLOCK = 1 << 8;
     }
 }
 

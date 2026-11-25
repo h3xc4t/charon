@@ -39,9 +39,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 | `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
-| `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`) on the blocking pool (Q10) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::FCNTL_MAY_BLOCK`; built on the Unix pool, registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
-| `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | Planned |
-| `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | Planned |
+| `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q10) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool, registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
+| `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q10, on a registered target; tested on every Linux primary (`hazmat`) |
+| `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | `charon::hazmat::ioctl` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawIoctl`; pool only behind Q10, on a registered target; built on Unix, tested on every Linux primary (`hazmat`); Windows (`DeviceIoControl`) planned |
 | `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | Planned |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
@@ -573,16 +573,18 @@ detach/adopt, parcel drop and borrowed accepts have tests. Kani proves
   cached `Read`, `Write`, `Transfer`, and cached seekable graph transfers
   with `InvalidInput` so callers cannot bypass `DirectAlign` validation.
 
-## Q10: an `fcntl(2)` command may wait for another lock holder
+## Q10: a raw control may wait for another party
 
 `F_SETLKW`, `F_OFD_SETLKW` and Apple's `F_FULLFSYNC` and `F_BARRIERFSYNC`
 can wait without bound: a lock is released only when its holder lets go.
-The table marks them as able to wait, so they never run `Inline`.
+The table marks them as able to wait, so they never run `Inline`. A
+command outside the table and any `ioctl(2)` request are taken to wait.
+Raw controls go through `RawFcntl` and `RawIoctl`.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
-| Refuse (default) | No backend takes the command: `Unsupported`, returned intact | No waiting locks through the engine |
-| `Quirks::FCNTL_MAY_BLOCK` | The pool runs the command on a registered target | A command that waits holds a worker, cannot be stopped once running, and holds up teardown |
+| Refuse (default) | No backend takes the call: `Unsupported`, returned intact | No waiting locks, unknown commands or `ioctl` requests through the engine |
+| `Quirks::RAW_CONTROL_MAY_BLOCK` | The pool runs the call on a registered target | A command that waits holds a worker, cannot be stopped once running, and holds up teardown |
 
 The pool takes `RawFcntl` only on a registered target and calls it on the
 engine's own descriptor. A borrowed one would be duplicated, and closing

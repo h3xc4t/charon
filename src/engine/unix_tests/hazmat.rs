@@ -1,0 +1,84 @@
+//! `charon::hazmat` (T3): `RawIoctl` and `fcntl(2)` commands outside the
+//! table run only on the pool, on a registered target, with Q10.
+
+use super::*;
+
+use crate::hazmat;
+use crate::op::{FcntlCall, RawArg};
+use core::ptr::NonNull;
+use std::io::Write as _;
+
+const UNKNOWN: libc::c_int = 0x7fff_0000;
+
+fn hazmat_engines(test: impl Fn(&mut Engine<'_, Heap>)) {
+    for backends in ALL {
+        let config = config(backends).with_quirks(Quirks::RAW_CONTROL_MAY_BLOCK);
+        Engine::scope(&PCB, &config, |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            test(engine);
+        })
+        .expect("engine");
+    }
+}
+
+/// `FIONREAD` counts the bytes waiting on a socket.
+#[test]
+fn ioctl_requests_run_on_the_pool_with_the_opt_in() {
+    each(&ALL, |engine| {
+        assert!(!engine.supports(SyscallOpKind::RawIoctl));
+        let (_left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let id = engine.register(right).expect("register");
+        // SAFETY: no pointer argument.
+        let call = unsafe { hazmat::ioctl(libc::FIONREAD, RawArg::Void) };
+        let rejected =
+            engine.submit(SyscallOp::RawIoctl { target: id.into(), call }).expect_err("refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+    });
+    hazmat_engines(|engine| {
+        assert!(engine.supports(SyscallOpKind::RawIoctl));
+        let (mut left, right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        left.write_all(b"styx").expect("write");
+        let id = engine.register(right).expect("register");
+        let mut waiting: libc::c_int = 0;
+        let arg = RawArg::Ptr(NonNull::from(&mut waiting).cast());
+        // SAFETY: `FIONREAD` writes one `int`, and `waiting` lives, unread,
+        // until the completion below.
+        let call = unsafe { hazmat::ioctl(libc::FIONREAD, arg) };
+        let _ticket =
+            engine.submit(SyscallOp::RawIoctl { target: id.into(), call }).expect("submit");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(done.done, Done::RawIoctl);
+        assert_eq!(waiting, 4);
+    });
+}
+
+/// A command outside the table: refused without the caller's word or
+/// without Q10, run (and failed by the kernel) with both.
+#[test]
+fn unknown_fcntl_commands_need_the_word_and_the_opt_in() {
+    each(&ALL, |engine| {
+        let id = engine.register(scratch_file()).expect("register");
+        // SAFETY: the kernel rejects the command without reading anything.
+        let call = unsafe { hazmat::unchecked_fcntl(FcntlCall::void(UNKNOWN)) };
+        let rejected =
+            engine.submit(SyscallOp::RawFcntl { target: id.into(), call }).expect_err("refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported, "taken to wait");
+    });
+    hazmat_engines(|engine| {
+        let file = scratch_file();
+        // Negative control: without the word, the table refuses it.
+        let call = FcntlCall::void(UNKNOWN);
+        let borrowed = TargetDescriptor::Borrowed(file.as_fd());
+        let rejected =
+            engine.submit(SyscallOp::RawFcntl { target: borrowed, call }).expect_err("refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let id = engine.register(file).expect("register");
+        // SAFETY: as above.
+        let call = unsafe { hazmat::unchecked_fcntl(FcntlCall::void(UNKNOWN)) };
+        let _ticket =
+            engine.submit(SyscallOp::RawFcntl { target: id.into(), call }).expect("submit");
+        let TerminalOutcome::Failed { error, .. } = only(engine).outcome else { panic!("ran") };
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    });
+}

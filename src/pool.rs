@@ -134,6 +134,11 @@ enum Work {
         call: sys::fcntl::RawCall,
         may_block: bool,
     },
+    /// As for `RawFcntl`.
+    RawIoctl {
+        descriptor: HeldDescriptor,
+        call: sys::fcntl::RawIoctlCall,
+    },
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Fallocate {
         descriptor: HeldDescriptor,
@@ -390,7 +395,7 @@ impl Work {
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
                 self.run_on_descriptor(local)
             }
-            Self::RawFcntl { .. } => self.run_on_descriptor(local),
+            Self::RawFcntl { .. } | Self::RawIoctl { .. } => self.run_on_descriptor(local),
         }
     }
 
@@ -438,6 +443,9 @@ impl Work {
             }
             Self::RawFcntl { ref descriptor, call, may_block } => {
                 (descriptor, Request::RawFcntl { target: target(descriptor), call, may_block })
+            }
+            Self::RawIoctl { ref descriptor, call } => {
+                (descriptor, Request::RawIoctl { target: target(descriptor), call })
             }
             #[cfg(unix)]
             Self::Socket { .. }
@@ -597,6 +605,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Listen { .. }
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
+        | Request::RawIoctl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -782,23 +791,26 @@ impl<'env> Pool<'env> {
         }
     }
 
-    /// The job for an `fcntl(2)` command, or `None` where the pool does not
-    /// run it: one that can wait without [`Quirks::FCNTL_MAY_BLOCK`] (Q10,
-    /// P8), and any on a borrowed descriptor, whose duplicate's close would
-    /// release the process's record locks on the file.
-    fn fcntl_work(
+    /// Whether the pool takes raw controls that may wait: on Unix, with
+    /// [`Quirks::RAW_CONTROL_MAY_BLOCK`] (Q10, P8).
+    const fn raw_may_block(&self) -> bool {
+        cfg!(unix) && self.quirks.contains(Quirks::RAW_CONTROL_MAY_BLOCK)
+    }
+
+    /// The descriptor for a raw control (`fcntl(2)`, `ioctl(2)`), or `None`
+    /// where the pool does not run it: one that can wait without
+    /// [`raw_may_block`](Self::raw_may_block), and any on a borrowed
+    /// descriptor, whose duplicate's close would release the process's
+    /// record locks on the file.
+    fn raw_control(
         &self,
         target: Target<'_>,
-        call: sys::fcntl::RawCall,
         may_block: bool,
-    ) -> Option<Result<Work, Error>> {
-        if !cfg!(unix)
-            || target.registered.is_none()
-            || (may_block && !self.quirks.contains(Quirks::FCNTL_MAY_BLOCK))
-        {
+    ) -> Option<Result<HeldDescriptor, Error>> {
+        if !cfg!(unix) || target.registered.is_none() || (may_block && !self.raw_may_block()) {
             return None;
         }
-        Some(target.persist().map(|descriptor| Work::RawFcntl { descriptor, call, may_block }))
+        Some(target.persist())
     }
 
     /// Hands `work` to the workers if there is any: `None` declines, an
@@ -896,6 +908,7 @@ impl Driver for Pool<'_> {
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
+            || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
     }
 
     #[expect(
@@ -953,7 +966,16 @@ impl Driver for Pool<'_> {
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
             Request::RawFcntl { target, call, may_block } => {
-                return self.offer(cookie, self.fcntl_work(target, call, may_block));
+                let work = self.raw_control(target, may_block).map(|held| {
+                    held.map(|descriptor| Work::RawFcntl { descriptor, call, may_block })
+                });
+                return self.offer(cookie, work);
+            }
+            Request::RawIoctl { target, call } => {
+                let work = self
+                    .raw_control(target, true)
+                    .map(|held| held.map(|descriptor| Work::RawIoctl { descriptor, call }));
+                return self.offer(cookie, work);
             }
             #[cfg(target_os = "freebsd")]
             Request::OpenAt { disposition, .. }
@@ -1037,7 +1059,8 @@ impl Driver for Pool<'_> {
             | Request::MemCopy { .. }
             | Request::MemAdvise { .. }
             | Request::Vm { .. }
-            | Request::RawFcntl { .. } => {
+            | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. } => {
                 return Start::Declined;
             }
             Request::Timeout { .. }
