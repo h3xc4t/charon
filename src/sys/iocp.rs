@@ -811,6 +811,7 @@ impl DriverTrait for Driver<'_> {
             // AcceptEx and ConnectEx are not wired up yet; socket
             // creation, shutdown and path operations would need the pool.
             Request::FsSync { .. }
+            | Request::RawFcntl { .. }
             | Request::SendZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

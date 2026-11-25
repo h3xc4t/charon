@@ -190,9 +190,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     match (backend, os) {
         (Backend::Inline, _) => {
             let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
-            // A socket with a setup, and `bind` and `listen` on IP sockets.
+            // A socket with a setup, `bind` and `listen` on IP sockets, and
+            // `fcntl(2)` commands that cannot wait.
             if os.is_unix() {
-                set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]))
+                set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen, K::RawFcntl]))
             } else {
                 set
             }
@@ -297,6 +298,7 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::MkdirAt,
             K::UnlinkAt,
             K::RenameAt,
+            K::RawFcntl,
         ]));
     }
     set
@@ -330,12 +332,13 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
 
 /// Routing-table entries whose mechanism the backend lacks: they are
 /// listed so that an opt-in could use them, not because a contract-keeping
-/// route exists. The pool cannot send or receive without copying.
-const fn mechanism_absent(kind: SyscallOpKind, backend: Backend) -> bool {
+/// route exists. The pool cannot send or receive without copying; Windows
+/// has no `fcntl(2)`.
+const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
     matches!(
         (kind, backend),
         (SyscallOpKind::SendZeroCopy | SyscallOpKind::RecvZeroCopy, Backend::BlockingPool)
-    )
+    ) || (matches!(kind, SyscallOpKind::RawFcntl) && !os.is_unix())
 }
 
 /// Routing-table entries whose mechanism the backend has, where every
@@ -445,6 +448,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // maps, planned elsewhere; granules poisoned at the map-count
         // limit where the reservation cannot be named (Q7: T1, P10), built.
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
+        // An `fcntl(2)` command from the table whose argument memory the
+        // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
+        // that can wait needs Q10 (T1, P8).
+        (K::RawFcntl, B::Inline | B::BlockingPool) if os.is_unix() => Some(built(OptInTier::T2)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
@@ -458,7 +465,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
 #[must_use]
 pub const fn cell(kind: SyscallOpKind, backend: Backend, os: Os) -> Cell {
     let opt_in = opt_in(kind, backend, os);
-    let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend);
+    let routed = capable(kind).contains(backend.mask()) && !mechanism_absent(kind, backend, os);
     let route = if routed && native(backend, os).contains(kind) {
         Route::Native
     } else if routed && !refused_by_default(kind, backend, os) {
@@ -503,7 +510,7 @@ const fn check_native(os: Os) {
             let mask = backend.mask();
             assert!(!set.contains(*kind) || DRIVERS.contains(mask), "no driver");
             assert!(!set.contains(*kind) || capable(*kind).contains(mask), "not routed");
-            assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend), "no mechanism");
+            assert!(!set.contains(*kind) || !mechanism_absent(*kind, *backend, os), "no mechanism");
             assert!(!set.contains(*kind) || !refused_by_default(*kind, *backend, os), "refused");
             kinds = rest;
         }

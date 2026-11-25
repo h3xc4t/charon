@@ -723,6 +723,13 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         data_only: bool,
     },
+    /// A command `fcntl::admit` accepted at submit; `may_block` is the
+    /// table's word on whether it can wait.
+    RawFcntl {
+        target: Target<'a>,
+        call: fcntl::RawCall,
+        may_block: bool,
+    },
     Fallocate {
         target: Target<'a>,
         #[cfg_attr(
@@ -925,6 +932,7 @@ impl<'a> Request<'a> {
             | Self::RenameAt { .. }
             | Self::SendZeroCopy { .. }
             | Self::FsSync { .. }
+            | Self::RawFcntl { .. }
             | Self::Fallocate { .. }
             | Self::Splice { .. }
             | Self::Tee { .. }
@@ -972,6 +980,7 @@ impl<'a> Request<'a> {
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,

@@ -44,6 +44,7 @@ fn sockets_send_and_receive() {
                 | Done::UnlinkAt(_)
                 | Done::RenameAt { .. }
                 | Done::FsSync
+                | Done::RawFcntl
                 | Done::Fallocate
                 | Done::Splice
                 | Done::Tee

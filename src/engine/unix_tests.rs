@@ -1269,6 +1269,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::UnlinkAt(_)
         | Done::RenameAt { .. }
         | Done::FsSync
+        | Done::RawFcntl
         | Done::Fallocate
         | Done::Splice
         | Done::Tee
@@ -3195,6 +3196,7 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 
 mod copies;
 mod handoffs;
+mod raw_fcntl;
 mod repeaters;
 #[cfg(any(not(target_vendor = "apple"), darwin_msg_nosignal))]
 mod socket_sends;

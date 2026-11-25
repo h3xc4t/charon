@@ -127,6 +127,13 @@ enum Work {
         descriptor: HeldDescriptor,
         data_only: bool,
     },
+    /// Always the registered descriptor itself: closing a duplicate would
+    /// release the process's record locks on the file (`F_SETLK`).
+    RawFcntl {
+        descriptor: HeldDescriptor,
+        call: sys::fcntl::RawCall,
+        may_block: bool,
+    },
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     Fallocate {
         descriptor: HeldDescriptor,
@@ -383,6 +390,7 @@ impl Work {
             Self::Readv { .. } | Self::Writev { .. } | Self::Shutdown { .. } => {
                 self.run_on_descriptor(local)
             }
+            Self::RawFcntl { .. } => self.run_on_descriptor(local),
         }
     }
 
@@ -427,6 +435,9 @@ impl Work {
             #[cfg(unix)]
             Self::Shutdown { ref descriptor, how } => {
                 (descriptor, Request::Shutdown { target: target(descriptor), how })
+            }
+            Self::RawFcntl { ref descriptor, call, may_block } => {
+                (descriptor, Request::RawFcntl { target: target(descriptor), call, may_block })
             }
             #[cfg(unix)]
             Self::Socket { .. }
@@ -585,6 +596,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Bind { .. }
         | Request::Listen { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -632,7 +644,9 @@ struct Job {
 }
 
 // SAFETY: the raw buffer and path pointers inside `Work` refer to memory
-// the engine keeps alive and untouched until the job's result is reported.
+// the engine keeps alive and untouched until the job's result is reported;
+// a `RawFcntl` argument is the caller's, kept so by `FcntlCall::pointer`'s
+// contract, until the terminal completion that follows the report.
 // The `KernelSource` contract allows a buffer's address to be passed to
 // the kernel from any thread, and a `KernelPath` is `Send` and `Sync`.
 unsafe impl Send for Job {}
@@ -768,6 +782,25 @@ impl<'env> Pool<'env> {
         }
     }
 
+    /// The job for an `fcntl(2)` command, or `None` where the pool does not
+    /// run it: one that can wait without [`Quirks::FCNTL_MAY_BLOCK`] (Q10,
+    /// P8), and any on a borrowed descriptor, whose duplicate's close would
+    /// release the process's record locks on the file.
+    fn fcntl_work(
+        &self,
+        target: Target<'_>,
+        call: sys::fcntl::RawCall,
+        may_block: bool,
+    ) -> Option<Result<Work, Error>> {
+        if !cfg!(unix)
+            || target.registered.is_none()
+            || (may_block && !self.quirks.contains(Quirks::FCNTL_MAY_BLOCK))
+        {
+            return None;
+        }
+        Some(target.persist().map(|descriptor| Work::RawFcntl { descriptor, call, may_block }))
+    }
+
     /// Hands `work` to the workers if there is any: `None` declines, an
     /// error from preparing it rejects.
     fn offer(&self, cookie: CompletionCookie, work: Option<Result<Work, Error>>) -> Start {
@@ -862,6 +895,7 @@ impl Driver for Pool<'_> {
             && (kind != SyscallOpKind::MemMap || self.maps()))
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
+            || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
     }
 
     #[expect(
@@ -918,6 +952,9 @@ impl Driver for Pool<'_> {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            Request::RawFcntl { target, call, may_block } => {
+                return self.offer(cookie, self.fcntl_work(target, call, may_block));
+            }
             #[cfg(target_os = "freebsd")]
             Request::OpenAt { disposition, .. }
                 if disposition.modifies()
@@ -999,7 +1036,8 @@ impl Driver for Pool<'_> {
             | Request::CopyFileRange { .. }
             | Request::MemCopy { .. }
             | Request::MemAdvise { .. }
-            | Request::Vm { .. } => {
+            | Request::Vm { .. }
+            | Request::RawFcntl { .. } => {
                 return Start::Declined;
             }
             Request::Timeout { .. }

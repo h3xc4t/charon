@@ -984,7 +984,9 @@ impl<'env> Driver<'env> {
             Request::SignalWait { target, out, .. } => set_signal_read(&mut sqe, target, out),
             // No opcode: the resolver runs in user space; none maps.
             // `Bind` and `Listen` run `Inline` (their opcodes are planned).
+            // `fcntl(2)` has no opcode.
             Request::ResolveDns { .. }
+            | Request::RawFcntl { .. }
             | Request::Vm { .. }
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
@@ -1685,6 +1687,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1752,6 +1755,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::MemUnmap
         // No opcode; the pool copies.
         | K::CopyFileRange
+        // No opcode; `Inline` or the pool calls `fcntl(2)`.
+        | K::RawFcntl
         // A CPU copy: `Inline` or the pool.
         | K::MemCopy
         // Lowered at submit to one of the kinds above.
@@ -1844,6 +1849,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
@@ -1922,6 +1928,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
+        | Request::RawFcntl { .. }
         | Request::CopyFileRange { .. }
         | Request::MemCopy { .. }
         | Request::MemAdvise { .. }

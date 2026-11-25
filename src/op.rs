@@ -11,6 +11,7 @@ use crate::options::{AcceptSetup, OpenSetup, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
+pub use crate::sys::fcntl::{FcntlAccess, FcntlCall};
 use crate::vm::{VmRange, Vouch};
 
 /// A borrowed operating-system descriptor: `BorrowedFd` on Unix,
@@ -156,6 +157,9 @@ flat_enum! {
         AsyncCancel,
         /// Resolve a host name.
         ResolveDns,
+        /// Run an `fcntl(2)` command from charon's per-system table on a
+        /// descriptor.
+        RawFcntl,
     }
 }
 
@@ -1101,6 +1105,33 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// the platform provides a data-only durable flush.
         data_only: bool,
     },
+    /// Run one `fcntl(2)` command on `target`, an opt-in of tier T2
+    /// (`docs/quirks.md`): the command must be in charon's table for this
+    /// system, with an argument of the shape the table gives
+    /// ([`FcntlCall`]). Refused at submit, the operation returned intact:
+    /// a command that changes state the engine relies on (`F_SETFD`,
+    /// `F_SETFL` clearing `O_NONBLOCK` or setting `O_APPEND`, `O_DIRECT` or
+    /// `O_ASYNC`, duplicating the descriptor, `F_SETOWN` and the other
+    /// commands that have the kernel signal the process) or an argument of
+    /// the wrong shape or length, with [`ErrorKind::InvalidInput`]; a
+    /// command outside the table, with [`ErrorKind::Unsupported`].
+    ///
+    /// A command that cannot wait runs `Inline`, during `submit`. One that
+    /// can (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, ...) runs only on
+    /// the blocking pool, on a registered target, with
+    /// [`Quirks::FCNTL_MAY_BLOCK`](crate::quirks::Quirks::FCNTL_MAY_BLOCK)
+    /// (Q10); otherwise it is [`ErrorKind::Unsupported`]. The outcome's
+    /// count is the command's return value, as `u32`
+    /// ([`u32::cast_signed`] gives back a negative one, such as a process
+    /// group from `F_GETOWN`). A failure has no effect the kernel reports,
+    /// but a command that took effect before failing is not excluded, so
+    /// it is `Uncertain`.
+    RawFcntl {
+        /// The descriptor the command acts on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The command and its argument.
+        call: FcntlCall,
+    },
     /// Allocate, zero or free storage for `len` bytes of `target` from
     /// `offset` (`fallocate(2)`). A failure may have allocated part of the
     /// range, so its effect is `Uncertain`, except at the file-size limit
@@ -1686,6 +1717,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::FsSync { target: t, data_only }
             }
+            Self::RawFcntl { target, call } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RawFcntl { target, call });
+                };
+                SyscallOp::RawFcntl { target: t, call }
+            }
             Self::Fallocate { target, offset, len, mode } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::Fallocate { target, offset, len, mode });
@@ -1768,6 +1805,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::MkdirAt { .. }
             | Self::UnlinkAt { .. }
             | Self::FsSync { .. }
+            | Self::RawFcntl { .. }
             | Self::Fallocate { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit { .. }
@@ -1804,6 +1842,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Listen { target, .. }
             | Self::Shutdown { target, .. }
             | Self::FsSync { target, .. }
+            | Self::RawFcntl { target, .. }
             | Self::Fallocate { target, .. }
             | Self::MemMap { target, .. } => Some(*target),
             // The output: what `splice(2)` and `tee(2)` name first.
@@ -1871,6 +1910,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
+            Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
             Self::Fallocate { .. } => SyscallOpKind::Fallocate,
             Self::Splice { .. } => SyscallOpKind::Splice,
             Self::Tee { .. } => SyscallOpKind::Tee,
@@ -1968,6 +2008,9 @@ pub enum Done<S: KernelSource> {
     },
     /// Nothing to return.
     FsSync,
+    /// Nothing to return; the outcome's count is the command's return
+    /// value.
+    RawFcntl,
     /// Nothing to return.
     Fallocate,
     /// Nothing to return; the outcome counts the bytes moved.

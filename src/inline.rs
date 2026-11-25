@@ -55,6 +55,8 @@ impl Inline {
                     && matches!(target.registered, Some(registered) if registered.inline)
             }
             Request::MemCopy { copy } => copy.len() <= INLINE_COPY_MAX,
+            // The table's word: a command that cannot wait.
+            Request::RawFcntl { may_block, .. } => !may_block && cfg!(unix),
             Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Socket { setup: Some(_), .. } => {
@@ -194,6 +196,12 @@ impl Driver for Inline {
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             Request::MemCopy { copy } => return self.copy(cookie, copy),
+            #[cfg(unix)]
+            Request::RawFcntl { target, may_block: false, .. } => {
+                let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);
             }
@@ -215,6 +223,8 @@ impl Driver for Inline {
             | Request::WritevDirect { .. }
             | Request::SignalWait { .. }
             | Request::ResolveDns { .. }
+            // One that can wait goes to the pool, behind Q10.
+            | Request::RawFcntl { .. }
             | Request::FsSync { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

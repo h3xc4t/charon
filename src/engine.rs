@@ -81,6 +81,7 @@ use crate::stream::{
     PbufBook, StreamBuf, StreamCanceling, StreamEvent, StreamId, StreamItem, StreamKind,
     StreamRunning, StreamTicket, stream_cq_headroom,
 };
+use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
     Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
@@ -394,6 +395,7 @@ enum Held<S: KernelSource, P: Phase> {
         to: KernelPath,
     },
     FsSync,
+    RawFcntl,
     Fallocate,
     Splice,
     Tee,
@@ -482,6 +484,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
             SyscallOp::FsSync { .. } => Self::FsSync,
+            SyscallOp::RawFcntl { .. } => Self::RawFcntl,
             SyscallOp::Fallocate { .. } => Self::Fallocate,
             SyscallOp::Splice { .. } => Self::Splice,
             SyscallOp::Tee { .. } => Self::Tee,
@@ -555,6 +558,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
             | SyscallOp::FsSync { .. }
+            | SyscallOp::RawFcntl { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -606,6 +610,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
             Self::FsSync => Held::FsSync,
+            Self::RawFcntl => Held::RawFcntl,
             Self::Fallocate => Held::Fallocate,
             Self::Splice => Held::Splice,
             Self::Tee => Held::Tee,
@@ -669,6 +674,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -718,6 +724,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync => SyscallOpKind::FsSync,
+            Self::RawFcntl => SyscallOpKind::RawFcntl,
             Self::Fallocate => SyscallOpKind::Fallocate,
             Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
@@ -765,6 +772,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -856,6 +864,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A failed unmap could not reserve its granules again.
             | Self::MemUnmap(_)
             | Self::FsSync
+            | Self::RawFcntl
             | Self::Fallocate
             | Self::CopyFileRange
             | Self::FusedCopyFileRange { .. }
@@ -906,6 +915,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
             | Self::FsSync
+            | Self::RawFcntl
             | Self::Fallocate
             | Self::Splice
             | Self::Tee
@@ -1014,6 +1024,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
             Self::FsSync => Done::FsSync,
+            Self::RawFcntl => Done::RawFcntl,
             Self::Fallocate => Done::Fallocate,
             Self::Splice => Done::Splice,
             Self::Tee => Done::Tee,
@@ -1301,6 +1312,7 @@ impl Expect {
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             | Request::FsSync { .. }
+            | Request::RawFcntl { .. }
             | Request::Fallocate { .. }
             | Request::CopyFileRange { .. }
             | Request::MemAdvise { .. }
@@ -1696,6 +1708,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::UnlinkAt { path, .. } => Done::UnlinkAt(path),
         SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
         SyscallOp::FsSync { .. } => Done::FsSync,
+        SyscallOp::RawFcntl { .. } => Done::RawFcntl,
         SyscallOp::Fallocate { .. } => Done::Fallocate,
         SyscallOp::Splice { .. } => Done::Splice,
         SyscallOp::Tee { .. } => Done::Tee,
@@ -6098,6 +6111,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
             | Done::FsSync
+            | Done::RawFcntl
             | Done::Fallocate
             | Done::Splice
             | Done::Tee
@@ -6711,6 +6725,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Listen { target, .. }
         | Request::Shutdown { target, .. }
         | Request::FsSync { target, .. }
+        | Request::RawFcntl { target, .. }
         | Request::Fallocate { target, .. }
         // io_uring holds its own reference to the input.
         | Request::Splice { to: target, .. }
@@ -6858,6 +6873,12 @@ fn describe<'a, S: KernelSource>(
         },
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
+        }
+        SyscallOp::RawFcntl { target, ref call } => {
+            let call = call.0;
+            let may_block = crate::sys::fcntl::admit(FcntlOs::CURRENT, call.cmd, call.arg)
+                .map_err(Error::new)?;
+            Request::RawFcntl { target: resolve(files, target)?, call, may_block }
         }
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.
@@ -7846,6 +7867,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
             | SyscallOp::FsSync { .. }
+            | SyscallOp::RawFcntl { .. }
             | SyscallOp::Fallocate { .. }
             | SyscallOp::Splice { .. }
             | SyscallOp::Tee { .. }
@@ -9251,6 +9273,7 @@ mod tests {
                     K::LinkTimeout,
                     K::SignalWait,
                     K::AsyncCancel,
+                    K::RawFcntl,
                 ],
             ),
             // fsync and fallocate are not readiness operations; the pool
@@ -9293,6 +9316,7 @@ mod tests {
                     K::Timeout,
                     K::SignalWait,
                     K::AsyncCancel,
+                    K::RawFcntl,
                 ],
             ),
             (
@@ -9325,6 +9349,7 @@ mod tests {
                     K::MemMap,
                     K::MemUnmap,
                     K::AsyncCancel,
+                    K::RawFcntl,
                 ],
             ),
         ];

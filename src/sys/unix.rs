@@ -835,6 +835,7 @@ pub(crate) fn perform_blocking(
             fsync(fd, data_only)?;
             0
         }
+        Request::RawFcntl { call, .. } => return raw_fcntl(fd, call),
         #[cfg(target_os = "linux")]
         Request::Fallocate { offset, len, mode, .. } => {
             rustix::fs::fallocate(fd, allocation_flags(mode), offset, len.get())?;
@@ -955,6 +956,40 @@ pub(crate) unsafe fn madvise(buf: RawBuf, advice: rustix::mm::Advice) -> Result<
         rustix::mm::madvise(buf.ptr.as_ptr().cast(), crate::num::usize_from(buf.len), advice)
     }?;
     Ok(0)
+}
+
+/// Runs a command `fcntl::admit` accepted, returning its result as `u32`
+/// (a negative one, such as a process group, reinterpreted).
+#[cfg(any(target_os = "linux", kqueue))]
+fn raw_fcntl(fd: BorrowedFd<'_>, call: super::fcntl::RawCall) -> Result<u32, Error> {
+    use std::os::fd::AsRawFd;
+
+    use super::fcntl::Third;
+
+    let fd = fd.as_raw_fd();
+    let result = match call.third {
+        // SAFETY: `fd` is borrowed for the call; the table gives this
+        // command no argument.
+        Third::Void => unsafe { libc::fcntl(fd, call.cmd) },
+        // SAFETY: as above; the table gives this command an integer.
+        Third::Int(value) => unsafe { libc::fcntl(fd, call.cmd, value) },
+        // SAFETY: as above; the table checked the memory's direction and
+        // length against the command, and `FcntlCall::pointer`'s caller
+        // keeps it valid until the terminal completion, which this call
+        // precedes.
+        Third::Ptr(ptr) => unsafe { libc::fcntl(fd, call.cmd, ptr.as_ptr()) },
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(result.cast_unsigned())
+}
+
+/// No `fcntl(2)` binding on this system; nothing reaches it, since the
+/// table here is empty.
+#[cfg(not(any(target_os = "linux", kqueue)))]
+fn raw_fcntl(_fd: BorrowedFd<'_>, _call: super::fcntl::RawCall) -> Result<u32, Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// Frees storage for a byte range without changing the file size.
@@ -2029,6 +2064,7 @@ pub(crate) fn perform_ready(
         Request::Recv { buf, .. } => recv_nowait(fd, buf)?,
         Request::Send { buf, .. } => send_nowait(fd, buf)?,
         Request::FsSync { .. }
+        | Request::RawFcntl { .. }
         | Request::ReadDirect { .. }
         | Request::WriteDirect { .. }
         | Request::ReadvDirect { .. }

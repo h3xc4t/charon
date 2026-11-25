@@ -250,6 +250,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::POSIX_AIO)
             .union(B::BLOCKING_POOL),
         K::Fallocate => URING_OR_POOL,
+        // io_uring has no fcntl opcode. A command that cannot wait runs
+        // during `submit`; one that can only on the pool, behind Q10.
+        K::RawFcntl => B::INLINE.union(B::BLOCKING_POOL),
 
         // Namespace and metadata: only io_uring is async, everything else
         // blocks in path resolution.
@@ -478,7 +481,7 @@ mod tests {
     }
 
     /// With `io_uring` active, it serves everything except DNS, file-range
-    /// copies and changing a reservation's protection, which it has no
+    /// copies, `fcntl(2)` and changing a reservation's protection, which it has no
     /// opcode for, and copies between buffers, which the CPU makes.
     #[test]
     fn io_uring_only() {
@@ -493,6 +496,7 @@ mod tests {
                     | K::VmDecommit
                     | K::MemMap
                     | K::MemUnmap
+                    | K::RawFcntl
             );
             let expected = (!pool_only).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
