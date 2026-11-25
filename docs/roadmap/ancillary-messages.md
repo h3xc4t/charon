@@ -27,6 +27,14 @@ When the caller requests no control data, report it as unrequested. For
 a requested control buffer, surface the kernel's truncation flag
 independently of payload truncation.
 
+Admit the exact family, socket type and protocol before staging a
+receive. On Linux use `SO_DOMAIN`, `SO_TYPE` and `SO_PROTOCOL`. macOS can
+reuse the existing `socket_info` call to `PROC_PIDFDSOCKETINFO`. A
+native probe distinguished IPv4 and IPv6 UDP, IPv4 ICMP datagrams and
+Unix datagrams using its `soi_family`, `soi_type` and `soi_protocol`
+fields. Refuse the route intact when the platform cannot verify the
+socket.
+
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
 
