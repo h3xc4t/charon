@@ -105,8 +105,9 @@ provides a kernel address and protection. `HandleSource` names an object
 range by descriptor. CPU reads require initialized memory with no concurrent
 writer. CPU writes require exclusive writable access. Pass kernel-only ranges
 as raw addresses. Buffer sets use a closed enum-like type list. Fixed-buffer
-registration and fixed-file indices are internal lowerings. The
-[buffer allocation plan](buffer-allocation.md) covers graph handoff storage.
+registration and fixed-file indices are internal lowerings.
+[Handoff buffer allocation](buffer-allocation.md) covers the engine's
+intermediate buffers and their reuse.
 
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns
 address space and tracks the mapping state of each granule. Operations on a
@@ -247,6 +248,3 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 - Implement remaining setup hooks, descriptor-producing graph ports and
   operation routes as their platform contracts become verifiable. The
   [coverage matrix](coverage.md) and [option catalogue](options.md) track status.
-- Pin handoff buffer reuse, then measure startup before changing handoff
-  storage; see the [buffer allocation plan](buffer-allocation.md). Adopt the
-  Rust and Cargo features listed in [toolchain adoption](toolchain-adoption.md).
