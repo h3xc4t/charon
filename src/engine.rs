@@ -2677,8 +2677,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// [`ErrorKind::Busy`] while an operation that holds the descriptor is
     /// in flight or while staged operations could not all be handed to the
     /// kernel (see [`flush`](Self::flush)), or the kernel's error if it
-    /// refuses to let go of the descriptor (io_uring's fixed-file table),
-    /// or `fcntl` refuses to restore the mode registration found. It then
+    /// refuses to let go of the descriptor (io_uring's fixed-file table, a
+    /// Windows completion-port association), or `fcntl` refuses to restore the mode registration found. It then
     /// stays registered.
     pub fn unregister(
         &mut self,
@@ -2697,8 +2697,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // `Arc`, and it is not doing so concurrently.
         Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
         // Restore the mode first, so a failure leaves it registered as
-        // it was. The primary's step can fail only on io_uring, which
-        // changes no mode, so nothing restored ever needs making again.
+        // it was. The primary's step can fail only on io_uring and
+        // completion ports, which change no mode, so nothing restored ever
+        // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
         self.files

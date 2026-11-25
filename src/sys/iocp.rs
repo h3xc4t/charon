@@ -11,8 +11,8 @@
 //! The driver allocates one `OVERLAPPED` per engine slot when it is created.
 //! An operation uses its slot's entry, so a packet's `OVERLAPPED` pointer
 //! leads straight to the slot; packets whose `OVERLAPPED` lies outside the
-//! array (an application still using a handle after unregistering it) are
-//! ignored.
+//! array are ignored: unregistering removes the association, so none
+//! should come.
 //!
 //! Timers are a queue of deadlines driving the wait timeout; wakeups are
 //! posted packets. Neither uses a handle.
