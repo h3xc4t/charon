@@ -30,6 +30,16 @@ protocol before submission, and returns source buffers unchanged at
 completion. Linux io_uring, the other readiness targets and Windows
 message sends are planned.
 
+`RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux epoll or
+macOS kqueue. It returns the source address, the copied bytes across
+the supplied writable segments, and a payload-truncation flag. Select
+`ReceiveControl::PacketInfo` to collect destination and interface info.
+The caller enables `IP_PKTINFO` or `IPV6_RECVPKTINFO` on the socket.
+Control truncation is independent of payload truncation. The bounded
+control buffer can hold one packet-info record. Other controls may fill
+it and cause truncation. The engine rejects Unix datagram sockets
+before reading, so it cannot install queued descriptor rights.
+
 ## 1. Socket families by operating system
 
 | OS | Supported socket families (`AF_*`) | Raw Layer-2 sockets | CAN sockets | Notes |

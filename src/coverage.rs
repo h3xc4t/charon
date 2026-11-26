@@ -232,7 +232,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RawUringCmd,
         ]),
         (Backend::LinuxEpoll, Os::Linux) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::SignalWait]))
+            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::SignalWait]))
         }
         // `WatchVnode` on FreeBSD only: DragonFly declines it until a
         // native run verifies its `EVFILT_VNODE`.
@@ -240,7 +240,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             READINESS.union(KindSet::of(&[K::Send, K::SignalWait, K::WatchVnode]))
         }
         (Backend::DarwinKqueue, Os::Apple) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::WatchVnode]))
+            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::WatchVnode]))
         }
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.

@@ -4,13 +4,16 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::net::UdpSocket;
 
 use super::*;
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 use crate::net::SendPacketInfo;
+use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo};
 
 const BACKEND: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
     _ => BackendMask::DARWIN_KQUEUE,
 };
 
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_sends_one_datagram_and_returns_every_segment() {
     each(&[BACKEND], |engine| {
@@ -57,6 +60,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
     });
 }
 
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
     each(&[BACKEND], |engine| {
@@ -84,6 +88,7 @@ fn message_refuses_unix_datagrams_intact() {
     });
 }
 
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     each(&[BACKEND], |engine| {
@@ -114,6 +119,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     });
 }
 
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_preserves_kernel_refusal_of_an_invalid_interface() {
     each(&[BACKEND], |engine| {
@@ -145,5 +151,208 @@ fn message_preserves_kernel_refusal_of_an_invalid_interface() {
             receiver.recv(&mut [0]).expect_err("queue is empty").kind(),
             std::io::ErrorKind::WouldBlock
         );
+    });
+}
+
+fn set_control_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
+    use std::os::fd::AsRawFd as _;
+
+    let on = 1_i32;
+    let len = libc::socklen_t::try_from(size_of_val(&on)).expect("option length");
+    // SAFETY: the live UDP socket and integer option value are borrowed for this call.
+    let result =
+        unsafe { libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const on).cast(), len) };
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn receive_returns_source_packet_info_and_per_segment_lengths() {
+    each(&[BACKEND], |engine| {
+        for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let local = SocketAddr::new(ip, 0);
+            let socket = UdpSocket::bind(local).expect("receive socket");
+            let peer = UdpSocket::bind(local).expect("peer");
+            match ip {
+                IpAddr::V4(_) => set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO),
+                IpAddr::V6(_) => {
+                    set_control_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO);
+                }
+            }
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: socket.as_fd().into(),
+                    bufs: [IoBuf::new(Heap::new(1)), IoBuf::new(Heap::new(2))]
+                        .into_iter()
+                        .collect(),
+                    control: ReceiveControl::PacketInfo,
+                })
+                .expect("submit before data arrives");
+            assert!(engine.reap().is_none());
+            assert_eq!(
+                peer.send_to(b"styx", socket.local_addr().expect("local address")).expect("send"),
+                4
+            );
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("first").as_slice(), b"s");
+            assert_eq!(bufs.last().expect("last").as_slice(), b"ty");
+            assert_eq!(message.source, Some(peer.local_addr().expect("peer address")));
+            assert!(message.payload_truncated);
+            core::assert_matches!(
+                message.control,
+                ReceivedControl::Complete(Some(ReceivedPacketInfo { destination, interface: Some(_) }))
+                    if destination == ip
+            );
+            assert!(engine.reap().is_none());
+        }
+    });
+}
+
+#[test]
+fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
+    each(&[BACKEND], |engine| {
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let socket = UdpSocket::bind(local).expect("receive socket");
+        let peer = UdpSocket::bind(local).expect("peer");
+        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO);
+        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL);
+        for (mode, payload) in
+            [(ReceiveControl::PacketInfo, b"x".as_slice()), (ReceiveControl::Ignore, b"")]
+        {
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: socket.as_fd().into(),
+                    bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                    control: mode,
+                })
+                .expect("receive");
+            assert_eq!(
+                peer.send_to(payload, socket.local_addr().expect("local address")).expect("send"),
+                payload.len()
+            );
+            let done = only(engine);
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(u32::try_from(payload.len()).expect("length"))
+            );
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("buffer").as_slice(), payload);
+            assert_eq!(message.source, Some(peer.local_addr().expect("peer address")));
+            assert!(!message.payload_truncated);
+            match mode {
+                ReceiveControl::PacketInfo => {
+                    core::assert_matches!(message.control, ReceivedControl::Truncated(_));
+                }
+                ReceiveControl::Ignore => {
+                    assert_eq!(message.control, ReceivedControl::NotRequested);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn canceling_a_pending_message_returns_empty_receive_buffers() {
+    each(&[BACKEND], |engine| {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("socket");
+        let pending = engine
+            .submit(SyscallOp::RecvMsg {
+                target: socket.as_fd().into(),
+                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                control: ReceiveControl::PacketInfo,
+            })
+            .expect("submit");
+        assert!(engine.reap().is_none());
+        let cancel = engine.cancel(pending);
+        let done = only(engine);
+        assert_eq!(done.cookie, cancel.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(
+            done.done,
+            Done::RecvMsg { bufs, message: None }
+                if bufs.first().expect("buffer").is_empty()
+        );
+        assert!(engine.reap().is_none());
+    });
+}
+
+#[test]
+fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
+    use rustix::net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    };
+    use std::io::{IoSlice, IoSliceMut};
+
+    const CHILD: &str = "CHARON_TEST_UDP_RIGHTS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Count descriptors in a process with no concurrently running tests.
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "engine::unix_tests::datagram_messages::receive_refuses_queued_descriptor_rights_without_consuming_them",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("isolated descriptor test");
+        assert!(status.success());
+        return;
+    }
+    each(&[BACKEND], |engine| {
+        let (sender, socket) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
+        let sent = std::fs::File::open("/dev/null").expect("descriptor");
+        let rights = [sent.as_fd()];
+        let mut send_storage =
+            [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut send_storage);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        assert_eq!(
+            sendmsg(&sender, &[IoSlice::new(b"x")], &mut control, SendFlags::empty()),
+            Ok(1)
+        );
+        let count = || {
+            let path = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+            std::fs::read_dir(path).expect("list descriptors").count()
+        };
+        let before = count();
+        let rejected = engine
+            .submit(SyscallOp::RecvMsg {
+                target: socket.as_fd().into(),
+                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                control: ReceiveControl::PacketInfo,
+            })
+            .expect_err("ordinary receive must refuse this socket");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RecvMsg { bufs, .. } if bufs.first().expect("buffer").is_empty()
+        );
+        assert_eq!(count(), before);
+        assert!(engine.reap().is_none());
+        let mut payload = [0];
+        let mut vectors = [IoSliceMut::new(&mut payload)];
+        let mut recv_storage =
+            [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut received = RecvAncillaryBuffer::new(&mut recv_storage);
+        let message = recvmsg(&socket, &mut vectors, &mut received, RecvFlags::DONTWAIT)
+            .expect("queued datagram");
+        assert_eq!(message.bytes, 1);
+        assert_eq!(payload, *b"x");
+        let received_count = received
+            .drain()
+            .filter_map(|record| {
+                let RecvAncillaryMessage::ScmRights(rights) = record else {
+                    return None;
+                };
+                Some(rights.count())
+            })
+            .sum::<usize>();
+        assert_eq!(received_count, 1);
+        assert_eq!(count(), before);
     });
 }

@@ -168,6 +168,8 @@ flat_enum! {
         SendMsg,
         /// Receive on a socket.
         Recv,
+        /// Receive a UDP datagram with its source address and optional packet info.
+        RecvMsg,
         /// Receive multiple chunks in a stream.
         RecvMultishot,
         /// Send without copying into kernel buffers.
@@ -970,6 +972,21 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Receive one IPv4 or IPv6 UDP datagram into the buffers in order.
+    /// A successful result counts the bytes copied, including zero for
+    /// an empty datagram, and reports payload and control truncation separately.
+    ///
+    /// A missing, empty or read-only segment or a total larger than
+    /// `u32::MAX` is rejected with [`ErrorKind::InvalidInput`]. Other socket
+    /// types, including Unix-domain datagrams, are rejected before receipt.
+    RecvMsg {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The writable payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// Which control data to receive.
+        control: crate::net::ReceiveControl,
     },
     /// Send the first `buf.len()` bytes on a socket. Sending to a peer that
     /// has gone away fails with [`ErrorKind::BrokenPipe`](crate::error::ErrorKind)
@@ -1850,6 +1867,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
                 SyscallOp::Send { target: t, buf }
             }
+            Self::RecvMsg { target, bufs, control } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::RecvMsg { target, bufs, control });
+                };
+                SyscallOp::RecvMsg { target, bufs, control }
+            }
             Self::SendMsg { target, bufs, destination, packet_info } => {
                 let Some(target) = unbranded(target) else {
                     return Err(Self::SendMsg { target, bufs, destination, packet_info });
@@ -2037,6 +2060,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Recv { .. }
             | Self::Send { .. }
             | Self::SendMsg { .. }
+            | Self::RecvMsg { .. }
             | Self::SendZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
@@ -2087,6 +2111,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
             | Self::SendMsg { target, .. }
+            | Self::RecvMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
@@ -2151,6 +2176,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
+            Self::RecvMsg { .. } => SyscallOpKind::RecvMsg,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -2250,6 +2276,13 @@ pub enum Done<S: KernelSource> {
     Send(IoBuf<S, Completed>),
     /// The datagram's source buffers, in their original order and state.
     SendMsg(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The receive buffers with their initialized lengths and optional metadata.
+    RecvMsg {
+        /// The payload segments, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Completed>, MAX_IOV>,
+        /// Metadata on success. Absent on failure or cancellation before receipt.
+        message: Option<crate::net::ReceivedMessage>,
+    },
     /// The send buffer, unchanged, once the kernel no longer reads it.
     SendZeroCopy(IoBuf<S, Completed>),
     /// The new socket, or `None` if the operation failed or was cancelled

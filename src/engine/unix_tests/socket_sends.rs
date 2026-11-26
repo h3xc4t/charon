@@ -26,6 +26,7 @@ fn sockets_send_and_receive() {
                 | Done::Handoff
                 | Done::Write(_)
                 | Done::SendMsg(_)
+                | Done::RecvMsg { .. }
                 | Done::SendZeroCopy(_)
                 | Done::MemAdvise(_)
                 | Done::VmCommit

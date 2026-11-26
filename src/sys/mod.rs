@@ -254,7 +254,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", darwin_msg_nosignal)),
+    not(any(target_os = "linux", target_os = "macos")),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -268,6 +268,9 @@ pub(crate) enum Attempt {
     /// Send a UDP datagram without blocking.
     #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
     SendMsg(SendMsg),
+    /// Receive one UDP datagram without blocking.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RecvMsg(RecvMsg),
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -289,6 +292,8 @@ impl Attempt {
             Self::Connect => Direction::Write,
             #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
             Self::SendMsg(_) => Direction::Write,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::RecvMsg(_) => Direction::Read,
         }
     }
 }
@@ -303,6 +308,17 @@ pub(crate) struct SendMsg {
     pub(crate) bufs: Option<RawBufs>,
     pub(crate) destination: Option<core::net::SocketAddr>,
     pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
+}
+
+/// The buffers and control selection for a datagram receive.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecvMsg {
+    pub(crate) bufs: RawBufs,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(dead_code, reason = "only epoll and macOS kqueue receive messages")
+    )]
+    pub(crate) control: crate::net::ReceiveControl,
 }
 
 /// A descriptor registered with the engine.
@@ -595,6 +611,10 @@ pub(crate) enum Request<'a> {
     SendMsg {
         target: Target<'a>,
         message: SendMsg,
+    },
+    RecvMsg {
+        target: Target<'a>,
+        message: RecvMsg,
     },
     SendZeroCopy {
         target: Target<'a>,
@@ -961,6 +981,10 @@ impl<'a> Request<'a> {
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
             #[cfg(not(any(target_os = "linux", darwin_msg_nosignal)))]
             Self::SendMsg { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::RecvMsg { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -1023,6 +1047,7 @@ impl<'a> Request<'a> {
             Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
+            Self::RecvMsg { .. } => SyscallOpKind::RecvMsg,
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1113,12 +1138,14 @@ pub(crate) struct Event {
     pub(crate) more: bool,
     /// Selected buffer identifier from `IORING_CQE_F_BUFFER`, when present.
     pub(crate) buf_id: Option<u16>,
+    /// Metadata present only for a successful message receive.
+    pub(crate) message: Option<crate::net::ReceivedMessage>,
 }
 
 impl Event {
     /// A result whose error, if any, moved nothing.
     pub(crate) const fn new(cookie: CompletionCookie, result: Result<u32, Error>) -> Self {
-        Self { cookie, result, moved: Moved::Nothing, more: false, buf_id: None }
+        Self { cookie, result, moved: Moved::Nothing, more: false, buf_id: None, message: None }
     }
 
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
@@ -1137,7 +1164,29 @@ impl Event {
         more: bool,
         buf_id: Option<u16>,
     ) -> Self {
-        Self { cookie, result, moved: Moved::Nothing, more, buf_id }
+        Self { cookie, result, moved: Moved::Nothing, more, buf_id, message: None }
+    }
+
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(crate) const fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
+        match result {
+            Ok(ready) => Self { message: ready.message, ..Self::new(cookie, Ok(ready.bytes)) },
+            Err(error) => Self::new(cookie, Err(error)),
+        }
+    }
+}
+
+/// A successful readiness attempt.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) struct Ready {
+    pub(crate) bytes: u32,
+    pub(crate) message: Option<crate::net::ReceivedMessage>,
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+impl From<u32> for Ready {
+    fn from(bytes: u32) -> Self {
+        Self { bytes, message: None }
     }
 }
 

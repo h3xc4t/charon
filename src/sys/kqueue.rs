@@ -200,7 +200,7 @@ impl Pending<'_> {
         }
     }
 
-    fn attempt(&self, available: usize) -> Result<u32, Errno> {
+    fn attempt(&self, available: usize) -> Result<super::Ready, Errno> {
         // A read with nothing available but end-of-file still has to run
         // once to report it, so never limit below one byte.
         let limit = available.max(1).min(self.max_transfer);
@@ -326,7 +326,7 @@ impl<'env> Driver<'env> {
             }
         };
         self.pending.remove_slot(index);
-        out.push_back(Event::new(cookie, result));
+        out.push_back(Event::readiness(cookie, result));
     }
 
     /// Starts the connect of an accepted, registered `Connect`. Its result
@@ -537,6 +537,9 @@ impl DriverTrait for Driver<'_> {
         if matches!(kind, SyscallOpKind::Send | SyscallOpKind::SendMsg)
             && cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))
         {
+            return false;
+        }
+        if kind == SyscallOpKind::RecvMsg && !cfg!(target_os = "macos") {
             return false;
         }
         // Other kqueue targets have no native verification for this route.

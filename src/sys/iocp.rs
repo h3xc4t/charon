@@ -991,7 +991,7 @@ impl<'env> Driver<'env> {
         // An aborted or failed transfer still reports what it moved.
         let moved =
             NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
-        out.push_back(Event { cookie, result, moved, more: false, buf_id: None });
+        out.push_back(Event { moved, ..Event::new(cookie, result) });
     }
 }
 
@@ -1085,6 +1085,7 @@ impl DriverTrait for Driver<'_> {
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
             | Request::SendMsg { .. }
+            | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }

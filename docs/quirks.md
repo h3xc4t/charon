@@ -517,6 +517,12 @@ it supports (`docs/sockets.md`):
   zero iovecs. `SendMsg` passes one zero-length iovec for an empty
   payload so it sends an empty datagram on Darwin and Linux.
   Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
+- **UDP control truncation:** Linux shortens `cmsg_len` when
+  `recvmsg` cuts a control record short. Darwin can keep the full length
+  even when fewer bytes were returned. `RecvMsg` preserves completed
+  records, marks truncated control data and returns the copied payload.
+  With no control buffer the kernel flag varies, so the result reports
+  `NotRequested`. Test: `message::tests::only_complete_packet_info_is_published`.
 - **Unix-domain path lookup during `submit`:** see Q12.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with

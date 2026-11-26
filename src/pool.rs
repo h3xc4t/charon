@@ -655,6 +655,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1096,15 +1097,12 @@ impl Worker {
             } else if let Ok((result, moved)) =
                 catch_unwind(AssertUnwindSafe(|| work.report(&local)))
             {
-                Event { cookie, result, moved, more: false, buf_id: None }
+                Event { moved, ..Event::new(cookie, result) }
             } else {
                 // The work panicked part-way: nobody knows what it did.
                 Event {
-                    cookie,
-                    result: Err(Error::new(ErrorKind::Other)),
                     moved: Moved::Unknown,
-                    more: false,
-                    buf_id: None,
+                    ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
                 }
             };
             // Close the duplicate before reporting, so the descriptor is
@@ -1242,6 +1240,7 @@ impl Driver for Pool {
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendMsg { .. }
+            | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
@@ -1311,6 +1310,7 @@ impl Driver for Pool {
             | Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendMsg { .. }
+            | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }

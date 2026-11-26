@@ -76,6 +76,12 @@ UDP socket before arming it. Each `sendmsg` attempt borrows stack-local
 address and control records for the duration of the syscall. The
 [socket catalogue](sockets.md) specifies the available routes.
 
+`RecvMsg` uses the same bounded segment descriptors for writable buffers.
+Only verified IPv4 and IPv6 UDP sockets reach `recvmsg`. The readiness
+event carries the decoded source and control metadata to the terminal
+completion. The control decoder checks each record's length and alignment
+against the bytes reported by the kernel.
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per

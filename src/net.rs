@@ -18,6 +18,49 @@ pub struct SendPacketInfo {
     pub interface: Option<core::num::NonZeroU32>,
 }
 
+/// Which control data a UDP message receive requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceiveControl {
+    /// Receive the payload and source address without a control buffer.
+    Ignore,
+    /// Collect packet information. Enable `IP_PKTINFO` or
+    /// `IPV6_RECVPKTINFO` on the socket to request it from the kernel.
+    PacketInfo,
+}
+
+/// Destination information delivered with a UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReceivedPacketInfo {
+    /// The destination address in the packet.
+    pub destination: core::net::IpAddr,
+    /// The incoming interface, if the kernel supplied an index.
+    pub interface: Option<core::num::NonZeroU32>,
+}
+
+/// Control data returned by a UDP message receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceivedControl {
+    /// No control buffer was requested.
+    NotRequested,
+    /// The control buffer was complete. The socket may have returned no packet info.
+    Complete(Option<ReceivedPacketInfo>),
+    /// The kernel truncated control data. Packet info is present only if its record was complete.
+    Truncated(Option<ReceivedPacketInfo>),
+    /// The kernel returned an invalid control record.
+    Malformed,
+}
+
+/// Metadata for a received UDP datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReceivedMessage {
+    /// The peer address, when present and valid.
+    pub source: Option<core::net::SocketAddr>,
+    /// The kernel discarded payload bytes beyond the supplied buffers.
+    pub payload_truncated: bool,
+    /// The control buffer's result, independently of payload truncation.
+    pub control: ReceivedControl,
+}
+
 /// Where a socket binds or connects to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

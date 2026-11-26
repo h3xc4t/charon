@@ -13,6 +13,9 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
   and macOS kqueue. Support a connected peer or explicit destination,
   source packet info, bounded payload segments, empty datagrams and
   cancellation before readiness.
+- [x] Receive ordinary typed IPv4 and IPv6 UDP messages through Linux
+  epoll and macOS kqueue. Verify independent truncation, empty payloads,
+  cancellation and intact refusal of queued Unix descriptor rights.
 
 ## Native UDP baseline
 
