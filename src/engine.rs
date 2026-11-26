@@ -2627,7 +2627,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// it is of no kind above ([`ErrorKind::InvalidInput`]: a symbolic
     /// link opened with `O_PATH`, say), the system refuses to say what it
     /// is, or the backend refuses it. On Windows any socket other than an
-    /// IPv4 or IPv6 stream socket is [`ErrorKind::Unsupported`].
+    /// IPv4 or IPv6 stream or UDP socket is [`ErrorKind::Unsupported`].
     pub fn register(
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,

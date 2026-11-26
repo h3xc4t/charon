@@ -21,16 +21,16 @@ family/type pair is valid, so no compile-time pairing is needed yet.
 Windows `AF_UNIX` and all other families and socket types below are
 planned.
 
-`SendMsg` sends one IPv4 or IPv6 UDP datagram through Linux io_uring, Linux epoll,
-FreeBSD kqueue or macOS kqueue on a macOS 11 or newer deployment. It
-accepts up to `MAX_IOV` payload segments, an explicit destination or
-connected peer,
-and optional source address and interface packet info. An empty list
+`SendMsg` sends one IPv4 or IPv6 UDP datagram through Linux io_uring,
+Linux epoll, FreeBSD kqueue, macOS kqueue on a macOS 11 or newer
+deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
+an explicit destination or connected peer, and optional source address
+and interface packet info. An empty list
 sends a zero-byte datagram. The engine checks socket family, type and
 protocol before submission, and returns source buffers unchanged at
 completion. FreeBSD IPv4 accepts an explicit source address only on a
 wildcard-bound socket and refuses an interface selection before sending.
-The other readiness targets and Windows message sends are planned.
+Windows requires a registered overlapped UDP socket.
 
 `RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux io_uring, Linux epoll,
 FreeBSD kqueue or macOS kqueue. It returns the source address, the copied bytes across
@@ -120,10 +120,9 @@ refuse the operation intact.
     `Recv`, `SendZeroCopy` (returns `Unsupported` on families without
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
     `AF_ALG`; copying fallback is a planned T1 opt-in).
-  - Planned message and address operations: `SendMsg`, `RecvMsg`,
-    `SendMsgZeroCopy` (`IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
-    `IORING_OP_SENDMSG_ZC`, Windows `WSASendMsg`/`LPFN_WSARECVMSG`/
-    `WSASendTo`/`WSARecvFrom`, RIO `RIOSendEx`/`RIOReceiveEx`) carrying
+  - Planned extensions to `SendMsg` and `RecvMsg` include further
+    Windows routes (`LPFN_WSARECVMSG`, `WSASendTo`/`WSARecvFrom`,
+    RIO `RIOSendEx`/`RIOReceiveEx`) carrying
     peer addresses and typed control messages (`cmsg`: `SCM_RIGHTS`,
     `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
     decoded through integer layouts (`AGENTS.md` §10), plus

@@ -26,6 +26,7 @@ use super::{RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
+pub(crate) mod message;
 use crate::slab::PageSize;
 
 /// Commits `len` zeroed, readable and writable bytes for a slab.
@@ -211,16 +212,22 @@ pub(crate) fn classify(
     Ok(ResourceKind::Sequential)
 }
 
-/// A pipe, or an IPv4 or IPv6 stream socket by `SO_ACCEPTCONN`; any
-/// other socket is `Unsupported`.
+/// A pipe, an IP UDP socket, or an IP stream socket classified by
+/// `SO_ACCEPTCONN`. Other sockets are `Unsupported`.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
-    use windows_sys::Win32::Networking::WinSock::{SO_ACCEPTCONN, SO_TYPE, WSAENOTSOCK};
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, WSAENOTSOCK,
+    };
     match socket_option(handle, SO_TYPE) {
+        Ok(SOCK_DGRAM) => {
+            return message::udp_domain(handle)
+                .map(|_| ResourceKind::Datagram)
+                .ok_or(Error::new(ErrorKind::Unsupported));
+        }
         Ok(_) => {}
         Err(error) if error.os_code() == WSAENOTSOCK => return Ok(ResourceKind::Sequential),
         Err(error) => return Err(error),
     }
-    // Charon routes IPv4 and IPv6 stream sockets only on Windows.
     if !ip_stream(handle) {
         return Err(Error::new(ErrorKind::Unsupported));
     }
@@ -727,9 +734,16 @@ pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
 /// The domain of an IPv4 or IPv6 stream socket, or `None` as for
 /// [`ip_stream`].
 pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
+    ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
+}
+
+fn ip_socket_domain(
+    handle: BorrowedHandle<'_>,
+    kind: i32,
+    protocol: Option<i32>,
+) -> Option<crate::op::SocketDomain> {
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, SO_PROTOCOL_INFOW, SOCK_STREAM, SOL_SOCKET, WSAPROTOCOL_INFOW,
-        getsockopt,
+        AF_INET, AF_INET6, SO_PROTOCOL_INFOW, SOL_SOCKET, WSAPROTOCOL_INFOW, getsockopt,
     };
     let mut info = WSAPROTOCOL_INFOW::default();
     let Ok(mut len) = i32::try_from(size_of::<WSAPROTOCOL_INFOW>()) else { return None };
@@ -744,7 +758,11 @@ pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::
             &raw mut len,
         )
     };
-    if result != 0 || info.iSocketType != SOCK_STREAM {
+    if result != 0
+        || usize::try_from(len).ok() != Some(size_of::<WSAPROTOCOL_INFOW>())
+        || info.iSocketType != kind
+        || protocol.is_some_and(|protocol| protocol != info.iProtocol)
+    {
         return None;
     }
     if info.iAddressFamily == i32::from(AF_INET) {

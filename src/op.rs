@@ -84,7 +84,8 @@ descriptor_from!(Handle:
 descriptor_from!(Socket:
     std::os::windows::io::OwnedSocket,
     std::net::TcpStream,
-    std::net::TcpListener
+    std::net::TcpListener,
+    std::net::UdpSocket
 );
 
 /// Maximum number of buffer segments in a single vectored transfer

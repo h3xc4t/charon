@@ -301,7 +301,7 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {

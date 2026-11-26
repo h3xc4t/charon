@@ -73,8 +73,10 @@ records native, planned, refused and absent routes and their opt-in tiers.
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the
 UDP socket before arming it. Each `sendmsg` attempt borrows stack-local
-address and control records for the duration of the syscall. The
-[socket catalogue](sockets.md) specifies the available routes.
+address and control records for the duration of the syscall. IOCP
+retains the Winsock header, vectors, address and control in the
+slot until its completion packet, including after synchronous success.
+The [socket catalogue](sockets.md) specifies the available routes.
 
 `RecvMsg` uses the same bounded segment descriptors for writable buffers.
 Only verified IPv4 and IPv6 UDP sockets reach `recvmsg`. The readiness

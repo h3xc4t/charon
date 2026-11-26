@@ -521,6 +521,91 @@ fn socket_send_recv_round_trip() {
     }
 }
 
+#[test]
+fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let receiver = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
+            let peer = receiver.local_addr().expect("address");
+            let explicit = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            let local = explicit.local_addr().expect("source address");
+            let raw = engine.register(explicit).expect("register").id();
+
+            let connected = std::net::UdpSocket::bind((ip, 0)).expect("connected sender");
+            connected.connect(peer).expect("connect");
+            let paired_local = connected.local_addr().expect("source address");
+            let paired = engine.register(connected).expect("register").id();
+
+            let info = crate::net::SendPacketInfo { source: ip, interface: None };
+            for (target, destination, expected_source) in
+                [(raw, Some(peer), local), (paired, None, paired_local)]
+            {
+                let _ticket = engine
+                    .submit(SyscallOp::SendMsg {
+                        target: target.into(),
+                        bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                        destination,
+                        packet_info: Some(info),
+                    })
+                    .expect("submit");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                core::assert_matches!(done.done, Done::SendMsg(bufs)
+                    if bufs.first().expect("first buffer").as_slice() == b"st"
+                        && bufs.last().expect("last buffer").as_slice() == b"yx");
+                let mut bytes = [0_u8; 8];
+                let (len, source) = receiver.recv_from(&mut bytes).expect("datagram");
+                assert_eq!(&bytes[..len], b"styx");
+                assert_eq!(source, expected_source);
+            }
+
+            let _ticket = engine
+                .submit(SyscallOp::SendMsg {
+                    target: paired.into(),
+                    bufs: heapless::Vec::new(),
+                    destination: None,
+                    packet_info: None,
+                })
+                .expect("submit empty");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::SendMsg(bufs) if bufs.is_empty());
+            assert_eq!(receiver.recv(&mut [0; 8]).expect("empty datagram"), 0);
+            assert!(engine.reap().is_none());
+        });
+    }
+}
+
+#[test]
+fn iocp_refuses_wrong_udp_message_targets_intact() {
+    each(&POLLERS, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let wrong_socket = engine.register(stream).expect("register").id();
+        let udp = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("sender");
+        let source = udp.local_addr().expect("source address");
+        let udp_id = engine.register(udp).expect("register").id();
+        let wrong_family = SocketAddr::new(LOOPBACKS[1], 9);
+        for (id, peer, error) in [
+            (wrong_socket, source, ErrorKind::Unsupported),
+            (udp_id, wrong_family, ErrorKind::InvalidInput),
+        ] {
+            let refused = engine
+                .submit(SyscallOp::SendMsg {
+                    target: id.into(),
+                    bufs: [filled(b"intact")].into_iter().collect(),
+                    destination: Some(peer),
+                    packet_info: None,
+                })
+                .expect_err("wrong datagram target");
+            assert_eq!(refused.error.kind(), error);
+            core::assert_matches!(refused.op, SyscallOp::SendMsg { bufs, destination: Some(address), .. }
+                if address == peer && bufs.first().expect("buffer").as_slice() == b"intact");
+        }
+        assert!(engine.reap().is_none());
+    });
+}
+
 /// A pool receive may wait without bound (P8): the pool refuses it intact.
 #[test]
 fn the_pool_refuses_a_socket_recv() {
@@ -716,19 +801,14 @@ fn socket_setup_refusals_come_back_intact() {
     });
 }
 
-/// Windows registers IPv4 and IPv6 stream sockets only: a UDP socket
-/// comes back intact.
 #[test]
-fn a_datagram_socket_is_refused_at_registration() {
-    each(&ALL, |engine| {
-        let udp = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("bind");
-        let Err((error, back)) = engine.register(std::os::windows::io::OwnedSocket::from(udp))
-        else {
-            panic!("a datagram socket registered")
-        };
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(back, OwnedDescriptor::Socket(_));
-    });
+fn udp_registers_as_a_datagram_socket() {
+    for ip in LOOPBACKS {
+        each(&ALL, |engine| {
+            let udp = std::net::UdpSocket::bind((ip, 0)).expect("bind");
+            engine.register_as::<crate::resource::Datagram>(udp).expect("UDP is Datagram");
+        });
+    }
 }
 
 /// A socket named by its handle without registering is never duplicated
