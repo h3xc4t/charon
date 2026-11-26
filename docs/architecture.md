@@ -170,10 +170,14 @@ Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
 capabilities, offset semantics and any blocking-mode change. The final
 registration restores the original mode when required. Tickets and VM IDs
-also carry the brand. Detach/adopt moves an eligible registered descriptor or
-portable unsubmitted operation between engines. A detached descriptor retains
-its mode claim until adoption or drop. Cross-process descriptor passing has
-separate ownership and transport requirements. See [sockets](sockets.md).
+also carry the brand. A parcel moves a registered descriptor, a portable
+unsubmitted operation, or both. An operation bundle names one unique
+registration. Detach refusal returns the operation and leaves the registration
+in place. Adoption refusal returns the bundle. Successful adoption registers
+the descriptor and rebinds the operation for the caller to submit. A detached
+descriptor retains its mode claim until adoption or drop. Cross-process
+descriptor passing has separate ownership and transport requirements. See
+[sockets](sockets.md).
 
 ## Transfers and platform operations
 

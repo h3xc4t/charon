@@ -1926,16 +1926,26 @@ fn slot_vanished() -> ! {
     panic!("a graph node found no free slot")
 }
 
-/// An operation parcel names nothing of any engine, since `detach_op`
-/// admits only such operations; one that does is a broken invariant of
-/// this crate, which no result could report.
+/// Detach has already checked that every registered operand is the bundle's
+/// private placeholder.
+fn bind_bundle_operand<'env, S: KernelSource>(
+    op: SyscallOp<'static, 'static, S>,
+    id: ResourceId<'env>,
+) -> SyscallOp<'env, 'static, S> {
+    match op.rebrand_with(|operand| (operand == parcel::BUNDLE_OPERAND).then_some(id)) {
+        Ok(op) => op,
+        Err(_) => branded_parcel(),
+    }
+}
+
+/// Parcel construction checks every engine-local operand before detaching.
 #[expect(
     clippy::panic,
-    reason = "broken internal invariant: detach_op admits only unbranded operations"
+    reason = "a validated parcel must have a binding for every registered operand"
 )]
 #[cold]
 fn branded_parcel() -> ! {
-    panic!("an operation parcel names an engine")
+    panic!("an operation parcel has an unbound operand")
 }
 
 /// An operation the engine did not accept, handed back intact.
@@ -2929,6 +2939,66 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(op) => op,
             // It names nothing of any engine: rebranding cannot refuse.
             Err(_) => branded_parcel(),
+        }
+    }
+
+    /// Moves one unsubmitted operation and the registered descriptor it
+    /// names. Both operands may name the same registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation and leaves the registration intact on
+    /// rejection. Other registered descriptors and reservation ranges
+    /// are refused. Descriptor and block checks are as for [`Self::detach`].
+    pub fn detach_bundle<'p, K: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        descriptor: Registered<'env, K>,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::OperationBundle<'p, K, S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        let id = descriptor.id();
+        if !op.registrations().contains(&Some(id)) {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
+        }
+        let op = op
+            .rebrand_with(|operand| (operand == id).then_some(parcel::BUNDLE_OPERAND))
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })?;
+        match self.detach(pcb, Registered::new(id)) {
+            Ok(descriptor) => Ok(parcel::OperationBundle { op, descriptor }),
+            Err(error) => Err(Rejected { error, op: bind_bundle_operand(op, id) }),
+        }
+    }
+
+    /// Registers a bundle's descriptor under this engine and returns its
+    /// typed registration and the unsubmitted, rebound operation.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::adopt`]. Every rejection returns the entire bundle.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the operation and descriptor without allocating on rejection"
+    )]
+    pub fn adopt_bundle<'p, K: Kind>(
+        &mut self,
+        bundle: parcel::OperationBundle<'p, K, S>,
+    ) -> Result<parcel::AdoptedBundle<'env, K, S>, (Error, parcel::OperationBundle<'p, K, S>)>
+    where
+        S: parcel::Portable,
+    {
+        let parcel::OperationBundle { op, descriptor } = bundle;
+        match self.adopt(descriptor) {
+            Ok(registered) => {
+                let id = registered.id();
+                Ok(parcel::AdoptedBundle {
+                    descriptor: Registered::new(id),
+                    op: bind_bundle_operand(op, id),
+                })
+            }
+            Err((error, descriptor)) => Err((error, parcel::OperationBundle { op, descriptor })),
         }
     }
 

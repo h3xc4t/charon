@@ -1419,3 +1419,47 @@ fn typed_offsets_on_the_completion_port() {
         core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"ok");
     });
 }
+
+/// A registered file moves to another engine, with a fresh completion-port
+/// association and an operation that names that registration.
+#[test]
+fn descriptor_bundle_moves_to_another_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    for backends in POLLERS {
+        let bundle = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let file = engine
+                .register_as::<Seekable>(scratch_file("descriptor-bundle", 0))
+                .expect("register file");
+            let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+            let _ticket = engine.submit(SyscallOp::write(position, filled(b"ok"))).expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            let op = SyscallOp::read(position, IoBuf::new(Heap::new(2)));
+            engine.detach_bundle(&PCB, file, op).expect("detach")
+        })
+        .expect("source engine");
+        thread::spawn(move || {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
+                let filler = engine
+                    .register(scratch_file("descriptor-bundle-filler", 0))
+                    .expect("register filler");
+                let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                drop(engine.unregister(filler).expect("unregister filler"));
+
+                let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                let id = adopted.descriptor.id();
+                assert_ne!(id, filler.id());
+                assert_eq!(adopted.op.registrations(), [Some(id), None]);
+                let _ticket = engine.submit(adopted.op).expect("read");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+                core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
+            })
+            .expect("destination engine");
+        })
+        .join()
+        .expect("destination thread");
+    }
+}

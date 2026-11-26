@@ -63,7 +63,7 @@ use core::marker::PhantomData;
 use crate::buf::{Heap, KernelSource};
 use crate::op::{OwnedDescriptor, SyscallOp};
 use crate::process::ProcessControlBlock;
-use crate::resource::Kind;
+use crate::resource::{Kind, ResourceId};
 use crate::sys::ModeChange;
 
 mod sealed {
@@ -108,6 +108,31 @@ impl<S: Portable> Operation<S> {
 
 impl<S: Portable> sealed::Sealed for Operation<S> {}
 impl<S: Portable> Parcel for Operation<S> {}
+
+/// An unsubmitted operation traveling with its registered descriptor.
+///
+/// The operation and descriptor move together. Dropping the bundle lets
+/// the descriptor go as for [`Descriptor`].
+#[derive(Debug)]
+pub struct OperationBundle<'p, K: Kind, S: Portable> {
+    pub(crate) op: SyscallOp<'static, 'static, S>,
+    pub(crate) descriptor: Descriptor<'p, K>,
+}
+
+impl<K: Kind, S: Portable> sealed::Sealed for OperationBundle<'_, K, S> {}
+impl<K: Kind, S: Portable> Parcel for OperationBundle<'_, K, S> {}
+
+/// A bundle adopted by the destination engine.
+#[derive(Debug)]
+pub struct AdoptedBundle<'e, K: Kind, S: Portable> {
+    /// Descriptor registered with the destination engine.
+    pub descriptor: crate::resource::Registered<'e, K>,
+    /// Rebound operation, ready for submission by the caller.
+    pub op: SyscallOp<'e, 'static, S>,
+}
+
+/// Private operand placeholder. No engine can resolve it from a parcel.
+pub(crate) const BUNDLE_OPERAND: ResourceId<'static> = ResourceId::new(0, 0);
 
 /// What a descriptor parcel holds, taken out whole by
 /// [`Engine::adopt`](crate::engine::Engine::adopt).
@@ -183,4 +208,5 @@ const _: () = {
     parcel::<Descriptor<'static, crate::resource::Seekable>>();
     parcel::<Descriptor<'static, crate::resource::Listener>>();
     parcel::<Operation<Heap>>();
+    parcel::<OperationBundle<'static, crate::resource::Seekable, Heap>>();
 };

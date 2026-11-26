@@ -1925,6 +1925,108 @@ fn detach_refuses_and_leaves_the_registration() {
     }
 }
 
+/// A blocked detach returns the source operation. A rejected adoption
+/// keeps the bundle available for another engine and submission.
+#[test]
+fn descriptor_bundle_survives_rejection_and_moves_between_threads() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+    for backends in ALL {
+        let bundle = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let file = scratch_file();
+            assert_eq!(rustix::io::pwrite(&file, b"data", 0).expect("seed"), 4);
+            let descriptor = engine.register_as::<Seekable>(file).expect("register");
+            let offset = FileOffset::new(0).expect("file offset");
+            let op = SyscallOp::read(
+                IoPosition::At { file: descriptor, offset },
+                IoBuf::new(Heap::new(4)),
+            );
+            let _ticket = engine.submit(read_op(descriptor.into(), 4)).expect("submit");
+            let rejected = engine.detach_bundle(&PCB, descriptor, op).expect_err("unreaped read");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            assert_eq!(rejected.op.registrations(), [Some(descriptor.id()), None]);
+            let _ = only(engine);
+            engine.detach_bundle(&PCB, descriptor, rejected.op).expect("detach")
+        })
+        .expect("source engine");
+
+        thread::scope(|threads| {
+            threads
+                .spawn(move || {
+                    let bundle = Engine::<Heap>::scope(&OTHER, &config(backends), |engine| {
+                        let (error, bundle) =
+                            engine.adopt_bundle(bundle).expect_err("different block");
+                        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                        bundle
+                    })
+                    .expect("wrong destination engine");
+                    Engine::<Heap>::scope(
+                        &PCB,
+                        &config(backends).with_registered_files(1),
+                        |engine| {
+                            let filler = engine.register(scratch_file()).expect("register filler");
+                            let (error, bundle) =
+                                engine.adopt_bundle(bundle).expect_err("full table");
+                            assert_eq!(error.kind(), ErrorKind::Busy);
+                            drop(engine.unregister(filler).expect("remove filler"));
+
+                            let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                            let descriptor = adopted.descriptor.id();
+                            assert_ne!(descriptor, filler.id());
+                            assert_eq!(adopted.op.registrations(), [Some(descriptor), None]);
+                            let _ticket = engine.submit(adopted.op).expect("submit rebound read");
+                            let completion = only(engine);
+                            assert_eq!(completion.outcome, TerminalOutcome::Completed(4));
+                            let Done::Read(buf) = completion.done else {
+                                panic!("expected read buffer");
+                            };
+                            assert_eq!(buf.as_slice(), b"data");
+                        },
+                    )
+                    .expect("destination engine");
+                })
+                .join()
+                .expect("destination thread");
+        });
+    }
+}
+
+/// Two operands may share a registration. Distinct registrations stay
+/// with the source, with the operation intact.
+#[test]
+fn descriptor_bundle_requires_one_unique_registration() {
+    use crate::resource::Seekable;
+
+    let bundle = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("register");
+        let other = engine.register_as::<Seekable>(scratch_file()).expect("register other");
+        let copy = |to| SyscallOp::CopyFileRange {
+            from: file.into(),
+            from_offset: Some(0),
+            to,
+            to_offset: Some(4),
+            len: 4,
+        };
+        let rejected =
+            engine.detach_bundle(&PCB, file, copy(other.into())).expect_err("two registrations");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rejected.op.registrations(), [Some(other.id()), Some(file.id())]);
+        drop(engine.unregister(other).expect("unregister other"));
+        engine
+            .detach_bundle(&PCB, file, copy(file.into()))
+            .expect("both operands use one registration")
+    })
+    .expect("source engine");
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let adopted = engine.adopt_bundle(bundle).expect("adopt");
+        let id = adopted.descriptor.id();
+        assert_eq!(adopted.op.registrations(), [Some(id), Some(id)]);
+    })
+    .expect("destination engine");
+}
+
 /// A refused adoption hands the parcel back intact, to be adopted
 /// later: from an engine on another block, or with a full table.
 #[test]
