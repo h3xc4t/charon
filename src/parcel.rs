@@ -60,11 +60,13 @@
 
 use core::marker::PhantomData;
 
+use alloc::sync::Arc;
+
 use crate::buf::{Heap, KernelSource};
 use crate::op::{OwnedDescriptor, SyscallOp};
 use crate::process::ProcessControlBlock;
-use crate::resource::{Kind, ResourceId};
-use crate::sys::ModeChange;
+use crate::resource::{Kind, Registered, ResourceId};
+use crate::sys::{Attachment, ModeChange, RegisteredFile};
 
 mod sealed {
     // `pub` on purpose: `pub(crate)` would put a private trait in the
@@ -126,13 +128,45 @@ impl<K: Kind, S: Portable> Parcel for OperationBundle<'_, K, S> {}
 #[derive(Debug)]
 pub struct AdoptedBundle<'e, K: Kind, S: Portable> {
     /// Descriptor registered with the destination engine.
-    pub descriptor: crate::resource::Registered<'e, K>,
+    pub descriptor: Registered<'e, K>,
     /// Rebound operation, ready for submission by the caller.
     pub op: SyscallOp<'e, 'static, S>,
 }
 
+/// An unsubmitted operation traveling with two distinct registrations.
+#[derive(Debug)]
+pub struct OperationPair<'p, A: Kind, B: Kind, S: Portable> {
+    pub(crate) op: SyscallOp<'static, 'static, S>,
+    pub(crate) first: Descriptor<'p, A>,
+    pub(crate) second: Descriptor<'p, B>,
+}
+
+impl<A: Kind, B: Kind, S: Portable> sealed::Sealed for OperationPair<'_, A, B, S> {}
+impl<A: Kind, B: Kind, S: Portable> Parcel for OperationPair<'_, A, B, S> {}
+
+/// A pair registered by the destination engine in argument order.
+#[derive(Debug)]
+pub struct AdoptedPair<'e, A: Kind, B: Kind, S: Portable> {
+    /// Destination registration for the first descriptor.
+    pub first: Registered<'e, A>,
+    /// Destination registration for the second descriptor.
+    pub second: Registered<'e, B>,
+    /// Rebound operation, ready for submission by the caller.
+    pub op: SyscallOp<'e, 'static, S>,
+}
+
+/// Refused pair adoption with the entire portable operation and descriptors.
+#[derive(Debug)]
+pub struct RejectedPair<'p, A: Kind, B: Kind, S: Portable> {
+    /// Reason adoption was refused.
+    pub error: crate::error::Error,
+    /// Pair available for retry or drop.
+    pub pair: OperationPair<'p, A, B, S>,
+}
+
 /// Private operand placeholder. No engine can resolve it from a parcel.
 pub(crate) const BUNDLE_OPERAND: ResourceId<'static> = ResourceId::new(0, 0);
+pub(crate) const SECOND_OPERAND: ResourceId<'static> = ResourceId::new(1, 0);
 
 /// What a descriptor parcel holds, taken out whole by
 /// [`Engine::adopt`](crate::engine::Engine::adopt).
@@ -151,6 +185,24 @@ pub(crate) struct Contents {
     /// Direct I/O alignment constraints if the descriptor was opened in
     /// direct mode, preserved across `detach`/`adopt`.
     pub(crate) direct: Option<crate::direct::DirectAlign>,
+}
+
+impl Contents {
+    pub(crate) fn into_registration(
+        self,
+        attachment: Attachment,
+        mode: ModeChange,
+    ) -> RegisteredFile {
+        RegisteredFile {
+            inline: self.inline,
+            medium: self.medium,
+            direct: self.direct,
+            descriptor: Arc::new(self.descriptor),
+            attachment,
+            mode,
+            flights: 0,
+        }
+    }
 }
 
 /// A registered descriptor of kind `K`, detached from its engine by
@@ -181,6 +233,10 @@ impl<'p, K: Kind> Descriptor<'p, K> {
         self.pcb
     }
 
+    pub(crate) const fn contents_mut(&mut self) -> Option<&mut Contents> {
+        self.contents.as_mut()
+    }
+
     /// Takes the contents out; the emptied parcel's drop does nothing.
     /// Hands back an empty parcel as it is, which the engine never makes.
     pub(crate) fn take(mut self) -> Result<Contents, Self> {
@@ -209,4 +265,6 @@ const _: () = {
     parcel::<Descriptor<'static, crate::resource::Listener>>();
     parcel::<Operation<Heap>>();
     parcel::<OperationBundle<'static, crate::resource::Seekable, Heap>>();
+    parcel::<OperationPair<'static, crate::resource::Seekable, crate::resource::Sequential, Heap>>(
+    );
 };

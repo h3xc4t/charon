@@ -2027,6 +2027,224 @@ fn descriptor_bundle_requires_one_unique_registration() {
     .expect("destination engine");
 }
 
+/// Pair refusal leaves both descriptors in place. Successful adoption
+/// rebinds both endpoints, preserving the operation's operand order.
+#[test]
+fn descriptor_pair_preserves_both_registrations_on_refusal() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+    static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let from = scratch_file();
+        assert_eq!(rustix::io::pwrite(&from, b"from", 0).expect("seed source"), 4);
+        let from = engine.register_as::<Seekable>(from).expect("source registration");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 4,
+        };
+        let _ticket = engine
+            .submit(SyscallOp::Read {
+                target: from.into(),
+                buf: IoBuf::new(Heap::new(4)),
+                offset: Some(0),
+            })
+            .expect("read");
+        let rejected = engine.detach_pair(&PCB, to, from, op).expect_err("source busy");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        let _ = only(engine);
+        engine.detach_pair(&PCB, to, from, rejected.op).expect("detach both")
+    })
+    .expect("source engine");
+    let pair = Engine::<Heap>::scope(&OTHER, &config(READINESS), |engine| {
+        let rejected = engine.adopt_pair(pair).expect_err("wrong block");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        rejected.pair
+    })
+    .expect("wrong engine");
+
+    Engine::<Heap>::scope(&PCB, &config(READINESS).with_registered_files(2), |engine| {
+        let filler = engine.register(scratch_file()).expect("filler");
+        let rejected = engine.adopt_pair(pair).expect_err("one vacant slot");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(engine.files.available(), 1);
+        drop(engine.unregister(filler).expect("unregister filler"));
+        let adopted = engine.adopt_pair(rejected.pair).expect("retry");
+        assert_ne!(adopted.first.id(), filler.id());
+        let SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, .. },
+            to: Endpoint::Seekable { file: to, .. },
+            ..
+        } = adopted.op
+        else {
+            panic!("expected two rebranded endpoints");
+        };
+        assert_eq!(from, adopted.second);
+        assert_eq!(to, adopted.first);
+
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file: from, offset: 0 },
+                to: Endpoint::Seekable { file: to, offset: 0 },
+                len: 4,
+            };
+            let _ticket = engine.submit(op).expect("transfer");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let _ticket = engine.submit(read_op(to.into(), 4)).expect("read target");
+        } else {
+            let _ticket = engine.submit(read_op(from.into(), 4)).expect("read source");
+        }
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"from");
+    })
+    .expect("destination engine");
+}
+
+/// Readiness setup for two unclaimed sockets is refused before either mode
+/// changes. The whole pair remains available to a pool engine.
+#[test]
+fn descriptor_pair_refuses_two_new_mode_claims() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+    let from = stream_socket();
+    let to = stream_socket();
+    let kept = [from.try_clone().expect("duplicate"), to.try_clone().expect("duplicate")];
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Sequential>(from).expect("register source");
+        let to = engine.register_as::<Sequential>(to).expect("register target");
+        engine
+            .detach_pair(
+                &PCB,
+                from,
+                to,
+                SyscallOp::Transfer {
+                    from: Endpoint::Sequential(from),
+                    to: Endpoint::Sequential(to),
+                    len: 1,
+                },
+            )
+            .expect("detach pair")
+    })
+    .expect("pool engine");
+    let pair = Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let rejected = engine.adopt_pair(pair).expect_err("two mode claims");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert!(engine.files.is_empty());
+        rejected.pair
+    })
+    .expect("readiness engine");
+    assert!(kept.iter().all(|socket| !nonblocking(socket)));
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("adopt without changing modes");
+        drop(engine.unregister(adopted.first).expect("source remains owned"));
+        drop(engine.unregister(adopted.second).expect("target remains owned"));
+    })
+    .expect("pool engine");
+}
+
+/// A readiness destination can take one new mode claim as its final
+/// fallible step and keeps that count until its registration is released.
+#[test]
+fn descriptor_pair_adopts_one_new_mode_claim() {
+    use crate::op::Endpoint;
+    use crate::resource::{Seekable, Sequential};
+
+    let socket = stream_socket();
+    let kept = socket.try_clone().expect("duplicate");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("register file");
+        let socket = engine.register_as::<Sequential>(socket).expect("register socket");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file, offset: 0 },
+            to: Endpoint::Sequential(socket),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, file, socket, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    assert!(!nonblocking(&kept));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("one new mode claim");
+        assert!(nonblocking(&kept));
+        drop(engine.unregister(adopted.second).expect("release mode claim"));
+        assert!(!nonblocking(&kept));
+    })
+    .expect("readiness engine");
+}
+
+/// An io_uring source with two fixed files refuses before removing either.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_refuses_two_fixed_file_updates() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let from = engine.register_as::<Seekable>(scratch_file()).expect("source");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target");
+        if !matches!(engine.attachment_of(from), Some(Attachment::Fixed(_))) {
+            return;
+        }
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        let rejected = engine.detach_pair(&PCB, from, to, op).expect_err("two fixed files");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        drop(engine.detach(&PCB, from).expect("source remains registered"));
+        drop(engine.detach(&PCB, to).expect("target remains registered"));
+    })
+    .expect("io_uring engine");
+}
+
+/// Pair adoption uses ordinary descriptors even when io_uring has a fixed
+/// table. Both registrations remain usable through a round trip.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_adopts_into_io_uring_as_ordinary_descriptors() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Seekable>(scratch_file()).expect("source");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let adopted = engine.adopt_pair(pair).expect("adopt pair");
+        assert_eq!(engine.attachment_of(adopted.first), Some(Attachment::Plain));
+        assert_eq!(engine.attachment_of(adopted.second), Some(Attachment::Plain));
+        let _ticket = engine.submit(read_op(adopted.first.into(), 1)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _ticket = engine.submit(read_op(adopted.second.into(), 1)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        drop(engine.unregister(adopted.second).expect("free second slot"));
+        let replacement =
+            engine.register_as::<Seekable>(scratch_file()).expect("fresh registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: adopted.first, offset: 0 },
+            to: Endpoint::Seekable { file: replacement, offset: 0 },
+            len: 1,
+        };
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, replacement, op)
+                .expect("detach with at most one fixed file"),
+        );
+    })
+    .expect("io_uring engine");
+}
+
 /// A refused adoption hands the parcel back intact, to be adopted
 /// later: from an engine on another block, or with a full table.
 #[test]

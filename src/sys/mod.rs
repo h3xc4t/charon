@@ -1588,6 +1588,33 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
+    /// Whether bypassing native registration would lose a primary's routes.
+    pub(crate) const fn requires_native_registration(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Iocp(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether registering this kind on this primary may change its mode.
+    pub(crate) const fn may_adopt_mode(&self, kind: ResourceKind) -> bool {
+        let socket_kind = match kind {
+            ResourceKind::Seekable | ResourceKind::Directory => false,
+            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
+        };
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) => socket_kind,
+            #[cfg(kqueue)]
+            Self::Kqueue(_) => socket_kind,
+            _ => {
+                let _ = socket_kind;
+                false
+            }
+        }
+    }
+
     /// Sets the mode this primary needs on a descriptor of `kind`, and
     /// says what it changed: readiness drivers need sockets non-blocking
     /// for `accept` and `connect`; io_uring and completion ports work in
@@ -1599,6 +1626,7 @@ impl<'env> Primary<'env> {
         expect(
             clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
+            clippy::unused_self,
             reason = "only readiness drivers change the mode"
         )
     )]
@@ -1608,25 +1636,12 @@ impl<'env> Primary<'env> {
         kind: ResourceKind,
         pcb: &ProcessControlBlock,
     ) -> Result<ModeChange, Error> {
-        let socket_kind = match kind {
-            ResourceKind::Seekable | ResourceKind::Directory => false,
-            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
-        };
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Epoll(_) if socket_kind => {
-                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
-            }
-            #[cfg(kqueue)]
-            Self::Kqueue(_) if socket_kind => {
-                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
-            }
-            _ => {
-                let _: (&OwnedDescriptor, bool, &ProcessControlBlock) =
-                    (descriptor, socket_kind, pcb);
-                Ok(ModeChange::Kept)
-            }
+        #[cfg(any(target_os = "linux", kqueue))]
+        if self.may_adopt_mode(kind) {
+            return os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes());
         }
+        let _: (&OwnedDescriptor, ResourceKind, &ProcessControlBlock) = (descriptor, kind, pcb);
+        Ok(ModeChange::Kept)
     }
 
     /// Prepares a descriptor for registration in the engine's file table

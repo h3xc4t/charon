@@ -86,8 +86,9 @@ use crate::stream::{
 use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
-    Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
-    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead, scatter_extend,
+    Attachment, Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary,
+    RawBuf, RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead,
+    scatter_extend,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -1938,6 +1939,31 @@ fn bind_bundle_operand<'env, S: KernelSource>(
     }
 }
 
+fn bind_pair_operands<'env, S: KernelSource>(
+    op: SyscallOp<'static, 'static, S>,
+    ids: [ResourceId<'env>; 2],
+) -> SyscallOp<'env, 'static, S> {
+    match op.rebrand_with(|operand| {
+        [parcel::BUNDLE_OPERAND, parcel::SECOND_OPERAND]
+            .into_iter()
+            .zip(ids)
+            .find_map(|(tag, id)| (operand == tag).then_some(id))
+    }) {
+        Ok(op) => op,
+        Err(_) => branded_parcel(),
+    }
+}
+
+/// A parcel commit follows preflight and cannot lose a descriptor or slot.
+#[expect(
+    clippy::panic,
+    reason = "parcel commit follows exclusive registration and capacity checks"
+)]
+#[cold]
+fn parcel_commit_lost() -> ! {
+    panic!("a validated parcel lost its registration")
+}
+
 /// Parcel construction checks every engine-local operand before detaching.
 #[expect(
     clippy::panic,
@@ -2820,16 +2846,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        let registered =
-            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
-        let (mode, inline, medium, direct) =
-            (registered.mode, registered.inline, registered.medium, registered.direct);
-        let descriptor =
-            Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
-        Ok(parcel::Descriptor::new(
-            parcel::Contents { descriptor, mode, inline, medium, direct },
-            pcb,
-        ))
+        Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
     /// Registers a descriptor another engine [`detach`](Self::detach)ed,
@@ -2892,15 +2909,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return Err((error, contents));
             }
         };
-        let (index, generation) = vacant.insert(RegisteredFile {
-            inline: contents.inline,
-            medium: contents.medium,
-            direct: contents.direct,
-            descriptor: Arc::new(contents.descriptor),
-            attachment,
-            mode,
-            flights: 0,
-        });
+        let (index, generation) = vacant.insert(contents.into_registration(attachment, mode));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -3000,6 +3009,167 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             Err((error, descriptor)) => Err((error, parcel::OperationBundle { op, descriptor })),
         }
+    }
+
+    /// Detaches an operation with two distinct registered descriptors.
+    ///
+    /// Passing the same registration twice is refused. Use
+    /// [`Self::detach_bundle`] for an operation that shares one registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original operation and preserves both registrations on
+    /// refusal. As for [`Self::detach_bundle`], with `Unsupported` when both
+    /// registrations would require a separate kernel detach.
+    pub fn detach_pair<'p, A: Kind, B: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        first: Registered<'env, A>,
+        second: Registered<'env, B>,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::OperationPair<'p, A, B, S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        let ids = [first.id(), second.id()];
+        let registrations = op.registrations();
+        if ids[0] == ids[1] || !ids.iter().all(|&id| registrations.contains(&Some(id))) {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
+        }
+        let op = op
+            .rebrand_with(|operand| {
+                ids.into_iter()
+                    .zip([parcel::BUNDLE_OPERAND, parcel::SECOND_OPERAND])
+                    .find_map(|(id, tag)| (operand == id).then_some(tag))
+            })
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })?;
+        match self.detach_pair_contents(pcb, ids) {
+            Ok([first, second]) => Ok(parcel::OperationPair {
+                op,
+                first: parcel::Descriptor::new(first, pcb),
+                second: parcel::Descriptor::new(second, pcb),
+            }),
+            Err(error) => Err(Rejected { error, op: bind_pair_operands(op, ids) }),
+        }
+    }
+
+    fn detach_pair_contents(
+        &mut self,
+        pcb: &ProcessControlBlock,
+        ids: [ResourceId<'env>; 2],
+    ) -> Result<[parcel::Contents; 2], Error> {
+        core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        self.primary.flush()?;
+        let [first, second] = ids.map(|id| -> Result<_, Error> {
+            let file = self
+                .files
+                .get_mut(id.index, id.generation)
+                .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            (file.flights == 0 && Arc::get_mut(&mut file.descriptor).is_some())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            Ok(file.attachment)
+        });
+        let [first, second] = [first?, second?];
+        if first != Attachment::Plain && second != Attachment::Plain {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let native = ids
+            .into_iter()
+            .zip([first, second])
+            .find(|(_, attachment)| *attachment != Attachment::Plain);
+        if let Some((id, attachment)) = native {
+            let Some(file) = self.files.get(id.index, id.generation) else {
+                parcel_commit_lost();
+            };
+            self.primary.unregister(attachment, &file.descriptor)?;
+        }
+        // Both ids were checked, distinct and exclusive. The only fallible
+        // kernel step has succeeded. Table removal cannot need rollback.
+        Ok(ids.map(|id| self.take_detached_contents(id)))
+    }
+
+    fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
+        let Some(file) = self.files.remove(id.index, id.generation) else {
+            parcel_commit_lost();
+        };
+        let Some(descriptor) = Arc::into_inner(file.descriptor) else {
+            parcel_commit_lost();
+        };
+        parcel::Contents {
+            descriptor,
+            mode: file.mode,
+            inline: file.inline,
+            medium: file.medium,
+            direct: file.direct,
+        }
+    }
+
+    /// Registers both descriptors and rebinds the operation without submitting it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the whole pair on refusal. Both slots must be free on the
+    /// original process block. The primary must accept ordinary descriptors
+    /// and at most one descriptor may need a new readiness mode claim.
+    /// io_uring uses ordinary file descriptors for both registrations.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return both descriptors and the operation without allocating on refusal"
+    )]
+    pub fn adopt_pair<'p, A: Kind, B: Kind>(
+        &mut self,
+        mut pair: parcel::OperationPair<'p, A, B, S>,
+    ) -> Result<parcel::AdoptedPair<'env, A, B, S>, parcel::RejectedPair<'p, A, B, S>>
+    where
+        S: parcel::Portable,
+    {
+        if let Err(error) = self.prepare_pair_adoption(&mut pair) {
+            return Err(parcel::RejectedPair { error, pair });
+        }
+        let (Ok(first), Ok(second)) = (pair.first.take(), pair.second.take()) else {
+            parcel_commit_lost();
+        };
+        let [first, second] = [first, second].map(|contents| {
+            let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
+            let mode = contents.mode;
+            let (index, generation) =
+                vacant.insert(contents.into_registration(Attachment::Plain, mode));
+            ResourceId::new(index, generation)
+        });
+        Ok(parcel::AdoptedPair {
+            first: Registered::new(first),
+            second: Registered::new(second),
+            op: bind_pair_operands(pair.op, [first, second]),
+        })
+    }
+
+    fn prepare_pair_adoption<A: Kind, B: Kind>(
+        &self,
+        pair: &mut parcel::OperationPair<'_, A, B, S>,
+    ) -> Result<(), Error>
+    where
+        S: parcel::Portable,
+    {
+        core::ptr::eq(pair.first.pcb(), self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (self.files.available() >= 2).ok_or(Error::new(ErrorKind::Busy))?;
+        (!self.primary.requires_native_registration()).ok_or(Error::new(ErrorKind::Unsupported))?;
+        let (Some(first), Some(second)) = (pair.first.contents_mut(), pair.second.contents_mut())
+        else {
+            parcel_commit_lost();
+        };
+        let prepare = |contents: &parcel::Contents, kind| {
+            contents.mode == ModeChange::Kept && self.primary.may_adopt_mode(kind)
+        };
+        let change = match (prepare(first, A::KIND), prepare(second, B::KIND)) {
+            (false, false) => None,
+            (true, false) => Some((first, A::KIND)),
+            (false, true) => Some((second, B::KIND)),
+            (true, true) => return Err(Error::new(ErrorKind::Unsupported)),
+        };
+        if let Some((contents, kind)) = change {
+            contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
+        }
+        Ok(())
     }
 
     /// Hands `op` to the first active backend that accepts it.
@@ -9169,7 +9339,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// How the primary holds a registered file.
-    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<crate::sys::Attachment> {
+    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<Attachment> {
         let id = id.into();
         self.files.get(id.index, id.generation).map(|registered| registered.attachment)
     }

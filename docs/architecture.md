@@ -171,10 +171,14 @@ Registered resources carry an engine brand, a generation and a sealed kind
 capabilities, offset semantics and any blocking-mode change. The final
 registration restores the original mode when required. Tickets and VM IDs
 also carry the brand. A parcel moves a registered descriptor, a portable
-unsubmitted operation, or both. An operation bundle names one unique
-registration. Detach refusal returns the operation and leaves the registration
-in place. Adoption refusal returns the bundle. Successful adoption registers
-the descriptor and rebinds the operation for the caller to submit. A detached
+unsubmitted operation, or both. An operation bundle moves one registration.
+A pair moves two distinct registrations when detach needs at most one kernel
+update and the destination uses ordinary descriptors with at most one new
+mode claim. io_uring adopts pairs as ordinary file descriptors, and IOCP
+refuses pair adoption. Detach refusal returns the operation and preserves
+registrations.
+Adoption refusal returns the complete parcel. Success registers the
+descriptors and rebinds the operation for the caller to submit. A detached
 descriptor retains its mode claim until adoption or drop. Cross-process
 descriptor passing has separate ownership and transport requirements. See
 [sockets](sockets.md).

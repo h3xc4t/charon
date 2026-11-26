@@ -1463,3 +1463,41 @@ fn descriptor_bundle_moves_to_another_completion_port() {
         .expect("destination thread");
     }
 }
+
+/// Pair adoption rejects an IOCP destination before either handle is
+/// associated. A pool destination can still adopt both registrations.
+#[test]
+fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-from", 0))
+            .expect("source registration");
+        let to = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-to", 0))
+            .expect("target registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("IOCP requires native association");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert!(engine.files.is_empty());
+        rejected.pair
+    })
+    .expect("IOCP engine");
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("adopt both on the pool");
+        drop(engine.unregister(adopted.first).expect("source remains owned"));
+        drop(engine.unregister(adopted.second).expect("target remains owned"));
+    })
+    .expect("pool engine");
+}
