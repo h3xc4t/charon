@@ -433,6 +433,7 @@ pub(crate) mod ring {
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum Message<'a> {
         Send(&'a SendMsg),
+        SendZeroCopy(&'a SendMsg),
         Receive(&'a RecvMsg),
     }
 
@@ -479,7 +480,9 @@ pub(crate) mod ring {
             let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
             match message {
                 // SAFETY: the caller reserves this slot.
-                Message::Send(send) => unsafe { self.stage_send(send, name, &mut header)? },
+                Message::Send(send) | Message::SendZeroCopy(send) => unsafe {
+                    self.stage_send(send, name, &mut header)?;
+                },
                 // SAFETY: the caller reserves this slot.
                 Message::Receive(recv) => unsafe { self.stage_receive(recv, name, &mut header)? },
             }

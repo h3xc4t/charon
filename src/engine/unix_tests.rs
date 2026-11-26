@@ -1126,6 +1126,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::SendMsg(_)
         | Done::RecvMsg { .. }
         | Done::SendZeroCopy(_)
+        | Done::SendMsgZeroCopy(_)
         | Done::Connect
         | Done::Bind
         | Done::Listen

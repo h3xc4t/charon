@@ -89,6 +89,7 @@ impl Inline {
             | Request::SendMsg { .. }
             | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
@@ -297,6 +298,7 @@ impl Driver for Inline {
             | Request::SendMsg { .. }
             | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }

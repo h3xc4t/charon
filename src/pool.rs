@@ -657,6 +657,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
@@ -1242,6 +1243,7 @@ impl Driver for Pool {
             | Request::SendMsg { .. }
             | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
@@ -1312,6 +1314,7 @@ impl Driver for Pool {
             | Request::SendMsg { .. }
             | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Socket { .. }
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }

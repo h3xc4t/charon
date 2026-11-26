@@ -89,6 +89,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RecvMsg` | – | – | N | N | – | – | N | P | – | – | P | – |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
@@ -160,7 +161,7 @@ it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
 
 <!-- uring:begin -->
-38 of 63 opcodes have a kind.
+39 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -212,7 +213,7 @@ without it.
 | 45 | `IORING_OP_SOCKET` | create a socket | `Socket` |
 | 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | `RawUringCmd` |
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | `SendZeroCopy` |
-| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | no kind yet |
+| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | `SendMsgZeroCopy` |
 | 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | no kind yet |
 | 50 | `IORING_OP_WAITID` | wait for a child process | no kind yet |
 | 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | `FutexWait` |
@@ -340,8 +341,7 @@ Full socket-family coverage (`docs/sockets.md`) wires the
 existing "no kind yet" message and control entries in the inventories
 above:
 
-- **Linux io_uring:** `IORING_OP_SENDMSG_ZC`,
-  plus `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
+- **Linux:** `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.

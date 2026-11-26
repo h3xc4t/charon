@@ -987,6 +987,17 @@ impl<'env> Driver<'env> {
                     None,
                 ];
             }
+            Request::SendMsgZeroCopy { target, ref message } => {
+                dirs = [
+                    Some(self.prepare_message(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        udp::Message::SendZeroCopy(message),
+                    )?),
+                    None,
+                ];
+            }
             Request::RecvMsg { target, ref message } => {
                 dirs = [
                     Some(self.prepare_message(
@@ -1152,9 +1163,13 @@ impl<'env> Driver<'env> {
         let descriptor = target.duplicate().map_err(Start::Rejected)?;
         let fd = descriptor.borrow();
         let buffers = match input {
-            udp::Message::Send(send) => {
+            udp::Message::Send(send) | udp::Message::SendZeroCopy(send) => {
                 message::check(fd, send).map_err(Start::Rejected)?;
-                sqe.opcode = IoringOp::Sendmsg;
+                sqe.opcode = if matches!(input, udp::Message::SendZeroCopy(_)) {
+                    IoringOp::SendmsgZc
+                } else {
+                    IoringOp::Sendmsg
+                };
                 sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
                 send.bufs.as_ref()
             }
@@ -1500,15 +1515,20 @@ impl<'env> Driver<'env> {
             return Start::Accepted;
         }
         // Validate every entry before staging any, so a decline leaves the
-        // ring untouched. Preparing twice only rewrites the operations' own
-        // timespec and iovec slots.
+        // ring untouched. Preparing twice only rewrites reserved slots.
+        // A kernel link after a zero-copy message would run before its release.
         #[cfg(test)]
         let fixed_before = self.fixed_transfers.get();
-        for (cookie, request) in chain.clone() {
-            let status = match self.prepare(cookie, request) {
-                Ok(prepared) if prepared.extra.is_none() => continue,
-                Ok(_) => Start::Declined,
-                Err(start) => start,
+        let last = chain.len().saturating_sub(1);
+        for (position, (cookie, request)) in chain.clone().enumerate() {
+            let status = if position < last && matches!(request, Request::SendMsgZeroCopy { .. }) {
+                Start::Declined
+            } else {
+                match self.prepare(cookie, request) {
+                    Ok(prepared) if prepared.extra.is_none() => continue,
+                    Ok(_) => Start::Declined,
+                    Err(start) => start,
+                }
             };
             #[cfg(test)]
             self.fixed_transfers.set(fixed_before);
@@ -1520,7 +1540,6 @@ impl<'env> Driver<'env> {
             return Start::Rejected(Errno::BUSY.into());
         }
         let start = self.ring.sq_tail().load(Ordering::Relaxed);
-        let last = chain.len().saturating_sub(1);
         #[cfg(test)]
         let mut vectored_fixed = 0_u32;
         for (position, (cookie, request)) in chain.clone().enumerate() {
@@ -1593,7 +1612,9 @@ impl DriverTrait for Driver<'_> {
         // A zero-copy send also needs a timed wait (`EXT_ARG`), so that
         // `Quirks::LEAK_UNRELEASED_ZERO_COPY` can bound teardown; every
         // kernel with `SEND_ZC` has it, and one without is refused here.
-        if kind == SyscallOpKind::SendZeroCopy && !self.ring.ext_arg {
+        if matches!(kind, SyscallOpKind::SendZeroCopy | SyscallOpKind::SendMsgZeroCopy)
+            && !self.ring.ext_arg
+        {
             return false;
         }
         if kind == SyscallOpKind::RecvMultishot && self.pbuf_ring.is_none() {
@@ -1877,6 +1898,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1931,6 +1953,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::SendMsg => Some(IoringOp::Sendmsg),
         K::RecvMsg => Some(IoringOp::Recvmsg),
         K::SendZeroCopy => Some(IoringOp::SendZc),
+        K::SendMsgZeroCopy => Some(IoringOp::SendmsgZc),
         K::Socket => Some(IoringOp::Socket),
         K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
@@ -2053,6 +2076,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -2132,6 +2156,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

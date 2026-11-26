@@ -212,6 +212,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Send,
             K::SendMsg,
             K::SendZeroCopy,
+            K::SendMsgZeroCopy,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,
@@ -435,7 +436,7 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // natively on IOCP; its pool does not resolve (planned below).
         // Q12: look a Unix-domain connect's path up on the engine thread
         // (P6); Windows connects no Unix-domain socket yet.
-        (K::SendZeroCopy, B::LinuxIoUring)
+        (K::SendZeroCopy | K::SendMsgZeroCopy, B::LinuxIoUring)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
         | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
@@ -842,7 +843,7 @@ mod uring_inventory {
         (Op::IORING_OP_SOCKET, Some(K::Socket), "create a socket"),
         (Op::IORING_OP_URING_CMD, Some(K::RawUringCmd), "driver-specific command (NVMe, sockets)"),
         (Op::IORING_OP_SEND_ZC, Some(K::SendZeroCopy), "zero-copy send"),
-        (Op::IORING_OP_SENDMSG_ZC, None, "zero-copy message send"),
+        (Op::IORING_OP_SENDMSG_ZC, Some(K::SendMsgZeroCopy), "zero-copy message send"),
         (Op::IORING_OP_READ_MULTISHOT, None, "repeated reads into provided buffers"),
         (Op::IORING_OP_WAITID, None, "wait for a child process"),
         (Op::IORING_OP_FUTEX_WAIT, Some(K::FutexWait), "wait on a futex"),

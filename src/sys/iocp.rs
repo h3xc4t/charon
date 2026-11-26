@@ -1087,6 +1087,7 @@ impl DriverTrait for Driver<'_> {
             | Request::SendMsg { .. }
             | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }
             | Request::Tee { .. }

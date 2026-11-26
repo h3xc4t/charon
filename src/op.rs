@@ -174,6 +174,8 @@ flat_enum! {
         RecvMultishot,
         /// Send without copying into kernel buffers.
         SendZeroCopy,
+        /// Send a UDP message through the kernel's zero-copy message opcode.
+        SendMsgZeroCopy,
         /// Receive without copying out of kernel buffers.
         RecvZeroCopy,
         /// Shut down part of a connection.
@@ -1030,6 +1032,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
     },
+    /// Like [`SendMsg`](Self::SendMsg), using Linux's `IORING_OP_SENDMSG_ZC`.
+    /// The engine holds the source buffers through the kernel's release
+    /// notification. As with [`SendZeroCopy`](Self::SendZeroCopy), the
+    /// kernel can copy internally if the transport cannot use the pages.
+    ///
+    /// A backend without this opcode or a timed ring wait refuses the
+    /// request with [`ErrorKind::Unsupported`] and returns it intact.
+    /// Locked-memory accounting depends on the Linux version. A kernel
+    /// `ENOMEM` is reported as [`ErrorKind::OutOfMemory`].
+    SendMsgZeroCopy {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or `None` for the connected peer.
+        destination: Option<core::net::SocketAddr>,
+        /// Optional source address and interface control.
+        packet_info: Option<crate::net::SendPacketInfo>,
+    },
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
@@ -1879,6 +1900,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendMsg { target, bufs, destination, packet_info }
             }
+            Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
+                };
+                SyscallOp::SendMsgZeroCopy { target, bufs, destination, packet_info }
+            }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::SendZeroCopy { target, buf });
@@ -2062,6 +2089,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SendMsg { .. }
             | Self::RecvMsg { .. }
             | Self::SendZeroCopy { .. }
+            | Self::SendMsgZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
@@ -2113,6 +2141,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::SendMsg { target, .. }
             | Self::RecvMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
+            | Self::SendMsgZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::ConnectWithSetup { target, .. }
@@ -2180,6 +2209,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
+            Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
@@ -2285,6 +2315,8 @@ pub enum Done<S: KernelSource> {
     },
     /// The send buffer, unchanged, once the kernel no longer reads it.
     SendZeroCopy(IoBuf<S, Completed>),
+    /// The source segments, returned unchanged after the kernel's release.
+    SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

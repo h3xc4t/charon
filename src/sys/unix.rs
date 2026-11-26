@@ -902,6 +902,7 @@ pub(crate) fn perform_blocking(
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -2175,6 +2176,7 @@ pub(crate) fn perform_ready(
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

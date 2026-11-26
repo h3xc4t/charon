@@ -206,6 +206,12 @@ the process has `CAP_IPC_LOCK`) fails with `LimitReached` and
 `LimitReached` with nothing pinned. No opt-in: nothing is
 lost. Pinned by `tests/limits.rs` on io_uring.
 
+Linux 6.8 can complete `SendMsgZeroCopy` at a zero locked-memory limit.
+It does not charge `SENDMSG_ZC` in the same path as `SEND_ZC`. Kernels
+that refuse a message with `ENOMEM` report `OutOfMemory` and preserve
+the raw errno, since it can also indicate allocation failure.
+[Linux 6.8 io_uring network paths](https://github.com/torvalds/linux/blob/v6.8/io_uring/net.c)
+
 ### File size
 
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a

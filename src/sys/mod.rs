@@ -621,6 +621,10 @@ pub(crate) enum Request<'a> {
         #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only io_uring runs it"))]
         buf: RawBuf,
     },
+    SendMsgZeroCopy {
+        target: Target<'a>,
+        message: SendMsg,
+    },
     Socket {
         domain: SocketDomain,
         kind: SocketType,
@@ -1013,6 +1017,7 @@ impl<'a> Request<'a> {
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
             | Self::SendZeroCopy { .. }
+            | Self::SendMsgZeroCopy { .. }
             | Self::FsSync { .. }
             | Self::RawFcntl { .. }
             | Self::RawIoctl { .. }
@@ -1051,6 +1056,7 @@ impl<'a> Request<'a> {
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
+            Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,

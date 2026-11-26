@@ -606,6 +606,7 @@ pub(crate) fn perform_blocking(
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

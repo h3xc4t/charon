@@ -40,6 +40,11 @@ control buffer can hold one packet-info record. Other controls may fill
 it and cause truncation. The engine rejects Unix datagram sockets
 before reading, so it cannot install queued descriptor rights.
 
+`SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
+the payload segments after the release notification. The kernel can
+copy internally. Backends without this opcode or a timed ring wait
+refuse the operation intact.
+
 ## 1. Socket families by operating system
 
 | OS | Supported socket families (`AF_*`) | Raw Layer-2 sockets | CAN sockets | Notes |
