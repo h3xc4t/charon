@@ -2555,7 +2555,8 @@ pub enum Done<S: KernelSource> {
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {
-        /// The new descriptor.
+        /// The new descriptor, or `None` on failure, cancellation before
+        /// creation, or a graph-owned handoff from `OpBuilder::open_seekable`.
         file: Option<OwnedDescriptor>,
         /// The path.
         path: KernelPath,

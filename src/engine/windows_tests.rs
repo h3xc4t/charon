@@ -1501,3 +1501,48 @@ fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
     })
     .expect("pool engine");
 }
+
+/// The graph hands an ordinary open to the dependent positional read.
+/// The open completion carries only the path.
+#[test]
+fn graph_descriptor_opens_and_reads_on_windows() {
+    use crate::op::FileOffset;
+
+    struct ScratchPath(PathBuf);
+    impl Drop for ScratchPath {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let scratch = ScratchPath(ntfs().join(format!("charon-graph-open-{}", std::process::id())));
+    std::fs::write(&scratch.0, b"graph").expect("seed source");
+    each(&ALL, |engine| {
+        let path = KernelPath::from(
+            alloc::ffi::CString::new(scratch.0.to_str().expect("UTF-8 path")).expect("no NUL"),
+        );
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(None, path, &[]).expect("open node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(1).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_eq!(opened.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.as_slice() == b"raph");
+        assert!(engine.graphs.is_empty());
+    });
+}

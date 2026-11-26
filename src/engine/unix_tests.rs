@@ -2027,6 +2027,144 @@ fn descriptor_bundle_requires_one_unique_registration() {
     .expect("destination engine");
 }
 
+/// The open's completion carries the path. Only its dependent read
+/// can use the descriptor, and the graph releases it at read completion.
+#[test]
+fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("graph-open");
+        std::fs::write(scratch.path.join("data"), b"graph").expect("seed source");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(Some(dir.into()), path("data"), &[]).expect("open node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(1).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_eq!(opened.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(opened.done, Done::OpenAt { file: None, path } if path.as_c_str() == c"data");
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.as_slice() == b"raph");
+        assert!(engine.graphs.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// An invalid graph gives all operands back. An accepted graph whose open
+/// fails cancels the dependent read and returns its buffer without writes.
+#[test]
+fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("graph-open-failure");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let offset = FileOffset::new(0).expect("offset");
+        let bad = OpGraph::build(|build| {
+            let file =
+                build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
+            for cap in [4, 8] {
+                build
+                    .read_opened(file, offset, IoBuf::new(Heap::new(cap)), &[])
+                    .expect("read node");
+            }
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let rejected = engine.submit_graph(bad).expect_err("fan-out");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rejected.graph.ops().len(), 3);
+        assert!(engine.reap().is_none());
+
+        let graph = OpGraph::build(|build| {
+            let file =
+                build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
+            build.read_opened(file, offset, IoBuf::new(Heap::new(4)), &[]).expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_failed(opened.outcome, ErrorKind::NotFound);
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(engine.graphs.is_empty());
+    });
+}
+
+/// Keep the consumer pending after the successful open. Cancelling it
+/// releases the descriptor before an unrelated running node can complete.
+#[test]
+fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&POLLERS, |engine| {
+        let scratch = Scratch::new("graph-open-cancel");
+        std::fs::write(scratch.path.join("data"), b"data").expect("seed source");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let reader = engine.register(reader).expect("register pipe");
+
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(Some(dir.into()), path("data"), &[]).expect("open node");
+            let gate = build.add(read_op(reader.into(), 1), &[]).expect("gate node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(0).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[gate],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let mut tickets = engine.submit_graph(graph).expect("submit");
+        let consumer = tickets.pop().expect("consumer");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
+        let opened_file = |record: &GraphRecord| {
+            record.descriptor.as_ref().is_some_and(|descriptor| descriptor.file.is_some())
+        };
+        assert!(engine.graphs.iter().any(|(_, _, record)| opened_file(record)));
+        let _ticket = engine.cancel(consumer);
+        let read = only(engine);
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(!engine.graphs.iter().any(|(_, _, record)| opened_file(record)));
+        assert_eq!(rustix::io::write(&writer, b"g").expect("release gate"), 1);
+        assert_eq!(only(engine).cookie, tickets[1].cookie());
+        assert!(engine.graphs.is_empty());
+    });
+}
+
 /// Pair refusal leaves both descriptors in place. Successful adoption
 /// rebinds both endpoints, preserving the operation's operand order.
 #[test]

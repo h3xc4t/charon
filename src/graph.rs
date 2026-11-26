@@ -193,11 +193,17 @@ use core::num::NonZero;
 pub(crate) mod repeat;
 pub(crate) mod steps;
 
-use crate::buf::KernelSource;
+use crate::buf::{IoBuf, KernelSource};
 use crate::engine::Rejected;
 use crate::error::{Error, ErrorKind};
-use crate::op::{CancelEffect, FailureEffect, MAX_IOV, SyscallOp, SyscallOpKind, TerminalOutcome};
+use crate::op::{
+    CancelEffect, DirectoryDescriptor, Disposition, FailureEffect, FileAccess, FileOffset, MAX_IOV,
+    SyscallOp, SyscallOpKind, TerminalOutcome,
+};
+use crate::options::OpenSetup;
+use crate::path::KernelPath;
 use crate::resource::{Registered, ResourceId, Seekable, Sequential};
+use crate::state::Unsubmitted;
 
 /// Maximum number of nodes in a single [`Shape`] or [`OpGraph`].
 pub const MAX_NODES: usize = 64;
@@ -1218,8 +1224,7 @@ impl Shape {
 }
 
 /// One operation inside an [`OpGraph`]: either a caller-supplied
-/// [`SyscallOp`] or a graph-owned intermediate-buffer handoff stage added
-/// through [`OpBuilder`].
+/// [`SyscallOp`] or a graph handoff stage added through [`OpBuilder`].
 #[derive(Debug)]
 pub enum GraphOp<'e, S: KernelSource> {
     /// A standalone operation submitted as it is, with any buffer owned by the
@@ -1229,6 +1234,13 @@ pub enum GraphOp<'e, S: KernelSource> {
     StreamItem {
         /// Stream named by the branded ticket given to the builder.
         stream: crate::stream::StreamId,
+    },
+    /// Reads into the caller's buffer using the graph-owned descriptor.
+    ReadOpened {
+        /// Checked explicit byte offset.
+        offset: FileOffset,
+        /// Buffer returned on the read's completion.
+        buf: IoBuf<S, Unsubmitted>,
     },
     /// Reads up to `len` bytes from `file` at `offset` into a graph-owned
     /// intermediate buffer handed to downstream consumers.
@@ -1271,7 +1283,7 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     pub(crate) const fn cookie_kind(&self) -> SyscallOpKind {
         match self {
             Self::Syscall(op) => op.kind(),
-            Self::ReadSeekable { .. } => SyscallOpKind::Read,
+            Self::ReadSeekable { .. } | Self::ReadOpened { .. } => SyscallOpKind::Read,
             Self::RecvSequential { .. } | Self::StreamItem { .. } => SyscallOpKind::Recv,
             Self::WriteSeekable { .. } => SyscallOpKind::Write,
             Self::SendSequential { .. } => SyscallOpKind::Send,
@@ -1281,7 +1293,7 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     /// The registered descriptors named by this node, for flight counting.
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
         match self {
-            Self::StreamItem { .. } => [None, None],
+            Self::StreamItem { .. } | Self::ReadOpened { .. } => [None, None],
             Self::Syscall(op) => op.registrations(),
             Self::ReadSeekable { file, .. } | Self::WriteSeekable { file, .. } => {
                 [Some(file.id()), None]
@@ -1300,7 +1312,8 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
 /// Built via [`OpGraph::build`] or [`OpGraph::build_with`], whose
 /// [`OpBuilder`] accepts standalone [`SyscallOp`]s ([`OpBuilder::add`]) as well
 /// as graph-owned intermediate-buffer handoff stages (`read_seekable`,
-/// `recv_sequential`, `write_seekable`, `send_sequential`). The operations stay
+/// `recv_sequential`, `write_seekable`, `send_sequential`) and a single
+/// descriptor handoff (`open_seekable`, `read_opened`). The operations stay
 /// the caller's until the graph is submitted: dropping an unsubmitted graph
 /// drops them, buffers included, as dropping an unsubmitted operation does.
 ///
@@ -1385,6 +1398,14 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         op: SyscallOp<'e, 'static, S>,
         after: &[NodeId<'g, NoData>],
     ) -> Result<NodeId<'g, NoData>, Rejected<'e, 'static, S>> {
+        self.add_syscall(op, after)
+    }
+
+    fn add_syscall<P: PortKind>(
+        &mut self,
+        op: SyscallOp<'e, 'static, S>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, P>, Rejected<'e, 'static, S>> {
         let kind = op.kind();
         if kind == SyscallOpKind::LinkTimeout {
             return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
@@ -1398,7 +1419,67 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         };
         // `is_full()` was checked above, so the push cannot fail.
         self.ops.push(GraphOp::Syscall(op)).ok();
-        Ok(self.shape.commit(dst, NodeOp::Syscall(kind), Port::NoData, &[], after))
+        Ok(self.shape.commit(dst, NodeOp::Syscall(kind), P::PORT, &[], after))
+    }
+
+    /// Opens an existing path read-only with the normal page cache.
+    ///
+    /// A paired [`Self::read_opened`] consumes the open's descriptor output.
+    /// The open completion returns the path with an empty descriptor field.
+    /// The graph owns and closes the descriptor. The positional read reports
+    /// a kernel error if the opened object cannot be read at an offset.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::add`]. Graph admission requires exactly one open and
+    /// one read for this handoff.
+    pub fn open_seekable(
+        &mut self,
+        dir: Option<DirectoryDescriptor<'e, 'static>>,
+        path: KernelPath,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, SeekablePort>, Rejected<'e, 'static, S>> {
+        self.add_syscall(
+            SyscallOp::OpenAt {
+                dir,
+                path,
+                access: FileAccess::Read,
+                disposition: Disposition::OpenExisting,
+                setup: OpenSetup::cached(),
+            },
+            after,
+        )
+    }
+
+    /// Reads at `offset` after the graph's [`Self::open_seekable`] succeeds.
+    ///
+    /// The completion returns the buffer even if the open failed or the
+    /// read was cancelled before it started.
+    ///
+    /// # Errors
+    ///
+    /// Hands back the buffer if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn read_opened(
+        &mut self,
+        file: NodeId<'g, SeekablePort>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let edges = [(file.index, Port::Seekable, EdgeKind::DataHandoff)];
+        let dst = match self.shape.check(&edges, after) {
+            Ok(dst) => dst,
+            Err(error) => return Err((error, buf)),
+        };
+        self.ops.push(GraphOp::ReadOpened { offset, buf }).ok();
+        Ok(self.shape.commit(
+            dst,
+            NodeOp::Syscall(SyscallOpKind::Read),
+            Port::NoData,
+            &edges,
+            after,
+        ))
     }
 
     /// Reads up to `len` bytes from registered `file` at `offset` into an
@@ -1640,7 +1721,7 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
                 GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
                     usize::from(source)
                 }
-                GraphOp::Syscall(_) => continue,
+                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } => continue,
             };
             if let Some(slot) = holders.get_mut(producer) {
                 *slot |= steps::bit(node);

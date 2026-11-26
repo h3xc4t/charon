@@ -1379,6 +1379,14 @@ enum GraphMemory {
     Stream { source: StreamId, lease: Option<crate::sys::pbuf::GraphLease> },
 }
 
+/// Descriptor output held from the open until its consumer ends.
+#[derive(Debug)]
+struct GraphDescriptor {
+    producer: usize,
+    consumer: usize,
+    file: Option<OwnedDescriptor>,
+}
+
 /// A graph with a node not yet ended: its edges, its nodes' cookies,
 /// intermediate buffers, and where each node stands (`graph::steps`).
 #[derive(Debug)]
@@ -1393,6 +1401,7 @@ struct GraphRecord {
     /// Leased buffers keyed by producer node index (for handoff producers and
     /// unstarted two-step transfers).
     buffers: [Option<GraphBuf>; MAX_NODES],
+    descriptor: Option<GraphDescriptor>,
     progress: Progress,
     /// The repeater lane whose instance this graph is, if any.
     repeat: Option<RepeatLane>,
@@ -1806,6 +1815,7 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
         PlannedOp::Direct(GraphOp::Syscall(op)) | PlannedOp::Vectored { op, .. } => {
             unstarted_syscall(op)
         }
+        PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Done::Read(buf.unread()),
         PlannedOp::Direct(
             GraphOp::StreamItem { .. }
             | GraphOp::ReadSeekable { .. }
@@ -3400,6 +3410,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             splice_peers,
             vectored_cont,
         );
+        let descriptor = match graph_descriptor_plan(&graph, &planned) {
+            Ok(descriptor) => descriptor,
+            Err(error) => return Err(RejectedGraph { error, graph }),
+        };
         let preds = planned.preds();
         let sources = planned_sources(&planned);
         let buffers_needed =
@@ -3445,6 +3459,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             cookies,
             expected: [Expect::Success; MAX_NODES],
             buffers,
+            descriptor,
             progress,
             repeat: None,
         });
@@ -3828,6 +3843,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             cookies,
             expected: [Expect::Success; MAX_NODES],
             buffers,
+            descriptor: None,
             progress,
             repeat,
         });
@@ -4189,6 +4205,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             GraphOp::Syscall(sys_op) => {
                 self.check_syscall_node(sys_op, pred, buffers_needed)?;
+            }
+            GraphOp::ReadOpened { buf, .. } => {
+                self.supports(SyscallOpKind::Read).ok_or(Error::new(ErrorKind::Unsupported))?;
+                raw(buf, Flow::In)?;
             }
             GraphOp::ReadSeekable { file, offset, len } => {
                 self.check_handoff_read(file.id(), *offset, *len, true)?;
@@ -4670,6 +4690,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             step = next;
         }
         self.release_graph_buffers(key);
+        if let Some(record) = self.graphs.get_mut(key.0, key.1)
+            && let Some(descriptor) = &mut record.descriptor
+            && record.progress.ended() & steps::bit(descriptor.consumer) != 0
+        {
+            drop(descriptor.file.take());
+        }
         let done = self
             .graphs
             .get(key.0, key.1)
@@ -6444,6 +6470,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             *message = event.message;
         }
         Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
+        self.take_graph_descriptor(member, &mut done);
         self.end_change(change, outcome);
         let repeat = member.and_then(|member| member.repeat.map(|at| (member, at)));
         if let Some((member, at)) = repeat {
@@ -6485,6 +6512,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 .and_then(|fd| crate::options::apply_connect(borrow_descriptor(fd), setup));
             if let Err(error) = applied {
                 *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+            }
+        }
+    }
+
+    fn take_graph_descriptor(&mut self, member: Option<Member>, done: &mut Done<S>) {
+        let Some(member) = member else { return };
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else { return };
+        let Some(descriptor) = &mut record.descriptor else { return };
+        if member.node == descriptor.producer
+            && let Done::OpenAt { file, .. } = done
+        {
+            let file = file.take();
+            if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
+                descriptor.file = file;
             }
         }
     }
@@ -7741,6 +7782,7 @@ fn vectored_member_meta<'e, S: KernelSource>(
             offset,
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
         GraphOp::StreamItem { .. }
+        | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. }
         | GraphOp::WriteSeekable { .. }
@@ -7902,7 +7944,41 @@ fn node_splice_flags<S: KernelSource>(
                 Medium::Other => (false, false),
             }
         }
-        GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => (false, false),
+        GraphOp::ReadOpened { .. } | GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => {
+            (false, false)
+        }
+    }
+}
+
+/// An open with a typed descriptor output must have exactly one consumer.
+fn graph_descriptor_plan<S: KernelSource>(
+    graph: &OpGraph<'_, S>,
+    planned: &PlannedGraph,
+) -> Result<Option<GraphDescriptor>, Error> {
+    let mut producer = None;
+    let mut consumer = None;
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    for (idx, (shape, op)) in graph.shape().nodes().iter().zip(graph.ops()).enumerate() {
+        let slot = if shape.output_port == crate::graph::Port::Seekable {
+            &mut producer
+        } else if matches!(op, GraphOp::ReadOpened { .. }) {
+            &mut consumer
+        } else {
+            continue;
+        };
+        let Some(OutcomeTarget::Direct(index)) = planned.outcome_map().get(idx) else {
+            return Err(invalid());
+        };
+        if slot.replace(usize::from(*index)).is_some() {
+            return Err(invalid());
+        }
+    }
+    match (producer, consumer) {
+        (None, None) => Ok(None),
+        (Some(producer), Some(consumer)) => {
+            Ok(Some(GraphDescriptor { producer, consumer, file: None }))
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -8035,7 +8111,10 @@ fn record_buffer_holder<S: KernelSource>(
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
-        GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } | GraphOp::Syscall(_) => {}
+        GraphOp::ReadOpened { .. }
+        | GraphOp::WriteSeekable { .. }
+        | GraphOp::SendSequential { .. }
+        | GraphOp::Syscall(_) => {}
     }
 }
 
@@ -8278,6 +8357,7 @@ const fn handoff_in_end<'e, S: KernelSource>(
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
+        | GraphOp::ReadOpened { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. } => None,
     }
@@ -8291,6 +8371,7 @@ const fn handoff_out_end<'e, S: KernelSource>(
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
+        | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -8569,7 +8650,7 @@ struct ChainCandidate<'a> {
 fn chain_candidate<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
-    graphs: &Slots<GraphRecord>,
+    graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     slots: &Slots<Flight<'_, S>>,
@@ -8664,7 +8745,7 @@ fn planned_bounce_plan<S: KernelSource>(
 fn start_node_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
-    graphs: &Slots<GraphRecord>,
+    graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     has_copy: bool,
@@ -8689,6 +8770,26 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::StreamItem { .. }) => Err(Error::new(ErrorKind::Unsupported)),
+        PlannedOp::Direct(GraphOp::ReadOpened { offset, buf }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let file = graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.descriptor.as_ref())
+                .filter(|descriptor| descriptor.consumer == member.node)
+                .and_then(|descriptor| descriptor.file.as_ref())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let descriptor = core::cfg_select! {
+                unix => { std::os::fd::AsFd::as_fd(file) }
+                windows => { file.as_handle() }
+            };
+            let request = Request::Read {
+                target: Target { descriptor, registered: None },
+                buf: raw(buf, Flow::In)?,
+                offset: Some(offset.get()),
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
         PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
             let request =
                 graph_read_request(files, graphs, member, file.id(), Some(*offset), true, *len)?;
@@ -8865,6 +8966,7 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
     match op {
         PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
         PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
+        PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Held::Read(buf.submit()),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
         PlannedOp::Direct(GraphOp::StreamItem { .. } | GraphOp::RecvSequential { .. }) => {
             Held::HandoffRecv
@@ -8885,7 +8987,10 @@ fn handoff_producer_len<S: KernelSource>(
         Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
         Some(GraphOp::StreamItem { .. }) => u32::try_from(stream_buffer_size).unwrap_or(u32::MAX),
         Some(
-            GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. },
+            GraphOp::Syscall(_)
+            | GraphOp::ReadOpened { .. }
+            | GraphOp::WriteSeekable { .. }
+            | GraphOp::SendSequential { .. },
         )
         | None => 0,
     }
