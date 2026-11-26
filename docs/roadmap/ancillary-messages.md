@@ -68,6 +68,11 @@ socket.
 
 ## Windows IOCP baseline
 
+The Windows 11 arm64 engine passed 237 library tests in debug, with one
+storage-fixture test ignored. The guest rebooted during release compilation.
+Rerun release on arm64 and both profiles on Windows Server x64.
+[Native verification](https://github.com/h3xc4t/charon/pull/42)
+
 On Windows 11 Pro ARM64 build 26200, `WSASendMsg` completed
 synchronously on IPv4 and IPv6 loopback and still queued an IOCP
 packet with the same byte count. The fixture sent two buffers with
