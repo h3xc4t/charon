@@ -159,14 +159,14 @@ refuse the operation intact.
 
 ## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
 
-On Linux epoll, FreeBSD kqueue and macOS kqueue (deployment target 11
-or newer), `SendHandles` sends one caller-supplied marker byte and
+On Linux io_uring and epoll, FreeBSD kqueue and macOS kqueue
+(deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
 copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
 or datagram socket. The engine keeps the originals open and returns
 them on every terminal outcome. Closing the originals after success
 makes the transfer a move at the application level.
-`RecvHandles` consumes one marker byte on Linux epoll and FreeBSD
-kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
+`RecvHandles` consumes one marker byte on Linux io_uring and epoll and
+FreeBSD kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
 `HandleBuf::take` returns the receipt. A truncated message reports the
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no
@@ -188,7 +188,7 @@ other routes and `HandleSource`-backed buffers are planned.
 
 | OS | Transport & mechanism | Async path | Close-on-exec & truncation | Cross-process buffer backing (`HandleSource`) | Tier 3 / OS limits & quirks |
 |---|---|---|---|---|---|
-| **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | `epoll` readiness with non-blocking `sendmsg`/`recvmsg`; io_uring planned | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
+| **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | io_uring `SENDMSG`/`RECVMSG`; epoll with non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
 | **FreeBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open(SHM_ANON)`, `memfd_create`, regular files | Capsicum capability rights travel with the passed fd |
 | **OpenBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` (also `MSG_CMSG_CLOFORK`) | `shm_mkstemp`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |

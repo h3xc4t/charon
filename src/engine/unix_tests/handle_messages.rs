@@ -15,6 +15,11 @@ const ROUTE: BackendMask = core::cfg_select! {
     _ => BackendMask::DARWIN_KQUEUE,
 };
 
+#[cfg(target_os = "linux")]
+const ROUTES: [BackendMask; 2] = [ROUTE, BackendMask::LINUX_IO_URING];
+#[cfg(not(target_os = "linux"))]
+const ROUTES: [BackendMask; 1] = [ROUTE];
+
 fn receive_rights(socket: &impl AsFd) -> (u8, HandleList) {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_HANDLES))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -35,7 +40,7 @@ fn receive_rights(socket: &impl AsFd) -> (u8, HandleList) {
 }
 
 fn transfers_two_rights(sender: &impl AsFd, receiver: &impl AsFd) {
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         let (first, mut first_writer) = std::io::pipe().expect("first pipe");
         let (second, mut second_writer) = std::io::pipe().expect("second pipe");
         let handles = [OwnedFd::from(first), OwnedFd::from(second)].into_iter().collect();
@@ -75,7 +80,7 @@ fn sends_rights_over_unix_stream_and_datagram_socket_pairs() {
 
 #[test]
 fn refuses_a_non_unix_transport_and_returns_the_handles() {
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let refused = engine
@@ -131,7 +136,7 @@ fn receive_adopts_rights_with_atomic_close_on_exec() {
     use crate::net::{HandleBuf, HandleReceipt};
     use rustix::io::{FdFlags, fcntl_getfd};
 
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let recv = engine
@@ -180,7 +185,7 @@ fn truncated_rights_close_every_delivered_copy() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     use std::io::IoSlice;
 
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         const OVERSIZE: usize = MAX_HANDLES + 2;
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (exported, mut witness) = UnixStream::pair().expect("observable descriptor");
@@ -215,7 +220,7 @@ fn truncated_rights_close_every_delivered_copy() {
 #[cfg(target_os = "macos")]
 #[test]
 fn receive_without_atomic_close_on_exec_refuses_before_reading() {
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let _send = engine
@@ -270,7 +275,7 @@ fn descriptor_message_survives_sender_process_exit() {
         return;
     }
 
-    each(&[ROUTE], |engine| {
+    each(&ROUTES, |engine| {
         let (transport, child_transport) = UnixStream::pair().expect("stream pair");
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
@@ -301,5 +306,147 @@ fn descriptor_message_survives_sender_process_exit() {
         let mut byte = [0];
         reader.read_exact(&mut byte).expect("pipe survives sender exit");
         assert_eq!(byte, *b"c");
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ring_cancellation_releases_the_slot_and_receive_retains_its_transport() {
+    use crate::net::{HandleBuf, HandleReceipt};
+
+    each(&[BackendMask::LINUX_IO_URING], |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let pending = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: HandleBuf::new(),
+            })
+            .expect("receive");
+        assert!(engine.reap().is_none());
+        let canceled = engine.cancel(pending);
+        let completion = only(engine);
+        assert_eq!(completion.cookie, canceled.cookie());
+        assert_eq!(completion.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        assert!(buf.take().is_none());
+
+        let pending = engine
+            .submit(SyscallOp::RecvHandles { target: receiver.as_fd().into(), buf })
+            .expect("reuse the buffer");
+        drop(receiver);
+        assert_eq!(sender.send(b"p").expect("transport is still open"), 1);
+        let completion = only(engine);
+        assert_eq!(completion.cookie, pending.cookie());
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b'p', handles })
+            if handles.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    unsafe_code,
+    clippy::print_stdout,
+    reason = "enable the Linux option and report when an older kernel lacks it"
+)]
+fn receive_discards_kernel_process_descriptors() {
+    use crate::net::{HandleBuf, HandleReceipt};
+    use std::os::fd::AsRawFd as _;
+    use std::process::Command;
+
+    const CHILD: &str = "CHARON_TEST_DISCARD_PROCESS_DESCRIPTOR";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "engine::unix_tests::handle_messages::receive_discards_kernel_process_descriptors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("isolated descriptor count");
+        assert!(status.success());
+        return;
+    }
+
+    each(&ROUTES, |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let on = 1_i32;
+        let len = libc::socklen_t::try_from(size_of::<i32>()).expect("option length");
+        // SAFETY: the receiver is open and on contains len readable bytes.
+        let enabled = unsafe {
+            libc::setsockopt(
+                receiver.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSPIDFD,
+                (&raw const on).cast(),
+                len,
+            )
+        };
+        if enabled != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT)
+        {
+            println!("SO_PASSPIDFD is unavailable on this kernel");
+            return;
+        }
+        assert_eq!(enabled, 0, "enable SO_PASSPIDFD");
+        let count = || std::fs::read_dir("/proc/self/fd").expect("descriptor directory").count();
+        let before = count();
+        assert_eq!(sender.send(b"q").expect("send with kernel credentials"), 1);
+        let _pending = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: HandleBuf::new(),
+            })
+            .expect("receive");
+        let completion = only(engine);
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b'q', handles })
+            if handles.is_empty());
+        assert_eq!(count(), before, "kernel process descriptor must be closed");
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ring_links_descriptor_messages_with_separate_slot_storage() {
+    use crate::net::{HandleBuf, HandleReceipt};
+
+    each(&[BackendMask::LINUX_IO_URING], |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let sender = engine.register(sender).expect("register sender").id();
+        let receiver = engine.register(receiver).expect("register receiver").id();
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let [send, receive] = engine
+            .submit_chain([
+                SyscallOp::SendHandles {
+                    target: sender.into(),
+                    marker: b'l',
+                    handles: [OwnedFd::from(reader)].into_iter().collect(),
+                },
+                SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() },
+            ])
+            .expect("link send and receive");
+
+        let transmitted = only(engine);
+        assert_eq!(transmitted.cookie, send.cookie());
+        assert_eq!(transmitted.outcome, TerminalOutcome::Completed(1));
+        core::assert_matches!(transmitted.done, Done::SendHandles(handles) if handles.len() == 1);
+        let completion = only(engine);
+        assert_eq!(completion.cookie, receive.cookie());
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        let Some(HandleReceipt::Message { marker: b'l', mut handles }) = buf.take() else {
+            panic!("chain produced a marker and rights");
+        };
+        let mut reader = std::fs::File::from(handles.pop().expect("received pipe"));
+        assert!(handles.is_empty());
+        writer.write_all(b"l").expect("write");
+        let mut byte = [0];
+        reader.read_exact(&mut byte).expect("read linked result");
+        assert_eq!(byte, *b"l");
     });
 }

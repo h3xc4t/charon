@@ -90,8 +90,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
-| `SendHandles` | – | – | – | N | – | – | N | N | – | – | – | – |
-| `RecvHandles` | – | – | – | N | – | – | – | N | – | – | – | – |
+| `SendHandles` | – | – | N | N | – | – | N | N | – | – | – | – |
+| `RecvHandles` | – | – | N | N | – | – | – | N | – | – | – | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
@@ -348,8 +348,8 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  see the matrix and [socket catalogue](sockets.md) for Unix readiness
-  routes. io_uring and Windows handle transfer over IOCP are planned.
+  see the matrix and [socket catalogue](sockets.md) for Unix routes.
+  Windows handle transfer over IOCP is planned.
 - **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
   (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
   Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).

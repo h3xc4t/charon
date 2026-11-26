@@ -7,12 +7,14 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] Send one marker byte and a bounded list of copied Unix descriptors
   through Linux epoll, FreeBSD kqueue and macOS kqueue. Keep the originals
   open and return them after completion or cancellation.
-- [ ] Add io_uring descriptor send with per-slot ancillary storage.
+- [x] Send and receive Unix descriptors through io_uring with per-slot
+  storage. Verify atomic close-on-exec, linked completion, cancellation,
+  transport retention and cleanup of automatically attached process descriptors.
 - [x] Receive a marker and Unix descriptors through Linux epoll and FreeBSD
   kqueue with `MSG_CMSG_CLOEXEC`. Drain all delivered descriptors and
   close them on truncation. Verify macOS refuses before consuming the
   queued message.
-- [ ] Add io_uring receive. On macOS, add the T1 opt-in for setting
+- [ ] On macOS, add the T1 opt-in for setting
   `FD_CLOEXEC` after receipt once the truncation cleanup contract is
   pinned. Test opt-in delivery and the accepted fork/exec window.
 - [ ] For Windows sockets, use `WSADuplicateSocketW` and create a fresh socket with `WSASocketW` and `WSA_FLAG_NO_HANDLE_INHERIT`.

@@ -42,6 +42,7 @@ use rustix::io_uring::{
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::addr::{SocketAddrArg as _, SocketAddrStorage};
 
+use super::unix::rights::{self, linux as rights_linux};
 use crate::net::SocketAddress;
 
 use super::pbuf::{self, KernelPbufRing};
@@ -69,7 +70,7 @@ const OFF_SQ_RING: u64 = rustix::io_uring::IORING_OFF_SQ_RING;
 const OFF_CQ_RING: u64 = rustix::io_uring::IORING_OFF_CQ_RING;
 const OFF_SQES: u64 = rustix::io_uring::IORING_OFF_SQES;
 
-/// The directories a path operation's entry names by number. The kernel
+/// Directories or a Unix handle transport named by number. The kernel
 /// looks a number up only when it issues the entry, which may be in a
 /// worker thread after `submit` returned, so the driver holds a reference
 /// of its own until the completion: the engine's for a registered
@@ -85,7 +86,7 @@ struct SignalRead {
     canceled: bool,
 }
 
-/// An entry, and the directories it names.
+/// An entry and the descriptors it owns until completion.
 struct Prepared {
     sqe: io_uring_sqe,
     /// Raw SQE opcode byte for Linux 6.15+ opcodes absent from `IoringOp`
@@ -692,6 +693,8 @@ pub(crate) struct Driver<'env> {
     iovecs: Box<[UnsafeCell<[iovec; MAX_IOV]>]>,
     /// Stable message headers and metadata indexed by engine slot.
     messages: Box<[udp::Slot]>,
+    /// Marker, ancillary storage and header for each slot.
+    rights: Box<[rights_linux::Slot]>,
     /// Descriptors held for in-flight path and message operations.
     dirs: BySlot<Dirs>,
     /// Zero-copy sends whose result has arrived but whose release
@@ -773,6 +776,7 @@ impl<'env> Driver<'env> {
                 })
                 .collect(),
             messages: (0..capacity).map(|_| udp::Slot::new()).collect(),
+            rights: (0..capacity).map(|_| rights_linux::Slot::new()).collect(),
             dirs: BySlot::new(usize_from(capacity)),
             sent: BySlot::new(usize_from(capacity)),
             unreleased: 0,
@@ -1009,6 +1013,16 @@ impl<'env> Driver<'env> {
                     None,
                 ];
             }
+            Request::SendHandles { target, ref rights } => {
+                dirs = [Some(self.prepare_rights(
+                    &mut sqe, cookie, target, rights_linux::Operation::Send(rights)
+                )?), None];
+            }
+            Request::RecvHandles { target, buf } => {
+                dirs = [Some(self.prepare_rights(
+                    &mut sqe, cookie, target, rights_linux::Operation::Receive(buf)
+                )?), None];
+            }
             // `Inline` creates a socket with a setup, before anything sees it.
             Request::Socket { setup: Some(_), .. } => return Err(Start::Declined),
             Request::Socket { domain, kind, setup: None } => {
@@ -1129,8 +1143,6 @@ impl<'env> Driver<'env> {
             | Request::MemCopy { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
-            | Request::SendHandles { .. }
-        | Request::RecvHandles { .. }
             // `Inline` creates a socket with a setup.
             | Request::Socket { setup: Some(_), .. } => {
                 return Err(Start::Declined);
@@ -1201,6 +1213,40 @@ impl<'env> Driver<'env> {
             .map_err(|errno| Start::Rejected(errno.into()))?;
         sqe.fd = fd.as_raw_fd();
         sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(address.as_ptr().cast());
+        sqe.len.len = 1;
+        Ok(descriptor)
+    }
+
+    fn prepare_rights(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        operation: rights_linux::Operation<'_>,
+    ) -> Result<HeldDescriptor, Start> {
+        let descriptor = target.persist().map_err(Start::Rejected)?;
+        let socket = descriptor.borrow();
+        rights::check(socket).map_err(Start::Rejected)?;
+        let slot = self
+            .rights
+            .get(usize_from(cookie.slot().value()))
+            .ok_or(Start::Rejected(Errno::BUSY.into()))?;
+        // SAFETY: the engine reserved this slot and retains the output and
+        // all source descriptors until the terminal CQE.
+        let header = unsafe { slot.stage(cookie, operation) }
+            .map_err(|errno| Start::Rejected(errno.into()))?;
+        match operation {
+            rights_linux::Operation::Send(_) => {
+                sqe.opcode = IoringOp::Sendmsg;
+                sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
+            }
+            rights_linux::Operation::Receive(_) => {
+                sqe.opcode = IoringOp::Recvmsg;
+                sqe.op_flags.recv_flags = rustix::net::RecvFlags::CMSG_CLOEXEC;
+            }
+        }
+        sqe.fd = socket.as_raw_fd();
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(header.cast());
         sqe.len.len = 1;
         Ok(descriptor)
     }
@@ -1584,7 +1630,7 @@ impl<'env> Driver<'env> {
     }
 
     /// Takes back a chain the kernel did not consume: its entries from
-    /// `start` on, and the directories held for them.
+    /// `start` on, and the descriptors held for them.
     fn withdraw<'r>(
         &mut self,
         start: u32,
@@ -1807,6 +1853,14 @@ impl Driver<'_> {
             let ready = unsafe { slot.receive_result(name.get().cast(), n) };
             return Some(Event::readiness(cookie, Ok(ready)));
         }
+        if cookie.kind() == Some(SyscallOpKind::RecvHandles)
+            && held.is_some()
+            && let Some(slot) = self.rights.get(index)
+        {
+            // SAFETY: the terminal CQE ends kernel access and the engine
+            // owns the output through the event below.
+            unsafe { slot.finish(cookie, result.ok()) };
+        }
         Some(Event::new(cookie, result))
     }
 }
@@ -1903,6 +1957,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
+        | Request::RecvHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1936,9 +1992,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
-        | Request::WatchVnode { .. }
-        | Request::SendHandles { .. }
-        | Request::RecvHandles { .. } => false,
+        | Request::WatchVnode { .. } => false,
     }
 }
 
@@ -1960,6 +2014,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::RecvMsg => Some(IoringOp::Recvmsg),
         K::SendZeroCopy => Some(IoringOp::SendZc),
         K::SendMsgZeroCopy => Some(IoringOp::SendmsgZc),
+        K::SendHandles => Some(IoringOp::Sendmsg),
+        K::RecvHandles => Some(IoringOp::Recvmsg),
         K::Socket => Some(IoringOp::Socket),
         K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
@@ -2004,8 +2060,7 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
-        | K::Listen
-        | K::SendHandles | K::RecvHandles => None,
+        | K::Listen => None,
     }
 }
 

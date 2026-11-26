@@ -5,6 +5,11 @@ use std::os::fd::{AsRawFd, RawFd};
 use crate::error::{Error, ErrorKind};
 use crate::op::{HandleList, MAX_HANDLES};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(any(target_os = "linux", kani))]
+mod records;
+
 /// Descriptor numbers whose owners are retained in the engine slot.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
@@ -66,7 +71,7 @@ impl Send {
 
 /// Check transport before waiting for readiness or sending.
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
-pub(super) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
+pub(crate) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
     use rustix::net::{AddressFamily, SocketType};
 
     let local = rustix::net::getsockname(socket)?;
@@ -85,7 +90,19 @@ pub(super) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
 /// # Safety
 ///
 /// The engine owns the output buffer until the terminal event.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn receive(
+    socket: std::os::fd::BorrowedFd<'_>,
+    out: crate::net::RawHandleBuf,
+) -> Result<u32, rustix::io::Errno> {
+    // SAFETY: the caller keeps the output live and exclusive.
+    unsafe { linux::receive_nowait(socket, out) }
+}
+
+/// # Safety
+///
+/// The engine owns the output buffer until the terminal event.
+#[cfg(target_os = "freebsd")]
 pub(super) unsafe fn receive(
     socket: std::os::fd::BorrowedFd<'_>,
     out: crate::net::RawHandleBuf,
@@ -93,8 +110,6 @@ pub(super) unsafe fn receive(
     use core::mem::MaybeUninit;
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
     use std::io::IoSliceMut;
-
-    use crate::net::HandleReceipt;
 
     let mut marker = [0_u8; 1];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_HANDLES))];
@@ -117,12 +132,18 @@ pub(super) unsafe fn receive(
         }
     }
     let marker = (result.bytes != 0).then_some(marker[0]);
-    let receipt = match (truncated, marker) {
+    // SAFETY: the caller guarantees exclusive access to this live output.
+    unsafe { out.publish(receipt(marker, truncated, handles)) };
+    Ok(u32::from(marker.is_some()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::net::HandleReceipt {
+    use crate::net::HandleReceipt;
+
+    match (truncated, marker) {
         (true, marker) => HandleReceipt::Truncated { marker },
         (false, Some(marker)) => HandleReceipt::Message { marker, handles },
         (false, None) => HandleReceipt::NoMarker,
-    };
-    // SAFETY: the caller guarantees exclusive access to this live output.
-    unsafe { out.publish(receipt) };
-    Ok(u32::from(marker.is_some()))
+    }
 }

@@ -213,6 +213,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendMsg,
             K::SendZeroCopy,
             K::SendMsgZeroCopy,
+            K::SendHandles,
+            K::RecvHandles,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,

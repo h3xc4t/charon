@@ -284,8 +284,10 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
         K::SendMsgZeroCopy => B::LINUX_IO_URING,
-        K::SendHandles => B::LINUX_EPOLL.union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE),
-        K::RecvHandles => B::LINUX_EPOLL.union(B::BSD_KQUEUE),
+        K::SendHandles => {
+            B::LINUX_IO_URING.union(B::LINUX_EPOLL).union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE)
+        }
+        K::RecvHandles => B::LINUX_IO_URING.union(B::LINUX_EPOLL).union(B::BSD_KQUEUE),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
 
@@ -508,8 +510,6 @@ mod tests {
                     | K::MemUnmap
                     | K::RawFcntl
                     | K::RawIoctl
-                    | K::SendHandles
-                    | K::RecvHandles
             );
             let expected = (!other_backends).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -556,10 +556,7 @@ mod tests {
 
         // `Inline` is active unless the caller forbids it. `RawUringCmd`
         // is io_uring's only.
-        assert_eq!(
-            unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE),
-            [K::SendHandles, K::RecvHandles]
-        );
+        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), []);
         assert_eq!(
             unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE),
             [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]

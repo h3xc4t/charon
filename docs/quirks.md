@@ -572,11 +572,12 @@ See the [socket catalogue](sockets.md) for the current routes.
   not carry `SCM_RIGHTS` (`Unsupported` or `InvalidInput`); and `io_uring`
   enforces fd/GC rules against passing `io_uring` ring fds or fixed-file
   indices inside `SCM_RIGHTS` (`InvalidInput`).
-- **Truncated descriptor results:** Linux epoll and FreeBSD kqueue
+- **Truncated descriptor results:** Linux io_uring and epoll and FreeBSD kqueue
   close every descriptor delivered with a truncated receipt. The
   `truncated_rights_close_every_delivered_copy` test verifies that no
   received copy keeps the peer open. Native `RLIMIT_NOFILE` and
-  `fs.file-max` failure modes still need fixtures.
+  `fs.file-max` failure modes still need fixtures. Both Linux routes
+  close process descriptors automatically attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
   races a concurrent `fork`+`exec` (planned T1 opt-in).

@@ -10088,6 +10088,8 @@ mod tests {
                     K::RecvMsg,
                     K::SendZeroCopy,
                     K::SendMsgZeroCopy,
+                    K::SendHandles,
+                    K::RecvHandles,
                     K::Shutdown,
                     K::Splice,
                     K::Tee,
