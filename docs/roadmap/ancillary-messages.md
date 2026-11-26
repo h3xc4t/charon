@@ -53,6 +53,22 @@ Unix datagrams using its `soi_family`, `soi_type` and `soi_protocol`
 fields. Refuse the route intact when the platform cannot verify the
 socket.
 
+## Windows IOCP baseline
+
+On Windows 11 Pro ARM64 build 26200, `WSARecvMsg` returned
+`WSA_IO_PENDING` for IPv4 and IPv6 UDP, even with a datagram queued.
+When the control buffer fits, IOCP reports a successful packet with
+the copied byte count. With payload or control truncation, the packet
+reports `ERROR_MORE_DATA` and still supplies the copied byte count.
+`MSG_TRUNC` and `MSG_CTRUNC` distinguish the two cases. Packet-info
+control storage used 24 bytes for IPv4 and 40 for IPv6.
+
+On control truncation, the provider reported the required control
+length even when the supplied buffer was smaller or absent. Bound
+decoding by the supplied capacity. Preserve the copied payload and
+report independent truncation flags. Rerun the provider cases on
+Windows Server x64, including a synchronous completion if observed.
+
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
 
