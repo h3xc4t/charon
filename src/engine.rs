@@ -1309,7 +1309,7 @@ const fn outcome(
         // A limit refuses before anything happens: the kernel takes the
         // new descriptor's number and file before it opens, accepts or
         // creates. A driver that cannot guarantee this reports `Unknown`
-        // with the opt-in (`tests/limits.rs`).
+        // (`tests/limits.rs`).
         Moved::Nothing if matches!(error.kind(), ErrorKind::LimitReached) => {
             FailureEffect::NoEffect
         }

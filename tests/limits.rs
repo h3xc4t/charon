@@ -53,7 +53,9 @@ mod linux {
     use std::io::{Read as _, Write as _};
     use std::os::fd::{AsFd, FromRawFd};
 
-    use super::unix::{PCB, descriptors, failed_setups, limited, set_limit};
+    use super::unix::{
+        PCB, descriptors, failed_setups, limited, rights_at_descriptor_limit, set_limit,
+    };
     use charon::backend::BackendMask;
     use charon::buf::{Heap, IoBuf, KernelSource};
     use charon::engine::{Config, Engine};
@@ -108,6 +110,9 @@ mod linux {
             println!("limits: commit past the data limit on {name} ... ok");
             file_size(name, backends);
             println!("limits: writes past the file-size limit on {name} ... ok");
+        }
+        for (name, backends) in PRIMARIES.into_iter().take(2) {
+            rights_at_descriptor_limit(name, backends);
         }
         locked();
         println!(
@@ -825,6 +830,8 @@ mod unix {
                 );
             }
         }
+        #[cfg(target_os = "freebsd")]
+        rights_at_descriptor_limit("kqueue", primaries[0].1);
         PCB.ignore_file_size_signal().expect("ignore SIGXFSZ");
         for (name, backends) in primaries {
             assert!(
@@ -1070,6 +1077,80 @@ mod unix {
         // SAFETY: the duplicate just made, owned by nothing else.
         unsafe { libc::close(fd) };
         libc::rlim_t::from(u32::try_from(fd).expect("non-negative"))
+    }
+
+    /// Two pending rights and one free descriptor exercise receive cleanup
+    /// without changing the hard limit or unrelated processes.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn rights_at_descriptor_limit(name: &str, backends: BackendMask) {
+        use charon::net::{HandleBuf, HandleReceipt};
+        use core::time::Duration;
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::io::{IoSlice, Read as _};
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+            let receiver = engine.register(receiver).expect("register receiver").id();
+            let (exported, mut witness) = UnixStream::pair().expect("witness socket");
+            let rights = [exported.as_fd(); 2];
+            let mut control = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+            let mut control = SendAncillaryBuffer::new(&mut control);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            assert_eq!(
+                rustix::net::sendmsg(
+                    &sender,
+                    &[IoSlice::new(b"r")],
+                    &mut control,
+                    SendFlags::DONTWAIT
+                )
+                .expect("queue two rights"),
+                1
+            );
+            drop(exported);
+            let packet = engine
+                .queue(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+                .expect("arm the receive before lowering the limit");
+
+            let spare = lowest_free_descriptor().checked_add(1).expect("one reserved entry");
+            let old = set_limit(libc::RLIMIT_NOFILE, spare);
+            let completion = engine.wait();
+            set_limit(libc::RLIMIT_NOFILE, old);
+            let completion = completion.expect("wait").expect("terminal receive");
+            assert_eq!(completion.cookie, packet.cookie());
+            let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+            let receipt = buf.take();
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+                core::assert_matches!(receipt, Some(HandleReceipt::Truncated { marker: Some(b'r') }));
+            }
+            #[cfg(target_os = "freebsd")]
+            {
+                core::assert_matches!(
+                    completion.outcome,
+                    TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                        if error.kind() == ErrorKind::LimitReached && error.os_code() == libc::EMFILE
+                );
+                assert!(receipt.is_none());
+            }
+            // FreeBSD can defer closing the kernel's queued references.
+            witness.set_read_timeout(Some(Duration::from_secs(2))).expect("witness deadline");
+            let mut byte = [0_u8];
+            assert_eq!(witness.read(&mut byte).expect("all transferred copies closed"), 0);
+
+            assert_eq!(sender.send(b"n").expect("queue next marker"), 1);
+            let _ticket = engine
+                .submit(SyscallOp::RecvHandles { target: receiver.into(), buf })
+                .expect("receive after restoring the limit");
+            let completion = engine.wait().expect("wait").expect("second receive");
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+            core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b'n', handles })
+                if handles.is_empty());
+        })
+        .expect("engine");
+        println!("limits: rights at the descriptor limit on {name} ... ok");
     }
 
     fn path(text: &str) -> KernelPath {

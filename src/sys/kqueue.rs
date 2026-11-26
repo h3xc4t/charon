@@ -39,7 +39,8 @@ use rustix::io::Errno;
 use super::signal::{self, Taken};
 use super::unix::Readiness;
 use super::{
-    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, RawBuf, Request, Start, Wait,
+    Attempt, Direction, Driver as DriverTrait, Event, HeldDescriptor, Moved, RawBuf, Request,
+    Start, Wait,
 };
 use crate::backend::Backend;
 use crate::cookie::CompletionCookie;
@@ -311,6 +312,7 @@ impl<'env> Driver<'env> {
         let Some((cookie, pending)) = self.pending.get_slot(index) else {
             return;
         };
+        let mut moved = Moved::Nothing;
         let result = if flags.contains(EventFlags::ERROR) {
             Err(Errno::from_raw_os_error(i32::try_from(data).unwrap_or(i32::MAX)).into())
         } else {
@@ -322,11 +324,20 @@ impl<'env> Driver<'env> {
                     Err(errno) => Err(errno.into()),
                 },
                 Ok(transferred) => Ok(transferred),
+                // FreeBSD may consume the message before failing to
+                // install its descriptors.
+                Err(errno @ (Errno::MFILE | Errno::NFILE))
+                    if cfg!(target_os = "freebsd")
+                        && cookie.kind() == Some(SyscallOpKind::RecvHandles) =>
+                {
+                    moved = Moved::Unknown;
+                    Err(errno.into())
+                }
                 Err(errno) => Err(errno.into()),
             }
         };
         self.pending.remove_slot(index);
-        out.push_back(Event::readiness(cookie, result));
+        out.push_back(Event { moved, ..Event::readiness(cookie, result) });
     }
 
     /// Starts the connect of an accepted, registered `Connect`. Its result

@@ -575,9 +575,13 @@ See the [socket catalogue](sockets.md) for the current routes.
 - **Truncated descriptor results:** Linux io_uring and epoll and FreeBSD kqueue
   close every descriptor delivered with a truncated receipt. The
   `truncated_rights_close_every_delivered_copy` test verifies that no
-  received copy keeps the peer open. Native `RLIMIT_NOFILE` and
-  `fs.file-max` failure modes still need fixtures. Both Linux routes
-  close process descriptors automatically attached by `SO_PASSPIDFD`.
+  received copy keeps the peer open. With two descriptors queued and one
+  entry free under `RLIMIT_NOFILE`, Linux delivers a truncated receipt.
+  FreeBSD consumes the datagram and reports `EMFILE`; the completion
+  reports `LimitReached` with `FailureEffect::Uncertain`. The
+  `rights_at_descriptor_limit` test checks both outcomes and cleanup.
+  The system-wide `fs.file-max` limit remains unverified. Both Linux
+  routes close process descriptors attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
   races a concurrent `fork`+`exec` (planned T1 opt-in).

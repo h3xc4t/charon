@@ -14,6 +14,10 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
   kqueue with `MSG_CMSG_CLOEXEC`. Drain all delivered descriptors and
   close them on truncation. Verify macOS refuses before consuming the
   queued message.
+- [x] Verify cleanup under `RLIMIT_NOFILE` on Linux and FreeBSD. Preserve
+  the truncation receipt on Linux and the kernel error and uncertain
+  effect on FreeBSD.
+- [ ] Verify the system-wide descriptor limit on a disposable kernel.
 - [ ] On macOS, add the T1 opt-in for setting
   `FD_CLOEXEC` after receipt once the truncation cleanup contract is
   pinned. Test opt-in delivery and the accepted fork/exec window.
