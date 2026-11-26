@@ -394,6 +394,8 @@ enum Held<S: KernelSource, P: Phase> {
     RecvMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    #[cfg(unix)]
+    SendHandles(crate::op::HandleList),
     Socket,
     Accept {
         setup: Option<AcceptSetup>,
@@ -511,6 +513,8 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SendMsgZeroCopy { bufs, .. } => {
                 Self::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::submit).collect())
             }
+            #[cfg(unix)]
+            SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
             SyscallOp::Connect { .. } => Self::Connect(None),
@@ -588,6 +592,8 @@ impl<S: KernelSource> Held<S, Running> {
             },
             #[cfg(all(windows, charon_hazmat))]
             op @ SyscallOp::DeviceIoControl(_) => Self::submit(op),
+            #[cfg(unix)]
+            op @ SyscallOp::SendHandles { .. } => Self::submit(op),
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -659,6 +665,8 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SendMsgZeroCopy(bufs) => {
                 Held::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::cancel).collect())
             }
+            #[cfg(unix)]
+            Self::SendHandles(handles) => Held::SendHandles(handles),
             Self::Socket => Held::Socket,
             Self::Accept { setup } => Held::Accept { setup },
             Self::Connect(setup) => Held::Connect(setup),
@@ -713,6 +721,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
+            #[cfg(unix)]
+            Self::SendHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
@@ -789,6 +799,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RecvMsg(_) => SyscallOpKind::RecvMsg,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(unix)]
+            Self::SendHandles(_) => SyscallOpKind::SendHandles,
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect(_) => SyscallOpKind::Connect,
@@ -833,6 +845,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
+            #[cfg(unix)]
+            Self::SendHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
@@ -898,6 +912,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// `connect` (some systems refuse to retry on it).
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            #[cfg(unix)]
+            Self::SendHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
             // As for the operation it lowered to.
@@ -990,6 +1006,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// in the network stack, which the cancel does not stop.
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
+            #[cfg(unix)]
+            Self::SendHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
@@ -1118,6 +1136,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                     bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect(),
                 )
             }
+            #[cfg(unix)]
+            Self::SendHandles(handles) => Done::SendHandles(handles),
             Self::Socket => Done::Socket(adopt()),
             Self::Accept { .. } => Done::Accept(adopt()),
             Self::Connect(_) => Done::Connect,
@@ -1445,6 +1465,8 @@ impl Expect {
             Request::DeviceIoControl { out, .. } => Self::Bytes(out.len),
             Request::MemCopy { copy } => Self::Bytes(copy.len()),
             Request::Timeout { .. } => Self::Never,
+            #[cfg(unix)]
+            Request::SendHandles { .. } => Self::Bytes(1),
             Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1859,6 +1881,8 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SendMsgZeroCopy { bufs, .. } => {
             Done::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::unsent).collect())
         }
+        #[cfg(unix)]
+        SyscallOp::SendHandles { handles, .. } => Done::SendHandles(handles),
         SyscallOp::Socket { .. } => Done::Socket(None),
         SyscallOp::Accept { .. } => Done::Accept(None),
         SyscallOp::Connect { .. } | SyscallOp::ConnectWithSetup { .. } => Done::Connect,
@@ -6685,6 +6709,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         done: Done<S>,
     ) -> (TerminalOutcome, Done<S>) {
         let (mode, bufs) = match done {
+            #[cfg(unix)]
+            other @ Done::SendHandles(_) => return (outcome, other),
             Done::Readv(bufs) => (VectoredMode::CachedRead, bufs),
             Done::Writev(bufs) => (VectoredMode::CachedWrite, bufs),
             Done::ReadvDirect(bufs) => (VectoredMode::DirectRead, bufs),
@@ -7323,6 +7349,10 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
 /// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
+        #[cfg(unix)]
+        Request::SendHandles { target, .. } => {
+            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+        }
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
@@ -7484,6 +7514,11 @@ fn describe<'a, S: KernelSource>(
                 Request::SendMsg { target, message }
             }
         }
+        #[cfg(unix)]
+        SyscallOp::SendHandles { target, marker, ref handles } => Request::SendHandles {
+            target: resolve(files, target)?,
+            rights: crate::sys::unix::rights::Send::new(marker, handles)?,
+        },
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
@@ -8541,6 +8576,8 @@ fn extract_vectored_member<'e, S: KernelSource>(
     sys_op: SyscallOp<'e, 'static, S>,
 ) -> Option<VectoredMember<'e, S>> {
     match (mode, sys_op) {
+        #[cfg(unix)]
+        (_, SyscallOp::SendHandles { .. }) => None,
         (VectoredMode::CachedRead, SyscallOp::Read { target, buf, offset }) => {
             let (_, cap, _) = buf.raw_parts();
             Some(VectoredMember { target, buf, offset, len: u32::try_from(cap).ok()? })
@@ -10075,6 +10112,7 @@ mod tests {
                     K::SendMsg,
                     K::Recv,
                     K::RecvMsg,
+                    K::SendHandles,
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemCopy,

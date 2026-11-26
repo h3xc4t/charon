@@ -284,6 +284,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
         K::SendMsgZeroCopy => B::LINUX_IO_URING,
+        K::SendHandles => B::LINUX_EPOLL.union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
 
@@ -495,7 +496,7 @@ mod tests {
     fn io_uring_only() {
         use SyscallOpKind as K;
         for kind in SyscallOpKind::ALL {
-            let pool_only = matches!(
+            let other_backends = matches!(
                 kind,
                 K::ResolveDns
                     | K::CopyFileRange
@@ -506,8 +507,9 @@ mod tests {
                     | K::MemUnmap
                     | K::RawFcntl
                     | K::RawIoctl
+                    | K::SendHandles
             );
-            let expected = (!pool_only).then_some(Backend::LinuxIoUring);
+            let expected = (!other_backends).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
         }
     }
@@ -552,18 +554,18 @@ mod tests {
 
         // `Inline` is active unless the caller forbids it. `RawUringCmd`
         // is io_uring's only.
-        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), []);
+        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), [K::SendHandles]);
         assert_eq!(
             unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE),
             [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::SendHandles, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::SendHandles, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE),
@@ -590,6 +592,7 @@ mod tests {
                 K::RecvMsg,
                 K::RecvMultishot,
                 K::SendMsgZeroCopy,
+                K::SendHandles,
                 K::MsgRing,
                 K::Timeout,
                 K::LinkTimeout,
@@ -616,6 +619,7 @@ mod tests {
                 K::RecvMsg,
                 K::RecvMultishot,
                 K::SendMsgZeroCopy,
+                K::SendHandles,
                 K::MsgRing,
                 K::LinkTimeout,
                 K::SignalWait,

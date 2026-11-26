@@ -88,6 +88,14 @@ descriptor_from!(Socket:
     std::net::UdpSocket
 );
 
+/// Maximum number of descriptors sent in one Unix handle message.
+#[cfg(unix)]
+pub const MAX_HANDLES: usize = 16;
+
+/// Owned Unix descriptors carried by a handle message.
+#[cfg(unix)]
+pub type HandleList = heapless::Vec<OwnedDescriptor, MAX_HANDLES>;
+
 /// Maximum number of buffer segments in a single vectored transfer
 /// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
 /// a contiguous read or write chain merged by [`OpGraph`](crate::graph::OpGraph).
@@ -177,6 +185,8 @@ flat_enum! {
         SendZeroCopy,
         /// Send a UDP message through the kernel's zero-copy message opcode.
         SendMsgZeroCopy,
+        /// Transfer copies of Unix descriptors with one marker byte.
+        SendHandles,
         /// Receive without copying out of kernel buffers.
         RecvZeroCopy,
         /// Shut down part of a connection.
@@ -1115,6 +1125,17 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+    },
+    #[cfg(unix)]
+    /// Send one marker byte and copies of the handles over a connected
+    /// Unix stream or datagram socket. Returns the originals unchanged.
+    SendHandles {
+        /// Connected transport socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// One byte that carries the ancillary message.
+        marker: u8,
+        /// One to `MAX_HANDLES` open descriptors.
+        handles: HandleList,
     },
     /// [`Send`](Self::Send), with the kernel reading `buf` in place
     /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
@@ -2114,6 +2135,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
             }
+            #[cfg(unix)]
+            Self::SendHandles { target, marker, handles } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::SendHandles { target, marker, handles });
+                };
+                SyscallOp::SendHandles { target: t, marker, handles }
+            }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendZeroCopy { target, buf });
@@ -2288,6 +2316,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         let second = match self {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
+            #[cfg(unix)]
+            Self::SendHandles { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -2347,6 +2377,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(call) => Some(call.target),
+            #[cfg(unix)]
+            Self::SendHandles { target, .. } => Some(*target),
             Self::Read { target, .. }
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
@@ -2429,6 +2461,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(unix)]
+            Self::SendHandles { .. } => SyscallOpKind::SendHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
@@ -2536,6 +2570,9 @@ pub enum Done<S: KernelSource> {
     SendZeroCopy(IoBuf<S, Completed>),
     /// The source segments, returned unchanged after the kernel's release.
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    #[cfg(unix)]
+    /// The descriptors transmitted by copy, returned on every outcome.
+    SendHandles(HandleList),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

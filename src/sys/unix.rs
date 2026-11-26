@@ -903,6 +903,7 @@ pub(crate) fn perform_blocking(
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1507,6 +1508,8 @@ pub(crate) fn ready_check<'m>(
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -2007,6 +2010,11 @@ pub(crate) fn attempt_ready(
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        Attempt::SendHandles(ref rights) => {
+            // SAFETY: the engine holds the sent descriptors until this attempt ends.
+            unsafe { rights.send(fd) }
+        }
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }?;
@@ -2050,6 +2058,8 @@ fn finish_connect(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
         Err(errno) => Err(errno),
     }
 }
+
+pub(crate) mod rights;
 
 fn read(fd: BorrowedFd<'_>, buf: RawBuf, offset: Option<u64>) -> Result<usize, Errno> {
     retry(|| read_once(fd, buf, offset))
@@ -2265,6 +2275,7 @@ pub(crate) fn perform_ready(
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

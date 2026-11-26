@@ -111,6 +111,11 @@ Each slot also holds the native header and bounded control storage.
 The ring verifies a retained descriptor before staging it and checks
 the completion cookie before reading a receive's returned metadata.
 
+For `SendHandles`, the engine slot owns the source descriptors until
+terminal completion. Readiness drivers retain the transport separately and
+send one marker byte with a bounded `SCM_RIGHTS` record. The kernel creates
+copies for the peer. The completion returns the sender's originals.
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per

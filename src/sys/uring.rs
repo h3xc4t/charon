@@ -1128,7 +1128,10 @@ impl<'env> Driver<'env> {
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
             | Request::Bind { .. }
-            | Request::Listen { .. } => {
+            | Request::Listen { .. }
+            | Request::SendHandles { .. }
+            // `Inline` creates a socket with a setup.
+            | Request::Socket { setup: Some(_), .. } => {
                 return Err(Start::Declined);
             }
             Request::Timeout { duration } => {
@@ -1932,7 +1935,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
-        | Request::WatchVnode { .. } => false,
+        | Request::WatchVnode { .. }
+        | Request::SendHandles { .. } => false,
     }
 }
 
@@ -1998,7 +2002,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
-        | K::Listen => None,
+        | K::Listen
+        | K::SendHandles => None,
     }
 }
 
@@ -2077,6 +2082,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -2157,6 +2163,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

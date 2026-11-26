@@ -159,8 +159,14 @@ refuse the operation intact.
 
 ## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
 
-Planned cross-process transfer of OS handles/descriptors and
-`HandleSource`-backed buffers across processes.
+On Linux epoll, FreeBSD kqueue and macOS kqueue (deployment target 11
+or newer), `SendHandles` sends one caller-supplied marker byte and
+copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
+or datagram socket. The engine keeps the originals open and returns
+them on every terminal outcome. Closing the originals after success
+makes the transfer a move at the application level.
+`RecvHandles`, other send routes and `HandleSource`-backed buffers are
+planned.
 
 - **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
   - Distinct from `Transfer` (intra-process byte movement),

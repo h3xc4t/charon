@@ -234,21 +234,30 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
             K::RawUringCmd,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::SignalWait]))
-        }
+        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[
+            K::Send,
+            K::SendMsg,
+            K::RecvMsg,
+            K::SendHandles,
+            K::SignalWait,
+        ])),
         // FreeBSD supplies the datagram and vnode routes.
         // The driver gates them on other BSD targets.
         (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
             K::RecvMsg,
+            K::SendHandles,
             K::SignalWait,
             K::WatchVnode,
         ])),
-        (Backend::DarwinKqueue, Os::Apple) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::WatchVnode]))
-        }
+        (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
+            K::Send,
+            K::SendMsg,
+            K::RecvMsg,
+            K::SendHandles,
+            K::WatchVnode,
+        ])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which can pend and discard results on cancellation.

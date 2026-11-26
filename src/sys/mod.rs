@@ -273,6 +273,9 @@ pub(crate) enum Attempt {
     /// Receive one UDP datagram without blocking.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     RecvMsg(RecvMsg),
+    /// Send owned descriptors over a Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    SendHandles(unix::rights::Send),
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -290,6 +293,8 @@ impl Attempt {
         match self {
             Self::Transfer(transfer, _) => transfer.direction(),
             Self::Vectored { direction, .. } => direction,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::SendHandles(_) => Direction::Write,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -638,6 +643,15 @@ pub(crate) enum Request<'a> {
     RecvMsg {
         target: Target<'a>,
         message: RecvMsg,
+    },
+    #[cfg(unix)]
+    SendHandles {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            expect(dead_code, reason = "this target has no handle send route")
+        )]
+        rights: unix::rights::Send,
     },
     SendZeroCopy {
         target: Target<'a>,
@@ -1012,6 +1026,13 @@ impl<'a> Request<'a> {
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::SendHandles { target, rights } => (target, Attempt::SendHandles(rights)),
+            #[cfg(all(
+                unix,
+                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+            ))]
+            Self::SendHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -1080,6 +1101,8 @@ impl<'a> Request<'a> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(unix)]
+            Self::SendHandles { .. } => SyscallOpKind::SendHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,
