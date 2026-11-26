@@ -16,7 +16,7 @@ use crate::sys::{Ready, RecvMsg};
 use crate::{net::SendPacketInfo, sys::SendMsg};
 
 #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
-pub(super) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
+pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
     let family = udp_family(fd)?;
     if let Some(address) = message.destination {
         (family == family_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
@@ -42,7 +42,7 @@ const fn family_of(ip: IpAddr) -> AddressFamily {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto, sockopt};
 
     let family = sockopt::socket_domain(fd)?;
@@ -54,7 +54,7 @@ pub(super) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
     use rustix::net::{SocketType, ipproto};
 
     let [kind, protocol, family] = super::socket_info(fd)?.kind_protocol_family;
@@ -134,15 +134,19 @@ impl Control {
 }
 
 #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
-pub(super) fn send(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<u32, Errno> {
+fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize) {
     // Darwin rejects a datagram with no iovecs. One zero-length iovec
     // sends an empty datagram on both kernels.
     let empty =
         libc::iovec { iov_base: core::ptr::NonNull::<u8>::dangling().as_ptr().cast(), iov_len: 0 };
-    let (mut vectors, count) =
-        message.bufs.as_ref().map_or(([empty; crate::op::MAX_IOV], 1), |bufs| {
-            super::build_iovecs(bufs, None, crate::op::MAX_IOV)
-        });
+    message.bufs.as_ref().map_or(([empty; crate::op::MAX_IOV], 1), |bufs| {
+        super::build_iovecs(bufs, None, crate::op::MAX_IOV)
+    })
+}
+
+#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+pub(super) fn send(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<u32, Errno> {
+    let (mut vectors, count) = send_vectors(message);
     let address = message.destination.map(SocketAddrAny::from);
     let mut control = message.packet_info.map(Control::new);
     let (name, name_len) = address.as_ref().map_or((null_mut(), 0), |address| {
@@ -230,8 +234,20 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
             libc::recvmsg(fd.as_raw_fd(), &raw mut header, libc::MSG_DONTWAIT)
         })
     })?;
-    let bytes = u32::try_from(len).unwrap_or(u32::MAX).min(message.bufs.total_bytes());
-    let control = match message.control {
+    let len = u32::try_from(len).unwrap_or(u32::MAX);
+    Ok(received(&header, &name, &control, message.control, message.bufs.total_bytes(), len))
+}
+
+fn received(
+    header: &libc::msghdr,
+    name: &libc::sockaddr_storage,
+    control: &ControlBuffer,
+    mode: ReceiveControl,
+    limit: u32,
+    len: u32,
+) -> Ready {
+    let bytes = len.min(limit);
+    let control = match mode {
         ReceiveControl::Ignore => ReceivedControl::NotRequested,
         ReceiveControl::PacketInfo => {
             let reported = u16::try_from(header.msg_controllen).ok().map(usize::from);
@@ -241,14 +257,14 @@ pub(super) fn receive(fd: BorrowedFd<'_>, message: &RecvMsg) -> Result<Ready, Er
                 .map_or(ReceivedControl::Malformed, |data| decode_control(data, truncated))
         }
     };
-    Ok(Ready {
+    Ready {
         bytes,
         message: Some(ReceivedMessage {
-            source: source(&name, header.msg_namelen),
+            source: source(name, header.msg_namelen),
             payload_truncated: header.msg_flags & libc::MSG_TRUNC != 0,
             control,
         }),
-    })
+    }
 }
 
 fn source(storage: &libc::sockaddr_storage, len: u32) -> Option<SocketAddr> {
@@ -399,4 +415,172 @@ mod tests {
         set_header(&mut storage, full_len_u32, i32::MAX, i32::MAX);
         assert_eq!(decode_control(&storage[..full_len], false), ReceivedControl::Complete(None));
     }
+}
+
+/// Native message records that the ring owns until it observes the CQE.
+#[cfg(target_os = "linux")]
+pub(crate) mod ring {
+    use core::cell::{Cell, UnsafeCell};
+    use core::fmt;
+    use core::ptr::NonNull;
+
+    use super::{
+        CONTROL_BYTES, Control, ControlBuffer, Errno, IPV4_SPACE, Ready, ReceiveControl, RecvMsg,
+        SendMsg, SocketAddrAny, received,
+    };
+
+    /// A request whose metadata must outlive SQ staging and execution.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Message<'a> {
+        Send(&'a SendMsg),
+        Receive(&'a RecvMsg),
+    }
+
+    pub(crate) struct Slot {
+        // The kernel borrows these fields independently of Rust references.
+        header: UnsafeCell<libc::msghdr>,
+        control: UnsafeCell<ControlBuffer>,
+        receive: Cell<(ReceiveControl, u32)>,
+    }
+
+    impl fmt::Debug for Slot {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MessageSlot").finish_non_exhaustive()
+        }
+    }
+
+    impl Slot {
+        pub(crate) const fn new() -> Self {
+            Self {
+                // SAFETY: only raw pointers and integer fields.
+                header: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+                control: UnsafeCell::new(ControlBuffer {
+                    alignment: [],
+                    bytes: [0; CONTROL_BYTES],
+                }),
+                receive: Cell::new((ReceiveControl::Ignore, 0)),
+            }
+        }
+
+        /// Stages the message header in the driver slot.
+        ///
+        /// # Safety
+        /// The slot must be reserved for this request, with no live kernel
+        /// access. The aligned name storage and vector table belong to
+        /// that slot and, with the segments, outlive the terminal CQE.
+        pub(crate) unsafe fn stage(
+            &self,
+            message: Message<'_>,
+            name: *mut libc::sockaddr_storage,
+            vectors: *mut libc::iovec,
+            count: u32,
+        ) -> Result<NonNull<u8>, Errno> {
+            // SAFETY: only raw pointers and integer fields.
+            let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
+            match message {
+                // SAFETY: the caller reserves this slot.
+                Message::Send(send) => unsafe { self.stage_send(send, name, &mut header)? },
+                // SAFETY: the caller reserves this slot.
+                Message::Receive(recv) => unsafe { self.stage_receive(recv, name, &mut header)? },
+            }
+            header.msg_iov = vectors;
+            header.msg_iovlen = u16::try_from(count).map_err(|_| Errno::INVAL)?.into();
+            // SAFETY: every pointer targets the reserved slot or its operation buffers.
+            unsafe { self.header.get().write(header) };
+            NonNull::new(self.header.get().cast()).ok_or(Errno::INVAL)
+        }
+
+        /// Writes send metadata into a slot with no live kernel access.
+        unsafe fn stage_send(
+            &self,
+            send: &SendMsg,
+            name: *mut libc::sockaddr_storage,
+            header: &mut libc::msghdr,
+        ) -> Result<(), Errno> {
+            if let Some(destination) = send.destination.map(SocketAddrAny::from) {
+                let len = destination.addr_len();
+                // SAFETY: destination contains len initialized IPv4 or IPv6 sockaddr
+                // bytes. The reserved name field has space for either address.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        destination.as_ptr().cast::<u8>(),
+                        name.cast(),
+                        crate::num::usize_from(len),
+                    );
+                }
+                header.msg_name = name.cast();
+                header.msg_namelen = len;
+            }
+            if let Some((control, space)) = send.packet_info.map(Control::new) {
+                // SAFETY: The control record and padding are initialized
+                // for space bytes, which fit the aligned slot buffer.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (&raw const control).cast::<u8>(),
+                        self.control.get().cast(),
+                        crate::num::usize_from(space),
+                    );
+                }
+                header.msg_control = self.control.get().cast();
+                header.msg_controllen = u16::try_from(space).map_err(|_| Errno::INVAL)?.into();
+            }
+            Ok(())
+        }
+
+        /// Writes receive metadata into a slot with no live kernel access.
+        unsafe fn stage_receive(
+            &self,
+            recv: &RecvMsg,
+            name: *mut libc::sockaddr_storage,
+            header: &mut libc::msghdr,
+        ) -> Result<(), Errno> {
+            header.msg_name = name.cast();
+            header.msg_namelen =
+                u32::try_from(size_of::<libc::sockaddr_storage>()).map_err(|_| Errno::INVAL)?;
+            // SAFETY: the full structure is valid when zeroed.
+            let empty = unsafe { core::mem::zeroed() };
+            // SAFETY: this slot is reserved and the kernel cannot reach it yet.
+            unsafe { name.write(empty) };
+            if recv.control == ReceiveControl::PacketInfo {
+                // SAFETY: the reserved slot's buffer is unreachable to the kernel.
+                unsafe {
+                    self.control
+                        .get()
+                        .write(ControlBuffer { alignment: [], bytes: [0; CONTROL_BYTES] });
+                }
+                header.msg_control = self.control.get().cast();
+                header.msg_controllen =
+                    u16::try_from(CONTROL_BYTES).map_err(|_| Errno::INVAL)?.into();
+            }
+            self.receive.set((recv.control, recv.bufs.total_bytes()));
+            Ok(())
+        }
+
+        /// Returns the message after a successful receive CQE.
+        ///
+        /// # Safety
+        /// The matching receive CQE has been observed. No kernel access
+        /// remains, and `name` is the storage supplied to that receive.
+        pub(crate) unsafe fn receive_result(
+            &self,
+            name: *const libc::sockaddr_storage,
+            len: u32,
+        ) -> Ready {
+            // SAFETY: the matching CQE publishes the complete header.
+            let header = unsafe { &*self.header.get() };
+            // SAFETY: the same CQE publishes the peer address.
+            let name = unsafe { &*name };
+            // SAFETY: the same CQE publishes any control data.
+            let control = unsafe { &*self.control.get() };
+            let (mode, limit) = self.receive.get();
+            received(header, name, control, mode, limit, len)
+        }
+    }
+
+    const _: () = {
+        assert!(core::mem::offset_of!(ControlBuffer, bytes) == 0);
+        assert!(CONTROL_BYTES >= crate::num::usize_from(IPV4_SPACE));
+        assert!(size_of::<libc::sockaddr_storage>() >= size_of::<libc::sockaddr_in>());
+        assert!(size_of::<libc::sockaddr_storage>() >= size_of::<libc::sockaddr_in6>());
+    };
 }

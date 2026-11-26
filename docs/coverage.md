@@ -84,9 +84,9 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `SendMsg` | – | – | P | N | – | – | N | P | – | – | P | – |
+| `SendMsg` | – | – | N | N | – | – | N | P | – | – | P | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `RecvMsg` | – | – | P | N | – | – | N | P | – | – | P | – |
+| `RecvMsg` | – | – | N | N | – | – | N | P | – | – | P | – |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
@@ -160,7 +160,7 @@ it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
 
 <!-- uring:begin -->
-36 of 63 opcodes have a kind.
+38 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -173,8 +173,8 @@ without it.
 | 6 | `IORING_OP_POLL_ADD` | readiness wait | no kind yet |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | no kind yet |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | no kind yet |
-| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | no kind yet |
-| 10 | `IORING_OP_RECVMSG` | receive a message | no kind yet |
+| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | `SendMsg` |
+| 10 | `IORING_OP_RECVMSG` | receive a message | `RecvMsg` |
 | 11 | `IORING_OP_TIMEOUT` | timer | `Timeout` |
 | 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | no kind yet |
 | 13 | `IORING_OP_ACCEPT` | accept a connection | `Accept` |
@@ -340,8 +340,7 @@ Full socket-family coverage (`docs/sockets.md`) wires the
 existing "no kind yet" message and control entries in the inventories
 above:
 
-- **Linux io_uring:** `IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
-  `IORING_OP_SENDMSG_ZC`,
+- **Linux io_uring:** `IORING_OP_SENDMSG_ZC`,
   plus `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and

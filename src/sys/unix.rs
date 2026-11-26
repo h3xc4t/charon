@@ -6,7 +6,7 @@
 )]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod message;
+pub(crate) mod message;
 
 use core::ffi::CStr;
 use core::ptr::NonNull;

@@ -13,10 +13,15 @@ const BACKEND: BackendMask = core::cfg_select! {
     _ => BackendMask::DARWIN_KQUEUE,
 };
 
+const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
+    target_os = "linux" => &[BackendMask::LINUX_IO_URING, BACKEND],
+    _ => &[BACKEND],
+};
+
 #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_sends_one_datagram_and_returns_every_segment() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             let local = SocketAddr::new(ip, 0);
             let receiver = UdpSocket::bind(local).expect("receiver");
@@ -63,7 +68,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
 #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
         receiver.set_nonblocking(true).expect("nonblocking");
         let rejected = engine
@@ -122,7 +127,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
 #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
 #[test]
 fn message_preserves_kernel_refusal_of_an_invalid_interface() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         let local = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0);
         let receiver = UdpSocket::bind(local).expect("receiver");
         let sender = UdpSocket::bind(local).expect("sender");
@@ -167,7 +172,7 @@ fn set_control_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_in
 
 #[test]
 fn receive_returns_source_packet_info_and_per_segment_lengths() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             let local = SocketAddr::new(ip, 0);
             let socket = UdpSocket::bind(local).expect("receive socket");
@@ -213,7 +218,7 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
 
 #[test]
 fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
         let socket = UdpSocket::bind(local).expect("receive socket");
         let peer = UdpSocket::bind(local).expect("peer");
@@ -258,7 +263,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
 
 #[test]
 fn canceling_a_pending_message_returns_empty_receive_buffers() {
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("socket");
         let pending = engine
             .submit(SyscallOp::RecvMsg {
@@ -303,7 +308,7 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
         assert!(status.success());
         return;
     }
-    each(&[BACKEND], |engine| {
+    each(MESSAGE_BACKENDS, |engine| {
         let (sender, socket) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
         let sent = std::fs::File::open("/dev/null").expect("descriptor");
         let rights = [sent.as_fd()];
@@ -354,5 +359,35 @@ fn receive_refuses_queued_descriptor_rights_without_consuming_them() {
             .sum::<usize>();
         assert_eq!(received_count, 1);
         assert_eq!(count(), before);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ring_retains_the_verified_socket_until_receive_completion() {
+    each(&[BackendMask::LINUX_IO_URING], |engine| {
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let socket = UdpSocket::bind(local).expect("receive socket");
+        let address = socket.local_addr().expect("socket address");
+        let peer = UdpSocket::bind(local).expect("peer");
+        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO);
+        let _ticket = engine
+            .submit(SyscallOp::RecvMsg {
+                target: socket.as_fd().into(),
+                bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+                control: ReceiveControl::PacketInfo,
+            })
+            .expect("submit");
+        drop(socket);
+
+        assert_eq!(peer.send_to(b"obol", address).expect("send"), 4);
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+        let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+            panic!("receive completion");
+        };
+        assert_eq!(bufs.first().expect("buffer").as_slice(), b"obol");
+        assert_eq!(message.source, Some(peer.local_addr().expect("peer address")));
+        core::assert_matches!(message.control, ReceivedControl::Complete(Some(_)));
     });
 }

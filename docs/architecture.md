@@ -82,6 +82,11 @@ event carries the decoded source and control metadata to the terminal
 completion. The control decoder checks each record's length and alignment
 against the bytes reported by the kernel.
 
+io_uring reuses its per-slot address and iovec tables for messages.
+Each slot also holds the native header and bounded control storage.
+The ring verifies a retained descriptor before staging it and checks
+the completion cookie before reading a receive's returned metadata.
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per
