@@ -3335,8 +3335,12 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (readiness
                         && kind == K::Send
                         && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
-                    || (readiness && kind == K::SendMsg && cfg!(darwin_msg_nosignal))
-                    || (readiness && kind == K::RecvMsg && cfg!(target_os = "macos"))
+                    || (readiness
+                        && kind == K::SendMsg
+                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                    || (readiness
+                        && kind == K::RecvMsg
+                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
@@ -4200,5 +4204,5 @@ fn linux_refuses_a_vnode_watch_intact() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod datagram_messages;

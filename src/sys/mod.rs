@@ -254,7 +254,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -266,10 +266,10 @@ pub(crate) enum Attempt {
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Send a UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     SendMsg(SendMsg),
     /// Receive one UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     RecvMsg(RecvMsg),
     /// Accept one connection.
     Accept,
@@ -290,9 +290,9 @@ impl Attempt {
             Self::Vectored { direction, .. } => direction,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
-            #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::SendMsg(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
             Self::RecvMsg(_) => Direction::Read,
         }
     }
@@ -301,7 +301,7 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", darwin_msg_nosignal)),
+    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
@@ -315,8 +315,8 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        expect(dead_code, reason = "only epoll and macOS kqueue receive messages")
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")),
+        expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
 }
@@ -981,13 +981,13 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
-            #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
-            #[cfg(not(any(target_os = "linux", darwin_msg_nosignal)))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)))]
             Self::SendMsg { .. } => return None,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.

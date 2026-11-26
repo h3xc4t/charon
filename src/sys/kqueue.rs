@@ -539,7 +539,9 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
-        if kind == SyscallOpKind::RecvMsg && !cfg!(target_os = "macos") {
+        if matches!(kind, SyscallOpKind::SendMsg | SyscallOpKind::RecvMsg)
+            && !cfg!(any(target_os = "macos", target_os = "freebsd"))
+        {
             return false;
         }
         // Other kqueue targets have no native verification for this route.

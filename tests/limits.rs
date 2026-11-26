@@ -609,7 +609,9 @@ mod linux {
                 TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
                     if error.kind() == ErrorKind::OutOfMemory
                         && error.os_code() == libc::ENOMEM => {}
-                outcome => panic!("zero-copy message: {outcome:?}"),
+                outcome @ (TerminalOutcome::Completed(_)
+                | TerminalOutcome::Canceled(_)
+                | TerminalOutcome::Failed { .. }) => panic!("zero-copy message: {outcome:?}"),
             }
             core::assert_matches!(
                 done.done, Done::SendMsgZeroCopy(bufs)

@@ -237,11 +237,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
         (Backend::LinuxEpoll, Os::Linux) => {
             READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::SignalWait]))
         }
-        // `WatchVnode` on FreeBSD only: DragonFly declines it until a
-        // native run verifies its `EVFILT_VNODE`.
-        (Backend::BsdKqueue, Os::Bsd) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SignalWait, K::WatchVnode]))
-        }
+        // FreeBSD supplies the datagram and vnode routes.
+        // The driver gates them on other BSD targets.
+        (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
+            K::Send,
+            K::SendMsg,
+            K::RecvMsg,
+            K::SignalWait,
+            K::WatchVnode,
+        ])),
         (Backend::DarwinKqueue, Os::Apple) => {
             READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::WatchVnode]))
         }

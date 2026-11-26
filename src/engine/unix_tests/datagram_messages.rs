@@ -4,13 +4,19 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::net::UdpSocket;
 
 use super::*;
-#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 use crate::net::SendPacketInfo;
 use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo};
 
 const BACKEND: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
+    target_os = "freebsd" => BackendMask::BSD_KQUEUE,
     _ => BackendMask::DARWIN_KQUEUE,
+};
+
+const IPV4_PACKET_INFO: libc::c_int = core::cfg_select! {
+    target_os = "freebsd" => libc::IP_RECVDSTADDR,
+    _ => libc::IP_PKTINFO,
 };
 
 const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
@@ -18,14 +24,19 @@ const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
     _ => &[BACKEND],
 };
 
-#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn message_sends_one_datagram_and_returns_every_segment() {
     each(MESSAGE_BACKENDS, |engine| {
         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             let local = SocketAddr::new(ip, 0);
             let receiver = UdpSocket::bind(local).expect("receiver");
-            let sender = UdpSocket::bind(local).expect("sender");
+            let bind_ip = if cfg!(target_os = "freebsd") && ip.is_ipv4() {
+                Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                ip
+            };
+            let sender = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).expect("sender");
             receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
             let destination = receiver.local_addr().expect("address");
             let _ticket = engine
@@ -45,7 +56,8 @@ fn message_sends_one_datagram_and_returns_every_segment() {
 
             let mut packet = [0; 8];
             let (count, peer) = receiver.recv_from(&mut packet).expect("receive payload");
-            assert_eq!((count, peer), (4, sender.local_addr().expect("sender address")));
+            let sender_port = sender.local_addr().expect("sender address").port();
+            assert_eq!((count, peer), (4, SocketAddr::new(ip, sender_port)));
             assert_eq!(packet.get(..count), Some(b"styx".as_slice()));
 
             sender.connect(destination).expect("connect");
@@ -65,7 +77,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
     });
 }
 
-#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -93,7 +105,7 @@ fn message_refuses_unix_datagrams_intact() {
     });
 }
 
-#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     each(&[BACKEND], |engine| {
@@ -124,7 +136,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     });
 }
 
-#[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn message_preserves_kernel_refusal_of_an_invalid_interface() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -159,6 +171,39 @@ fn message_preserves_kernel_refusal_of_an_invalid_interface() {
     });
 }
 
+#[cfg(target_os = "freebsd")]
+#[test]
+fn freebsd_ipv4_message_refuses_an_interface_intact() {
+    each(MESSAGE_BACKENDS, |engine| {
+        let ip = Ipv4Addr::LOCALHOST.into();
+        let sender = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("sender");
+        let receiver = UdpSocket::bind(SocketAddr::new(ip, 0)).expect("receiver");
+        receiver.set_nonblocking(true).expect("nonblocking");
+        let destination = receiver.local_addr().expect("address");
+        let packet_info = SendPacketInfo { source: ip, interface: core::num::NonZeroU32::new(1) };
+        let rejected = engine
+            .submit(SyscallOp::SendMsg {
+                target: sender.as_fd().into(),
+                bufs: [filled(b"untouched")].into_iter().collect(),
+                destination: Some(destination),
+                packet_info: Some(packet_info),
+            })
+            .expect_err("unsupported packet info");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::SendMsg { bufs, destination: Some(peer), packet_info: Some(info), .. }
+                if peer == destination && info == packet_info
+                    && bufs.first().expect("buffer").as_slice() == b"untouched"
+        );
+        assert_eq!(
+            receiver.recv(&mut [0]).expect_err("queue is empty").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(engine.reap().is_none());
+    });
+}
+
 fn set_control_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
     use std::os::fd::AsRawFd as _;
 
@@ -178,7 +223,7 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
             let socket = UdpSocket::bind(local).expect("receive socket");
             let peer = UdpSocket::bind(local).expect("peer");
             match ip {
-                IpAddr::V4(_) => set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO),
+                IpAddr::V4(_) => set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO),
                 IpAddr::V6(_) => {
                     set_control_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO);
                 }
@@ -208,8 +253,8 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
             assert!(message.payload_truncated);
             core::assert_matches!(
                 message.control,
-                ReceivedControl::Complete(Some(ReceivedPacketInfo { destination, interface: Some(_) }))
-                    if destination == ip
+                ReceivedControl::Complete(Some(ReceivedPacketInfo { destination, interface }))
+                    if destination == ip && interface.is_some() != (cfg!(target_os = "freebsd") && ip.is_ipv4())
             );
             assert!(engine.reap().is_none());
         }
@@ -222,7 +267,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
         let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
         let socket = UdpSocket::bind(local).expect("receive socket");
         let peer = UdpSocket::bind(local).expect("peer");
-        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO);
+        set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO);
         set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL);
         for (mode, payload) in
             [(ReceiveControl::PacketInfo, b"x".as_slice()), (ReceiveControl::Ignore, b"")]
@@ -370,7 +415,7 @@ fn ring_retains_the_verified_socket_until_receive_completion() {
         let socket = UdpSocket::bind(local).expect("receive socket");
         let address = socket.local_addr().expect("socket address");
         let peer = UdpSocket::bind(local).expect("peer");
-        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_PKTINFO);
+        set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO);
         let _ticket = engine
             .submit(SyscallOp::RecvMsg {
                 target: socket.as_fd().into(),

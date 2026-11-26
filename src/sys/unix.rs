@@ -5,7 +5,7 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub(crate) mod message;
 
 use core::ffi::CStr;
@@ -1497,12 +1497,12 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
-        #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::SendMsg(ref msg) => {
             message::check(fd, msg)?;
             Ok(Readiness::Ready(None))
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
         Attempt::RecvMsg(_) => {
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
@@ -1915,9 +1915,9 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
-        #[cfg(any(target_os = "linux", darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),

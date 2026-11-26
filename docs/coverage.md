@@ -38,8 +38,8 @@ the same table (io_uring also asks its probe, so an old kernel shows less).
 
 Darwin kqueue supplies `Send` and `SendMsg` when the build targets macOS 11 or later.
 `RecvMsg` is available on macOS, including older supported deployments.
-`Engine::supports` reports it as unavailable on builds targeting an
-older macOS deployment or another Apple OS. The BSD pool's `Fallocate`
+FreeBSD supplies both datagram message routes. Other BSD and Apple
+targets decline them. The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
@@ -84,9 +84,9 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `SendMsg` | – | – | N | N | – | – | N | P | – | – | P | – |
+| `SendMsg` | – | – | N | N | – | – | N | N | – | – | P | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `RecvMsg` | – | – | N | N | – | – | N | P | – | – | P | – |
+| `RecvMsg` | – | – | N | N | – | – | N | N | – | – | P | – |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |

@@ -80,7 +80,8 @@ address and control records for the duration of the syscall. The
 Only verified IPv4 and IPv6 UDP sockets reach `recvmsg`. The readiness
 event carries the decoded source and control metadata to the terminal
 completion. The control decoder checks each record's length and alignment
-against the bytes reported by the kernel.
+against the bytes reported by the kernel. It uses the ABI's control data
+offset and alignment for that platform.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.

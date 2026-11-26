@@ -523,6 +523,12 @@ it supports (`docs/sockets.md`):
   zero iovecs. `SendMsg` passes one zero-length iovec for an empty
   payload so it sends an empty datagram on Darwin and Linux.
   Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
+- **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
+  on a wildcard-bound socket. An explicitly bound socket can return
+  `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four
+  address bytes without an interface index. The ancillary header is 12
+  bytes on arm64, with the payload aligned at offset 16.
+  Tests: `datagram_messages`.
 - **UDP control truncation:** Linux shortens `cmsg_len` when
   `recvmsg` cuts a control record short. Darwin can keep the full length
   even when fewer bytes were returned. `RecvMsg` preserves completed

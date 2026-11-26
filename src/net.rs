@@ -14,7 +14,7 @@ use crate::error::Error;
 pub struct SendPacketInfo {
     /// Source address. An unspecified address leaves selection to the kernel.
     pub source: core::net::IpAddr,
-    /// Outgoing interface, if selected by the caller.
+    /// Outgoing interface, if selected by the caller. FreeBSD IPv4 refuses it.
     pub interface: Option<core::num::NonZeroU32>,
 }
 
@@ -23,8 +23,8 @@ pub struct SendPacketInfo {
 pub enum ReceiveControl {
     /// Receive the payload and source address without a control buffer.
     Ignore,
-    /// Collect packet information. Enable `IP_PKTINFO` or
-    /// `IPV6_RECVPKTINFO` on the socket to request it from the kernel.
+    /// Collect packet information. Enable `IP_PKTINFO` (`IP_RECVDSTADDR` on
+    /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` for IPv6.
     PacketInfo,
 }
 
