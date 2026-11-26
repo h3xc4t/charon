@@ -452,10 +452,11 @@ wait queue, and io_uring then reads the signalfd again; after 128 such
 attempts (`APOLL_MAX_RETRY`) it completes the read with `EAGAIN`. Charon
 absorbs this: the io_uring driver submits the wait again, under the same
 ticket, unless it was cancelled meanwhile, in which case it ends as
-cancelled. A link cannot follow a request submitted again, so
-`submit_chain` refuses a chain holding a `SignalWait` with `Unsupported`,
-intact. No opt-in: bound a wait with a `Timeout` beside it and cancel the
-one that loses. Pinned by `a_wait_outlasts_unwanted_signals` (300
+cancelled. A kernel link cannot follow a resubmitted request.
+`submit_chain` refuses `SignalWait` with `Unsupported`.
+`submit_portable_chain` can order successors in userspace after the final
+completion. To bound a wait, run a separate `Timeout` and cancel the one
+that loses. Pinned by `a_wait_outlasts_unwanted_signals` (300
 real-time signals before the wanted one; control: without the retry it
 fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 (control: without the cancel mark the wait is submitted again and the

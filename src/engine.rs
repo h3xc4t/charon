@@ -58,9 +58,9 @@ use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
-    FusedRole, GraphOp, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget, PlanCaps,
-    PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket, VectoredLinks,
-    map_fused_outcome,
+    FusedRole, GraphOp, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget,
+    PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket,
+    VectoredLinks, map_fused_outcome,
 };
 use crate::inline::Inline;
 use crate::num::usize_from;
@@ -2002,12 +2002,18 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
 /// A chain the engine did not accept, handed back intact.
 #[derive(Debug)]
 pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
-    /// Why it was not accepted: [`ErrorKind::Unsupported`] if the primary
-    /// cannot link operations or run one of them, [`ErrorKind::Busy`] if
-    /// fewer than `N` slots are free.
+    /// Why admission failed. See [`Engine::submit_chain`] and
+    /// [`Engine::submit_portable_chain`].
     pub error: Error,
     /// The operations, buffers included, exactly as submitted.
     pub ops: [SyscallOp<'e, 'static, S>; N],
+}
+
+/// A linear graph keeps one standalone operand and ticket per input.
+#[expect(clippy::panic, reason = "chain construction prechecks shape and operand count")]
+#[cold]
+fn chain_shape_lost() -> ! {
+    panic!("a validated linear graph lost an operation or ticket")
 }
 
 /// A repeater's key in [`Engine::repeaters`](Engine): index and generation.
@@ -3260,8 +3266,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
-    /// [`submit_graph`](Self::submit_graph) orders operations on every
-    /// backend.
+    /// [`submit_portable_chain`](Self::submit_portable_chain) orders
+    /// operations on every backend that can run them.
     ///
     /// The kernel may look a linked operation's target up only when the
     /// operation starts, after its predecessor finished, so targets must be
@@ -3348,6 +3354,57 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             vacant.insert(Flight { backend: Some(backend), phase, hold, on, graph: None });
         }
         Ok(cookies.map(Ticket::new))
+    }
+
+    /// Runs a linear chain under [`Self::submit_graph`]'s scheduling contract.
+    ///
+    /// All operations are admitted together. Tickets and returned operands
+    /// retain input order. An operation starts after its predecessor
+    /// succeeds in full. Failure, cancellation, a short transfer that needs
+    /// a full result, or an expiring timeout cancels the remaining chain
+    /// without starting it. Readiness and pool backends advance the chain
+    /// as completions are collected. An empty chain returns no tickets.
+    ///
+    /// A chain containing [`SyscallOp::LinkTimeout`] uses
+    /// [`Self::submit_chain`] and requires its native deadline support.
+    ///
+    /// # Errors
+    ///
+    /// Returns every operation intact if `N` exceeds graph limits, or
+    /// admission fails as in [`Self::submit_graph`] or [`Self::submit_chain`].
+    pub fn submit_portable_chain<const N: usize>(
+        &mut self,
+        ops: [SyscallOp<'env, 'static, S>; N],
+    ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
+        if N > MAX_NODES || N.saturating_sub(1) > MAX_EDGES {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
+        }
+        if ops.iter().any(|op| op.kind() == SyscallOpKind::LinkTimeout) {
+            return self.submit_chain(ops);
+        }
+        let Ok(graph) = OpGraph::build(|builder| {
+            let mut previous = None;
+            for op in ops {
+                previous = Some(builder.add(op, previous.as_slice())?);
+            }
+            Ok::<_, Rejected<'_, '_, S>>(())
+        }) else {
+            chain_shape_lost();
+        };
+        match self.submit_graph(graph) {
+            Ok(tickets) => {
+                let Ok(tickets) = tickets.into_array() else { chain_shape_lost() };
+                Ok(tickets)
+            }
+            Err(RejectedGraph { error, graph }) => {
+                let mut original = graph.into_ops().into_iter();
+                let ops = core::array::from_fn(|_| match original.next() {
+                    Some(GraphOp::Syscall(op)) => op,
+                    _ => chain_shape_lost(),
+                });
+                Err(RejectedChain { error, ops })
+            }
+        }
     }
 
     /// Runs `graph`: each operation starts once every operation it was

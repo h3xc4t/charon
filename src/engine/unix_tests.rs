@@ -4665,3 +4665,54 @@ fn linux_refuses_a_vnode_watch_intact() {
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod datagram_messages;
 mod typed_offsets;
+
+/// A short positional read succeeds while the following write is cancelled
+/// without effect on its own file.
+#[test]
+fn portable_chain_cancels_followers_after_short_read() {
+    each(&ALL, |engine| {
+        let source = scratch_file();
+        let target = scratch_file();
+        assert_eq!(rustix::io::pwrite(&source, b"x", 0).expect("seed source"), 1);
+        let source_id = engine.register(source).expect("source");
+        let target_id =
+            engine.register(target.try_clone().expect("duplicate target")).expect("target");
+        let tickets = engine
+            .submit_portable_chain([
+                SyscallOp::Read {
+                    target: source_id.into(),
+                    buf: IoBuf::new(Heap::new(2)),
+                    offset: Some(0),
+                },
+                SyscallOp::Write {
+                    target: target_id.into(),
+                    buf: filled(b"never written"),
+                    offset: Some(0),
+                },
+            ])
+            .expect("chain");
+        let done = graph_done(engine, &tickets);
+        assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(1), SKIPPED]);
+        core::assert_matches!(&done[0].done, Done::Read(buf) if buf.as_slice() == b"x");
+        core::assert_matches!(&done[1].done, Done::Write(buf) if buf.as_slice() == b"never written");
+        assert_eq!(rustix::fs::fstat(&target).expect("stat target").st_size, 0);
+    });
+}
+
+/// A portable chain still uses the native route for a link deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn portable_chain_uses_native_deadline_on_io_uring() {
+    each(&[URING], |engine| {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let reader = engine.register(reader).expect("register pipe");
+        let tickets = engine
+            .submit_portable_chain([
+                read_op(reader.into(), 1),
+                SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
+            ])
+            .expect("native deadline");
+        let done = graph_done(engine, &tickets);
+        assert_eq!(outcomes_of(&done), [SKIPPED, TerminalOutcome::Completed(0)]);
+    });
+}

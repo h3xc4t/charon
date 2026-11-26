@@ -24,8 +24,9 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
   read. Preserve the open's path and the read's buffer in their completions.
   Reject fan-out before submission. Close once after the consumer ends
   or when a successful open has no remaining consumer.
-- [ ] Extend portable chaining with bounded engine scheduling where its
-  contract can be met.
+- [x] Schedule portable linear chains through the bounded graph engine.
+  Return the entire operand array on admission refusal. Keep link deadlines
+  on the native route that can enforce them.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.

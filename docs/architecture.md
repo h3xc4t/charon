@@ -70,7 +70,10 @@ driver state by slot and validate its generation on every completion.
 `submit` starts work eagerly. Reserve a slot before offering work. A driver
 may decline only before any side effect. Backpressure from a full driver
 returns the operation. `queue`, `flush` and `submit_chain` batch operations
-that carry no short descriptor borrow. `reap` collects completions and
+that carry no short descriptor borrow. `submit_portable_chain` uses the
+bounded graph scheduler across active backends, with native link deadlines
+where available. A failure, cancellation or short transfer that requires a
+full result ends later operations. `reap` collects completions and
 `wait` also blocks. `Remote` wakes the engine across threads. Workers post
 results before notifying, and the engine resets the notifier before draining.
 

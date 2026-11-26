@@ -1784,9 +1784,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// This operation then completes with zero; if the bounded operation
     /// finishes first, this one is cancelled instead.
     ///
-    /// Only valid in [`Engine::submit_chain`](crate::engine::Engine::submit_chain),
-    /// directly after the operation it bounds; anywhere else it is
-    /// rejected with [`ErrorKind::InvalidInput`].
+    /// Both chain entry points use the native route for this operation:
+    /// [`Engine::submit_chain`](crate::engine::Engine::submit_chain) and
+    /// [`Engine::submit_portable_chain`](crate::engine::Engine::submit_portable_chain).
+    /// A link timeout must follow the operation it bounds, or admission
+    /// returns [`ErrorKind::InvalidInput`].
     /// The operations after it in the chain start once the bounded one
     /// succeeds in time. io_uring only.
     ///
