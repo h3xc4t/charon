@@ -8,7 +8,13 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
   through Linux epoll, FreeBSD kqueue and macOS kqueue. Keep the originals
   open and return them after completion or cancellation.
 - [ ] Add io_uring descriptor send with per-slot ancillary storage.
-- [ ] Add Unix receive with atomic close-on-exec via `MSG_CMSG_CLOEXEC`, and cleanup for truncated delivery or failed adoption. Where the flag is unavailable, including macOS, refuse before `recvmsg` by default. A separate T1 opt-in allows setting `FD_CLOEXEC` afterward and accepts the concurrent fork/exec inheritance window. Test default refusal and opt-in delivery with close-on-exec set.
+- [x] Receive a marker and Unix descriptors through Linux epoll and FreeBSD
+  kqueue with `MSG_CMSG_CLOEXEC`. Drain all delivered descriptors and
+  close them on truncation. Verify macOS refuses before consuming the
+  queued message.
+- [ ] Add io_uring receive. On macOS, add the T1 opt-in for setting
+  `FD_CLOEXEC` after receipt once the truncation cleanup contract is
+  pinned. Test opt-in delivery and the accepted fork/exec window.
 - [ ] For Windows sockets, use `WSADuplicateSocketW` and create a fresh socket with `WSASocketW` and `WSA_FLAG_NO_HANDLE_INHERIT`.
 - [ ] Gate Windows raw-handle adoption after `DuplicateHandle` behind a T2 unsafe API. The caller vouches that the peer freshly duplicated a valid handle into the receiver and transferred exclusive ownership of that handle value. Verify that peer identity and target PID checks accompany this obligation. Specify transport and rollback for both Windows routes. Test that the safe API refuses raw-handle adoption and that the T2 path closes the received duplicate exactly once.
 - [ ] Use typed HandleSource for peer-visible ranges. Keep peer-writable bytes outside safe CPU views. Test two-process round trips, multiple handles, peer exit, truncation, cancellation, stale registration and no descriptor leaks.

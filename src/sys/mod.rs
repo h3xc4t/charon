@@ -276,6 +276,9 @@ pub(crate) enum Attempt {
     /// Send owned descriptors over a Unix socket.
     #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     SendHandles(unix::rights::Send),
+    /// Receive owned descriptors over a Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    RecvHandles(crate::net::RawHandleBuf),
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -295,6 +298,8 @@ impl Attempt {
             Self::Vectored { direction, .. } => direction,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::SendHandles(_) => Direction::Write,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::RecvHandles(_) => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -652,6 +657,15 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "this target has no handle send route")
         )]
         rights: unix::rights::Send,
+    },
+    #[cfg(unix)]
+    RecvHandles {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "this target has no atomic rights receive route")
+        )]
+        buf: crate::net::RawHandleBuf,
     },
     SendZeroCopy {
         target: Target<'a>,
@@ -1033,6 +1047,10 @@ impl<'a> Request<'a> {
                 not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
             ))]
             Self::SendHandles { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::RecvHandles { target, buf } => (target, Attempt::RecvHandles(buf)),
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
+            Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -1103,6 +1121,8 @@ impl<'a> Request<'a> {
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
             #[cfg(unix)]
             Self::SendHandles { .. } => SyscallOpKind::SendHandles,
+            #[cfg(unix)]
+            Self::RecvHandles { .. } => SyscallOpKind::RecvHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,

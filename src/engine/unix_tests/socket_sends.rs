@@ -30,6 +30,7 @@ fn sockets_send_and_receive() {
                 | Done::SendZeroCopy(_)
                 | Done::SendMsgZeroCopy(_)
                 | Done::SendHandles(_)
+                | Done::RecvHandles(_)
                 | Done::MemAdvise(_)
                 | Done::VmCommit
                 | Done::VmDecommit

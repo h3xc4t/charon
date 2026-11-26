@@ -114,7 +114,10 @@ the completion cookie before reading a receive's returned metadata.
 For `SendHandles`, the engine slot owns the source descriptors until
 terminal completion. Readiness drivers retain the transport separately and
 send one marker byte with a bounded `SCM_RIGHTS` record. The kernel creates
-copies for the peer. The completion returns the sender's originals.
+copies for the peer. The completion returns the sender's originals. `RecvHandles`
+publishes through a caller-owned reusable slot. The readiness driver
+drains all delivered control records into owned descriptors and closes
+them on truncation before publishing the terminal event.
 
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing

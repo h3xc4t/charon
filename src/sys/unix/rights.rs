@@ -79,3 +79,50 @@ pub(super) fn check(socket: std::os::fd::BorrowedFd<'_>) -> Result<(), Error> {
     // Darwin may succeed with no address for an unnamed Unix peer.
     rustix::net::getpeername(socket).map(|_| ()).map_err(Error::from)
 }
+
+/// Receive one marker and any descriptors transferred with it.
+///
+/// # Safety
+///
+/// The engine owns the output buffer until the terminal event.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(super) unsafe fn receive(
+    socket: std::os::fd::BorrowedFd<'_>,
+    out: crate::net::RawHandleBuf,
+) -> Result<u32, rustix::io::Errno> {
+    use core::mem::MaybeUninit;
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+    use std::io::IoSliceMut;
+
+    use crate::net::HandleReceipt;
+
+    let mut marker = [0_u8; 1];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_HANDLES))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let result = rustix::net::recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut marker)],
+        &mut ancillary,
+        RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let mut truncated = result.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC);
+    let mut handles = HandleList::new();
+    // Drain every delivered descriptor, including after a capacity failure.
+    for message in ancillary.drain() {
+        let RecvAncillaryMessage::ScmRights(rights) = message else { continue };
+        for handle in rights {
+            if handles.push(handle).is_err() {
+                truncated = true;
+            }
+        }
+    }
+    let marker = (result.bytes != 0).then_some(marker[0]);
+    let receipt = match (truncated, marker) {
+        (true, marker) => HandleReceipt::Truncated { marker },
+        (false, Some(marker)) => HandleReceipt::Message { marker, handles },
+        (false, None) => HandleReceipt::NoMarker,
+    };
+    // SAFETY: the caller guarantees exclusive access to this live output.
+    unsafe { out.publish(receipt) };
+    Ok(u32::from(marker.is_some()))
+}

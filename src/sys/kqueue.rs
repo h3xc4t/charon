@@ -549,6 +549,9 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
+        if kind == SyscallOpKind::RecvHandles && !cfg!(target_os = "freebsd") {
+            return false;
+        }
         // Other kqueue targets have no native verification for this route.
         if kind == SyscallOpKind::WatchVnode
             && !cfg!(any(target_os = "freebsd", target_os = "macos"))

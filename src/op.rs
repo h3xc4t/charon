@@ -88,7 +88,7 @@ descriptor_from!(Socket:
     std::net::UdpSocket
 );
 
-/// Maximum number of descriptors sent in one Unix handle message.
+/// Maximum number of descriptors carried in one Unix handle message.
 #[cfg(unix)]
 pub const MAX_HANDLES: usize = 16;
 
@@ -187,6 +187,8 @@ flat_enum! {
         SendMsgZeroCopy,
         /// Transfer copies of Unix descriptors with one marker byte.
         SendHandles,
+        /// Receive a marker and owned Unix descriptors.
+        RecvHandles,
         /// Receive without copying out of kernel buffers.
         RecvZeroCopy,
         /// Shut down part of a connection.
@@ -1136,6 +1138,16 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         marker: u8,
         /// One to `MAX_HANDLES` open descriptors.
         handles: HandleList,
+    },
+    #[cfg(unix)]
+    /// Receive one marker byte and any Unix descriptors carried with it.
+    /// This route requires atomic close-on-exec. The completion replaces
+    /// the buffer's previous receipt, if any.
+    RecvHandles {
+        /// Connected Unix stream or datagram transport.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Reusable storage for the received descriptors.
+        buf: crate::net::HandleBuf,
     },
     /// [`Send`](Self::Send), with the kernel reading `buf` in place
     /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
@@ -2142,6 +2154,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendHandles { target: t, marker, handles }
             }
+            #[cfg(unix)]
+            Self::RecvHandles { target, buf } => {
+                let Some(t) = unbranded(target) else {
+                    return Err(Self::RecvHandles { target, buf });
+                };
+                SyscallOp::RecvHandles { target: t, buf }
+            }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendZeroCopy { target, buf });
@@ -2317,7 +2336,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
             #[cfg(unix)]
-            Self::SendHandles { .. } => None,
+            Self::SendHandles { .. } | Self::RecvHandles { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -2378,7 +2397,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(call) => Some(call.target),
             #[cfg(unix)]
-            Self::SendHandles { target, .. } => Some(*target),
+            Self::SendHandles { target, .. } | Self::RecvHandles { target, .. } => Some(*target),
             Self::Read { target, .. }
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
@@ -2463,6 +2482,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
             #[cfg(unix)]
             Self::SendHandles { .. } => SyscallOpKind::SendHandles,
+            #[cfg(unix)]
+            Self::RecvHandles { .. } => SyscallOpKind::RecvHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
@@ -2573,6 +2594,9 @@ pub enum Done<S: KernelSource> {
     #[cfg(unix)]
     /// The descriptors transmitted by copy, returned on every outcome.
     SendHandles(HandleList),
+    #[cfg(unix)]
+    /// The receive buffer, empty after cancellation or syscall failure.
+    RecvHandles(crate::net::HandleBuf),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

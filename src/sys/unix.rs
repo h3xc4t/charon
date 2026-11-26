@@ -904,6 +904,7 @@ pub(crate) fn perform_blocking(
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
         | Request::SendHandles { .. }
+        | Request::RecvHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1510,6 +1511,8 @@ pub(crate) fn ready_check<'m>(
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -2015,6 +2018,11 @@ pub(crate) fn attempt_ready(
             // SAFETY: the engine holds the sent descriptors until this attempt ends.
             unsafe { rights.send(fd) }
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::RecvHandles(buf) => {
+            // SAFETY: the engine holds the output buffer through the terminal event.
+            unsafe { rights::receive(fd, buf) }
+        }
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }?;
@@ -2276,6 +2284,7 @@ pub(crate) fn perform_ready(
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
         | Request::SendHandles { .. }
+        | Request::RecvHandles { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

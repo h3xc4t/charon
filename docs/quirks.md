@@ -564,8 +564,7 @@ it supports (`docs/sockets.md`):
 
 ### Cross-process handle and buffer transfers
 
-`SendHandles` and `RecvHandles` (`docs/sockets.md`; planned,
-unexecuted and unverified by test here):
+See the [socket catalogue](sockets.md) for the current routes.
 
 - **Linux `SCM_RIGHTS` and `io_uring` bounds:** `SCM_MAX_FD` caps each
   message at 253 descriptors; `AF_UNIX` `SOCK_STREAM` requires at least
@@ -573,9 +572,11 @@ unexecuted and unverified by test here):
   not carry `SCM_RIGHTS` (`Unsupported` or `InvalidInput`); and `io_uring`
   enforces fd/GC rules against passing `io_uring` ring fds or fixed-file
   indices inside `SCM_RIGHTS` (`InvalidInput`).
-- **Receiver descriptor limits:** receiving `SCM_RIGHTS` past
-  `RLIMIT_NOFILE` / `fs.file-max` reports `LimitReached` (and truncates
-  or fails without adopting forged fds).
+- **Truncated descriptor results:** Linux epoll and FreeBSD kqueue
+  close every descriptor delivered with a truncated receipt. The
+  `truncated_rights_close_every_delivered_copy` test verifies that no
+  received copy keeps the peer open. Native `RLIMIT_NOFILE` and
+  `fs.file-max` failure modes still need fixtures.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
   races a concurrent `fork`+`exec` (planned T1 opt-in).

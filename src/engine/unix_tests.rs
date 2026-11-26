@@ -1128,6 +1128,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::SendZeroCopy(_)
         | Done::SendMsgZeroCopy(_)
         | Done::SendHandles(_)
+        | Done::RecvHandles(_)
         | Done::Connect
         | Done::Bind
         | Done::Listen
@@ -3934,6 +3935,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (readiness
                         && kind == K::SendHandles
                         && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                    || (readiness && kind == K::RecvHandles && cfg!(target_os = "freebsd"))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")

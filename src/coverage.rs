@@ -239,6 +239,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendMsg,
             K::RecvMsg,
             K::SendHandles,
+            K::RecvHandles,
             K::SignalWait,
         ])),
         // FreeBSD supplies the datagram and vnode routes.
@@ -248,6 +249,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendMsg,
             K::RecvMsg,
             K::SendHandles,
+            K::RecvHandles,
             K::SignalWait,
             K::WatchVnode,
         ])),

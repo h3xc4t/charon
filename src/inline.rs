@@ -50,7 +50,7 @@ impl Inline {
     pub(crate) const fn handles(request: &Request<'_>) -> bool {
         match *request {
             #[cfg(unix)]
-            Request::SendHandles { .. } => false,
+            Request::SendHandles { .. } | Request::RecvHandles { .. } => false,
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => false,
             Request::Timeout { duration } => duration.is_zero(),
@@ -244,7 +244,7 @@ impl Driver for Inline {
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf) = match *request {
             #[cfg(unix)]
-            Request::SendHandles { .. } => return Start::Declined,
+            Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => return Start::Declined,
             Request::Timeout { duration } if duration.is_zero() => {

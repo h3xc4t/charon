@@ -285,6 +285,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
         K::SendMsgZeroCopy => B::LINUX_IO_URING,
         K::SendHandles => B::LINUX_EPOLL.union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE),
+        K::RecvHandles => B::LINUX_EPOLL.union(B::BSD_KQUEUE),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
 
@@ -508,6 +509,7 @@ mod tests {
                     | K::RawFcntl
                     | K::RawIoctl
                     | K::SendHandles
+                    | K::RecvHandles
             );
             let expected = (!other_backends).then_some(Backend::LinuxIoUring);
             assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -554,22 +556,25 @@ mod tests {
 
         // `Inline` is active unless the caller forbids it. `RawUringCmd`
         // is io_uring's only.
-        assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), [K::SendHandles]);
+        assert_eq!(
+            unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE),
+            [K::SendHandles, K::RecvHandles]
+        );
         assert_eq!(
             unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE),
             [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::SendHandles, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::SendHandles, K::RecvHandles, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::SendHandles, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::SendHandles, K::RecvHandles, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::RecvHandles, K::LinkTimeout, K::RawUringCmd]
         );
         // Without it, nothing sets up a socket on a readiness primary.
         assert_eq!(
@@ -593,6 +598,7 @@ mod tests {
                 K::RecvMultishot,
                 K::SendMsgZeroCopy,
                 K::SendHandles,
+                K::RecvHandles,
                 K::MsgRing,
                 K::Timeout,
                 K::LinkTimeout,
@@ -620,6 +626,7 @@ mod tests {
                 K::RecvMultishot,
                 K::SendMsgZeroCopy,
                 K::SendHandles,
+                K::RecvHandles,
                 K::MsgRing,
                 K::LinkTimeout,
                 K::SignalWait,

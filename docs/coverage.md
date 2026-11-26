@@ -91,6 +91,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
 | `SendHandles` | – | – | – | N | – | – | N | N | – | – | – | – |
+| `RecvHandles` | – | – | – | N | – | – | – | N | – | – | – | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
@@ -347,12 +348,8 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  dedicated planned operations (`docs/sockets.md`) lowering
-  to `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` (`SCM_RIGHTS` +
-  `MSG_CMSG_CLOEXEC`) on `LinuxIoUring`, non-blocking `sendmsg`/`recvmsg`
-  on Unix readiness primaries, and `WSADuplicateSocketW`/`DuplicateHandle`
-  over IOCP IPC on Windows (joining `SyscallOpKind`, `OP_BACKEND_TABLE`
-  and the matrix above when built).
+  see the matrix and [socket catalogue](sockets.md) for Unix readiness
+  routes. io_uring and Windows handle transfer over IOCP are planned.
 - **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
   (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
   Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).
