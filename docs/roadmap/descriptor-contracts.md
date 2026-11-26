@@ -4,7 +4,11 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
 
 ## Implementation and acceptance
 
-- [ ] Separate explicit seekable offsets from sequential positions. Audit legacy operations, Transfer lowering, direct I/O alignment and compatibility at submission. Define staged and linked offset semantics.
+- [x] Separate buffered explicit offsets from cursor and sequential
+  positions. Validate legacy offsets before immediate, staged, linked
+  and graph admission.
+- [x] Use checked offsets in typed direct I/O and Transfer constructors.
+  Direct I/O still validates each descriptor's alignment at submission.
 - [ ] Extend the parcel model for an operation bundled with its registered descriptors. Define admission and rollback across engines, protect brands and mode restoration, and prove rejection returns the complete parcel.
 - [ ] Add graph-owned descriptor outputs for one producer and consumer first. Test dependent admission, successful handoff, failure/cancel cleanup and exactly-once descriptor adoption. Extend portable chaining with bounded engine scheduling where its contract can be met.
 

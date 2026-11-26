@@ -1392,3 +1392,30 @@ fn a_full_engine_refuses_an_accept() {
         assert_eq!(engine.in_flight(), tickets.len());
     });
 }
+
+#[test]
+fn typed_offsets_on_the_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    each(&POLLERS, |engine| {
+        let file =
+            engine.register_as::<Seekable>(scratch_file("typed-offset", 0)).expect("register file");
+        let rejected = engine
+            .queue(SyscallOp::Write {
+                target: file.into(),
+                buf: filled(b"wrong"),
+                offset: Some(u64::MAX),
+            })
+            .expect_err("out-of-range offset");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(rejected.op, SyscallOp::Write { buf, .. } if buf.as_slice() == b"wrong");
+        assert!(engine.reap().is_none());
+        let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+        let _ticket = engine.queue(SyscallOp::write(position, filled(b"ok"))).expect("write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        let _ticket =
+            engine.submit(SyscallOp::read(position, IoBuf::new(Heap::new(2)))).expect("read back");
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"ok");
+    });
+}

@@ -787,6 +787,68 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
     }
 }
 
+/// An explicit byte offset representable by each native file API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileOffset(u64);
+
+impl FileOffset {
+    /// Check that `bytes` fits in a signed 64-bit file offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] above `i64::MAX`.
+    pub const fn new(bytes: u64) -> Result<Self, Error> {
+        if bytes > i64::MAX.cast_unsigned() {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The checked byte offset.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Where a typed read or write starts.
+///
+/// A sequential target has no explicit file offset.
+///
+/// ```compile_fail,E0308
+/// use charon::{op::{FileOffset, IoPosition}, resource::{Registered, Sequential}};
+///
+/// fn position(stream: Registered<'_, Sequential>, offset: FileOffset) -> IoPosition<'_> {
+///     IoPosition::At { file: stream, offset }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoPosition<'e> {
+    /// At a seekable file's explicit offset, without moving its cursor.
+    At {
+        /// Registered seekable file.
+        file: Registered<'e, Seekable>,
+        /// Checked byte offset.
+        offset: FileOffset,
+    },
+    /// At a seekable file's current cursor, which advances with the transfer.
+    Current(Registered<'e, Seekable>),
+    /// At a stream's current sequential position.
+    Sequential(Registered<'e, Sequential>),
+}
+
+impl<'e> IoPosition<'e> {
+    const fn parts(self) -> (TargetDescriptor<'e, 'static>, Option<u64>) {
+        match self {
+            Self::At { file, offset } => {
+                (TargetDescriptor::Registered(file.id()), Some(offset.get()))
+            }
+            Self::Current(file) => (TargetDescriptor::Registered(file.id()), None),
+            Self::Sequential(stream) => (TargetDescriptor::Registered(stream.id()), None),
+        }
+    }
+}
+
 /// One end of a [`SyscallOp::Transfer`]: what the bytes come from or go
 /// to. A descriptor end is registered, and its kind picks the route;
 /// only a [`Seekable`] has an offset.
@@ -820,6 +882,12 @@ pub enum Endpoint<'e, S: KernelSource> {
 }
 
 impl<'e, S: KernelSource> Endpoint<'e, S> {
+    /// Name an explicit position in a registered seekable file.
+    #[must_use]
+    pub const fn at(file: Registered<'e, Seekable>, offset: FileOffset) -> Self {
+        Self::Seekable { file, offset: offset.get() }
+    }
+
     /// The registered descriptor this end names, if any.
     const fn registration(&self) -> Option<ResourceId<'e>> {
         match self {
@@ -845,7 +913,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
-        /// File offset, or `None` for the current position (required for
+        /// File offset up to `i64::MAX`, or `None` for the current position (required for
         /// pipes and sockets). A backend that cannot honour `None` for a
         /// seekable file (Windows completion ports keep no file position)
         /// rejects the operation rather than pick an offset.
@@ -865,7 +933,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The bytes to write.
         buf: IoBuf<S, Unsubmitted>,
-        /// File offset, or `None` for the current position.
+        /// File offset up to `i64::MAX`, or `None` for the current position.
         offset: Option<u64>,
     },
     /// Direct (unbuffered) read of up to `buf.capacity()` bytes from a
@@ -918,7 +986,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go, filled from first to last.
         bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-        /// File offset, or `None` for the current position (required for
+        /// File offset up to `i64::MAX`, or `None` for the current position (required for
         /// pipes and sockets).
         offset: Option<u64>,
     },
@@ -932,7 +1000,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The buffers to write, drained from first to last.
         bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-        /// File offset, or `None` for the current position.
+        /// File offset up to `i64::MAX`, or `None` for the current position.
         offset: Option<u64>,
     },
     /// Vectored direct (unbuffered) read sequentially into up to [`MAX_IOV`]
@@ -1823,6 +1891,97 @@ const fn unbranded_dir<'b, 'fd>(
             Ok(Some(DirectoryDescriptor::Borrowed(descriptor)))
         }
         Some(DirectoryDescriptor::Registered(_)) => Err(Branded),
+    }
+}
+
+impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
+    /// Build a buffered read with a typed registered position.
+    #[must_use]
+    pub const fn read(position: IoPosition<'e>, buf: IoBuf<S, Unsubmitted>) -> Self {
+        let (target, offset) = position.parts();
+        Self::Read { target, buf, offset }
+    }
+
+    /// Build a buffered write with a typed registered position.
+    #[must_use]
+    pub const fn write(position: IoPosition<'e>, buf: IoBuf<S, Unsubmitted>) -> Self {
+        let (target, offset) = position.parts();
+        Self::Write { target, buf, offset }
+    }
+
+    /// Build a vectored read with a typed registered position.
+    #[must_use]
+    pub const fn readv(
+        position: IoPosition<'e>,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        let (target, offset) = position.parts();
+        Self::Readv { target, bufs, offset }
+    }
+
+    /// Build a vectored write with a typed registered position.
+    #[must_use]
+    pub const fn writev(
+        position: IoPosition<'e>,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        let (target, offset) = position.parts();
+        Self::Writev { target, bufs, offset }
+    }
+    /// Build a [`ReadDirect`](Self::ReadDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn read_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+    ) -> Self {
+        Self::ReadDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            buf,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`WriteDirect`](Self::WriteDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn write_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+    ) -> Self {
+        Self::WriteDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            buf,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`ReadvDirect`](Self::ReadvDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn readv_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        Self::ReadvDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            bufs,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`WritevDirect`](Self::WritevDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn writev_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        Self::WritevDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            bufs,
+            offset: offset.get(),
+        }
     }
 }
 

@@ -23,6 +23,22 @@ names its exceptions and the caller's obligations in [Operating-system quirks](q
 | P9 | Kernel associations require explicit registration, including Windows pipes and sockets attached to an IOCP; unregistering removes the association. |
 | P10 | Execute the requested semantics, including the mechanism when named. Reject incompatible inputs and unavailable routes. Any weaker route requires an explicit opt-in. |
 
+### File positions
+
+Use `IoPosition::At` with a registered seekable descriptor and a checked
+`FileOffset` for explicit reads and writes. These operations leave the
+file cursor unchanged. Use `Endpoint::at` for Transfer and a checked
+`FileOffset` for direct I/O. Direct I/O validates alignment at submission. `IoPosition::Current` and `IoPosition::Sequential`
+request the backend's current-position semantics. A backend may refuse
+a seekable cursor it cannot honor.
+
+Buffered legacy variants also validate explicit offsets at admission.
+Values above `i64::MAX` are refused in immediate, staged, linked and
+graph submission. In particular, an explicit value cannot become
+io_uring's current-position sentinel. Staging leaves the cursor untouched.
+Linked operations that use the cursor observe the preceding links'
+position updates when the backend supports linked execution.
+
 ### Outcomes and limits
 
 `TerminalOutcome` distinguishes success, cancellation and failure. Preserve the
@@ -277,7 +293,7 @@ commands.
   support, move-on-success ownership, Windows handle adoption and truncated
   ancillary data. Verify kqueue identity keys for non-IP families beyond the
   tested Unix-domain sockets.
-- Complete typed offsets for descriptor operations, bundled operation/resource
+- Complete bundled operation/resource
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
   IoRing. Each new route must meet the same admission and completion contract.

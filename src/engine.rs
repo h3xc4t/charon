@@ -7038,11 +7038,13 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Read { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Read { target, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Write { target, buf: raw(buf, Flow::Out)?, offset }
         }
         SyscallOp::ReadDirect { target, ref buf, offset } => {
@@ -7054,11 +7056,13 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Readv { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
         }
         SyscallOp::Writev { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
         }
         SyscallOp::ReadvDirect { target, ref bufs, offset } => {
@@ -8744,7 +8748,7 @@ fn medium(target: Target<'_>) -> Medium {
 ///
 /// [`ErrorKind::InvalidInput`] past `i64::MAX`, which would turn negative.
 fn file_offset(offset: u64) -> Result<u64, Error> {
-    i64::try_from(offset).map(|_| offset).map_err(|_| Error::new(ErrorKind::InvalidInput))
+    crate::op::FileOffset::new(offset).map(crate::op::FileOffset::get)
 }
 
 /// Marks the granules an accepted change of them changes.
