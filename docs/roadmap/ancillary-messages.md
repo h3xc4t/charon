@@ -62,6 +62,15 @@ socket.
 
 ## Windows IOCP baseline
 
+On Windows 11 Pro ARM64 build 26200, `WSASendMsg` completed
+synchronously on IPv4 and IPv6 loopback and still queued an IOCP
+packet with the same byte count. The fixture sent two buffers with
+source packet info to an explicit destination and to a connected
+peer. A connected send with one zero-length buffer delivered an
+empty datagram. `SO_PROTOCOL_INFOW` reported the family, socket type
+and protocol needed for UDP admission.
+[Winsock send contract](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasendmsg)
+
 On Windows 11 Pro ARM64 build 26200, `WSARecvMsg` returned
 `WSA_IO_PENDING` for IPv4 and IPv6 UDP, even with a datagram queued.
 When the control buffer fits, IOCP reports a successful packet with
