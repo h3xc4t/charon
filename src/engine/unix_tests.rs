@@ -2311,29 +2311,86 @@ fn descriptor_pair_adopts_one_new_mode_claim() {
     .expect("readiness engine");
 }
 
-/// An io_uring source with two fixed files refuses before removing either.
+/// Fixed-table entries are removed only after both registrations are
+/// known to be idle. The pair can then run on the destination.
 #[cfg(target_os = "linux")]
 #[test]
-fn descriptor_pair_refuses_two_fixed_file_updates() {
+fn descriptor_pair_detaches_two_io_uring_fixed_files() {
     use crate::op::Endpoint;
     use crate::resource::Seekable;
 
-    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+    let pair = Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
         assert_eq!(engine.active_backends(), URING);
-        let from = engine.register_as::<Seekable>(scratch_file()).expect("source");
+        let from = scratch_file();
+        assert_eq!(rustix::io::pwrite(&from, b"x", 0).expect("seed source"), 1);
+        let from = engine.register_as::<Seekable>(from).expect("source");
         let to = engine.register_as::<Seekable>(scratch_file()).expect("target");
         if !matches!(engine.attachment_of(from), Some(Attachment::Fixed(_))) {
-            return;
+            return None;
         }
+        assert!(matches!(engine.attachment_of(to), Some(Attachment::Fixed(_))));
         let op = SyscallOp::Transfer {
             from: Endpoint::Seekable { file: from, offset: 0 },
             to: Endpoint::Seekable { file: to, offset: 0 },
             len: 1,
         };
-        let rejected = engine.detach_pair(&PCB, from, to, op).expect_err("two fixed files");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        drop(engine.detach(&PCB, from).expect("source remains registered"));
-        drop(engine.detach(&PCB, to).expect("target remains registered"));
+        let pair = engine.detach_pair(&PCB, from, to, op).expect("detach both");
+        assert_eq!(engine.attachment_of(from), None);
+        assert_eq!(engine.attachment_of(to), None);
+        Some(pair)
+    })
+    .expect("io_uring engine");
+    let Some(pair) = pair else { return };
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("adopt both");
+        let _ticket = engine.submit(adopted.op).expect("transfer");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        let _ticket = engine.submit(read_op(adopted.second.into(), 1)).expect("read target");
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"x");
+    })
+    .expect("destination engine");
+}
+
+/// A real kernel error removing the second fixed slot leaves both
+/// original registrations usable and allows the caller to retry.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_keeps_both_ids_after_second_fixed_file_update_fails() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let seed = |byte| {
+            let file = scratch_file();
+            assert_eq!(rustix::io::pwrite(&file, &[byte], 0).expect("seed file"), 1);
+            file
+        };
+        let from = engine.register_as::<Seekable>(seed(b'a')).expect("source");
+        let to = engine.register_as::<Seekable>(seed(b'b')).expect("target");
+        if !matches!(engine.attachment_of(from), Some(Attachment::Fixed(_))) {
+            return;
+        }
+        let id = to.id();
+        let file = engine.files.get_mut(id.index, id.generation).expect("live target");
+        let actual = core::mem::replace(&mut file.attachment, Attachment::Fixed(i32::MAX));
+        assert!(matches!(actual, Attachment::Fixed(_)));
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        let rejected = engine.detach_pair(&PCB, from, to, op).expect_err("second update refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(engine.attachment_of(from), Some(Attachment::Plain));
+        // The rejected native update left the real fixed entry untouched.
+        engine.files.get_mut(id.index, id.generation).expect("live target").attachment = actual;
+        for (id, expected) in [(from, b'a'), (to, b'b')] {
+            let ticket = engine.submit(read_op(id.into(), 1)).expect("read original ID");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
+            core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == [expected]);
+        }
+        drop(engine.detach_pair(&PCB, from, to, rejected.op).expect("retry with original operands"));
     })
     .expect("io_uring engine");
 }

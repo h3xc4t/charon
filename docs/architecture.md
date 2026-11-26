@@ -175,11 +175,12 @@ capabilities, offset semantics and any blocking-mode change. The final
 registration restores the original mode when required. Tickets and VM IDs
 also carry the brand. A parcel moves a registered descriptor, a portable
 unsubmitted operation, or both. An operation bundle moves one registration.
-A pair moves two distinct registrations when detach needs at most one kernel
-update and the destination uses ordinary descriptors with at most one new
-mode claim. io_uring adopts pairs as ordinary file descriptors, and IOCP
-refuses pair adoption. Detach refusal returns the operation and preserves
-registrations.
+A pair moves two distinct registrations. io_uring can clear two fixed slots.
+If a later update fails, each cleared registration keeps its ID and uses its
+ordinary descriptor. The destination uses ordinary descriptors and can take
+at most one new readiness mode claim. IOCP refuses pair adoption and detach
+of two associated handles. Detach refusal returns the operation and preserves
+both registrations.
 Adoption refusal returns the complete parcel. Success registers the
 descriptors and rebinds the operation for the caller to submit. A detached
 descriptor retains its mode claim until adoption or drop. Cross-process

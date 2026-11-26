@@ -12,14 +12,14 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
 - [x] Move a portable unsubmitted operation with one unique registered
   descriptor, including operands that reuse it. Preserve the source operation
   on detach refusal and the whole bundle on adoption refusal.
-- [x] Move two distinct registrations as a transaction when source detach
-  needs at most one kernel update and the destination uses ordinary
-  descriptors with at most one new mode claim. Check both table slots before
-  changing modes. io_uring adopts pairs using ordinary file descriptors.
-- [ ] Extend pair admission to detaching two io_uring fixed files, to IOCP
-  association and dissociation, and to readiness adoption requiring two
-  new mode claims. Establish rollback after a partially successful update
-  before admitting any of these routes.
+- [x] Move two distinct registrations as a transaction. Check both destination
+  slots before taking at most one new readiness mode claim. io_uring adopts
+  both as ordinary descriptors and can detach two fixed files. On detach
+  failure, preserve both IDs and use ordinary descriptors for fixed entries
+  already cleared.
+- [ ] Extend pair admission to IOCP association and dissociation and to
+  readiness adoption requiring two new mode claims. Establish recovery
+  after a partially successful update before admitting these routes.
 - [x] Hand a graph-owned descriptor from one read-only open to one positional
   read. Preserve the open's path and the read's buffer in their completions.
   Reject fan-out before submission. Close once after the consumer ends

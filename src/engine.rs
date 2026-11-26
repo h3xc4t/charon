@@ -3036,7 +3036,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the original operation and preserves both registrations on
     /// refusal. As for [`Self::detach_bundle`], with `Unsupported` when both
-    /// registrations would require a separate kernel detach.
+    /// registrations are associated with an IOCP port. On io_uring a failed
+    /// fixed-file update can leave an earlier registration using its ordinary
+    /// descriptor under the same ID.
     pub fn detach_pair<'p, A: Kind, B: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3086,21 +3088,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(file.attachment)
         });
         let [first, second] = [first?, second?];
-        if first != Attachment::Plain && second != Attachment::Plain {
+        #[cfg(windows)]
+        if first == Attachment::Associated && second == Attachment::Associated {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        let native = ids
-            .into_iter()
-            .zip([first, second])
-            .find(|(_, attachment)| *attachment != Attachment::Plain);
-        if let Some((id, attachment)) = native {
-            let Some(file) = self.files.get(id.index, id.generation) else {
+        for (id, attachment) in ids.into_iter().zip([first, second]) {
+            if attachment == Attachment::Plain {
+                continue;
+            }
+            let Some(file) = self.files.get_mut(id.index, id.generation) else {
                 parcel_commit_lost();
             };
             self.primary.unregister(attachment, &file.descriptor)?;
+            // io_uring can keep using this registration's ordinary descriptor
+            // if clearing the next fixed slot fails. Both IDs stay live until
+            // every native update succeeds.
+            file.attachment = Attachment::Plain;
         }
-        // Both ids were checked, distinct and exclusive. The only fallible
-        // kernel step has succeeded. Table removal cannot need rollback.
+        // Both ids were checked, distinct and exclusive. Table removal
+        // cannot need rollback now that all kernel updates succeeded.
         Ok(ids.map(|id| self.take_detached_contents(id)))
     }
 
