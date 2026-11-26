@@ -13,3 +13,16 @@ Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
 
 [Sockets](../sockets.md) · [Architecture](../architecture.md) · [Quirks](../quirks.md)
+
+## Native Unix baseline
+
+A one-byte message carried one pipe descriptor over both stream and
+datagram socket pairs on Linux 6.8 arm64, FreeBSD 15.1 arm64 and macOS
+27.2.1 arm64. The receiver could read from the pipe after the sender
+closed its descriptor. Without a receive flag, the new descriptor lacked
+`FD_CLOEXEC` even though the sender's descriptor had it set.
+
+Linux and FreeBSD both set `FD_CLOEXEC` on receipt with
+`MSG_CMSG_CLOEXEC`. macOS lacks the flag. The macOS probe set
+`FD_CLOEXEC` successfully after receipt, which is the path the T1
+opt-in must gate. This probe exercised one descriptor per message.
