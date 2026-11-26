@@ -86,7 +86,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `SendMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
-| `RecvMsg` | – | – | N | N | – | – | N | N | – | – | P | – |
+| `RecvMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
@@ -293,7 +293,7 @@ not operations.
 | `WaitCommEvent` | no kind yet |
 | `WSARecvFrom`, `WSASendTo` | no kind yet |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
-| `LPFN_WSARECVMSG` | `RecvMsg` (planned on Windows) |
+| `LPFN_WSARECVMSG` | `RecvMsg` |
 | `LPFN_DISCONNECTEX` | no kind yet |
 | `LPFN_TRANSMITPACKETS` | no kind yet |
 | `WSAIoctl` | no kind yet |

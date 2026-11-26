@@ -32,12 +32,15 @@ completion. FreeBSD IPv4 accepts an explicit source address only on a
 wildcard-bound socket and refuses an interface selection before sending.
 Windows requires a registered overlapped UDP socket.
 
-`RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux io_uring, Linux epoll,
-FreeBSD kqueue or macOS kqueue. It returns the source address, the copied bytes across
-the supplied writable segments, and a payload-truncation flag. Select
+`RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux io_uring,
+Linux epoll, FreeBSD kqueue, macOS kqueue or Windows IOCP. It returns
+the source address, the copied bytes across the supplied writable
+segments, and a payload-truncation flag. Select
 `ReceiveControl::PacketInfo` to collect destination and interface info.
 The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD) for IPv4 or
-`IPV6_RECVPKTINFO` for IPv6. FreeBSD IPv4 reports the destination only.
+`IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on Windows) for IPv6. FreeBSD IPv4
+reports the destination only. Windows requires a registered overlapped
+UDP socket.
 Control truncation is independent of payload truncation. The bounded
 control buffer can hold one packet-info record. Other controls may fill
 it and cause truncation. The engine rejects Unix datagram sockets
@@ -121,8 +124,8 @@ refuse the operation intact.
     kernel `SEND_ZC` support, such as `AF_UNIX`, `AF_CAN`, `AF_NETLINK`,
     `AF_ALG`; copying fallback is a planned T1 opt-in).
   - Planned extensions to `SendMsg` and `RecvMsg` include further
-    Windows routes (`LPFN_WSARECVMSG`, `WSASendTo`/`WSARecvFrom`,
-    RIO `RIOSendEx`/`RIOReceiveEx`) carrying
+    Windows routes (`WSASendTo`/`WSARecvFrom`, RIO `RIOSendEx`/
+    `RIOReceiveEx`) carrying
     peer addresses and typed control messages (`cmsg`: `SCM_RIGHTS`,
     `SO_TIMESTAMPING`, `SO_TXTIME`/`SCM_TXTIME`, `AF_ALG` headers),
     decoded through integer layouts (`AGENTS.md` §10), plus

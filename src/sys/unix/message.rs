@@ -359,30 +359,14 @@ fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPac
 
 fn record(bytes: &[u8]) -> Option<(usize, Option<ReceivedPacketInfo>)> {
     let len = record_size(bytes)?;
-    let data = bytes.get(HEADER..len)?;
+    let (data, next) = crate::sys::control::extent(bytes, HEADER, len, CONTROL_ALIGN)?;
     let level = i32::from_ne_bytes(field(bytes, LEVEL_OFFSET)?);
     let kind = i32::from_ne_bytes(field(bytes, KIND_OFFSET)?);
-    let next = len.checked_next_multiple_of(CONTROL_ALIGN)?;
     Some((next, packet_info(level, kind, data).ok()?))
 }
 
-fn decode_control(mut bytes: &[u8], truncated: bool) -> ReceivedControl {
-    let mut packet = None;
-    while !bytes.is_empty() {
-        let Some((next, info)) = record(bytes) else {
-            return if truncated {
-                ReceivedControl::Truncated(packet)
-            } else {
-                ReceivedControl::Malformed
-            };
-        };
-        if packet.is_none() {
-            packet = info;
-        }
-        // The kernel may omit padding on the final complete record.
-        bytes = bytes.get(next..).unwrap_or_default();
-    }
-    if truncated { ReceivedControl::Truncated(packet) } else { ReceivedControl::Complete(packet) }
+fn decode_control(bytes: &[u8], truncated: bool) -> ReceivedControl {
+    crate::sys::control::decode(bytes, truncated, record)
 }
 
 #[cfg(kani)]

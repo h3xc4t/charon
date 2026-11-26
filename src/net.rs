@@ -24,7 +24,8 @@ pub enum ReceiveControl {
     /// Receive the payload and source address without a control buffer.
     Ignore,
     /// Collect packet information. Enable `IP_PKTINFO` (`IP_RECVDSTADDR` on
-    /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` for IPv6.
+    /// FreeBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on
+    /// Windows) for IPv6.
     PacketInfo,
 }
 

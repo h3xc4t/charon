@@ -5,7 +5,7 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
 ## Implementation and acceptance
 
 - [ ] Define typed address and control records, checked aligned lengths, bounded scatter/gather buffers and explicit payload and ancillary truncation. Select initial controls with native fixtures and keep unknown records inside the decode boundary. Limit the first `RecvMsg` slice to verified IPv4 and IPv6 UDP sockets. Reject `AF_UNIX` before `recvmsg`, where the kernel can install `SCM_RIGHTS` descriptors before decoding starts.
-- [ ] Extend ordinary message I/O to the remaining BSD targets and add IOCP receive after their native contracts are pinned.
+- [ ] Extend ordinary message I/O to the remaining BSD targets after their native contracts are pinned.
 - [ ] On Unix, queue a datagram carrying `SCM_RIGHTS` and confirm ordinary `RecvMsg` rejects it without consuming the datagram or increasing the receiver's open descriptor count.
 - [ ] Verify empty datagrams, short buffers, truncated/malformed control data, cancellation, delayed zero-copy release and resource cleanup. Compare ordinary and zero-copy semantics on capable and declining routes.
 
@@ -23,6 +23,9 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
 
 - [x] Send IPv4 and IPv6 messages through Windows IOCP. Verify explicit
   destinations, connected sends, packet info and empty datagrams on ARM64.
+- [x] Receive IPv4 and IPv6 messages through Windows IOCP. Verify packet
+  info, independent truncation, empty datagrams and cancellation of one
+  pending receive while another completes on ARM64.
 
 - [x] Stage ordinary io_uring message requests with generation-checked
   metadata and retain each verified socket through completion.
@@ -85,8 +88,8 @@ control storage used 24 bytes for IPv4 and 40 for IPv6.
 On control truncation, the provider reported the required control
 length even when the supplied buffer was smaller or absent. Bound
 decoding by the supplied capacity. Preserve the copied payload and
-report independent truncation flags. Rerun the provider cases on
-Windows Server x64, including a synchronous completion if observed.
+report independent truncation flags. Repeat the send and receive
+provider cases and engine suites on Windows Server x64.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.

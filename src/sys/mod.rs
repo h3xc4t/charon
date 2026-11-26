@@ -37,6 +37,8 @@ pub(crate) use crate::path::{RawMetadata, RawPath};
 
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
+#[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 pub(crate) mod fcntl;
@@ -315,7 +317,7 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")),
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,

@@ -534,7 +534,12 @@ it supports (`docs/sockets.md`):
   even when fewer bytes were returned. `RecvMsg` preserves completed
   records, marks truncated control data and returns the copied payload.
   With no control buffer the kernel flag varies, so the result reports
-  `NotRequested`. Test: `message::tests::only_complete_packet_info_is_published`.
+  `NotRequested`. Winsock reports `ERROR_MORE_DATA` for either
+  truncation and can report a control length larger than the supplied
+  buffer. IOCP retains the copied payload, uses `MSG_TRUNC` and
+  `MSG_CTRUNC` separately and decodes at most the supplied control
+  capacity. Tests: `message::tests::only_complete_packet_info_is_published`
+  and `windows_tests::iocp_reports_control_truncation_and_ignores_unrequested_control`.
 - **Unix-domain path lookup during `submit`:** see Q12.
 - **Stream-only `AF_UNIX` on Windows:** Windows implements `AF_UNIX` for
   `SOCK_STREAM` only; `SOCK_DGRAM` and `SOCK_SEQPACKET` are refused with

@@ -680,11 +680,11 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
-    fn start_send_message(
+    fn start_message(
         &mut self,
         cookie: CompletionCookie,
         target: super::Target<'_>,
-        outgoing: &super::SendMsg,
+        operation: message::Operation<'_>,
     ) -> Start {
         let Some(registered) =
             target.registered.filter(|registered| registered.attachment == Attachment::Associated)
@@ -694,7 +694,7 @@ impl<'env> Driver<'env> {
         let Some(domain) = message::udp_domain(target.descriptor) else {
             return Start::Declined;
         };
-        if let Err(error) = message::check_send(domain, outgoing) {
+        if let Err(error) = operation.check(domain) {
             return Start::Rejected(error);
         }
         let index = usize_from(cookie.slot().value());
@@ -709,7 +709,7 @@ impl<'env> Driver<'env> {
         unsafe { entry.write(OVERLAPPED::default()) };
         // SAFETY: the slot's room, entry and payload remain valid through
         // completion, and pending retains the associated socket.
-        let started = unsafe { message::send(target.descriptor, outgoing, room, entry) };
+        let started = unsafe { operation.issue(target.descriptor, room, entry) };
         if let Err(error) = started {
             self.pending.remove(cookie);
             self.ready.push_back(Event::new(cookie, Err(error)));
@@ -1009,6 +1009,28 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, Self::on_socket_call(call, &handle, status)));
             return;
         }
+        if cookie.kind() == Some(SyscallOpKind::RecvMsg)
+            && let Some(room) = self.messages.get(index)
+        {
+            let error = (status < 0).then(|| {
+                // SAFETY: a pure status conversion.
+                unsafe { RtlNtStatusToDosError(status) }
+            });
+            // SAFETY: this terminal packet returns ownership of the room.
+            let room = unsafe { &*room };
+            let transferred = entry.dwNumberOfBytesTransferred;
+            let event = match room.received(transferred, error) {
+                Ok((bytes, message)) => {
+                    Event { message: Some(message), ..Event::new(cookie, Ok(bytes)) }
+                }
+                Err(error) => {
+                    let moved = NonZeroU32::new(transferred).map_or(Moved::Nothing, Moved::Bytes);
+                    Event { moved, ..Event::new(cookie, Err(error)) }
+                }
+            };
+            out.push_back(event);
+            return;
+        }
         #[cfg(charon_hazmat)]
         if cookie.kind() == Some(SyscallOpKind::RawIoctl) {
             let bytes = entry.dwNumberOfBytesTransferred;
@@ -1115,7 +1137,10 @@ impl DriverTrait for Driver<'_> {
             }
             #[cfg(charon_hazmat)]
             Request::DeviceIoControl { target, out } => self.start_device_control(cookie, target, out),
-            Request::SendMsg { target, ref message } => self.start_send_message(cookie, target, message),
+            Request::SendMsg { target, ref message } => self.start_message(cookie, target, message::Operation::Send(message)),
+            Request::RecvMsg { target, ref message } => {
+                self.start_message(cookie, target, message::Operation::Receive(message))
+            }
             Request::Timeout { duration } => self.start_timer(cookie, duration),
             Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
             Request::Accept { target } => self.start_accept(cookie, target),
@@ -1128,7 +1153,6 @@ impl DriverTrait for Driver<'_> {
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
-            | Request::RecvMsg { .. }
             | Request::SendZeroCopy { .. }
             | Request::SendMsgZeroCopy { .. }
             | Request::Fallocate { .. }

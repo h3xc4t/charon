@@ -262,6 +262,7 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Recv,
             K::Send,
             K::SendMsg,
+            K::RecvMsg,
             K::Accept,
             K::Connect,
             K::Shutdown,
