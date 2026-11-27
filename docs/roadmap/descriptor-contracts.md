@@ -13,12 +13,15 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
   descriptor, including operands that reuse it. Preserve the source operation
   on detach refusal and the whole bundle on adoption refusal.
 - [x] Move two distinct registrations as a transaction. Check both destination
-  slots before taking at most one new readiness mode claim. io_uring adopts
+  slots first. Readiness adoption can count both claims and change the flags
+  of one socket. Duplicate descriptors can share that change when the kernel
+  exposes an exact socket identity. io_uring adopts
   both as ordinary descriptors and can detach two fixed files. On detach
   failure, preserve both IDs and use ordinary descriptors for fixed entries
   already cleared.
 - [ ] Extend pair admission to IOCP association and dissociation and to
-  readiness adoption requiring two new mode claims. Establish recovery
+  readiness adoption requiring flag changes on two distinct sockets.
+  Establish recovery
   after a partially successful update before admitting these routes.
 - [x] Hand a graph-owned descriptor from one read-only open to one positional
   read. Preserve the open's path and the read's buffer in their completions.

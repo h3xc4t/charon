@@ -177,8 +177,10 @@ also carry the brand. A parcel moves a registered descriptor, a portable
 unsubmitted operation, or both. An operation bundle moves one registration.
 A pair moves two distinct registrations. io_uring can clear two fixed slots.
 If a later update fails, each cleared registration keeps its ID and uses its
-ordinary descriptor. The destination uses ordinary descriptors and can take
-at most one new readiness mode claim. IOCP refuses pair adoption and detach
+ordinary descriptor. Readiness adoption can change flags on one socket and
+count both claims before changing them. Duplicate descriptors can share a
+flag change where the kernel exposes an exact socket identity. IOCP
+refuses pair adoption and detach
 of two associated handles. Detach refusal returns the operation and preserves
 both registrations.
 Adoption refusal returns the complete parcel. Success registers the

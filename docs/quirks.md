@@ -704,8 +704,11 @@ before registration retain their original mode.
 Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and
 Unix socket keys. Other families remain unverified. Registration, teardown,
-detach/adopt, parcel drop and borrowed accepts have tests. Kani proves
-`join_and_leave_count`. The connect hold lacks a dedicated test.
+detach/adopt, parcel drop and borrowed accepts have tests. Readiness pair
+tests check shared flags and independent counts for duplicate registrations.
+On XNU, two blocking descriptors are refused because the socket key is hashed.
+Kani proves `join_and_leave_count` and `pair_claims_fit_exactly_if_neither_count_overflows`. The connect
+hold lacks a dedicated test.
 
 ### Direct I/O: Apple `F_NOCACHE`, mode probing, and filesystem support
 

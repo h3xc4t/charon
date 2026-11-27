@@ -2242,7 +2242,7 @@ fn descriptor_pair_preserves_both_registrations_on_refusal() {
 /// Readiness setup for two unclaimed sockets is refused before either mode
 /// changes. The whole pair remains available to a pool engine.
 #[test]
-fn descriptor_pair_refuses_two_new_mode_claims() {
+fn descriptor_pair_refuses_two_distinct_blocking_sockets() {
     use crate::op::Endpoint;
     use crate::resource::Sequential;
     let from = stream_socket();
@@ -2279,6 +2279,82 @@ fn descriptor_pair_refuses_two_new_mode_claims() {
         drop(engine.unregister(adopted.second).expect("target remains owned"));
     })
     .expect("pool engine");
+}
+
+/// Two registrations of one socket share its one flag change and hold
+/// separate mode counts until both descriptors are released.
+#[test]
+fn descriptor_pair_shares_one_socket_mode_change() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+
+    let socket = stream_socket();
+    let other = socket.try_clone().expect("duplicate");
+    let observer = socket.try_clone().expect("observe original socket");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let first = engine.register_as::<Sequential>(socket).expect("register socket");
+        let second = engine.register_as::<Sequential>(other).expect("register duplicate");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Sequential(first),
+            to: Endpoint::Sequential(second),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, first, second, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    assert!(!nonblocking(&observer));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        if cfg!(target_vendor = "apple") {
+            let rejected = engine.adopt_pair(pair).expect_err("hashed socket identity");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(engine.files.is_empty());
+            assert!(!nonblocking(&observer));
+            return;
+        }
+        let adopted = engine.adopt_pair(pair).expect("one socket mode change");
+        assert!(nonblocking(&observer));
+        drop(engine.unregister(adopted.first).expect("release first claim"));
+        assert!(nonblocking(&observer));
+        drop(engine.unregister(adopted.second).expect("release second claim"));
+        assert!(!nonblocking(&observer));
+    })
+    .expect("readiness engine");
+}
+
+/// A non-socket sequential descriptor needs no flag change, so it can
+/// travel with the blocking socket in the same pair.
+#[test]
+fn descriptor_pair_adopts_pipe_and_blocking_socket() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+
+    let (pipe, _writer) = std::io::pipe().expect("pipe");
+    let pipe_observer = pipe.try_clone().expect("observe pipe");
+    let socket = stream_socket();
+    let socket_observer = socket.try_clone().expect("observe socket");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Sequential>(pipe).expect("register pipe");
+        let to = engine.register_as::<Sequential>(socket).expect("register socket");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Sequential(from),
+            to: Endpoint::Sequential(to),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("pipe and socket");
+        assert!(
+            !rustix::fs::fcntl_getfl(&pipe_observer)
+                .expect("pipe flags")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        assert!(nonblocking(&socket_observer));
+        drop(engine.unregister(adopted.second).expect("release socket claim"));
+        assert!(!nonblocking(&socket_observer));
+    })
+    .expect("readiness engine");
 }
 
 /// A readiness destination can take one new mode claim as its final

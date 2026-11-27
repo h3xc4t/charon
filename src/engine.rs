@@ -3132,7 +3132,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the whole pair on refusal. Both slots must be free on the
     /// original process block. The primary must accept ordinary descriptors
-    /// and at most one descriptor may need a new readiness mode claim.
+    /// and at most one socket may need its flags changed for readiness.
+    /// Two descriptors for one socket can share a flag change when the
+    /// kernel exposes an exact socket identity.
     /// io_uring uses ordinary file descriptors for both registrations.
     #[expect(
         clippy::result_large_err,
@@ -3186,7 +3188,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             (false, false) => None,
             (true, false) => Some((first, A::KIND)),
             (false, true) => Some((second, B::KIND)),
-            (true, true) => return Err(Error::new(ErrorKind::Unsupported)),
+            (true, true) => {
+                let [a, b] =
+                    ModeChange::for_socket_pair([&first.descriptor, &second.descriptor], self.pcb)?;
+                first.mode = a;
+                second.mode = b;
+                None
+            }
         };
         if let Some((contents, kind)) = change {
             contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
