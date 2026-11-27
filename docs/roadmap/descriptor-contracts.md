@@ -23,8 +23,9 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
 - [x] Extend readiness pair adoption to flag changes on two distinct
   sockets. Undo the first change if the second fails; if the undo fails,
   the refused parcel keeps the first claim.
-- [ ] Extend IOCP pair admission to two associations or dissociations.
-  Establish recovery after a partially successful native update.
+- [x] Extend IOCP pair admission to two associations or dissociations.
+  Undo the first update when the second fails and record the handle's
+  state when the undo fails too.
 - [x] Hand a graph-owned descriptor from one read-only open to one positional
   read. Preserve the open's path and the read's buffer in their completions.
   Reject fan-out before submission. Close once after the consumer ends

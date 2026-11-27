@@ -181,7 +181,11 @@ ordinary descriptor. Readiness adoption counts both claims, then can change
 flags on two sockets. If the second change fails, the first is undone; a
 failed undo leaves its claim with the refused parcel. Duplicate descriptors
 share a flag change where the kernel exposes an exact socket identity. IOCP pair
-handoff allows one port association or dissociation. Detach refusal returns
+handoff associates or dissociates both handles. If the second association
+fails, the first is dissociated; if that fails, the refused handle stays
+bound to this port and no IOCP engine can adopt it. If the second
+dissociation fails, the first is re-associated or else stays on the pool
+route. Detach refusal returns
 the operation and preserves both registrations. Adoption refusal returns
 the complete parcel. Success registers the
 descriptors and rebinds the operation for the caller to submit. A detached

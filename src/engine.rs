@@ -3035,8 +3035,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// Returns the original operation and preserves both registrations on
-    /// refusal. As for [`Self::detach_bundle`], with `Unsupported` when both
-    /// registrations are associated with an IOCP port. On io_uring a failed
+    /// refusal. As for [`Self::detach_bundle`]. If the second native update
+    /// fails, IOCP re-associates the first handle; if that fails, the first
+    /// registration keeps its ID on the pool route. On io_uring a failed
     /// fixed-file update can leave an earlier registration using its ordinary
     /// descriptor under the same ID.
     pub fn detach_pair<'p, A: Kind, B: Kind>(
@@ -3087,27 +3088,52 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 .ok_or(Error::new(ErrorKind::Busy))?;
             Ok(file.attachment)
         });
-        let [first, second] = [first?, second?];
-        #[cfg(windows)]
-        if first == Attachment::Associated && second == Attachment::Associated {
-            return Err(Error::new(ErrorKind::Unsupported));
-        }
-        for (id, attachment) in ids.into_iter().zip([first, second]) {
+        let attachments = [first?, second?];
+        for (index, (id, attachment)) in ids.into_iter().zip(attachments).enumerate() {
             if attachment == Attachment::Plain {
                 continue;
             }
             let Some(file) = self.files.get_mut(id.index, id.generation) else {
                 parcel_commit_lost();
             };
-            self.primary.unregister(attachment, &file.descriptor)?;
-            // io_uring can keep using this registration's ordinary descriptor
-            // if clearing the next fixed slot fails. Both IDs stay live until
-            // every native update succeeds.
-            file.attachment = Attachment::Plain;
+            let Err(error) = self.primary.unregister(attachment, &file.descriptor) else {
+                // io_uring can keep using this registration's ordinary descriptor
+                // if clearing the next fixed slot fails. Both IDs stay live until
+                // every native update succeeds.
+                file.attachment = Attachment::Plain;
+                continue;
+            };
+            if index == 1 {
+                self.restore_first_attachment(ids[0], attachments[0]);
+            }
+            return Err(error);
         }
         // Both ids were checked, distinct and exclusive. Table removal
         // cannot need rollback now that all kernel updates succeeded.
         Ok(ids.map(|id| self.take_detached_contents(id)))
+    }
+
+    /// After the second native update fails, re-associates the first IOCP
+    /// handle. If that fails too, it stays `Plain`: the pool still serves an
+    /// unassociated overlapped handle. io_uring keeps its ordinary descriptor.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only IOCP re-associates"
+        )
+    )]
+    fn restore_first_attachment(&mut self, id: ResourceId<'env>, attachment: Attachment) {
+        #[cfg(windows)]
+        if attachment == Attachment::Associated
+            && let Some(file) = self.files.get_mut(id.index, id.generation)
+            && let Ok(restored) = self.primary.register(id.index, &file.descriptor)
+        {
+            file.attachment = restored;
+        }
+        #[cfg(not(windows))]
+        let _ = (id, attachment);
     }
 
     fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
@@ -3131,8 +3157,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// Returns the whole pair on refusal. Both slots must be free on the
-    /// original process block. IOCP refuses two handles that need a port
-    /// association. Readiness can change the flags of both sockets; if the
+    /// original process block. If the second of two IOCP associations fails,
+    /// the first is dissociated; if that fails, the refused parcel's handle
+    /// stays associated with this port and no IOCP engine can adopt it. Readiness can change the flags of both sockets; if the
     /// second change fails, the first is undone. If that undo fails, the
     /// refused parcel keeps the first socket's mode claim until it is adopted
     /// or dropped. Two descriptors for one socket share a flag change when

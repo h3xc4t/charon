@@ -557,8 +557,15 @@ impl<'env> Driver<'env> {
         super::windows::is_synchronous(descriptor.as_handle().as_raw_handle()) == Some(false)
     }
 
-    /// Associates at most one handle after checking both. No rollback is
-    /// needed if the only association call fails.
+    /// Associates the handles that need it after checking both. If the
+    /// second of two associations fails, the first is dissociated.
+    ///
+    /// # Errors
+    ///
+    /// The failed association's error. If dissociating the first also
+    /// fails, that handle stays associated with this port: a later IOCP
+    /// association anywhere fails, and other primaries suppress port
+    /// packets for it.
     pub(crate) fn associate_pair(
         &self,
         descriptors: [&OwnedDescriptor; 2],
@@ -574,7 +581,15 @@ impl<'env> Driver<'env> {
                 self.associate_overlapped(descriptors[1])?;
                 Ok([Plain, Associated])
             }
-            [true, true] => Err(Error::new(ErrorKind::Unsupported)),
+            [true, true] => {
+                self.associate_overlapped(descriptors[0])?;
+                if let Err(error) = self.associate_overlapped(descriptors[1]) {
+                    // A failed undo leaves the documented association.
+                    super::windows::dissociate(descriptors[0].as_handle()).ok();
+                    return Err(error);
+                }
+                Ok([Associated, Associated])
+            }
         }
     }
 

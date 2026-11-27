@@ -1468,14 +1468,14 @@ fn descriptor_bundle_moves_to_another_completion_port() {
     }
 }
 
-/// Pair adoption rejects an IOCP destination before either handle is
-/// associated. A pool destination can still adopt both registrations.
+/// Two overlapped handles both associate with an IOCP destination and both
+/// dissociate on detach, so a pool engine can adopt them afterwards.
 #[test]
-fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
+fn descriptor_pair_moves_two_overlapped_handles_between_ports() {
     use crate::op::Endpoint;
     use crate::resource::Seekable;
 
-    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         let from = engine
             .register_as::<Seekable>(scratch_file("descriptor-pair-from", 0))
             .expect("source registration");
@@ -1487,23 +1487,33 @@ fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
             to: Endpoint::Seekable { file: to, offset: 0 },
             len: 1,
         };
-        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+        engine.detach_pair(&PCB, from, to, op).expect("detach two associations")
     })
-    .expect("pool engine");
+    .expect("source engine");
     let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         assert_eq!(engine.active_backends(), IOCP);
-        let rejected = engine.adopt_pair(pair).expect_err("IOCP pair requires two associations");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        assert!(engine.files.is_empty());
-        rejected.pair
+        let adopted = engine.adopt_pair(pair).expect("two associations");
+        for id in [adopted.first.id(), adopted.second.id()] {
+            let file = engine.files.get(id.index, id.generation).expect("registration");
+            assert_eq!(file.attachment, Attachment::Associated);
+        }
+        let write = engine.submit(write_at(adopted.second.into(), b"ok", 0)).expect("write");
+        let cookie = write.cookie();
+        let backend =
+            engine.slots.get(cookie.slot().value(), cookie.generation()).and_then(|f| f.backend);
+        assert_eq!(backend, Some(Backend::WinIocp));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        engine
+            .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+            .expect("two dissociations")
     })
-    .expect("IOCP engine");
-    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
-        let adopted = engine.adopt_pair(pair).expect("adopt both on the pool");
+    .expect("destination engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("both handles dissociated");
         drop(engine.unregister(adopted.first).expect("source remains owned"));
         drop(engine.unregister(adopted.second).expect("target remains owned"));
     })
-    .expect("pool engine");
+    .expect("third engine");
 }
 
 /// One overlapped handle can move alongside a synchronous handle. Each
@@ -1610,10 +1620,56 @@ fn descriptor_pair_returns_both_handles_after_association_failure() {
     .expect("IOCP engine");
 }
 
-/// The graph hands an ordinary open to the dependent positional read.
-/// The open completion carries only the path.
+/// If the second of two associations fails, the first is dissociated: the
+/// retry can associate both once the foreign port lets go.
 #[test]
-fn graph_descriptor_opens_and_reads_on_windows() {
+fn descriptor_pair_undoes_first_association_when_second_fails() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let b = scratch_file("descriptor-pair-second-foreign", 0);
+    let observer = b.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(b.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-first", 0))
+            .expect("overlapped source");
+        let to = engine.register_as::<Seekable>(b).expect("overlapped target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("second has a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("first was dissociated");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
+}
+
+/// `OpenAt` is planned on Windows, so the graph's open fails without effect
+/// and the dependent read returns its untouched buffer.
+#[test]
+fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
     use crate::op::FileOffset;
 
     struct ScratchPath(PathBuf);
@@ -1645,12 +1701,17 @@ fn graph_descriptor_opens_and_reads_on_windows() {
         let tickets = engine.submit_graph(graph).expect("submit graph");
         let opened = only(engine);
         assert_eq!(opened.cookie, tickets[0].cookie());
-        assert_eq!(opened.outcome, TerminalOutcome::Completed(0));
-        core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
+        assert_eq!(
+            opened.outcome,
+            TerminalOutcome::Failed {
+                error: Error::new(ErrorKind::Unsupported),
+                effect: FailureEffect::NoEffect,
+            }
+        );
         let read = only(engine);
         assert_eq!(read.cookie, tickets[1].cookie());
-        assert_eq!(read.outcome, TerminalOutcome::Completed(4));
-        core::assert_matches!(read.done, Done::Read(buf) if buf.as_slice() == b"raph");
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
         assert!(engine.graphs.is_empty());
     });
 }
