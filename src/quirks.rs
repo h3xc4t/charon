@@ -227,6 +227,14 @@ bitflags! {
         /// A failed transfer can strand the copy until that process exits.
         /// No effect on ordinary handles or other systems.
         const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
+
+        /// Q15: a kqueue-system decommit can lose its granules if replacing
+        /// the mapping fails. By default such a decommit is refused.
+        ///
+        /// With this flag a failed replacement reports an uncertain effect.
+        /// Its granules cannot be taken, committed again, or unmapped on
+        /// drop. Other systems keep their existing decommit semantics.
+        const DECOMMIT_MAY_LOSE_GRANULES = 1 << 13;
     }
 }
 

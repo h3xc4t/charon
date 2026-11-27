@@ -306,8 +306,7 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::MemCopy,
         K::AsyncCancel,
     ]);
-    // Commits that fail up front: populated on Linux, charged on
-    // Windows. Decommits that free the pages.
+    // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
@@ -400,8 +399,10 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
-        || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
-            && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -476,6 +477,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // Q6: a commit that only allows access, its pages coming on first
         // touch (P10); built on the Unix pool (Linux's default populates).
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
+            Some(built(OptInTier::T1))
+        }
+        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).

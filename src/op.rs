@@ -1707,9 +1707,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// leaves them reserved, its effect uncertain. A cancelled one, which
     /// never started, leaves them committed. Linux appears to keep
     /// the commit charge until the reservation is dropped, though the
-    /// pages are freed (read from the kernel source, not tested; Q6). On the blocking pool of Linux and Windows; elsewhere
-    /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
-    /// may keep the pages.
+    /// pages are freed (Q6).
+    ///
+    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
+    /// allows fixed anonymous replacement (Q15). A failed replacement
+    /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
+    /// Without the opt-in, the operation is [`ErrorKind::Unsupported`].
     VmDecommit {
         /// The granules.
         range: VmRange<'e>,

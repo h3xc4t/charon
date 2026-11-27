@@ -37,6 +37,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
+| `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
 | `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit (Q7) | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | `Quirks::MAP_MAY_LOSE_GRANULES`; built; both sides tested on Linux 7.3 without names (`maps_need_names_or_q7`); the named path untested here |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
@@ -160,9 +161,9 @@ the commit through `MEM_COMMIT`.
 
 Linux decommit first removes access, then discards pages. Partial ranges
 can increase the mapping count. Strict overcommit may retain charge until
-unmap. Kqueue systems refuse decommit because their discard hint can retain
-data. Tests cover Linux residency and advice probing, and lazy commitment,
-refused decommit and buffer transfers on supported targets. Memory exhaustion
+unmap. Kqueue systems refuse decommit by default because their discard
+hint can retain data. Q15 covers decommit by replacement. Tests cover Linux
+residency and advice probing, lazy commitment, and buffer transfers. Memory exhaustion
 and strict-overcommit accounting remain unverified.
 
 ## Limits
@@ -830,3 +831,14 @@ Both settings run in the Windows ARM64 two-process fixture
 `iocp_socket_transfer_requires_q14_and_preserves_mixed_order`. It checks
 intact refusal, source ordering, clearing inheritance at adoption and
 datagram delivery through the received socket.
+
+## Q15: fixed decommit may lose its granules
+
+On kqueue systems `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
+with a private anonymous no-access mapping. Recommit restores access at
+the same address with fresh zeroed pages. A failed fixed replacement may
+have removed the old mapping. The engine reports `Uncertain`, poisons the
+span and excludes it from future use and teardown unmaps. The default
+returns `Unsupported` before changing the reservation.
+[XNU VM map](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_map.c) ·
+[FreeBSD VM map](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/vm/vm_map.c)

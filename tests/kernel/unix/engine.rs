@@ -3713,6 +3713,132 @@ fn committed_granules_carry_transfers() {
     }
 }
 
+#[cfg(kqueue)]
+#[test]
+fn lazy_commit_and_replacement_decommit_require_separate_opt_ins() {
+    for &backends in &ALL {
+        let reservation = reservation();
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register_reservation(&reservation).expect("register");
+            let op = SyscallOp::VmCommit { range: granules(id, 0, 1) };
+            let rejected = engine.submit(op).expect_err("lazy commit needs the opt-in");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(!reservation.is_committed(0));
+        })
+        .expect("engine");
+
+        let config = config(backends).with_quirks(Quirks::LAZY_COMMIT);
+        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+            let id = engine.register_reservation(&reservation).expect("register again");
+            let range = granules(id, 0, 1);
+            assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+            assert!(!engine.supports(SyscallOpKind::VmDecommit));
+            let rejected =
+                engine.submit(SyscallOp::VmDecommit { range }).expect_err("needs opt-in");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(reservation.is_committed(0));
+        })
+        .expect("engine");
+    }
+}
+
+/// A fixed replacement releases only the requested granule. Recommit
+/// gets fresh anonymous pages at the same address.
+#[cfg(kqueue)]
+#[test]
+fn kqueue_decommit_replaces_one_granule_and_preserves_its_neighbour() {
+    for backends in ALL {
+        let reservation = reservation();
+        let quirks = Quirks::LAZY_COMMIT | Quirks::DECOMMIT_MAY_LOSE_GRANULES;
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends).with_quirks(quirks), |engine| {
+            assert!(engine.supports(SyscallOpKind::VmDecommit));
+            let id = engine.register_reservation(&reservation).expect("register");
+            assert_eq!(
+                change(engine, granules(id, 0, 2), Change::Commit),
+                TerminalOutcome::Completed(0),
+            );
+            let range = granules(id, 0, 1);
+            let mut first = IoBuf::new(reservation.take(0).expect("committed"));
+            let mut neighbour = IoBuf::new(reservation.take(1).expect("neighbour"));
+            first.fill_from(b"old");
+            neighbour.fill_from(b"keep");
+            let refused = engine.submit(SyscallOp::VmDecommit { range }).expect_err("live slice");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert_eq!(first.as_slice(), b"old");
+            let old_address = first.raw_parts().0.as_ptr().addr();
+            drop(first);
+
+            let _ticket = engine.submit(refused.op).expect("decommit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::VmDecommit);
+            assert!(reservation.take(0).is_none());
+            assert_eq!(neighbour.as_slice(), b"keep");
+
+            assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+            let first = reservation.take(0).expect("recommitted");
+            assert_eq!(first.as_ptr().as_ptr().addr(), old_address);
+            // SAFETY: recommit made this owned anonymous page accessible.
+            // A fresh anonymous mapping starts with zero-initialized bytes.
+            let byte = unsafe { first.as_ptr().as_ptr().read() };
+            assert_eq!(byte, 0);
+            assert_eq!(neighbour.as_slice(), b"keep");
+        })
+        .expect("engine");
+    }
+}
+
+/// A valid fixed replacement can fail under the native address-space
+/// limit. Isolate the limit and the poisoned reservation in a test child.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn kqueue_decommit_poisoned_on_freebsd_address_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    const CHILD: &str = "CHARON_Q15_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::unix_tests::kqueue_decommit_poisoned_on_freebsd_address_limit",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("isolated limit test");
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    for backends in ALL {
+        let reservation = reservation();
+        let config =
+            config(backends).with_quirks(Quirks::LAZY_COMMIT | Quirks::DECOMMIT_MAY_LOSE_GRANULES);
+        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
+            let id = engine.register_reservation(&reservation).expect("register");
+            let range = granules(id, 0, 1);
+            assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
+            let old = getrlimit(Resource::As);
+            setrlimit(Resource::As, Rlimit { current: Some(1), maximum: old.maximum })
+                .expect("lower child limit");
+            let outcome = change(engine, range, Change::Decommit);
+            setrlimit(Resource::As, old).expect("restore child limit");
+            core::assert_matches!(
+                outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                if error.os_code() == rustix::io::Errno::NOMEM.raw_os_error()
+            );
+            assert!(reservation.take(0).is_none());
+            let refused = engine.submit(SyscallOp::VmCommit { range }).expect_err("poisoned");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        })
+        .expect("engine");
+    }
+}
+
 // FreeBSD's pool copies file to file with copy_file_range, and kqueue alone
 // refuses the transfer, so no FreeBSD engine bounces between files.
 #[cfg(not(target_os = "freebsd"))]

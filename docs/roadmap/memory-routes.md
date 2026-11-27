@@ -11,9 +11,12 @@ Extend the reservation and slab contracts by platform while keeping per-driver m
 - [x] Add a Windows reservation fixture for commit, refused decommit with
   a live slice, successful decommit, and recommit. Native runs are tracked
   in PR #42.
-- [ ] Audit decommit on Apple/BSD, file map and unmap beyond Linux, and
-  Windows commit and additional advice modes. Pin failure effects, access,
-  pinning and checked alignment before enabling a route.
+- [x] Implement fixed-replacement decommit on kqueue systems under
+  `DECOMMIT_MAY_LOSE_GRANULES`. Refuse by default and poison the affected
+  span on an ambiguous native error.
+- [ ] Audit file map and unmap beyond Linux and additional Windows advice
+  modes. Pin failure effects, access, pinning and checked alignment before
+  enabling a route.
 - [x] Model sparse binding, flush and invalidate as separate operations
   with metadata outside the managed memory. Binding leaves bytes
   uninitialized. Flush makes host writes available to the device.

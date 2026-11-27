@@ -203,8 +203,8 @@ enum Work {
         range: sys::RawRange,
         commit: crate::vm::Commit,
     },
-    /// `mprotect(2)` then `MADV_DONTNEED`, or `VirtualFree`: as bounded.
-    #[cfg(any(target_os = "linux", windows))]
+    /// Returns committed pages while keeping the virtual range reserved.
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     VmDecommit {
         range: sys::RawRange,
     },
@@ -321,7 +321,7 @@ impl Work {
         if let Self::VmCommit { range, commit } = *self {
             return commit_granules(range, commit);
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", kqueue, windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
@@ -405,7 +405,7 @@ impl Work {
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; this drops it.
             #[cfg(target_os = "linux")]
@@ -526,7 +526,7 @@ impl Work {
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { .. } => return Err(invalid()),
@@ -608,7 +608,7 @@ fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u
 }
 
 /// Decommits granules, saying whether a failure left them as they were.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`.
     match unsafe { sys::os::decommit(range) } {
@@ -967,10 +967,13 @@ impl Pool {
         self.names || self.quirks.contains(Quirks::MAP_MAY_LOSE_GRANULES)
     }
 
-    /// The job for a commit or decommit, or `None` where the pool cannot
-    /// keep its promise: a commit needs [`commit`](Self::commit), and a
-    /// decommit frees the pages only on Linux and Windows
-    /// (`MADV_DONTNEED` elsewhere may keep them; planned).
+    /// Whether the pool can release pages while keeping the reservation.
+    const fn decommits(&self) -> bool {
+        cfg!(any(target_os = "linux", windows))
+            || (cfg!(kqueue) && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
+    }
+
+    /// The job for an admitted reservation change.
     #[cfg_attr(
         not(any(unix, windows)),
         expect(clippy::unused_self, unused_variables, reason = "no system calls here")
@@ -984,13 +987,13 @@ impl Pool {
         match change {
             #[cfg(any(unix, windows))]
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
-            #[cfg(any(target_os = "linux", windows))]
-            Change::Decommit => Some(Ok(Work::VmDecommit { range })),
+            #[cfg(any(target_os = "linux", kqueue, windows))]
+            Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
             Change::Decommit => None,
             #[cfg(not(target_os = "linux"))]
             Change::Unmap => None,
@@ -1144,6 +1147,7 @@ impl Driver for Pool {
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
+            || (kind == SyscallOpKind::VmDecommit && self.decommits())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
             || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
     }

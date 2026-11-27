@@ -194,7 +194,8 @@ Commit populates by default. On Linux, validate a file mapping at a temporary
 address before moving it onto the reservation. After a failed move, establish
 whether the original reservation survived or reserve again without replacing
 another mapping. Poison granules whose ownership remains uncertain and
-exclude them from reuse or release.
+exclude them from reuse or release. On kqueue systems, fixed replacement
+for decommit requires the [Q15 opt-in](quirks.md#q15-fixed-decommit-may-lose-its-granules).
 
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records

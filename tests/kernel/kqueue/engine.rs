@@ -100,33 +100,6 @@ fn supported_kinds_follow_the_kqueue_configuration() {
 
 #[cfg(kqueue)]
 #[test]
-fn lazy_commit_requires_the_opt_in_and_cannot_decommit() {
-    for &backends in &ALL {
-        let reservation = reservation();
-        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
-            let id = engine.register_reservation(&reservation).expect("register");
-            let op = SyscallOp::VmCommit { range: granules(id, 0, 1) };
-            let rejected = engine.submit(op).expect_err("lazy commit needs the opt-in");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(!reservation.is_committed(0));
-        })
-        .expect("engine");
-
-        let config = config(backends).with_quirks(Quirks::LAZY_COMMIT);
-        Engine::<VmSlice<'_>>::scope(&PCB, &config, |engine| {
-            let id = engine.register_reservation(&reservation).expect("register again");
-            let range = granules(id, 0, 1);
-            assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
-            let rejected = engine.submit(SyscallOp::VmDecommit { range }).expect_err("no route");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            assert!(reservation.is_committed(0));
-        })
-        .expect("engine");
-    }
-}
-
-#[cfg(kqueue)]
-#[test]
 fn a_socket_to_file_bounce_reports_loss_and_returns_its_buffer() {
     use crate::resource::Sequential;
 

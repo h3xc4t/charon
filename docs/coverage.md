@@ -103,7 +103,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T2? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | P | P | – | N |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | P T2? | – | P T2? |
 | `MemUnmap` | – | – | – | – | – | N | – | – | P | P | – | P |
 | `MsgRing` | – | – | P | P | – | – | P | P | – | – | P | – |

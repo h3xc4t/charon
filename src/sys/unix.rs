@@ -297,6 +297,33 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     Ok(0)
 }
 
+/// Replaces committed granules with an anonymous no-access mapping.
+///
+/// # Errors
+///
+/// A failed fixed replacement may have removed the old mapping.
+///
+/// # Safety
+///
+/// The caller owns the entire range, and its granules are marked
+/// changing. No references into the old mapping exist.
+#[cfg(kqueue)]
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
+    use rustix::mm::{MapFlags, ProtFlags};
+
+    // SAFETY: the caller owns the aligned range exclusively while it changes.
+    unsafe {
+        rustix::mm::mmap_anonymous(
+            range.ptr.as_ptr().cast(),
+            range.len,
+            ProtFlags::empty(),
+            MapFlags::FIXED | MapFlags::PRIVATE,
+        )
+    }
+    .map(|_| 0)
+    .map_err(|errno| (errno.into(), Moved::Unknown))
+}
+
 /// What a failed [`map_file`] or [`unmap_file`] left where the granules
 /// are.
 #[cfg(target_os = "linux")]
