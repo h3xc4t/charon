@@ -1608,12 +1608,27 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
-    /// Whether bypassing native registration would lose a primary's routes.
-    pub(crate) const fn requires_native_registration(&self) -> bool {
+    /// IOCP admits at most one association per pair. Other primaries can
+    /// install a pair as ordinary descriptors after any readiness changes.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::missing_const_for_fn,
+            clippy::unnecessary_wraps,
+            reason = "only completion ports associate a handle in pair adoption"
+        )
+    )]
+    pub(crate) fn associate_pair(
+        &self,
+        descriptors: [&OwnedDescriptor; 2],
+    ) -> Result<Option<[Attachment; 2]>, Error> {
         match self {
             #[cfg(windows)]
-            Self::Iocp(_) => true,
-            _ => false,
+            Self::Iocp(driver) => driver.associate_pair(descriptors).map(Some),
+            _ => {
+                let _ = descriptors;
+                Ok(None)
+            }
         }
     }
 

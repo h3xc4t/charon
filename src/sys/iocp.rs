@@ -544,20 +544,48 @@ impl<'env> Driver<'env> {
 
     /// Associates a registered handle with the port if it was opened for
     /// overlapped I/O. Returns whether it was associated.
-    pub(crate) fn associate(&mut self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
-        let raw = descriptor.as_handle().as_raw_handle();
-        // Only a handle known to be overlapped; one whose mode cannot be
-        // read is not associated either.
-        if super::windows::is_synchronous(raw) != Some(false) {
+    pub(crate) fn associate(&self, descriptor: &OwnedDescriptor) -> Result<bool, Error> {
+        if !Self::needs_association(descriptor) {
             return Ok(false);
         }
-        // SAFETY: both handles are valid; associating does not transfer
-        // ownership.
+        self.associate_overlapped(descriptor)?;
+        Ok(true)
+    }
+
+    /// Keeps synchronous or unclassified handles on their ordinary routes.
+    fn needs_association(descriptor: &OwnedDescriptor) -> bool {
+        super::windows::is_synchronous(descriptor.as_handle().as_raw_handle()) == Some(false)
+    }
+
+    /// Associates at most one handle after checking both. No rollback is
+    /// needed if the only association call fails.
+    pub(crate) fn associate_pair(
+        &self,
+        descriptors: [&OwnedDescriptor; 2],
+    ) -> Result<[Attachment; 2], Error> {
+        use Attachment::{Associated, Plain};
+        match descriptors.map(Self::needs_association) {
+            [false, false] => Ok([Plain, Plain]),
+            [true, false] => {
+                self.associate_overlapped(descriptors[0])?;
+                Ok([Associated, Plain])
+            }
+            [false, true] => {
+                self.associate_overlapped(descriptors[1])?;
+                Ok([Plain, Associated])
+            }
+            [true, true] => Err(Error::new(ErrorKind::Unsupported)),
+        }
+    }
+
+    fn associate_overlapped(&self, descriptor: &OwnedDescriptor) -> Result<(), Error> {
+        let raw = descriptor.as_handle().as_raw_handle();
+        // SAFETY: both handles are valid; associating does not transfer ownership.
         let port = unsafe { CreateIoCompletionPort(raw, self.port.as_raw_handle(), IO_KEY, 0) };
         if port.is_null() {
             return Err(Error::from_win32(last_error()));
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The registered, associated IP stream socket `target` names, with

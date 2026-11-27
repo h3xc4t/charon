@@ -179,11 +179,10 @@ A pair moves two distinct registrations. io_uring can clear two fixed slots.
 If a later update fails, each cleared registration keeps its ID and uses its
 ordinary descriptor. Readiness adoption can change flags on one socket and
 count both claims before changing them. Duplicate descriptors can share a
-flag change where the kernel exposes an exact socket identity. IOCP
-refuses pair adoption and detach
-of two associated handles. Detach refusal returns the operation and preserves
-both registrations.
-Adoption refusal returns the complete parcel. Success registers the
+flag change where the kernel exposes an exact socket identity. IOCP pair
+handoff allows one port association or dissociation. Detach refusal returns
+the operation and preserves both registrations. Adoption refusal returns
+the complete parcel. Success registers the
 descriptors and rebinds the operation for the caller to submit. A detached
 descriptor retains its mode claim until adoption or drop. Cross-process
 descriptor passing has separate ownership and transport requirements. See

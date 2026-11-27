@@ -27,13 +27,17 @@ fn ntfs() -> PathBuf {
 
 /// A new overlapped scratch file, deleted when its last handle closes.
 fn scratch_file(name: &str, flags: u32) -> File {
+    scratch_file_with_flags(name, FILE_FLAG_OVERLAPPED | flags)
+}
+
+fn scratch_file_with_flags(name: &str, flags: u32) -> File {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = ntfs().join(format!("charon-{name}-{}-{unique}", std::process::id()));
     OpenOptions::new()
         .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
         .create_new(true)
-        .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE | flags)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | flags)
         .open(path)
         .expect("scratch file")
 }
@@ -1488,7 +1492,7 @@ fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
     .expect("pool engine");
     let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         assert_eq!(engine.active_backends(), IOCP);
-        let rejected = engine.adopt_pair(pair).expect_err("IOCP requires native association");
+        let rejected = engine.adopt_pair(pair).expect_err("IOCP pair requires two associations");
         assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         assert!(engine.files.is_empty());
         rejected.pair
@@ -1500,6 +1504,110 @@ fn descriptor_pair_refuses_iocp_and_can_retry_on_the_pool() {
         drop(engine.unregister(adopted.second).expect("target remains owned"));
     })
     .expect("pool engine");
+}
+
+/// One overlapped handle can move alongside a synchronous handle. Each
+/// operand order associates only the overlapped handle.
+#[test]
+fn descriptor_pair_moves_one_overlapped_handle_between_ports() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    for overlapped_first in [false, true] {
+        let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            let a = scratch_file_with_flags(
+                "descriptor-pair-a",
+                if overlapped_first { FILE_FLAG_OVERLAPPED } else { 0 },
+            );
+            let b = scratch_file_with_flags(
+                "descriptor-pair-b",
+                if overlapped_first { 0 } else { FILE_FLAG_OVERLAPPED },
+            );
+            let from = engine.register_as::<Seekable>(a).expect("source");
+            let to = engine.register_as::<Seekable>(b).expect("target");
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file: from, offset: 0 },
+                to: Endpoint::Seekable { file: to, offset: 0 },
+                len: 1,
+            };
+            engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+        })
+        .expect("source engine");
+        Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            assert_eq!(engine.active_backends(), IOCP);
+            let adopted = engine.adopt_pair(pair).expect("adopt pair");
+            let (overlapped, synchronous) = if overlapped_first {
+                (adopted.first, adopted.second)
+            } else {
+                (adopted.second, adopted.first)
+            };
+            let attachment = |id: ResourceId<'_>| {
+                engine.files.get(id.index, id.generation).expect("registration").attachment
+            };
+            assert_eq!(attachment(overlapped.id()), Attachment::Associated);
+            assert_eq!(attachment(synchronous.id()), Attachment::Plain);
+            let write = engine.submit(write_at(overlapped.into(), b"ok", 0)).expect("write");
+            let cookie = write.cookie();
+            let backend = engine
+                .slots
+                .get(cookie.slot().value(), cookie.generation())
+                .and_then(|flight| flight.backend);
+            assert_eq!(backend, Some(Backend::WinIocp));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            drop(
+                engine
+                    .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                    .expect("detach pair from destination"),
+            );
+        })
+        .expect("destination engine");
+    }
+}
+
+/// A refused native association leaves both operands available for retry
+/// after the overlapped handle is detached from its foreign port.
+#[test]
+fn descriptor_pair_returns_both_handles_after_association_failure() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let a = scratch_file("descriptor-pair-foreign", 0);
+    let observer = a.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(a.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Seekable>(a).expect("overlapped source");
+        let to = engine
+            .register_as::<Seekable>(scratch_file_with_flags("descriptor-pair-plain", 0))
+            .expect("synchronous target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("associated with a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("retry pair");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
 }
 
 /// The graph hands an ordinary open to the dependent positional read.

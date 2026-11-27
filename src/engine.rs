@@ -3131,8 +3131,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// Returns the whole pair on refusal. Both slots must be free on the
-    /// original process block. The primary must accept ordinary descriptors
-    /// and at most one socket may need its flags changed for readiness.
+    /// original process block. IOCP refuses two handles that need a port
+    /// association. At most one socket may need its flags changed for readiness.
     /// Two descriptors for one socket can share a flag change when the
     /// kernel exposes an exact socket identity.
     /// io_uring uses ordinary file descriptors for both registrations.
@@ -3147,19 +3147,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     where
         S: parcel::Portable,
     {
-        if let Err(error) = self.prepare_pair_adoption(&mut pair) {
-            return Err(parcel::RejectedPair { error, pair });
-        }
+        let attachments = match self.prepare_pair_adoption(&mut pair) {
+            Ok(attachments) => attachments,
+            Err(error) => return Err(parcel::RejectedPair { error, pair }),
+        };
         let (Ok(first), Ok(second)) = (pair.first.take(), pair.second.take()) else {
             parcel_commit_lost();
         };
-        let [first, second] = [first, second].map(|contents| {
-            let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
-            let mode = contents.mode;
-            let (index, generation) =
-                vacant.insert(contents.into_registration(Attachment::Plain, mode));
-            ResourceId::new(index, generation)
-        });
+        let [first, second] =
+            [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
+                let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
+                let mode = contents.mode;
+                let (index, generation) =
+                    vacant.insert(contents.into_registration(attachment, mode));
+                ResourceId::new(index, generation)
+            });
         Ok(parcel::AdoptedPair {
             first: Registered::new(first),
             second: Registered::new(second),
@@ -3170,17 +3172,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     fn prepare_pair_adoption<A: Kind, B: Kind>(
         &self,
         pair: &mut parcel::OperationPair<'_, A, B, S>,
-    ) -> Result<(), Error>
+    ) -> Result<[Attachment; 2], Error>
     where
         S: parcel::Portable,
     {
         core::ptr::eq(pair.first.pcb(), self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
         (self.files.available() >= 2).ok_or(Error::new(ErrorKind::Busy))?;
-        (!self.primary.requires_native_registration()).ok_or(Error::new(ErrorKind::Unsupported))?;
         let (Some(first), Some(second)) = (pair.first.contents_mut(), pair.second.contents_mut())
         else {
             parcel_commit_lost();
         };
+        if let Some(attachments) =
+            self.primary.associate_pair([&first.descriptor, &second.descriptor])?
+        {
+            return Ok(attachments);
+        }
         let prepare = |contents: &parcel::Contents, kind| {
             contents.mode == ModeChange::Kept && self.primary.may_adopt_mode(kind)
         };
@@ -3199,7 +3205,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let Some((contents, kind)) = change {
             contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
         }
-        Ok(())
+        Ok([Attachment::Plain; 2])
     }
 
     /// Hands `op` to the first active backend that accepts it.
