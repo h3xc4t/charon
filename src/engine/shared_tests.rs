@@ -240,3 +240,105 @@ fn a_full_engine_is_busy() {
         }
     });
 }
+
+fn portable_copy<'e>(bytes: &[u8]) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::Transfer {
+        from: Endpoint::Buffer(filled(bytes)),
+        to: Endpoint::Buffer(IoBuf::new(Heap::new(bytes.len()))),
+        len: u32::try_from(bytes.len()).expect("small test copy"),
+    }
+}
+
+/// The linear API keeps input order and admits every member, including
+/// an empty chain. A timer's expiry prevents later members from starting.
+#[test]
+fn portable_chain_orders_members_and_stops_after_timeout() {
+    each(&ALL, |engine| {
+        let [] = engine.submit_portable_chain([]).expect("empty chain");
+        let tickets = engine
+            .submit_portable_chain([portable_copy(b"first"), portable_copy(b"last")])
+            .expect("chain");
+        assert_eq!(engine.in_flight(), 2);
+        for (ticket, expected) in tickets.into_iter().zip([b"first".as_slice(), b"last"]) {
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(u32::try_from(expected.len()).expect("small"))
+            );
+            core::assert_matches!(done.done, Done::TransferBuffers { to, .. } if to.as_slice() == expected);
+        }
+
+        assert!(engine.reap().is_none());
+    });
+
+    each(&POLLERS, |engine| {
+        let tickets = engine
+            .submit_portable_chain([
+                SyscallOp::Timeout { duration: Duration::ZERO },
+                portable_copy(b"untouched"),
+            ])
+            .expect("timeout chain");
+        let head = only(engine);
+        assert_eq!(head.cookie, tickets[0].cookie());
+        assert_eq!(head.outcome, TerminalOutcome::Completed(0));
+        let tail = only(engine);
+        assert_eq!(tail.cookie, tickets[1].cookie());
+        assert_eq!(tail.outcome, SKIPPED);
+        core::assert_matches!(tail.done, Done::TransferBuffers { from, to } if from.as_slice() == b"untouched" && to.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// Admission refuses the whole array if even one member has no slot.
+/// The buffers remain available for retry in their original order.
+#[test]
+fn portable_chain_refuses_capacity_and_preserves_all_operands() {
+    Engine::<Heap>::scope(&PCB, &config(POOL).with_capacity(1), |engine| {
+        let rejected = engine.submit_portable_chain([portable_copy(b"first"), portable_copy(b"last")])
+            .expect_err("need two slots");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(engine.in_flight(), 0);
+        for (op, expected) in rejected.ops.into_iter().zip([b"first".as_slice(), b"last"]) {
+            core::assert_matches!(
+                op, SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), .. }
+                if from.as_slice() == expected && to.is_empty()
+            );
+        }
+
+        let rejected = engine.submit_portable_chain([
+            portable_copy(b"first"),
+            SyscallOp::LinkTimeout { duration: Duration::from_secs(1) },
+        ]).expect_err("pool cannot enforce a native link deadline");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.ops, [SyscallOp::Transfer { .. }, SyscallOp::LinkTimeout { .. }]);
+        assert!(engine.reap().is_none());
+    }).expect("pool");
+}
+
+/// Cancelling a pending member cancels all of its successors without
+/// releasing the earlier task's own ticket.
+#[test]
+fn portable_chain_cancels_pending_suffix() {
+    each(&POLLERS, |engine| {
+        let [head, middle, last] = engine
+            .submit_portable_chain([
+                SyscallOp::Timeout { duration: Duration::from_secs(3600) },
+                portable_copy(b"middle"),
+                portable_copy(b"last"),
+            ])
+            .expect("chain");
+        let middle_cookie = middle.cookie();
+        let _request = engine.cancel(middle);
+        for expected in [middle_cookie, last.cookie()] {
+            let done = only(engine);
+            assert_eq!(done.cookie, expected);
+            assert_eq!(done.outcome, SKIPPED);
+        }
+        assert_eq!(engine.in_flight(), 1);
+        let head_cookie = head.cookie();
+        let _request = engine.cancel(head);
+        assert_eq!(only(engine).cookie, head_cookie);
+        assert!(engine.reap().is_none());
+    });
+}

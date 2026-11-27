@@ -58,9 +58,9 @@ use crate::error::{Error, ErrorKind};
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
-    FusedRole, GraphOp, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget, PlanCaps,
-    PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket, VectoredLinks,
-    map_fused_outcome,
+    FusedRole, GraphOp, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget,
+    PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket,
+    VectoredLinks, map_fused_outcome,
 };
 use crate::inline::Inline;
 use crate::num::usize_from;
@@ -86,8 +86,9 @@ use crate::stream::{
 use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
 use crate::sys::{
-    Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary, RawBuf,
-    RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead, scatter_extend,
+    Attachment, Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary,
+    RawBuf, RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead,
+    scatter_extend,
 };
 use crate::vm::{
     Assurance, Change, Ended, HeldRange, Registration, Reservation, View, VmId, VmRange, VmSlice,
@@ -1378,6 +1379,14 @@ enum GraphMemory {
     Stream { source: StreamId, lease: Option<crate::sys::pbuf::GraphLease> },
 }
 
+/// Descriptor output held from the open until its consumer ends.
+#[derive(Debug)]
+struct GraphDescriptor {
+    producer: usize,
+    consumer: usize,
+    file: Option<OwnedDescriptor>,
+}
+
 /// A graph with a node not yet ended: its edges, its nodes' cookies,
 /// intermediate buffers, and where each node stands (`graph::steps`).
 #[derive(Debug)]
@@ -1392,6 +1401,7 @@ struct GraphRecord {
     /// Leased buffers keyed by producer node index (for handoff producers and
     /// unstarted two-step transfers).
     buffers: [Option<GraphBuf>; MAX_NODES],
+    descriptor: Option<GraphDescriptor>,
     progress: Progress,
     /// The repeater lane whose instance this graph is, if any.
     repeat: Option<RepeatLane>,
@@ -1805,6 +1815,7 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
         PlannedOp::Direct(GraphOp::Syscall(op)) | PlannedOp::Vectored { op, .. } => {
             unstarted_syscall(op)
         }
+        PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Done::Read(buf.unread()),
         PlannedOp::Direct(
             GraphOp::StreamItem { .. }
             | GraphOp::ReadSeekable { .. }
@@ -1926,16 +1937,51 @@ fn slot_vanished() -> ! {
     panic!("a graph node found no free slot")
 }
 
-/// An operation parcel names nothing of any engine, since `detach_op`
-/// admits only such operations; one that does is a broken invariant of
-/// this crate, which no result could report.
+/// Detach has already checked that every registered operand is the bundle's
+/// private placeholder.
+fn bind_bundle_operand<'env, S: KernelSource>(
+    op: SyscallOp<'static, 'static, S>,
+    id: ResourceId<'env>,
+) -> SyscallOp<'env, 'static, S> {
+    match op.rebrand_with(|operand| (operand == parcel::BUNDLE_OPERAND).then_some(id)) {
+        Ok(op) => op,
+        Err(_) => branded_parcel(),
+    }
+}
+
+fn bind_pair_operands<'env, S: KernelSource>(
+    op: SyscallOp<'static, 'static, S>,
+    ids: [ResourceId<'env>; 2],
+) -> SyscallOp<'env, 'static, S> {
+    match op.rebrand_with(|operand| {
+        [parcel::BUNDLE_OPERAND, parcel::SECOND_OPERAND]
+            .into_iter()
+            .zip(ids)
+            .find_map(|(tag, id)| (operand == tag).then_some(id))
+    }) {
+        Ok(op) => op,
+        Err(_) => branded_parcel(),
+    }
+}
+
+/// A parcel commit follows preflight and cannot lose a descriptor or slot.
 #[expect(
     clippy::panic,
-    reason = "broken internal invariant: detach_op admits only unbranded operations"
+    reason = "parcel commit follows exclusive registration and capacity checks"
+)]
+#[cold]
+fn parcel_commit_lost() -> ! {
+    panic!("a validated parcel lost its registration")
+}
+
+/// Parcel construction checks every engine-local operand before detaching.
+#[expect(
+    clippy::panic,
+    reason = "a validated parcel must have a binding for every registered operand"
 )]
 #[cold]
 fn branded_parcel() -> ! {
-    panic!("an operation parcel names an engine")
+    panic!("an operation parcel has an unbound operand")
 }
 
 /// An operation the engine did not accept, handed back intact.
@@ -1956,12 +2002,18 @@ pub struct Rejected<'e, 'fd, S: KernelSource> {
 /// A chain the engine did not accept, handed back intact.
 #[derive(Debug)]
 pub struct RejectedChain<'e, S: KernelSource, const N: usize> {
-    /// Why it was not accepted: [`ErrorKind::Unsupported`] if the primary
-    /// cannot link operations or run one of them, [`ErrorKind::Busy`] if
-    /// fewer than `N` slots are free.
+    /// Why admission failed. See [`Engine::submit_chain`] and
+    /// [`Engine::submit_portable_chain`].
     pub error: Error,
     /// The operations, buffers included, exactly as submitted.
     pub ops: [SyscallOp<'e, 'static, S>; N],
+}
+
+/// A linear graph keeps one standalone operand and ticket per input.
+#[expect(clippy::panic, reason = "chain construction prechecks shape and operand count")]
+#[cold]
+fn chain_shape_lost() -> ! {
+    panic!("a validated linear graph lost an operation or ticket")
 }
 
 /// A repeater's key in [`Engine::repeaters`](Engine): index and generation.
@@ -2810,16 +2862,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        let registered =
-            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
-        let (mode, inline, medium, direct) =
-            (registered.mode, registered.inline, registered.medium, registered.direct);
-        let descriptor =
-            Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
-        Ok(parcel::Descriptor::new(
-            parcel::Contents { descriptor, mode, inline, medium, direct },
-            pcb,
-        ))
+        Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
     /// Registers a descriptor another engine [`detach`](Self::detach)ed,
@@ -2882,15 +2925,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return Err((error, contents));
             }
         };
-        let (index, generation) = vacant.insert(RegisteredFile {
-            inline: contents.inline,
-            medium: contents.medium,
-            direct: contents.direct,
-            descriptor: Arc::new(contents.descriptor),
-            attachment,
-            mode,
-            flights: 0,
-        });
+        let (index, generation) = vacant.insert(contents.into_registration(attachment, mode));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -2930,6 +2965,281 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             // It names nothing of any engine: rebranding cannot refuse.
             Err(_) => branded_parcel(),
         }
+    }
+
+    /// Moves one unsubmitted operation and the registered descriptor it
+    /// names. Both operands may name the same registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation and leaves the registration intact on
+    /// rejection. Other registered descriptors and reservation ranges
+    /// are refused. Descriptor and block checks are as for [`Self::detach`].
+    pub fn detach_bundle<'p, K: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        descriptor: Registered<'env, K>,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::OperationBundle<'p, K, S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        let id = descriptor.id();
+        if !op.registrations().contains(&Some(id)) {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
+        }
+        let op = op
+            .rebrand_with(|operand| (operand == id).then_some(parcel::BUNDLE_OPERAND))
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })?;
+        match self.detach(pcb, Registered::new(id)) {
+            Ok(descriptor) => Ok(parcel::OperationBundle { op, descriptor }),
+            Err(error) => Err(Rejected { error, op: bind_bundle_operand(op, id) }),
+        }
+    }
+
+    /// Registers a bundle's descriptor under this engine and returns its
+    /// typed registration and the unsubmitted, rebound operation.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::adopt`]. Every rejection returns the entire bundle.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the operation and descriptor without allocating on rejection"
+    )]
+    pub fn adopt_bundle<'p, K: Kind>(
+        &mut self,
+        bundle: parcel::OperationBundle<'p, K, S>,
+    ) -> Result<parcel::AdoptedBundle<'env, K, S>, (Error, parcel::OperationBundle<'p, K, S>)>
+    where
+        S: parcel::Portable,
+    {
+        let parcel::OperationBundle { op, descriptor } = bundle;
+        match self.adopt(descriptor) {
+            Ok(registered) => {
+                let id = registered.id();
+                Ok(parcel::AdoptedBundle {
+                    descriptor: Registered::new(id),
+                    op: bind_bundle_operand(op, id),
+                })
+            }
+            Err((error, descriptor)) => Err((error, parcel::OperationBundle { op, descriptor })),
+        }
+    }
+
+    /// Detaches an operation with two distinct registered descriptors.
+    ///
+    /// Passing the same registration twice is refused. Use
+    /// [`Self::detach_bundle`] for an operation that shares one registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original operation and preserves both registrations on
+    /// refusal. As for [`Self::detach_bundle`]. If the second native update
+    /// fails, IOCP re-associates the first handle; if that fails, the first
+    /// registration keeps its ID on the pool route. On io_uring a failed
+    /// fixed-file update can leave an earlier registration using its ordinary
+    /// descriptor under the same ID.
+    pub fn detach_pair<'p, A: Kind, B: Kind>(
+        &mut self,
+        pcb: &'p ProcessControlBlock,
+        first: Registered<'env, A>,
+        second: Registered<'env, B>,
+        op: SyscallOp<'env, 'static, S>,
+    ) -> Result<parcel::OperationPair<'p, A, B, S>, Rejected<'env, 'static, S>>
+    where
+        S: parcel::Portable,
+    {
+        let ids = [first.id(), second.id()];
+        let registrations = op.registrations();
+        if ids[0] == ids[1] || !ids.iter().all(|&id| registrations.contains(&Some(id))) {
+            return Err(Rejected { error: Error::new(ErrorKind::InvalidInput), op });
+        }
+        let op = op
+            .rebrand_with(|operand| {
+                ids.into_iter()
+                    .zip([parcel::BUNDLE_OPERAND, parcel::SECOND_OPERAND])
+                    .find_map(|(id, tag)| (operand == id).then_some(tag))
+            })
+            .map_err(|op| Rejected { error: Error::new(ErrorKind::InvalidInput), op })?;
+        match self.detach_pair_contents(pcb, ids) {
+            Ok([first, second]) => Ok(parcel::OperationPair {
+                op,
+                first: parcel::Descriptor::new(first, pcb),
+                second: parcel::Descriptor::new(second, pcb),
+            }),
+            Err(error) => Err(Rejected { error, op: bind_pair_operands(op, ids) }),
+        }
+    }
+
+    fn detach_pair_contents(
+        &mut self,
+        pcb: &ProcessControlBlock,
+        ids: [ResourceId<'env>; 2],
+    ) -> Result<[parcel::Contents; 2], Error> {
+        core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        self.primary.flush()?;
+        let [first, second] = ids.map(|id| -> Result<_, Error> {
+            let file = self
+                .files
+                .get_mut(id.index, id.generation)
+                .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            (file.flights == 0 && Arc::get_mut(&mut file.descriptor).is_some())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            Ok(file.attachment)
+        });
+        let attachments = [first?, second?];
+        for (index, (id, attachment)) in ids.into_iter().zip(attachments).enumerate() {
+            if attachment == Attachment::Plain {
+                continue;
+            }
+            let Some(file) = self.files.get_mut(id.index, id.generation) else {
+                parcel_commit_lost();
+            };
+            let Err(error) = self.primary.unregister(attachment, &file.descriptor) else {
+                // io_uring can keep using this registration's ordinary descriptor
+                // if clearing the next fixed slot fails. Both IDs stay live until
+                // every native update succeeds.
+                file.attachment = Attachment::Plain;
+                continue;
+            };
+            if index == 1 {
+                self.restore_first_attachment(ids[0], attachments[0]);
+            }
+            return Err(error);
+        }
+        // Both ids were checked, distinct and exclusive. Table removal
+        // cannot need rollback now that all kernel updates succeeded.
+        Ok(ids.map(|id| self.take_detached_contents(id)))
+    }
+
+    /// After the second native update fails, re-associates the first IOCP
+    /// handle. If that fails too, it stays `Plain`: the pool still serves an
+    /// unassociated overlapped handle. io_uring keeps its ordinary descriptor.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only IOCP re-associates"
+        )
+    )]
+    fn restore_first_attachment(&mut self, id: ResourceId<'env>, attachment: Attachment) {
+        #[cfg(windows)]
+        if attachment == Attachment::Associated
+            && let Some(file) = self.files.get_mut(id.index, id.generation)
+            && let Ok(restored) = self.primary.register(id.index, &file.descriptor)
+        {
+            file.attachment = restored;
+        }
+        #[cfg(not(windows))]
+        let _ = (id, attachment);
+    }
+
+    fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
+        let Some(file) = self.files.remove(id.index, id.generation) else {
+            parcel_commit_lost();
+        };
+        let Some(descriptor) = Arc::into_inner(file.descriptor) else {
+            parcel_commit_lost();
+        };
+        parcel::Contents {
+            descriptor,
+            mode: file.mode,
+            inline: file.inline,
+            medium: file.medium,
+            direct: file.direct,
+        }
+    }
+
+    /// Registers both descriptors and rebinds the operation without submitting it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the whole pair on refusal. Both slots must be free on the
+    /// original process block. If the second of two IOCP associations fails,
+    /// the first is dissociated; if that fails, the refused parcel's handle
+    /// stays associated with this port and no IOCP engine can adopt it. Readiness can change the flags of both sockets; if the
+    /// second change fails, the first is undone. If that undo fails, the
+    /// refused parcel keeps the first socket's mode claim until it is adopted
+    /// or dropped. Two descriptors for one socket share a flag change when
+    /// the kernel exposes an exact socket identity; Apple refuses them.
+    /// io_uring uses ordinary file descriptors for both registrations.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return both descriptors and the operation without allocating on refusal"
+    )]
+    pub fn adopt_pair<'p, A: Kind, B: Kind>(
+        &mut self,
+        mut pair: parcel::OperationPair<'p, A, B, S>,
+    ) -> Result<parcel::AdoptedPair<'env, A, B, S>, parcel::RejectedPair<'p, A, B, S>>
+    where
+        S: parcel::Portable,
+    {
+        let attachments = match self.prepare_pair_adoption(&mut pair) {
+            Ok(attachments) => attachments,
+            Err(error) => return Err(parcel::RejectedPair { error, pair }),
+        };
+        let (Ok(first), Ok(second)) = (pair.first.take(), pair.second.take()) else {
+            parcel_commit_lost();
+        };
+        let [first, second] =
+            [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
+                let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
+                let mode = contents.mode;
+                let (index, generation) =
+                    vacant.insert(contents.into_registration(attachment, mode));
+                ResourceId::new(index, generation)
+            });
+        Ok(parcel::AdoptedPair {
+            first: Registered::new(first),
+            second: Registered::new(second),
+            op: bind_pair_operands(pair.op, [first, second]),
+        })
+    }
+
+    fn prepare_pair_adoption<A: Kind, B: Kind>(
+        &self,
+        pair: &mut parcel::OperationPair<'_, A, B, S>,
+    ) -> Result<[Attachment; 2], Error>
+    where
+        S: parcel::Portable,
+    {
+        core::ptr::eq(pair.first.pcb(), self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (self.files.available() >= 2).ok_or(Error::new(ErrorKind::Busy))?;
+        let (Some(first), Some(second)) = (pair.first.contents_mut(), pair.second.contents_mut())
+        else {
+            parcel_commit_lost();
+        };
+        if let Some(attachments) =
+            self.primary.associate_pair([&first.descriptor, &second.descriptor])?
+        {
+            return Ok(attachments);
+        }
+        let prepare = |contents: &parcel::Contents, kind| {
+            contents.mode == ModeChange::Kept && self.primary.may_adopt_mode(kind)
+        };
+        let change = match (prepare(first, A::KIND), prepare(second, B::KIND)) {
+            (false, false) => None,
+            (true, false) => Some((first, A::KIND)),
+            (false, true) => Some((second, B::KIND)),
+            (true, true) => {
+                let descriptors = [&first.descriptor, &second.descriptor];
+                let (result, [a, b]) = match ModeChange::for_socket_pair(descriptors, self.pcb) {
+                    Ok(modes) => (Ok(()), modes),
+                    Err((error, modes)) => (Err(error), modes),
+                };
+                // A claim whose undo failed travels with the refused parcel.
+                first.mode = a;
+                second.mode = b;
+                result?;
+                None
+            }
+        };
+        if let Some((contents, kind)) = change {
+            contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
+        }
+        Ok([Attachment::Plain; 2])
     }
 
     /// Hands `op` to the first active backend that accepts it.
@@ -3010,8 +3320,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Only io_uring links in the kernel (`IOSQE_IO_LINK`); with any other
     /// primary the chain is rejected with [`ErrorKind::Unsupported`].
-    /// [`submit_graph`](Self::submit_graph) orders operations on every
-    /// backend.
+    /// [`submit_portable_chain`](Self::submit_portable_chain) orders
+    /// operations on every backend that can run them.
     ///
     /// The kernel may look a linked operation's target up only when the
     /// operation starts, after its predecessor finished, so targets must be
@@ -3100,6 +3410,57 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Ok(cookies.map(Ticket::new))
     }
 
+    /// Runs a linear chain under [`Self::submit_graph`]'s scheduling contract.
+    ///
+    /// All operations are admitted together. Tickets and returned operands
+    /// retain input order. An operation starts after its predecessor
+    /// succeeds in full. Failure, cancellation, a short transfer that needs
+    /// a full result, or an expiring timeout cancels the remaining chain
+    /// without starting it. Readiness and pool backends advance the chain
+    /// as completions are collected. An empty chain returns no tickets.
+    ///
+    /// A chain containing [`SyscallOp::LinkTimeout`] uses
+    /// [`Self::submit_chain`] and requires its native deadline support.
+    ///
+    /// # Errors
+    ///
+    /// Returns every operation intact if `N` exceeds graph limits, or
+    /// admission fails as in [`Self::submit_graph`] or [`Self::submit_chain`].
+    pub fn submit_portable_chain<const N: usize>(
+        &mut self,
+        ops: [SyscallOp<'env, 'static, S>; N],
+    ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
+        if N > MAX_NODES || N.saturating_sub(1) > MAX_EDGES {
+            return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
+        }
+        if ops.iter().any(|op| op.kind() == SyscallOpKind::LinkTimeout) {
+            return self.submit_chain(ops);
+        }
+        let Ok(graph) = OpGraph::build(|builder| {
+            let mut previous = None;
+            for op in ops {
+                previous = Some(builder.add(op, previous.as_slice())?);
+            }
+            Ok::<_, Rejected<'_, '_, S>>(())
+        }) else {
+            chain_shape_lost();
+        };
+        match self.submit_graph(graph) {
+            Ok(tickets) => {
+                let Ok(tickets) = tickets.into_array() else { chain_shape_lost() };
+                Ok(tickets)
+            }
+            Err(RejectedGraph { error, graph }) => {
+                let mut original = graph.into_ops().into_iter();
+                let ops = core::array::from_fn(|_| match original.next() {
+                    Some(GraphOp::Syscall(op)) => op,
+                    _ => chain_shape_lost(),
+                });
+                Err(RejectedChain { error, ops })
+            }
+        }
+    }
+
     /// Runs `graph`: each operation starts once every operation it was
     /// added after has completed in full, on whichever backend takes it,
     /// with any primary. Operations without a predecessor start now.
@@ -3160,6 +3521,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             splice_peers,
             vectored_cont,
         );
+        let descriptor = match graph_descriptor_plan(&graph, &planned) {
+            Ok(descriptor) => descriptor,
+            Err(error) => return Err(RejectedGraph { error, graph }),
+        };
         let preds = planned.preds();
         let sources = planned_sources(&planned);
         let buffers_needed =
@@ -3205,6 +3570,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             cookies,
             expected: [Expect::Success; MAX_NODES],
             buffers,
+            descriptor,
             progress,
             repeat: None,
         });
@@ -3588,6 +3954,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             cookies,
             expected: [Expect::Success; MAX_NODES],
             buffers,
+            descriptor: None,
             progress,
             repeat,
         });
@@ -3949,6 +4316,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             GraphOp::Syscall(sys_op) => {
                 self.check_syscall_node(sys_op, pred, buffers_needed)?;
+            }
+            GraphOp::ReadOpened { buf, .. } => {
+                self.supports(SyscallOpKind::Read).ok_or(Error::new(ErrorKind::Unsupported))?;
+                raw(buf, Flow::In)?;
             }
             GraphOp::ReadSeekable { file, offset, len } => {
                 self.check_handoff_read(file.id(), *offset, *len, true)?;
@@ -4430,6 +4801,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             step = next;
         }
         self.release_graph_buffers(key);
+        if let Some(record) = self.graphs.get_mut(key.0, key.1)
+            && let Some(descriptor) = &mut record.descriptor
+            && record.progress.ended() & steps::bit(descriptor.consumer) != 0
+        {
+            drop(descriptor.file.take());
+        }
         let done = self
             .graphs
             .get(key.0, key.1)
@@ -6204,6 +6581,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             *message = event.message;
         }
         Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
+        self.take_graph_descriptor(member, &mut done);
         self.end_change(change, outcome);
         let repeat = member.and_then(|member| member.repeat.map(|at| (member, at)));
         if let Some((member, at)) = repeat {
@@ -6245,6 +6623,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 .and_then(|fd| crate::options::apply_connect(borrow_descriptor(fd), setup));
             if let Err(error) = applied {
                 *outcome = TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain };
+            }
+        }
+    }
+
+    fn take_graph_descriptor(&mut self, member: Option<Member>, done: &mut Done<S>) {
+        let Some(member) = member else { return };
+        let Some(record) = self.graphs.get_mut(member.graph.0, member.graph.1) else { return };
+        let Some(descriptor) = &mut record.descriptor else { return };
+        if member.node == descriptor.producer
+            && let Done::OpenAt { file, .. } = done
+        {
+            let file = file.take();
+            if record.progress.ended() & steps::bit(descriptor.consumer) == 0 {
+                descriptor.file = file;
             }
         }
     }
@@ -7038,11 +7430,13 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Read { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Read { target, buf: raw(buf, Flow::In)?, offset }
         }
         SyscallOp::Write { target, ref buf, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Write { target, buf: raw(buf, Flow::Out)?, offset }
         }
         SyscallOp::ReadDirect { target, ref buf, offset } => {
@@ -7054,11 +7448,13 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::Readv { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Readv { target, bufs: raw_bufs(bufs, Flow::In)?, offset }
         }
         SyscallOp::Writev { target, ref bufs, offset } => {
             let target = resolve(files, target)?;
             reject_direct(target)?;
+            let offset = offset.map(file_offset).transpose()?;
             Request::Writev { target, bufs: raw_bufs(bufs, Flow::Out)?, offset }
         }
         SyscallOp::ReadvDirect { target, ref bufs, offset } => {
@@ -7497,6 +7893,7 @@ fn vectored_member_meta<'e, S: KernelSource>(
             offset,
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
         GraphOp::StreamItem { .. }
+        | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. }
         | GraphOp::WriteSeekable { .. }
@@ -7658,7 +8055,41 @@ fn node_splice_flags<S: KernelSource>(
                 Medium::Other => (false, false),
             }
         }
-        GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => (false, false),
+        GraphOp::ReadOpened { .. } | GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => {
+            (false, false)
+        }
+    }
+}
+
+/// An open with a typed descriptor output must have exactly one consumer.
+fn graph_descriptor_plan<S: KernelSource>(
+    graph: &OpGraph<'_, S>,
+    planned: &PlannedGraph,
+) -> Result<Option<GraphDescriptor>, Error> {
+    let mut producer = None;
+    let mut consumer = None;
+    let invalid = || Error::new(ErrorKind::InvalidInput);
+    for (idx, (shape, op)) in graph.shape().nodes().iter().zip(graph.ops()).enumerate() {
+        let slot = if shape.output_port == crate::graph::Port::Seekable {
+            &mut producer
+        } else if matches!(op, GraphOp::ReadOpened { .. }) {
+            &mut consumer
+        } else {
+            continue;
+        };
+        let Some(OutcomeTarget::Direct(index)) = planned.outcome_map().get(idx) else {
+            return Err(invalid());
+        };
+        if slot.replace(usize::from(*index)).is_some() {
+            return Err(invalid());
+        }
+    }
+    match (producer, consumer) {
+        (None, None) => Ok(None),
+        (Some(producer), Some(consumer)) => {
+            Ok(Some(GraphDescriptor { producer, consumer, file: None }))
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -7791,7 +8222,10 @@ fn record_buffer_holder<S: KernelSource>(
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
-        GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. } | GraphOp::Syscall(_) => {}
+        GraphOp::ReadOpened { .. }
+        | GraphOp::WriteSeekable { .. }
+        | GraphOp::SendSequential { .. }
+        | GraphOp::Syscall(_) => {}
     }
 }
 
@@ -8034,6 +8468,7 @@ const fn handoff_in_end<'e, S: KernelSource>(
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
+        | GraphOp::ReadOpened { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. } => None,
     }
@@ -8047,6 +8482,7 @@ const fn handoff_out_end<'e, S: KernelSource>(
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
+        | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
         | GraphOp::RecvSequential { .. } => None,
     }
@@ -8325,7 +8761,7 @@ struct ChainCandidate<'a> {
 fn chain_candidate<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
-    graphs: &Slots<GraphRecord>,
+    graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     slots: &Slots<Flight<'_, S>>,
@@ -8420,7 +8856,7 @@ fn planned_bounce_plan<S: KernelSource>(
 fn start_node_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
-    graphs: &Slots<GraphRecord>,
+    graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
     has_copy: bool,
@@ -8445,6 +8881,26 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::StreamItem { .. }) => Err(Error::new(ErrorKind::Unsupported)),
+        PlannedOp::Direct(GraphOp::ReadOpened { offset, buf }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let file = graphs
+                .get(member.graph.0, member.graph.1)
+                .and_then(|record| record.descriptor.as_ref())
+                .filter(|descriptor| descriptor.consumer == member.node)
+                .and_then(|descriptor| descriptor.file.as_ref())
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let descriptor = core::cfg_select! {
+                unix => { std::os::fd::AsFd::as_fd(file) }
+                windows => { file.as_handle() }
+            };
+            let request = Request::Read {
+                target: Target { descriptor, registered: None },
+                buf: raw(buf, Flow::In)?,
+                offset: Some(offset.get()),
+            };
+            let expect = Expect::of(&request);
+            Ok((request, expect))
+        }
         PlannedOp::Direct(GraphOp::ReadSeekable { file, offset, len }) => {
             let request =
                 graph_read_request(files, graphs, member, file.id(), Some(*offset), true, *len)?;
@@ -8621,6 +9077,7 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
     match op {
         PlannedOp::Direct(GraphOp::Syscall(sys_op)) => Held::submit(sys_op),
         PlannedOp::Vectored { op, carrier } => Held::submit_vectored(op, carrier),
+        PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Held::Read(buf.submit()),
         PlannedOp::Direct(GraphOp::ReadSeekable { .. }) => Held::HandoffRead,
         PlannedOp::Direct(GraphOp::StreamItem { .. } | GraphOp::RecvSequential { .. }) => {
             Held::HandoffRecv
@@ -8641,7 +9098,10 @@ fn handoff_producer_len<S: KernelSource>(
         Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
         Some(GraphOp::StreamItem { .. }) => u32::try_from(stream_buffer_size).unwrap_or(u32::MAX),
         Some(
-            GraphOp::Syscall(_) | GraphOp::WriteSeekable { .. } | GraphOp::SendSequential { .. },
+            GraphOp::Syscall(_)
+            | GraphOp::ReadOpened { .. }
+            | GraphOp::WriteSeekable { .. }
+            | GraphOp::SendSequential { .. },
         )
         | None => 0,
     }
@@ -8744,7 +9204,7 @@ fn medium(target: Target<'_>) -> Medium {
 ///
 /// [`ErrorKind::InvalidInput`] past `i64::MAX`, which would turn negative.
 fn file_offset(offset: u64) -> Result<u64, Error> {
-    i64::try_from(offset).map(|_| offset).map_err(|_| Error::new(ErrorKind::InvalidInput))
+    crate::op::FileOffset::new(offset).map(crate::op::FileOffset::get)
 }
 
 /// Marks the granules an accepted change of them changes.
@@ -9095,7 +9555,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     /// How the primary holds a registered file.
-    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<crate::sys::Attachment> {
+    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<Attachment> {
         let id = id.into();
         self.files.get(id.index, id.generation).map(|registered| registered.attachment)
     }

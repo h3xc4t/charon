@@ -787,6 +787,68 @@ impl<'fd> From<std::os::windows::io::BorrowedSocket<'fd>> for TargetDescriptor<'
     }
 }
 
+/// An explicit byte offset representable by each native file API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileOffset(u64);
+
+impl FileOffset {
+    /// Check that `bytes` fits in a signed 64-bit file offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] above `i64::MAX`.
+    pub const fn new(bytes: u64) -> Result<Self, Error> {
+        if bytes > i64::MAX.cast_unsigned() {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The checked byte offset.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Where a typed read or write starts.
+///
+/// A sequential target has no explicit file offset.
+///
+/// ```compile_fail,E0308
+/// use charon::{op::{FileOffset, IoPosition}, resource::{Registered, Sequential}};
+///
+/// fn position(stream: Registered<'_, Sequential>, offset: FileOffset) -> IoPosition<'_> {
+///     IoPosition::At { file: stream, offset }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoPosition<'e> {
+    /// At a seekable file's explicit offset, without moving its cursor.
+    At {
+        /// Registered seekable file.
+        file: Registered<'e, Seekable>,
+        /// Checked byte offset.
+        offset: FileOffset,
+    },
+    /// At a seekable file's current cursor, which advances with the transfer.
+    Current(Registered<'e, Seekable>),
+    /// At a stream's current sequential position.
+    Sequential(Registered<'e, Sequential>),
+}
+
+impl<'e> IoPosition<'e> {
+    const fn parts(self) -> (TargetDescriptor<'e, 'static>, Option<u64>) {
+        match self {
+            Self::At { file, offset } => {
+                (TargetDescriptor::Registered(file.id()), Some(offset.get()))
+            }
+            Self::Current(file) => (TargetDescriptor::Registered(file.id()), None),
+            Self::Sequential(stream) => (TargetDescriptor::Registered(stream.id()), None),
+        }
+    }
+}
+
 /// One end of a [`SyscallOp::Transfer`]: what the bytes come from or go
 /// to. A descriptor end is registered, and its kind picks the route;
 /// only a [`Seekable`] has an offset.
@@ -820,6 +882,37 @@ pub enum Endpoint<'e, S: KernelSource> {
 }
 
 impl<'e, S: KernelSource> Endpoint<'e, S> {
+    /// Name an explicit position in a registered seekable file.
+    #[must_use]
+    pub const fn at(file: Registered<'e, Seekable>, offset: FileOffset) -> Self {
+        Self::Seekable { file, offset: offset.get() }
+    }
+
+    fn mapped<'b>(
+        &self,
+        map: &impl Fn(ResourceId<'e>) -> Option<ResourceId<'b>>,
+    ) -> Result<Option<Endpoint<'b, S>>, Branded> {
+        match *self {
+            Self::Buffer(_) => Ok(None),
+            Self::Seekable { file, offset } => map(file.id())
+                .map(|id| Some(Endpoint::Seekable { file: Registered::new(id), offset }))
+                .ok_or(Branded),
+            Self::Sequential(stream) => map(stream.id())
+                .map(|id| Some(Endpoint::Sequential(Registered::new(id))))
+                .ok_or(Branded),
+        }
+    }
+
+    fn rebuild(self, mapped: Option<Endpoint<'_, S>>) -> Endpoint<'_, S> {
+        match (self, mapped) {
+            (Self::Buffer(buf), None) => Endpoint::Buffer(buf),
+            (Self::Seekable { .. } | Self::Sequential(_), Some(end)) => end,
+            (Self::Buffer(_), Some(_)) | (Self::Seekable { .. } | Self::Sequential(_), None) => {
+                invalid_endpoint_map()
+            }
+        }
+    }
+
     /// The registered descriptor this end names, if any.
     const fn registration(&self) -> Option<ResourceId<'e>> {
         match self {
@@ -828,6 +921,12 @@ impl<'e, S: KernelSource> Endpoint<'e, S> {
             Self::Sequential(stream) => Some(stream.id()),
         }
     }
+}
+
+#[cold]
+#[expect(clippy::panic, reason = "endpoint mapping was validated before either end was moved")]
+fn invalid_endpoint_map() -> ! {
+    panic!("registered endpoint missing its validated mapping")
 }
 
 /// An operation, with everything the kernel needs to run it.
@@ -845,7 +944,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
-        /// File offset, or `None` for the current position (required for
+        /// File offset up to `i64::MAX`, or `None` for the current position (required for
         /// pipes and sockets). A backend that cannot honour `None` for a
         /// seekable file (Windows completion ports keep no file position)
         /// rejects the operation rather than pick an offset.
@@ -865,7 +964,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The bytes to write.
         buf: IoBuf<S, Unsubmitted>,
-        /// File offset, or `None` for the current position.
+        /// File offset up to `i64::MAX`, or `None` for the current position.
         offset: Option<u64>,
     },
     /// Direct (unbuffered) read of up to `buf.capacity()` bytes from a
@@ -918,7 +1017,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// Where the bytes go, filled from first to last.
         bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-        /// File offset, or `None` for the current position (required for
+        /// File offset up to `i64::MAX`, or `None` for the current position (required for
         /// pipes and sockets).
         offset: Option<u64>,
     },
@@ -932,7 +1031,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The buffers to write, drained from first to last.
         bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
-        /// File offset, or `None` for the current position.
+        /// File offset up to `i64::MAX`, or `None` for the current position.
         offset: Option<u64>,
     },
     /// Vectored direct (unbuffered) read sequentially into up to [`MAX_IOV`]
@@ -1685,9 +1784,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// This operation then completes with zero; if the bounded operation
     /// finishes first, this one is cancelled instead.
     ///
-    /// Only valid in [`Engine::submit_chain`](crate::engine::Engine::submit_chain),
-    /// directly after the operation it bounds; anywhere else it is
-    /// rejected with [`ErrorKind::InvalidInput`].
+    /// Both chain entry points use the native route for this operation:
+    /// [`Engine::submit_chain`](crate::engine::Engine::submit_chain) and
+    /// [`Engine::submit_portable_chain`](crate::engine::Engine::submit_portable_chain).
+    /// A link timeout must follow the operation it bounds, or admission
+    /// returns [`ErrorKind::InvalidInput`].
     /// The operations after it in the chain start once the bounded one
     /// succeeds in time. io_uring only.
     ///
@@ -1789,14 +1890,14 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
 }
 
-/// `target` under another engine's brand, if it names no registered
-/// descriptor.
-const fn unbranded<'b, 'fd>(
-    target: TargetDescriptor<'_, 'fd>,
+/// Rebrand the target if its registered descriptor has a mapping.
+fn mapped_target<'e, 'b, 'fd>(
+    target: TargetDescriptor<'e, 'fd>,
+    map: &impl Fn(ResourceId<'e>) -> Option<ResourceId<'b>>,
 ) -> Option<TargetDescriptor<'b, 'fd>> {
     match target {
         TargetDescriptor::Borrowed(descriptor) => Some(TargetDescriptor::Borrowed(descriptor)),
-        TargetDescriptor::Registered(_) => None,
+        TargetDescriptor::Registered(id) => map(id).map(TargetDescriptor::Registered),
     }
 }
 
@@ -1812,17 +1913,110 @@ const fn registered<'e>(target: Option<TargetDescriptor<'e, '_>>) -> Option<Reso
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Branded;
 
-/// `dir` under another engine's brand, if it names no registered
-/// directory.
-const fn unbranded_dir<'b, 'fd>(
-    dir: Option<DirectoryDescriptor<'_, 'fd>>,
+/// Rebrand the directory if its registration has a mapping.
+fn mapped_dir<'e, 'b, 'fd>(
+    dir: Option<DirectoryDescriptor<'e, 'fd>>,
+    map: &impl Fn(ResourceId<'e>) -> Option<ResourceId<'b>>,
 ) -> Result<Option<DirectoryDescriptor<'b, 'fd>>, Branded> {
     match dir {
         None => Ok(None),
         Some(DirectoryDescriptor::Borrowed(descriptor)) => {
             Ok(Some(DirectoryDescriptor::Borrowed(descriptor)))
         }
-        Some(DirectoryDescriptor::Registered(_)) => Err(Branded),
+        Some(DirectoryDescriptor::Registered(directory)) => map(directory.id())
+            .map(|id| Some(DirectoryDescriptor::Registered(Registered::new(id))))
+            .ok_or(Branded),
+    }
+}
+
+impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
+    /// Build a buffered read with a typed registered position.
+    #[must_use]
+    pub const fn read(position: IoPosition<'e>, buf: IoBuf<S, Unsubmitted>) -> Self {
+        let (target, offset) = position.parts();
+        Self::Read { target, buf, offset }
+    }
+
+    /// Build a buffered write with a typed registered position.
+    #[must_use]
+    pub const fn write(position: IoPosition<'e>, buf: IoBuf<S, Unsubmitted>) -> Self {
+        let (target, offset) = position.parts();
+        Self::Write { target, buf, offset }
+    }
+
+    /// Build a vectored read with a typed registered position.
+    #[must_use]
+    pub const fn readv(
+        position: IoPosition<'e>,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        let (target, offset) = position.parts();
+        Self::Readv { target, bufs, offset }
+    }
+
+    /// Build a vectored write with a typed registered position.
+    #[must_use]
+    pub const fn writev(
+        position: IoPosition<'e>,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        let (target, offset) = position.parts();
+        Self::Writev { target, bufs, offset }
+    }
+    /// Build a [`ReadDirect`](Self::ReadDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn read_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+    ) -> Self {
+        Self::ReadDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            buf,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`WriteDirect`](Self::WriteDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn write_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        buf: IoBuf<S, Unsubmitted>,
+    ) -> Self {
+        Self::WriteDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            buf,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`ReadvDirect`](Self::ReadvDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn readv_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        Self::ReadvDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            bufs,
+            offset: offset.get(),
+        }
+    }
+
+    /// Build a [`WritevDirect`](Self::WritevDirect) with a checked seekable offset.
+    #[must_use]
+    pub const fn writev_direct(
+        file: Registered<'e, Seekable>,
+        offset: FileOffset,
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+    ) -> Self {
+        Self::WritevDirect {
+            target: TargetDescriptor::Registered(file.id()),
+            bufs,
+            offset: offset.get(),
+        }
     }
 }
 
@@ -1830,178 +2024,195 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
     /// The same operation under the brand `'b`, if it names nothing of
     /// its engine: no registered descriptor and no reservation's range.
     /// Otherwise hands it back unchanged.
-    #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
     pub(crate) fn rebrand<'b>(self) -> Result<SyscallOp<'b, 'fd, S>, Self> {
+        self.rebrand_with(|_| None)
+    }
+
+    /// Rebind registered operands. Any unmapped registration or reservation
+    /// returns the original operation.
+    #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
+    pub(crate) fn rebrand_with<'b>(
+        self,
+        map: impl Fn(ResourceId<'e>) -> Option<ResourceId<'b>>,
+    ) -> Result<SyscallOp<'b, 'fd, S>, Self> {
         Ok(match self {
             Self::Read { target, buf, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Read { target, buf, offset });
                 };
                 SyscallOp::Read { target: t, buf, offset }
             }
             Self::Write { target, buf, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Write { target, buf, offset });
                 };
                 SyscallOp::Write { target: t, buf, offset }
             }
             Self::ReadDirect { target, buf, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::ReadDirect { target, buf, offset });
                 };
                 SyscallOp::ReadDirect { target: t, buf, offset }
             }
             Self::WriteDirect { target, buf, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::WriteDirect { target, buf, offset });
                 };
                 SyscallOp::WriteDirect { target: t, buf, offset }
             }
             Self::Readv { target, bufs, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Readv { target, bufs, offset });
                 };
                 SyscallOp::Readv { target: t, bufs, offset }
             }
             Self::Writev { target, bufs, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Writev { target, bufs, offset });
                 };
                 SyscallOp::Writev { target: t, bufs, offset }
             }
             Self::ReadvDirect { target, bufs, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::ReadvDirect { target, bufs, offset });
                 };
                 SyscallOp::ReadvDirect { target: t, bufs, offset }
             }
             Self::WritevDirect { target, bufs, offset } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::WritevDirect { target, bufs, offset });
                 };
                 SyscallOp::WritevDirect { target: t, bufs, offset }
             }
             Self::Recv { target, buf } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Recv { target, buf }) };
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::Recv { target, buf });
+                };
                 SyscallOp::Recv { target: t, buf }
             }
             Self::Send { target, buf } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::Send { target, buf });
+                };
                 SyscallOp::Send { target: t, buf }
             }
             Self::RecvMsg { target, bufs, control } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RecvMsg { target, bufs, control });
                 };
-                SyscallOp::RecvMsg { target, bufs, control }
+                SyscallOp::RecvMsg { target: t, bufs, control }
             }
             Self::SendMsg { target, bufs, destination, packet_info } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsg { target, bufs, destination, packet_info });
                 };
-                SyscallOp::SendMsg { target, bufs, destination, packet_info }
+                SyscallOp::SendMsg { target: t, bufs, destination, packet_info }
             }
             Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
                 };
-                SyscallOp::SendMsgZeroCopy { target, bufs, destination, packet_info }
+                SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
             }
             Self::SendZeroCopy { target, buf } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendZeroCopy { target, buf });
                 };
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
             Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
             Self::Accept { target, setup } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Accept { target, setup });
                 };
                 SyscallOp::Accept { target: t, setup }
             }
             Self::Connect { target, address } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Connect { target, address });
                 };
                 SyscallOp::Connect { target: t, address }
             }
             Self::ConnectWithSetup { target, address, setup } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::ConnectWithSetup { target, address, setup });
                 };
                 SyscallOp::ConnectWithSetup { target: t, address, setup }
             }
             Self::Bind { target, address } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Bind { target, address }) };
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::Bind { target, address });
+                };
                 SyscallOp::Bind { target: t, address }
             }
             Self::Listen { target, backlog } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Listen { target, backlog });
                 };
                 SyscallOp::Listen { target: t, backlog }
             }
             Self::Shutdown { target, how } => {
-                let Some(t) = unbranded(target) else { return Err(Self::Shutdown { target, how }) };
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::Shutdown { target, how });
+                };
                 SyscallOp::Shutdown { target: t, how }
             }
             Self::WatchVnode { target, events } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::WatchVnode { target, events });
                 };
                 SyscallOp::WatchVnode { target: t, events }
             }
             Self::OpenAt { dir, path, access, disposition, setup } => {
-                let Ok(d) = unbranded_dir(dir) else {
+                let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::OpenAt { dir, path, access, disposition, setup });
                 };
                 SyscallOp::OpenAt { dir: d, path, access, disposition, setup }
             }
             Self::Close { descriptor } => SyscallOp::Close { descriptor },
             Self::Statx { dir, path, symlinks, buf } => {
-                let Ok(d) = unbranded_dir(dir) else {
+                let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::Statx { dir, path, symlinks, buf });
                 };
                 SyscallOp::Statx { dir: d, path, symlinks, buf }
             }
             Self::MkdirAt { dir, path } => {
-                let Ok(d) = unbranded_dir(dir) else { return Err(Self::MkdirAt { dir, path }) };
+                let Ok(d) = mapped_dir(dir, &map) else { return Err(Self::MkdirAt { dir, path }) };
                 SyscallOp::MkdirAt { dir: d, path }
             }
             Self::UnlinkAt { dir, path, kind } => {
-                let Ok(d) = unbranded_dir(dir) else {
+                let Ok(d) = mapped_dir(dir, &map) else {
                     return Err(Self::UnlinkAt { dir, path, kind });
                 };
                 SyscallOp::UnlinkAt { dir: d, path, kind }
             }
             Self::RenameAt { from_dir, from, to_dir, to } => {
-                let (Ok(f), Ok(t)) = (unbranded_dir(from_dir), unbranded_dir(to_dir)) else {
+                let (Ok(f), Ok(t)) = (mapped_dir(from_dir, &map), mapped_dir(to_dir, &map)) else {
                     return Err(Self::RenameAt { from_dir, from, to_dir, to });
                 };
                 SyscallOp::RenameAt { from_dir: f, from, to_dir: t, to }
             }
             Self::FsSync { target, data_only } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::FsSync { target, data_only });
                 };
                 SyscallOp::FsSync { target: t, data_only }
             }
             Self::RawFcntl { target, call } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RawFcntl { target, call });
                 };
                 SyscallOp::RawFcntl { target: t, call }
             }
             Self::RawIoctl { target, call } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RawIoctl { target, call });
                 };
                 SyscallOp::RawIoctl { target: t, call }
             }
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(call) => {
-                let Some(target) = unbranded(call.target) else {
+                let Some(target) = mapped_target(call.target, &map) else {
                     return Err(Self::DeviceIoControl(call));
                 };
                 SyscallOp::DeviceIoControl(crate::hazmat::DeviceControl {
@@ -2011,43 +2222,50 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 })
             }
             Self::RawUringCmd { target, cmd, buf } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RawUringCmd { target, cmd, buf });
                 };
                 SyscallOp::RawUringCmd { target: t, cmd, buf }
             }
             Self::Fallocate { target, offset, len, mode } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Fallocate { target, offset, len, mode });
                 };
                 SyscallOp::Fallocate { target: t, offset, len, mode }
             }
             Self::Splice { from, from_offset, to, to_offset, len } => {
-                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                let (Some(f), Some(t)) = (mapped_target(from, &map), mapped_target(to, &map))
+                else {
                     return Err(Self::Splice { from, from_offset, to, to_offset, len });
                 };
                 SyscallOp::Splice { from: f, from_offset, to: t, to_offset, len }
             }
             Self::Tee { from, to, len } => {
-                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                let (Some(f), Some(t)) = (mapped_target(from, &map), mapped_target(to, &map))
+                else {
                     return Err(Self::Tee { from, to, len });
                 };
                 SyscallOp::Tee { from: f, to: t, len }
             }
             Self::CopyFileRange { from, from_offset, to, to_offset, len } => {
-                let (Some(f), Some(t)) = (unbranded(from), unbranded(to)) else {
+                let (Some(f), Some(t)) = (mapped_target(from, &map), mapped_target(to, &map))
+                else {
                     return Err(Self::CopyFileRange { from, from_offset, to, to_offset, len });
                 };
                 SyscallOp::CopyFileRange { from: f, from_offset, to: t, to_offset, len }
             }
-            Self::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), len } => {
-                SyscallOp::Transfer { from: Endpoint::Buffer(from), to: Endpoint::Buffer(to), len }
+            Self::Transfer { from, to, len } => {
+                let (Ok(mapped_from), Ok(mapped_to)) = (from.mapped(&map), to.mapped(&map)) else {
+                    return Err(Self::Transfer { from, to, len });
+                };
+                SyscallOp::Transfer {
+                    from: from.rebuild(mapped_from),
+                    to: to.rebuild(mapped_to),
+                    len,
+                }
             }
             Self::MemAdvise { buf, advice } => SyscallOp::MemAdvise { buf, advice },
-            // A registered end is its engine's, as is a reservation's
-            // range.
-            op @ (Self::Transfer { .. }
-            | Self::VmCommit { .. }
+            op @ (Self::VmCommit { .. }
             | Self::VmDecommit { .. }
             | Self::MemMap { .. }
             | Self::MemUnmap { .. }) => return Err(op),
@@ -2339,7 +2557,8 @@ pub enum Done<S: KernelSource> {
     /// The opened file, or `None` if the operation failed or was cancelled
     /// before opening it, and the path, for reuse.
     OpenAt {
-        /// The new descriptor.
+        /// The new descriptor, or `None` on failure, cancellation before
+        /// creation, or a graph-owned handoff from `OpBuilder::open_seekable`.
         file: Option<OwnedDescriptor>,
         /// The path.
         path: KernelPath,

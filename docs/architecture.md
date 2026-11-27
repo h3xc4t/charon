@@ -23,6 +23,22 @@ names its exceptions and the caller's obligations in [Operating-system quirks](q
 | P9 | Kernel associations require explicit registration, including Windows pipes and sockets attached to an IOCP; unregistering removes the association. |
 | P10 | Execute the requested semantics, including the mechanism when named. Reject incompatible inputs and unavailable routes. Any weaker route requires an explicit opt-in. |
 
+### File positions
+
+Use `IoPosition::At` with a registered seekable descriptor and a checked
+`FileOffset` for explicit reads and writes. These operations leave the
+file cursor unchanged. Use `Endpoint::at` for Transfer and a checked
+`FileOffset` for direct I/O. Direct I/O validates alignment at submission. `IoPosition::Current` and `IoPosition::Sequential`
+request the backend's current-position semantics. A backend may refuse
+a seekable cursor it cannot honor.
+
+Buffered legacy variants also validate explicit offsets at admission.
+Values above `i64::MAX` are refused in immediate, staged, linked and
+graph submission. In particular, an explicit value cannot become
+io_uring's current-position sentinel. Staging leaves the cursor untouched.
+Linked operations that use the cursor observe the preceding links'
+position updates when the backend supports linked execution.
+
 ### Outcomes and limits
 
 `TerminalOutcome` distinguishes success, cancellation and failure. Preserve the
@@ -54,7 +70,10 @@ driver state by slot and validate its generation on every completion.
 `submit` starts work eagerly. Reserve a slot before offering work. A driver
 may decline only before any side effect. Backpressure from a full driver
 returns the operation. `queue`, `flush` and `submit_chain` batch operations
-that carry no short descriptor borrow. `reap` collects completions and
+that carry no short descriptor borrow. `submit_portable_chain` uses the
+bounded graph scheduler across active backends, with native link deadlines
+where available. A failure, cancellation or short transfer that requires a
+full result ends later operations. `reap` collects completions and
 `wait` also blocks. `Remote` wakes the engine across threads. Workers post
 results before notifying, and the engine resets the notifier before draining.
 
@@ -154,10 +173,25 @@ Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
 capabilities, offset semantics and any blocking-mode change. The final
 registration restores the original mode when required. Tickets and VM IDs
-also carry the brand. Detach/adopt moves an eligible registered descriptor or
-portable unsubmitted operation between engines. A detached descriptor retains
-its mode claim until adoption or drop. Cross-process descriptor passing has
-separate ownership and transport requirements. See [sockets](sockets.md).
+also carry the brand. A parcel moves a registered descriptor, a portable
+unsubmitted operation, or both. An operation bundle moves one registration.
+A pair moves two distinct registrations. io_uring can clear two fixed slots.
+If a later update fails, each cleared registration keeps its ID and uses its
+ordinary descriptor. Readiness adoption counts both claims, then can change
+flags on two sockets. If the second change fails, the first is undone; a
+failed undo leaves its claim with the refused parcel. Duplicate descriptors
+share a flag change where the kernel exposes an exact socket identity. IOCP pair
+handoff associates or dissociates both handles. If the second association
+fails, the first is dissociated; if that fails, the refused handle stays
+bound to this port and no IOCP engine can adopt it. If the second
+dissociation fails, the first is re-associated or else stays on the pool
+route. Detach refusal returns
+the operation and preserves both registrations. Adoption refusal returns
+the complete parcel. Success registers the
+descriptors and rebinds the operation for the caller to submit. A detached
+descriptor retains its mode claim until adoption or drop. Cross-process
+descriptor passing has separate ownership and transport requirements. See
+[sockets](sockets.md).
 
 ## Transfers and platform operations
 
@@ -238,6 +272,14 @@ properties for copy/splice fusion and compatible vectored chains. Map fused
 byte counts and outcomes back to each original node. Preserve Inline priority
 and split io_uring links at the supported chain length.
 
+An operation graph can hand one descriptor from `OpBuilder::open_seekable`
+to `OpBuilder::read_opened`. The open uses read-only cached access. The
+graph owns the descriptor through the read's terminal event, and the open
+completion returns the path. A failed open cancels the dependent read and
+returns its buffer. If the reader ends before the open, close the descriptor
+when the open completes. Descriptor edges wait for userspace completion
+before the consumer can enter a backend.
+
 Accept and receive streams keep a slot until the terminal event. io_uring uses
 multishot requests and provided buffer rings where supported. Other supported
 routes re-arm single-shot requests. Return each receive buffer to its ring or
@@ -277,7 +319,7 @@ commands.
   support, move-on-success ownership, Windows handle adoption and truncated
   ancillary data. Verify kqueue identity keys for non-IP families beyond the
   tested Unix-domain sockets.
-- Complete typed offsets for descriptor operations, bundled operation/resource
+- Complete bundled operation/resource
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
   IoRing. Each new route must meet the same admission and completion contract.

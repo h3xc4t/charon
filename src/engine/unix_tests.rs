@@ -1925,6 +1925,593 @@ fn detach_refuses_and_leaves_the_registration() {
     }
 }
 
+/// A blocked detach returns the source operation. A rejected adoption
+/// keeps the bundle available for another engine and submission.
+#[test]
+fn descriptor_bundle_survives_rejection_and_moves_between_threads() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+    for backends in ALL {
+        let bundle = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let file = scratch_file();
+            assert_eq!(rustix::io::pwrite(&file, b"data", 0).expect("seed"), 4);
+            let descriptor = engine.register_as::<Seekable>(file).expect("register");
+            let offset = FileOffset::new(0).expect("file offset");
+            let op = SyscallOp::read(
+                IoPosition::At { file: descriptor, offset },
+                IoBuf::new(Heap::new(4)),
+            );
+            let _ticket = engine.submit(read_op(descriptor.into(), 4)).expect("submit");
+            let rejected = engine.detach_bundle(&PCB, descriptor, op).expect_err("unreaped read");
+            assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+            assert_eq!(rejected.op.registrations(), [Some(descriptor.id()), None]);
+            let _ = only(engine);
+            engine.detach_bundle(&PCB, descriptor, rejected.op).expect("detach")
+        })
+        .expect("source engine");
+
+        thread::scope(|threads| {
+            threads
+                .spawn(move || {
+                    let bundle = Engine::<Heap>::scope(&OTHER, &config(backends), |engine| {
+                        let (error, bundle) =
+                            engine.adopt_bundle(bundle).expect_err("different block");
+                        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                        bundle
+                    })
+                    .expect("wrong destination engine");
+                    Engine::<Heap>::scope(
+                        &PCB,
+                        &config(backends).with_registered_files(1),
+                        |engine| {
+                            let filler = engine.register(scratch_file()).expect("register filler");
+                            let (error, bundle) =
+                                engine.adopt_bundle(bundle).expect_err("full table");
+                            assert_eq!(error.kind(), ErrorKind::Busy);
+                            drop(engine.unregister(filler).expect("remove filler"));
+
+                            let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                            let descriptor = adopted.descriptor.id();
+                            assert_ne!(descriptor, filler.id());
+                            assert_eq!(adopted.op.registrations(), [Some(descriptor), None]);
+                            let _ticket = engine.submit(adopted.op).expect("submit rebound read");
+                            let completion = only(engine);
+                            assert_eq!(completion.outcome, TerminalOutcome::Completed(4));
+                            let Done::Read(buf) = completion.done else {
+                                panic!("expected read buffer");
+                            };
+                            assert_eq!(buf.as_slice(), b"data");
+                        },
+                    )
+                    .expect("destination engine");
+                })
+                .join()
+                .expect("destination thread");
+        });
+    }
+}
+
+/// Two operands may share a registration. Distinct registrations stay
+/// with the source, with the operation intact.
+#[test]
+fn descriptor_bundle_requires_one_unique_registration() {
+    use crate::resource::Seekable;
+
+    let bundle = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("register");
+        let other = engine.register_as::<Seekable>(scratch_file()).expect("register other");
+        let copy = |to| SyscallOp::CopyFileRange {
+            from: file.into(),
+            from_offset: Some(0),
+            to,
+            to_offset: Some(4),
+            len: 4,
+        };
+        let rejected =
+            engine.detach_bundle(&PCB, file, copy(other.into())).expect_err("two registrations");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rejected.op.registrations(), [Some(other.id()), Some(file.id())]);
+        drop(engine.unregister(other).expect("unregister other"));
+        engine
+            .detach_bundle(&PCB, file, copy(file.into()))
+            .expect("both operands use one registration")
+    })
+    .expect("source engine");
+    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let adopted = engine.adopt_bundle(bundle).expect("adopt");
+        let id = adopted.descriptor.id();
+        assert_eq!(adopted.op.registrations(), [Some(id), Some(id)]);
+    })
+    .expect("destination engine");
+}
+
+/// The open's completion carries the path. Only its dependent read
+/// can use the descriptor, and the graph releases it at read completion.
+#[test]
+fn graph_descriptor_opens_and_reads_at_an_explicit_offset() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("graph-open");
+        std::fs::write(scratch.path.join("data"), b"graph").expect("seed source");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(Some(dir.into()), path("data"), &[]).expect("open node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(1).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_eq!(opened.outcome, TerminalOutcome::Completed(0));
+        core::assert_matches!(opened.done, Done::OpenAt { file: None, path } if path.as_c_str() == c"data");
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Completed(4));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.as_slice() == b"raph");
+        assert!(engine.graphs.is_empty());
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// An invalid graph gives all operands back. An accepted graph whose open
+/// fails cancels the dependent read and returns its buffer without writes.
+#[test]
+fn graph_descriptor_refuses_fanout_and_propagates_open_failure() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&ALL, |engine| {
+        let scratch = Scratch::new("graph-open-failure");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let offset = FileOffset::new(0).expect("offset");
+        let bad = OpGraph::build(|build| {
+            let file =
+                build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
+            for cap in [4, 8] {
+                build
+                    .read_opened(file, offset, IoBuf::new(Heap::new(cap)), &[])
+                    .expect("read node");
+            }
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let rejected = engine.submit_graph(bad).expect_err("fan-out");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rejected.graph.ops().len(), 3);
+        assert!(engine.reap().is_none());
+
+        let graph = OpGraph::build(|build| {
+            let file =
+                build.open_seekable(Some(dir.into()), path("missing"), &[]).expect("open node");
+            build.read_opened(file, offset, IoBuf::new(Heap::new(4)), &[]).expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_failed(opened.outcome, ErrorKind::NotFound);
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(engine.graphs.is_empty());
+    });
+}
+
+/// Keep the consumer pending after the successful open. Cancelling it
+/// releases the descriptor before an unrelated running node can complete.
+#[test]
+fn graph_descriptor_closes_when_its_pending_consumer_is_cancelled() {
+    use crate::op::FileOffset;
+    use crate::resource::Directory;
+
+    each(&POLLERS, |engine| {
+        let scratch = Scratch::new("graph-open-cancel");
+        std::fs::write(scratch.path.join("data"), b"data").expect("seed source");
+        let dir = engine
+            .register_as::<Directory>(scratch.dir.try_clone().expect("dup"))
+            .expect("register directory");
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let reader = engine.register(reader).expect("register pipe");
+
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(Some(dir.into()), path("data"), &[]).expect("open node");
+            let gate = build.add(read_op(reader.into(), 1), &[]).expect("gate node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(0).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[gate],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let mut tickets = engine.submit_graph(graph).expect("submit");
+        let consumer = tickets.pop().expect("consumer");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        core::assert_matches!(opened.done, Done::OpenAt { file: None, .. });
+        let opened_file = |record: &GraphRecord| {
+            record.descriptor.as_ref().is_some_and(|descriptor| descriptor.file.is_some())
+        };
+        assert!(engine.graphs.iter().any(|(_, _, record)| opened_file(record)));
+        let _ticket = engine.cancel(consumer);
+        let read = only(engine);
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(!engine.graphs.iter().any(|(_, _, record)| opened_file(record)));
+        assert_eq!(rustix::io::write(&writer, b"g").expect("release gate"), 1);
+        assert_eq!(only(engine).cookie, tickets[1].cookie());
+        assert!(engine.graphs.is_empty());
+    });
+}
+
+/// Pair refusal leaves both descriptors in place. Successful adoption
+/// rebinds both endpoints, preserving the operation's operand order.
+#[test]
+fn descriptor_pair_preserves_both_registrations_on_refusal() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+    static OTHER: ProcessControlBlock = ProcessControlBlock::new();
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let from = scratch_file();
+        assert_eq!(rustix::io::pwrite(&from, b"from", 0).expect("seed source"), 4);
+        let from = engine.register_as::<Seekable>(from).expect("source registration");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 4,
+        };
+        let _ticket = engine
+            .submit(SyscallOp::Read {
+                target: from.into(),
+                buf: IoBuf::new(Heap::new(4)),
+                offset: Some(0),
+            })
+            .expect("read");
+        let rejected = engine.detach_pair(&PCB, to, from, op).expect_err("source busy");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        let _ = only(engine);
+        engine.detach_pair(&PCB, to, from, rejected.op).expect("detach both")
+    })
+    .expect("source engine");
+    let pair = Engine::<Heap>::scope(&OTHER, &config(READINESS), |engine| {
+        let rejected = engine.adopt_pair(pair).expect_err("wrong block");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        rejected.pair
+    })
+    .expect("wrong engine");
+
+    Engine::<Heap>::scope(&PCB, &config(READINESS).with_registered_files(2), |engine| {
+        let filler = engine.register(scratch_file()).expect("filler");
+        let rejected = engine.adopt_pair(pair).expect_err("one vacant slot");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(engine.files.available(), 1);
+        drop(engine.unregister(filler).expect("unregister filler"));
+        let adopted = engine.adopt_pair(rejected.pair).expect("retry");
+        assert_ne!(adopted.first.id(), filler.id());
+        let SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, .. },
+            to: Endpoint::Seekable { file: to, .. },
+            ..
+        } = adopted.op
+        else {
+            panic!("expected two rebranded endpoints");
+        };
+        assert_eq!(from, adopted.second);
+        assert_eq!(to, adopted.first);
+
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file: from, offset: 0 },
+                to: Endpoint::Seekable { file: to, offset: 0 },
+                len: 4,
+            };
+            let _ticket = engine.submit(op).expect("transfer");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let _ticket = engine.submit(read_op(to.into(), 4)).expect("read target");
+        } else {
+            let _ticket = engine.submit(read_op(from.into(), 4)).expect("read source");
+        }
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"from");
+    })
+    .expect("destination engine");
+}
+
+/// Readiness adoption makes two distinct blocking sockets nonblocking and
+/// restores each when its registration lets go.
+#[test]
+fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+    let from = stream_socket();
+    let to = stream_socket();
+    let kept = [from.try_clone().expect("duplicate"), to.try_clone().expect("duplicate")];
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Sequential>(from).expect("register source");
+        let to = engine.register_as::<Sequential>(to).expect("register target");
+        engine
+            .detach_pair(
+                &PCB,
+                from,
+                to,
+                SyscallOp::Transfer {
+                    from: Endpoint::Sequential(from),
+                    to: Endpoint::Sequential(to),
+                    len: 1,
+                },
+            )
+            .expect("detach pair")
+    })
+    .expect("pool engine");
+    assert!(kept.iter().all(|socket| !nonblocking(socket)));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("two mode changes");
+        assert!(kept.iter().all(nonblocking));
+        drop(engine.unregister(adopted.first).expect("release source claim"));
+        assert!(!nonblocking(&kept[0]) && nonblocking(&kept[1]));
+        drop(engine.unregister(adopted.second).expect("release target claim"));
+    })
+    .expect("readiness engine");
+    assert!(kept.iter().all(|socket| !nonblocking(socket)));
+}
+
+/// Two registrations of one socket share its one flag change and hold
+/// separate mode counts until both descriptors are released.
+#[test]
+fn descriptor_pair_shares_one_socket_mode_change() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+
+    let socket = stream_socket();
+    let other = socket.try_clone().expect("duplicate");
+    let observer = socket.try_clone().expect("observe original socket");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let first = engine.register_as::<Sequential>(socket).expect("register socket");
+        let second = engine.register_as::<Sequential>(other).expect("register duplicate");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Sequential(first),
+            to: Endpoint::Sequential(second),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, first, second, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    assert!(!nonblocking(&observer));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        if cfg!(target_vendor = "apple") {
+            let rejected = engine.adopt_pair(pair).expect_err("hashed socket identity");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            assert!(engine.files.is_empty());
+            assert!(!nonblocking(&observer));
+            return;
+        }
+        let adopted = engine.adopt_pair(pair).expect("one socket mode change");
+        assert!(nonblocking(&observer));
+        drop(engine.unregister(adopted.first).expect("release first claim"));
+        assert!(nonblocking(&observer));
+        drop(engine.unregister(adopted.second).expect("release second claim"));
+        assert!(!nonblocking(&observer));
+    })
+    .expect("readiness engine");
+}
+
+/// A non-socket sequential descriptor needs no flag change, so it can
+/// travel with the blocking socket in the same pair.
+#[test]
+fn descriptor_pair_adopts_pipe_and_blocking_socket() {
+    use crate::op::Endpoint;
+    use crate::resource::Sequential;
+
+    let (pipe, _writer) = std::io::pipe().expect("pipe");
+    let pipe_observer = pipe.try_clone().expect("observe pipe");
+    let socket = stream_socket();
+    let socket_observer = socket.try_clone().expect("observe socket");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Sequential>(pipe).expect("register pipe");
+        let to = engine.register_as::<Sequential>(socket).expect("register socket");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Sequential(from),
+            to: Endpoint::Sequential(to),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("pipe and socket");
+        assert!(
+            !rustix::fs::fcntl_getfl(&pipe_observer)
+                .expect("pipe flags")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        assert!(nonblocking(&socket_observer));
+        drop(engine.unregister(adopted.second).expect("release socket claim"));
+        assert!(!nonblocking(&socket_observer));
+    })
+    .expect("readiness engine");
+}
+
+/// A readiness destination can take one new mode claim as its final
+/// fallible step and keeps that count until its registration is released.
+#[test]
+fn descriptor_pair_adopts_one_new_mode_claim() {
+    use crate::op::Endpoint;
+    use crate::resource::{Seekable, Sequential};
+
+    let socket = stream_socket();
+    let kept = socket.try_clone().expect("duplicate");
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let file = engine.register_as::<Seekable>(scratch_file()).expect("register file");
+        let socket = engine.register_as::<Sequential>(socket).expect("register socket");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file, offset: 0 },
+            to: Endpoint::Sequential(socket),
+            len: 1,
+        };
+        engine.detach_pair(&PCB, file, socket, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    assert!(!nonblocking(&kept));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("one new mode claim");
+        assert!(nonblocking(&kept));
+        drop(engine.unregister(adopted.second).expect("release mode claim"));
+        assert!(!nonblocking(&kept));
+    })
+    .expect("readiness engine");
+}
+
+/// Fixed-table entries are removed only after both registrations are
+/// known to be idle. The pair can then run on the destination.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_detaches_two_io_uring_fixed_files() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let from = scratch_file();
+        assert_eq!(rustix::io::pwrite(&from, b"x", 0).expect("seed source"), 1);
+        let from = engine.register_as::<Seekable>(from).expect("source");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target");
+        if !matches!(engine.attachment_of(from), Some(Attachment::Fixed(_))) {
+            return None;
+        }
+        assert!(matches!(engine.attachment_of(to), Some(Attachment::Fixed(_))));
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        let pair = engine.detach_pair(&PCB, from, to, op).expect("detach both");
+        assert_eq!(engine.attachment_of(from), None);
+        assert_eq!(engine.attachment_of(to), None);
+        Some(pair)
+    })
+    .expect("io_uring engine");
+    let Some(pair) = pair else { return };
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("adopt both");
+        let _ticket = engine.submit(adopted.op).expect("transfer");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+        let _ticket = engine.submit(read_op(adopted.second.into(), 1)).expect("read target");
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"x");
+    })
+    .expect("destination engine");
+}
+
+/// A real kernel error removing the second fixed slot leaves both
+/// original registrations usable and allows the caller to retry.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_keeps_both_ids_after_second_fixed_file_update_fails() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let seed = |byte| {
+            let file = scratch_file();
+            assert_eq!(rustix::io::pwrite(&file, &[byte], 0).expect("seed file"), 1);
+            file
+        };
+        let from = engine.register_as::<Seekable>(seed(b'a')).expect("source");
+        let to = engine.register_as::<Seekable>(seed(b'b')).expect("target");
+        if !matches!(engine.attachment_of(from), Some(Attachment::Fixed(_))) {
+            return;
+        }
+        let id = to.id();
+        let file = engine.files.get_mut(id.index, id.generation).expect("live target");
+        let actual = core::mem::replace(&mut file.attachment, Attachment::Fixed(i32::MAX));
+        assert!(matches!(actual, Attachment::Fixed(_)));
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        let rejected = engine.detach_pair(&PCB, from, to, op).expect_err("second update refused");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(engine.attachment_of(from), Some(Attachment::Plain));
+        // The rejected native update left the real fixed entry untouched.
+        engine.files.get_mut(id.index, id.generation).expect("live target").attachment = actual;
+        for (id, expected) in [(from, b'a'), (to, b'b')] {
+            let ticket = engine.submit(read_op(id.into(), 1)).expect("read original ID");
+            assert_eq!(engine.backend_of(ticket.cookie()), Some(Backend::LinuxIoUring));
+            core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == [expected]);
+        }
+        drop(engine.detach_pair(&PCB, from, to, rejected.op).expect("retry with original operands"));
+    })
+    .expect("io_uring engine");
+}
+
+/// Pair adoption uses ordinary descriptors even when io_uring has a fixed
+/// table. Both registrations remain usable through a round trip.
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_pair_adopts_into_io_uring_as_ordinary_descriptors() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Seekable>(scratch_file()).expect("source");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+        assert_eq!(engine.active_backends(), URING);
+        let adopted = engine.adopt_pair(pair).expect("adopt pair");
+        assert_eq!(engine.attachment_of(adopted.first), Some(Attachment::Plain));
+        assert_eq!(engine.attachment_of(adopted.second), Some(Attachment::Plain));
+        let _ticket = engine.submit(read_op(adopted.first.into(), 1)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _ticket = engine.submit(read_op(adopted.second.into(), 1)).expect("read");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        drop(engine.unregister(adopted.second).expect("free second slot"));
+        let replacement =
+            engine.register_as::<Seekable>(scratch_file()).expect("fresh registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: adopted.first, offset: 0 },
+            to: Endpoint::Seekable { file: replacement, offset: 0 },
+            len: 1,
+        };
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, replacement, op)
+                .expect("detach with at most one fixed file"),
+        );
+    })
+    .expect("io_uring engine");
+}
+
 /// A refused adoption hands the parcel back intact, to be adopted
 /// later: from an engine on another block, or with a full table.
 #[test]
@@ -4206,3 +4793,55 @@ fn linux_refuses_a_vnode_watch_intact() {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 mod datagram_messages;
+mod typed_offsets;
+
+/// A short positional read succeeds while the following write is cancelled
+/// without effect on its own file.
+#[test]
+fn portable_chain_cancels_followers_after_short_read() {
+    each(&ALL, |engine| {
+        let source = scratch_file();
+        let target = scratch_file();
+        assert_eq!(rustix::io::pwrite(&source, b"x", 0).expect("seed source"), 1);
+        let source_id = engine.register(source).expect("source");
+        let target_id =
+            engine.register(target.try_clone().expect("duplicate target")).expect("target");
+        let tickets = engine
+            .submit_portable_chain([
+                SyscallOp::Read {
+                    target: source_id.into(),
+                    buf: IoBuf::new(Heap::new(2)),
+                    offset: Some(0),
+                },
+                SyscallOp::Write {
+                    target: target_id.into(),
+                    buf: filled(b"never written"),
+                    offset: Some(0),
+                },
+            ])
+            .expect("chain");
+        let done = graph_done(engine, &tickets);
+        assert_eq!(outcomes_of(&done), [TerminalOutcome::Completed(1), SKIPPED]);
+        core::assert_matches!(&done[0].done, Done::Read(buf) if buf.as_slice() == b"x");
+        core::assert_matches!(&done[1].done, Done::Write(buf) if buf.as_slice() == b"never written");
+        assert_eq!(rustix::fs::fstat(&target).expect("stat target").st_size, 0);
+    });
+}
+
+/// A portable chain still uses the native route for a link deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn portable_chain_uses_native_deadline_on_io_uring() {
+    each(&[URING], |engine| {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let reader = engine.register(reader).expect("register pipe");
+        let tickets = engine
+            .submit_portable_chain([
+                read_op(reader.into(), 1),
+                SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
+            ])
+            .expect("native deadline");
+        let done = graph_done(engine, &tickets);
+        assert_eq!(outcomes_of(&done), [SKIPPED, TerminalOutcome::Completed(0)]);
+    });
+}

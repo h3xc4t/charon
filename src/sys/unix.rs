@@ -1583,48 +1583,136 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> Result<(), Error>
     Ok(rustix::fs::fcntl_setfl(fd, flags)?)
 }
 
-/// Makes `descriptor` non-blocking if it is a socket in blocking mode,
-/// for a readiness driver, and counts the registration in `modes` while
-/// charon's change stands: one it made now, or one an earlier
-/// registration of the same socket made. A socket that was non-blocking already,
-/// by nobody's registration, is left alone and not counted.
+#[cfg(any(target_os = "linux", kqueue))]
+#[derive(Debug)]
+struct SocketModeProbe<'fd> {
+    fd: BorrowedFd<'fd>,
+    key: Result<super::modes::SocketKey, Error>,
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[derive(Debug, Clone, Copy)]
+struct SocketModeClaim<'fd> {
+    fd: BorrowedFd<'fd>,
+    key: super::modes::SocketKey,
+    blocking: bool,
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+impl<'fd> SocketModeProbe<'fd> {
+    fn socket(fd: BorrowedFd<'fd>) -> Result<Option<Self>, Error> {
+        let stat = rustix::fs::fstat(fd)?;
+        Ok((FileType::from_raw_mode(stat.st_mode) == FileType::Socket)
+            .then(|| Self { fd, key: socket_key(fd, &stat) }))
+    }
+
+    /// Called under the mode lock. A socket with an unknown identity can
+    /// only be left as it was if it is already nonblocking.
+    fn claim(self, shared: &super::modes::Shared) -> Result<Option<SocketModeClaim<'fd>>, Error> {
+        let blocking = !is_nonblocking(self.fd)?;
+        let key = match self.key {
+            Ok(key) => key,
+            Err(error) if blocking => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        Ok((blocking || shared.listed(key)).then_some(SocketModeClaim {
+            fd: self.fd,
+            key,
+            blocking,
+        }))
+    }
+}
+
+/// Makes a blocking socket nonblocking and counts a mode claim while
+/// Charon's change stands. Other descriptors and independently
+/// nonblocking sockets are left alone.
 ///
 /// # Errors
 ///
-/// If `fstat` or `fcntl` fails, the identity of a blocking socket cannot
-/// be read (`socket_key`), or the count would overflow
-/// ([`ErrorKind::LimitReached`]); nothing is then changed.
+/// If a probe or flag change fails, or the mode claim would overflow.
+/// The mode and its count are unchanged on error.
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn nonblocking_socket(
     fd: BorrowedFd<'_>,
     modes: &super::modes::Lock,
 ) -> Result<super::ModeChange, Error> {
-    let stat = rustix::fs::fstat(fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
-        return Ok(super::ModeChange::Kept);
-    }
-    let key = socket_key(fd, &stat);
-    // The mode is read and changed under the lock, so another engine
-    // cannot restore it between the two.
+    let Some(probe) = SocketModeProbe::socket(fd)? else { return Ok(super::ModeChange::Kept) };
     let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let blocking = !is_nonblocking(fd)?;
-    // Only a blocking socket needs its identity: one whose identity
-    // cannot be read (FreeBSD without `F_KINFO`, a sandbox on macOS)
-    // can never have been listed, so a non-blocking one is kept as is.
-    let key = match key {
-        Ok(key) => key,
-        Err(error) if blocking => return Err(error),
-        Err(_) => return Ok(super::ModeChange::Kept),
-    };
-    if !blocking && !shared.listed(key) {
-        return Ok(super::ModeChange::Kept);
-    }
-    shared.join(key).ok_or(Error::new(ErrorKind::LimitReached))?;
-    if blocking && let Err(error) = set_nonblocking(fd, true) {
-        let _: super::modes::Leave = shared.leave(key);
+    let Some(claim) = probe.claim(&shared)? else { return Ok(super::ModeChange::Kept) };
+    shared.join(claim.key).ok_or(Error::new(ErrorKind::LimitReached))?;
+    if claim.blocking
+        && let Err(error) = set_nonblocking(fd, true)
+    {
+        let _: super::modes::Leave = shared.leave(claim.key);
         return Err(error);
     }
-    Ok(super::ModeChange::Nonblocking(key))
+    Ok(super::ModeChange::Nonblocking(claim.key))
+}
+
+/// Takes both claims together, changing the flags of up to two sockets.
+/// Two descriptors share one flag change on targets with exact socket
+/// identity; Apple refuses equal keys, which may be a hash collision.
+///
+/// # Errors
+///
+/// If a probe or flag change fails, or a claim would overflow. Modes and
+/// counts are unchanged on error, except when undoing the first of two flag
+/// changes fails: that socket stays nonblocking and the returned modes keep
+/// its claim for the caller to release later.
+#[cfg(any(target_os = "linux", kqueue))]
+pub(crate) fn nonblocking_socket_pair<'fd>(
+    fds: [BorrowedFd<'fd>; 2],
+    modes: &super::modes::Lock,
+) -> Result<[super::ModeChange; 2], (Error, [super::ModeChange; 2])> {
+    use super::ModeChange::{Kept, Nonblocking};
+    let refused = |error| (error, [Kept; 2]);
+    let [first, second] = fds.map(SocketModeProbe::socket);
+    let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let claim = |probe: Option<SocketModeProbe<'fd>>| match probe {
+        Some(probe) => probe.claim(&shared),
+        None => Ok(None),
+    };
+    let claims = [
+        claim(first.map_err(refused)?).map_err(refused)?,
+        claim(second.map_err(refused)?).map_err(refused)?,
+    ];
+    let mut blocking = claims.into_iter().flatten().filter(|claim| claim.blocking);
+    let (change, mut second_change) = (blocking.next(), blocking.next());
+    if let (Some(a), Some(b)) = (change, second_change)
+        && a.key == b.key
+    {
+        // XNU's socket key is a truncated hash: equal keys may name distinct
+        // sockets, which must not share one flag change.
+        if cfg!(target_vendor = "apple") {
+            return Err(refused(Error::new(ErrorKind::Unsupported)));
+        }
+        second_change = None;
+    }
+    let keys = claims.map(|claim| claim.map(|claim| claim.key));
+    shared.join_pair(keys).ok_or(Error::new(ErrorKind::LimitReached)).map_err(refused)?;
+    let leave = |shared: &mut super::modes::Shared, keys: [Option<_>; 2]| {
+        for key in keys.into_iter().flatten() {
+            let _: super::modes::Leave = shared.leave(key);
+        }
+    };
+    if let Some(change) = change
+        && let Err(error) = set_nonblocking(change.fd, true)
+    {
+        leave(&mut shared, keys);
+        return Err(refused(error));
+    }
+    if let (Some(change), Some(second)) = (change, second_change)
+        && let Err(error) = set_nonblocking(second.fd, true)
+    {
+        // Both claims are blocking sockets here: `change` is the first.
+        if set_nonblocking(change.fd, false).is_ok() {
+            leave(&mut shared, keys);
+            return Err(refused(error));
+        }
+        leave(&mut shared, [keys[1], None]);
+        return Err((error, [Nonblocking(change.key), Kept]));
+    }
+    Ok(keys.map(|key| key.map_or(Kept, Nonblocking)))
 }
 
 /// Counts one registration (or [`Hold`]) of the socket `key` fewer, and

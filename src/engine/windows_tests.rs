@@ -27,13 +27,17 @@ fn ntfs() -> PathBuf {
 
 /// A new overlapped scratch file, deleted when its last handle closes.
 fn scratch_file(name: &str, flags: u32) -> File {
+    scratch_file_with_flags(name, FILE_FLAG_OVERLAPPED | flags)
+}
+
+fn scratch_file_with_flags(name: &str, flags: u32) -> File {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = ntfs().join(format!("charon-{name}-{}-{unique}", std::process::id()));
     OpenOptions::new()
         .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
         .create_new(true)
-        .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE | flags)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | flags)
         .open(path)
         .expect("scratch file")
 }
@@ -1390,5 +1394,324 @@ fn a_full_engine_refuses_an_accept() {
         assert_eq!(rejected.error.kind(), ErrorKind::Busy);
         core::assert_matches!(rejected.op, SyscallOp::Accept { .. });
         assert_eq!(engine.in_flight(), tickets.len());
+    });
+}
+
+#[test]
+fn typed_offsets_on_the_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    each(&POLLERS, |engine| {
+        let file =
+            engine.register_as::<Seekable>(scratch_file("typed-offset", 0)).expect("register file");
+        let rejected = engine
+            .queue(SyscallOp::Write {
+                target: file.into(),
+                buf: filled(b"wrong"),
+                offset: Some(u64::MAX),
+            })
+            .expect_err("out-of-range offset");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(rejected.op, SyscallOp::Write { buf, .. } if buf.as_slice() == b"wrong");
+        assert!(engine.reap().is_none());
+        let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+        let _ticket = engine.queue(SyscallOp::write(position, filled(b"ok"))).expect("write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        let _ticket =
+            engine.submit(SyscallOp::read(position, IoBuf::new(Heap::new(2)))).expect("read back");
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"ok");
+    });
+}
+
+/// A registered file moves to another engine, with a fresh completion-port
+/// association and an operation that names that registration.
+#[test]
+fn descriptor_bundle_moves_to_another_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    for backends in POLLERS {
+        let bundle = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let file = engine
+                .register_as::<Seekable>(scratch_file("descriptor-bundle", 0))
+                .expect("register file");
+            let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+            let _ticket = engine.submit(SyscallOp::write(position, filled(b"ok"))).expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            let op = SyscallOp::read(position, IoBuf::new(Heap::new(2)));
+            engine.detach_bundle(&PCB, file, op).expect("detach")
+        })
+        .expect("source engine");
+        thread::spawn(move || {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
+                let filler = engine
+                    .register(scratch_file("descriptor-bundle-filler", 0))
+                    .expect("register filler");
+                let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                drop(engine.unregister(filler).expect("unregister filler"));
+
+                let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                let id = adopted.descriptor.id();
+                assert_ne!(id, filler.id());
+                assert_eq!(adopted.op.registrations(), [Some(id), None]);
+                let _ticket = engine.submit(adopted.op).expect("read");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+                core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
+            })
+            .expect("destination engine");
+        })
+        .join()
+        .expect("destination thread");
+    }
+}
+
+/// Two overlapped handles both associate with an IOCP destination and both
+/// dissociate on detach, so a pool engine can adopt them afterwards.
+#[test]
+fn descriptor_pair_moves_two_overlapped_handles_between_ports() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-from", 0))
+            .expect("source registration");
+        let to = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-to", 0))
+            .expect("target registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach two associations")
+    })
+    .expect("source engine");
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let adopted = engine.adopt_pair(pair).expect("two associations");
+        for id in [adopted.first.id(), adopted.second.id()] {
+            let file = engine.files.get(id.index, id.generation).expect("registration");
+            assert_eq!(file.attachment, Attachment::Associated);
+        }
+        let write = engine.submit(write_at(adopted.second.into(), b"ok", 0)).expect("write");
+        let cookie = write.cookie();
+        let backend =
+            engine.slots.get(cookie.slot().value(), cookie.generation()).and_then(|f| f.backend);
+        assert_eq!(backend, Some(Backend::WinIocp));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        engine
+            .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+            .expect("two dissociations")
+    })
+    .expect("destination engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("both handles dissociated");
+        drop(engine.unregister(adopted.first).expect("source remains owned"));
+        drop(engine.unregister(adopted.second).expect("target remains owned"));
+    })
+    .expect("third engine");
+}
+
+/// One overlapped handle can move alongside a synchronous handle. Each
+/// operand order associates only the overlapped handle.
+#[test]
+fn descriptor_pair_moves_one_overlapped_handle_between_ports() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    for overlapped_first in [false, true] {
+        let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            let a = scratch_file_with_flags(
+                "descriptor-pair-a",
+                if overlapped_first { FILE_FLAG_OVERLAPPED } else { 0 },
+            );
+            let b = scratch_file_with_flags(
+                "descriptor-pair-b",
+                if overlapped_first { 0 } else { FILE_FLAG_OVERLAPPED },
+            );
+            let from = engine.register_as::<Seekable>(a).expect("source");
+            let to = engine.register_as::<Seekable>(b).expect("target");
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file: from, offset: 0 },
+                to: Endpoint::Seekable { file: to, offset: 0 },
+                len: 1,
+            };
+            engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+        })
+        .expect("source engine");
+        Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            assert_eq!(engine.active_backends(), IOCP);
+            let adopted = engine.adopt_pair(pair).expect("adopt pair");
+            let (overlapped, synchronous) = if overlapped_first {
+                (adopted.first, adopted.second)
+            } else {
+                (adopted.second, adopted.first)
+            };
+            let attachment = |id: ResourceId<'_>| {
+                engine.files.get(id.index, id.generation).expect("registration").attachment
+            };
+            assert_eq!(attachment(overlapped.id()), Attachment::Associated);
+            assert_eq!(attachment(synchronous.id()), Attachment::Plain);
+            let write = engine.submit(write_at(overlapped.into(), b"ok", 0)).expect("write");
+            let cookie = write.cookie();
+            let backend = engine
+                .slots
+                .get(cookie.slot().value(), cookie.generation())
+                .and_then(|flight| flight.backend);
+            assert_eq!(backend, Some(Backend::WinIocp));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            drop(
+                engine
+                    .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                    .expect("detach pair from destination"),
+            );
+        })
+        .expect("destination engine");
+    }
+}
+
+/// A refused native association leaves both operands available for retry
+/// after the overlapped handle is detached from its foreign port.
+#[test]
+fn descriptor_pair_returns_both_handles_after_association_failure() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let a = scratch_file("descriptor-pair-foreign", 0);
+    let observer = a.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(a.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Seekable>(a).expect("overlapped source");
+        let to = engine
+            .register_as::<Seekable>(scratch_file_with_flags("descriptor-pair-plain", 0))
+            .expect("synchronous target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("associated with a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("retry pair");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
+}
+
+/// If the second of two associations fails, the first is dissociated: the
+/// retry can associate both once the foreign port lets go.
+#[test]
+fn descriptor_pair_undoes_first_association_when_second_fails() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let b = scratch_file("descriptor-pair-second-foreign", 0);
+    let observer = b.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(b.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-first", 0))
+            .expect("overlapped source");
+        let to = engine.register_as::<Seekable>(b).expect("overlapped target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("second has a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("first was dissociated");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
+}
+
+/// `OpenAt` is planned on Windows, so the graph's open fails without effect
+/// and the dependent read returns its untouched buffer.
+#[test]
+fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
+    use crate::op::FileOffset;
+
+    struct ScratchPath(PathBuf);
+    impl Drop for ScratchPath {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let scratch = ScratchPath(ntfs().join(format!("charon-graph-open-{}", std::process::id())));
+    std::fs::write(&scratch.0, b"graph").expect("seed source");
+    each(&ALL, |engine| {
+        let path = KernelPath::from(
+            alloc::ffi::CString::new(scratch.0.to_str().expect("UTF-8 path")).expect("no NUL"),
+        );
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(None, path, &[]).expect("open node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(1).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_eq!(
+            opened.outcome,
+            TerminalOutcome::Failed {
+                error: Error::new(ErrorKind::Unsupported),
+                effect: FailureEffect::NoEffect,
+            }
+        );
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(engine.graphs.is_empty());
     });
 }

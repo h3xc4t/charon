@@ -383,6 +383,27 @@ pub(crate) enum ModeChange {
 }
 
 impl ModeChange {
+    /// Takes two possible readiness claims with up to two kernel changes.
+    /// On error, the returned modes are the claims that still stand.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "only readiness drivers change the mode")
+    )]
+    pub(crate) fn for_socket_pair(
+        descriptors: [&OwnedDescriptor; 2],
+        pcb: &ProcessControlBlock,
+    ) -> Result<[Self; 2], (Error, [Self; 2])> {
+        core::cfg_select! {
+            any(target_os = "linux", kqueue) => {
+                os::nonblocking_socket_pair(descriptors.map(std::os::fd::AsFd::as_fd), pcb.modes())
+            }
+            _ => {
+                let _ = (descriptors, pcb);
+                Err((Error::new(ErrorKind::Unsupported), [Self::Kept; 2]))
+            }
+        }
+    }
+
     /// Lets go of the change: restores the mode registration found,
     /// unless another registration of the socket still needs it.
     ///
@@ -1588,6 +1609,48 @@ impl<'env> Primary<'env> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }
 
+    /// IOCP admits at most one association per pair. Other primaries can
+    /// install a pair as ordinary descriptors after any readiness changes.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::missing_const_for_fn,
+            clippy::unnecessary_wraps,
+            reason = "only completion ports associate a handle in pair adoption"
+        )
+    )]
+    pub(crate) fn associate_pair(
+        &self,
+        descriptors: [&OwnedDescriptor; 2],
+    ) -> Result<Option<[Attachment; 2]>, Error> {
+        match self {
+            #[cfg(windows)]
+            Self::Iocp(driver) => driver.associate_pair(descriptors).map(Some),
+            _ => {
+                let _ = descriptors;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether registering this kind on this primary may change its mode.
+    pub(crate) const fn may_adopt_mode(&self, kind: ResourceKind) -> bool {
+        let socket_kind = match kind {
+            ResourceKind::Seekable | ResourceKind::Directory => false,
+            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
+        };
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) => socket_kind,
+            #[cfg(kqueue)]
+            Self::Kqueue(_) => socket_kind,
+            _ => {
+                let _ = socket_kind;
+                false
+            }
+        }
+    }
+
     /// Sets the mode this primary needs on a descriptor of `kind`, and
     /// says what it changed: readiness drivers need sockets non-blocking
     /// for `accept` and `connect`; io_uring and completion ports work in
@@ -1599,6 +1662,7 @@ impl<'env> Primary<'env> {
         expect(
             clippy::unnecessary_wraps,
             clippy::missing_const_for_fn,
+            clippy::unused_self,
             reason = "only readiness drivers change the mode"
         )
     )]
@@ -1608,25 +1672,12 @@ impl<'env> Primary<'env> {
         kind: ResourceKind,
         pcb: &ProcessControlBlock,
     ) -> Result<ModeChange, Error> {
-        let socket_kind = match kind {
-            ResourceKind::Seekable | ResourceKind::Directory => false,
-            ResourceKind::Sequential | ResourceKind::Datagram | ResourceKind::Listener => true,
-        };
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Epoll(_) if socket_kind => {
-                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
-            }
-            #[cfg(kqueue)]
-            Self::Kqueue(_) if socket_kind => {
-                os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes())
-            }
-            _ => {
-                let _: (&OwnedDescriptor, bool, &ProcessControlBlock) =
-                    (descriptor, socket_kind, pcb);
-                Ok(ModeChange::Kept)
-            }
+        #[cfg(any(target_os = "linux", kqueue))]
+        if self.may_adopt_mode(kind) {
+            return os::nonblocking_socket(std::os::fd::AsFd::as_fd(descriptor), pcb.modes());
         }
+        let _: (&OwnedDescriptor, ResourceKind, &ProcessControlBlock) = (descriptor, kind, pcb);
+        Ok(ModeChange::Kept)
     }
 
     /// Prepares a descriptor for registration in the engine's file table

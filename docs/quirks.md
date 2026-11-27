@@ -452,10 +452,11 @@ wait queue, and io_uring then reads the signalfd again; after 128 such
 attempts (`APOLL_MAX_RETRY`) it completes the read with `EAGAIN`. Charon
 absorbs this: the io_uring driver submits the wait again, under the same
 ticket, unless it was cancelled meanwhile, in which case it ends as
-cancelled. A link cannot follow a request submitted again, so
-`submit_chain` refuses a chain holding a `SignalWait` with `Unsupported`,
-intact. No opt-in: bound a wait with a `Timeout` beside it and cancel the
-one that loses. Pinned by `a_wait_outlasts_unwanted_signals` (300
+cancelled. A kernel link cannot follow a resubmitted request.
+`submit_chain` refuses `SignalWait` with `Unsupported`.
+`submit_portable_chain` can order successors in userspace after the final
+completion. To bound a wait, run a separate `Timeout` and cancel the one
+that loses. Pinned by `a_wait_outlasts_unwanted_signals` (300
 real-time signals before the wanted one; control: without the retry it
 fails with `WouldBlock`), `a_wait_given_up_on_and_then_cancelled_ends`
 (control: without the cancel mark the wait is submitted again and the
@@ -703,8 +704,14 @@ before registration retain their original mode.
 Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and
 Unix socket keys. Other families remain unverified. Registration, teardown,
-detach/adopt, parcel drop and borrowed accepts have tests. Kani proves
-`join_and_leave_count`. The connect hold lacks a dedicated test.
+detach/adopt, parcel drop and borrowed accepts have tests. Readiness pair
+tests check shared flags and independent counts for duplicate registrations,
+and two distinct blocking sockets each restored on release. On XNU, two
+blocking descriptors with equal keys are refused because the key is hashed.
+If the second flag change fails, the first is undone; if that undo fails,
+the refused parcel keeps the first claim. Neither failure path has a test.
+Kani proves `join_and_leave_count` and `pair_claims_fit_exactly_if_neither_count_overflows`. The connect
+hold lacks a dedicated test.
 
 ### Direct I/O: Apple `F_NOCACHE`, mode probing, and filesystem support
 
