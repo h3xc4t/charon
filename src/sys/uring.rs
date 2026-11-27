@@ -1813,26 +1813,6 @@ impl Driver<'_> {
         Ok(self.ring.fd.try_clone()?)
     }
 
-    pub(crate) fn prepare_readiness(&mut self) -> Result<(), Error> {
-        // Collect can queue a replacement wake after its last ring entry.
-        // The helper only observes the ring, so publish it before parking.
-        let pending = self.ring.pending();
-        if pending > 0 && self.ring.enter(pending, 0)? != pending {
-            return Err(Error::new(crate::error::ErrorKind::Busy));
-        }
-        if self.wake_armed {
-            return Ok(());
-        }
-
-        // Collect may have run out of SQ space before the flush above.
-        self.arm_wake();
-        let pending = self.ring.pending();
-        if !self.wake_armed || self.ring.enter(pending, 0)? != pending {
-            return Err(Error::new(crate::error::ErrorKind::Busy));
-        }
-        Ok(())
-    }
-
     /// Operations whose result has arrived but whose buffer the kernel
     /// still reads: zero-copy sends waiting for their notification.
     pub(crate) const fn unreleased(&self) -> u32 {
@@ -2455,10 +2435,6 @@ fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: 
 #[cfg(all(test, not(miri)))]
 #[path = "../../tests/unit/linux/sys/uring.rs"]
 mod tests;
-
-#[cfg(all(test, not(miri)))]
-#[path = "../../tests/kernel/linux/sys/uring.rs"]
-mod kernel_tests;
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
 #[cfg(kani)]

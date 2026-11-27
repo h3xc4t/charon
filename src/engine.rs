@@ -6067,10 +6067,6 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     pub(crate) fn arm_task_waiter(&mut self) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
-        if let Primary::Uring(driver) = &mut self.primary {
-            driver.prepare_readiness()?;
-        }
         let timeout = self.primary.readiness_timeout();
         self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(timeout)
     }
