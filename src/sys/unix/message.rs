@@ -303,6 +303,7 @@ fn received(
             payload_truncated: header.msg_flags & libc::MSG_TRUNC != 0,
             control,
         }),
+        tls_record_type: None,
     }
 }
 

@@ -46,6 +46,8 @@ pub mod caps;
 pub mod cookie;
 pub mod coverage;
 mod cpu;
+#[cfg(feature = "crypto")]
+pub mod crypto;
 pub mod direct;
 pub mod engine;
 pub mod error;

@@ -242,6 +242,12 @@ flat_enum! {
         RawUringCmd,
         /// Change a typed option on a registered socket.
         SetOption,
+        /// Seal plaintext with an audited AEAD (`crypto` feature).
+        AeadEncrypt,
+        /// Authenticate and decrypt ciphertext with an audited AEAD (`crypto` feature).
+        AeadDecrypt,
+        /// Compute a SHA-2 digest over a buffer (`crypto` feature).
+        Hash,
     }
 }
 
@@ -1189,6 +1195,23 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
     },
+    /// Receive on a socket without copying out of kernel buffers using the
+    /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
+    ///
+    /// Zero-copy receive is strictly mechanism-specific: Charon never silently
+    /// degrades it to a copying [`Recv`](Self::Recv). When the active backend
+    /// has no implemented kernel primitive for the requested mode (all modes
+    /// until `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` or `WinRio` is
+    /// built), submission fails with [`ErrorKind::Unsupported`] and returns
+    /// the operation and buffer intact.
+    RecvZeroCopy {
+        /// The socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffer, returned intact on refusal or completion.
+        buf: IoBuf<S, Unsubmitted>,
+        /// Requested kernel zero-copy receive mechanism.
+        mode: crate::net::RecvZeroCopyMode,
+    },
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
     /// accept on it without blocking the engine's thread. It comes back in
@@ -1316,6 +1339,57 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The option to change.
         option: SocketOption,
+    },
+    /// Encrypt `src` with `key`, `nonce` and `aad`, writing `ciphertext || tag`
+    /// (`src.len() + 16` bytes) into `dst`.
+    ///
+    /// Runs `Inline` up to the crypto threshold, on `CpuBound` (`rayon`
+    /// feature) above it, or on `BlockingPool`. Returns both buffers in
+    /// [`Done::Aead`].
+    #[cfg(feature = "crypto")]
+    AeadSeal {
+        /// Owned symmetric AEAD key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// Unique 96-bit nonce.
+        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Plaintext source buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Ciphertext+tag destination buffer (must allow CPU writes and hold
+        /// `src.len() + AEAD_TAG_LEN`).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Authenticate and decrypt `src` (`ciphertext || 16-byte tag`) with `key`,
+    /// `nonce` and `aad` into `dst`.
+    ///
+    /// On authentication failure the touched prefix of `dst` is wiped with
+    /// `zeroize` and the operation completes with
+    /// [`ErrorKind::InvalidData`] and
+    /// [`FailureEffect::NoEffect`].
+    #[cfg(feature = "crypto")]
+    AeadOpen {
+        /// Owned symmetric AEAD key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// 96-bit nonce used to seal the ciphertext.
+        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Ciphertext+tag source buffer (must allow CPU reads and hold at least
+        /// `AEAD_TAG_LEN` bytes).
+        src: IoBuf<S, Unsubmitted>,
+        /// Plaintext destination buffer (must allow CPU writes and hold
+        /// `src.len() - AEAD_TAG_LEN` bytes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Compute a SHA-2 digest over `buf`, returning the buffer and
+    /// [`Digest`](crate::crypto::Digest) in [`Done::Hash`].
+    #[cfg(feature = "crypto")]
+    Hash {
+        /// SHA-2 variant (`Sha256`, `Sha384`, or `Sha512`).
+        algorithm: crate::crypto::HashAlgorithm,
+        /// Input buffer (must allow CPU reads).
+        buf: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. On Windows the completion port runs it at once on a
@@ -2287,6 +2361,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
+            Self::RecvZeroCopy { target, buf, mode } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::RecvZeroCopy { target, buf, mode });
+                };
+                SyscallOp::RecvZeroCopy { target: t, buf, mode }
+            }
             Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
             Self::Accept { target, setup } => {
                 let Some(t) = mapped_target(target, &map) else {
@@ -2324,6 +2404,16 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SetOption { target: t, option }
             }
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { key, nonce, aad, src, dst } => {
+                SyscallOp::AeadSeal { key, nonce, aad, src, dst }
+            }
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { key, nonce, aad, src, dst } => {
+                SyscallOp::AeadOpen { key, nonce, aad, src, dst }
+            }
+            #[cfg(feature = "crypto")]
+            Self::Hash { algorithm, buf } => SyscallOp::Hash { algorithm, buf },
             Self::Shutdown { target, how } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Shutdown { target, how });
@@ -2463,6 +2553,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::DeviceIoControl(_) => None,
             #[cfg(any(unix, windows))]
             Self::SendHandles { .. } | Self::RecvHandles { .. } => None,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -2484,6 +2576,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RecvMsg { .. }
             | Self::SendZeroCopy { .. }
             | Self::SendMsgZeroCopy { .. }
+            | Self::RecvZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
@@ -2543,6 +2636,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RecvMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
             | Self::SendMsgZeroCopy { target, .. }
+            | Self::RecvZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::ConnectWithSetup { target, .. }
@@ -2580,6 +2674,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     None => None,
                 },
             },
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }
@@ -2612,6 +2708,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            Self::RecvZeroCopy { .. } => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
             Self::SendHandles { .. } => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
@@ -2622,6 +2719,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::SetOption { .. } => SyscallOpKind::SetOption,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { .. } => SyscallOpKind::AeadDecrypt,
+            #[cfg(feature = "crypto")]
+            Self::Hash { .. } => SyscallOpKind::Hash,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -2724,6 +2827,8 @@ pub enum Done<S: KernelSource> {
     SendZeroCopy(IoBuf<S, Completed>),
     /// The source segments, returned unchanged after the kernel's release.
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The receive buffer; its `len` is the number of bytes received.
+    RecvZeroCopy(IoBuf<S, Completed>),
     #[cfg(unix)]
     /// The descriptors transmitted by copy, returned on every outcome.
     SendHandles(HandleList),
@@ -2824,6 +2929,39 @@ pub enum Done<S: KernelSource> {
     /// A graph node whose buffer stayed inside the engine:
     /// nothing to return; `outcome` carries the bytes moved.
     Handoff,
+    /// A caller-supplied buffer returned unchanged after a graph TLS encrypt
+    /// or send stage completed.
+    #[cfg(feature = "crypto")]
+    Buffer(IoBuf<S, Completed>),
+    /// Both buffers of a standalone [`SyscallOp::AeadSeal`] or
+    /// [`SyscallOp::AeadOpen`]: `src` unchanged, `dst` filled on success and
+    /// zeroized (with `len == 0`) on authentication failure.
+    #[cfg(feature = "crypto")]
+    Aead {
+        /// Source buffer.
+        src: IoBuf<S, Completed>,
+        /// Destination buffer.
+        dst: IoBuf<S, Completed>,
+    },
+    /// Input buffer and computed digest from [`SyscallOp::Hash`].
+    #[cfg(feature = "crypto")]
+    Hash {
+        /// Input buffer, unchanged.
+        buf: IoBuf<S, Completed>,
+        /// Computed digest on success, or `None` on failure / cancellation.
+        digest: Option<crate::crypto::Digest>,
+    },
+    /// Decrypted TLS 1.3 record plaintext buffer and inner content type from
+    /// a graph TLS receive / decrypt route (kTLS RX or software fallback).
+    #[cfg(feature = "crypto")]
+    TlsRecord {
+        /// Plaintext buffer; `len` is the verified plaintext byte count (zero
+        /// on failure or cancellation).
+        buf: IoBuf<S, Completed>,
+        /// Authenticated TLS record content type on success, or `None` on
+        /// failure, EOF or cancellation.
+        content_type: Option<crate::net::TlsContentType>,
+    },
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),

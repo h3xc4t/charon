@@ -248,7 +248,12 @@ Direct I/O validates address, file offset, length and transfer limits using
 `DirectAlign`. Vectored requests support up to `MAX_IOV` segments. Fixed
 vectors require compatible pinned storage. Windows scatter/gather uses the
 system's page-list constraints. Mechanism-specific operations such as
-`SendZeroCopy`, `Splice` and `Tee` can only use their named mechanism.
+`SendZeroCopy`, `RecvZeroCopy`, `Splice` and `Tee` can only use their named
+mechanism. `RecvZeroCopy` models current kernel RX zero-copy primitives
+(`RecvZeroCopyMode`: Linux `io_uring` `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ`,
+Linux `MSG_SOCK_DEVMEM`, legacy `TCP_ZEROCOPY_RECEIVE`, and Windows `WinRio`)
+and rejects with `Unsupported` intact until an engine driver implements a
+verified kernel primitive.
 
 Apple and BSD use kqueue for readiness and the blocking pool for filesystem
 work. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
@@ -348,6 +353,40 @@ records for its bounded in-flight lanes. Preserve item order at each shared
 sink. Keep gated sends out of kernel links that could start them early. Stop
 and drain active lanes before delivering the terminal event.
 
+## Crypto and direction-specific kTLS
+
+The additive `crypto` Cargo feature (off by default) provides standalone
+`SyscallOp::AeadSeal`, `SyscallOp::AeadOpen` and `SyscallOp::Hash` plus a
+graph-level TLS 1.3 record route (`OpBuilder::tls_encrypt_buf`,
+`OpBuilder::tls_encrypt_handoff`, `OpBuilder::tls_decrypt`) built on audited
+pure-Rust primitives (`aes-gcm`, `chacha20poly1305`, `sha2`, `zeroize`).
+Secret key material is owned in `AeadKey` and `TlsTrafficKey`, never `Copy` or
+`Clone`, shared across operations via `Arc`, redacted in `Debug`, and wiped on
+drop. Payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
+`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`; larger workloads dispatch to
+`CpuBound` (`rayon` feature) or `BlockingPool`.
+
+Authentication failures return `ErrorKind::InvalidData` with
+`FailureEffect::NoEffect`, wipe any touched output or private scratch buffer,
+leave the caller's plaintext buffer empty (`len == 0`) and preserve TLS
+sequence state. Sequence exhaustion fails with `ErrorKind::LimitReached` before
+nonce reuse or network writes.
+
+On Linux and FreeBSD, descriptor registration probes TX and RX kTLS state
+independently (`RegisteredFile::tls: KernelTls`, exposed by
+`Engine::descriptor_tls`), and `Engine::enable_ktls` installs one direction at
+a time when no operation is in flight on the socket. During `submit_graph`,
+`AeadEncrypt -> SendSequential` lowers to `FusedTlsSend` (`sendmsg` with
+`TLS_SET_RECORD_TYPE`) only when the descriptor has TX kTLS, and
+`RecvSequential -> AeadDecrypt` lowers to `FusedTlsRecv` (`recvmsg` decoding
+`TLS_GET_RECORD_TYPE` on Linux or `struct tls_get_record` on FreeBSD) only
+when the descriptor has RX kTLS. Either direction falls back independently to
+the software AEAD route without altering graph ticket ownership or outcomes.
+Zero-copy TX and pipe-splice optimizations (`SendZeroCopy`, `SendMsgZeroCopy`,
+and pipe-to-socket TX `Splice`) stay TX-only: RX kTLS descriptors never lower
+to RX `Splice`, keeping non-application-data records on `FusedTlsRecv`.
+See [crypto and direction-specific kTLS](roadmap/crypto-and-ktls.md).
+
 ## Layers and verification
 
 The engine owns submission, cancellation, completion and teardown. The
@@ -378,9 +417,10 @@ commands.
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
   IoRing. Each new route must meet the same admission and completion contract.
-- Extend protocol routing, kTLS direction-specific lowering, crypto/compute
-  graph rewrites, executor adapters and additional native drivers. Probe each
-  hardware or kernel service and preserve the operation's guarantees.
+- Extend protocol routing beyond the initial TLS 1.3 record route, additional
+  crypto/compute graph rewrites, executor adapters and additional native
+  drivers. Probe each hardware or kernel service and preserve the operation's
+  guarantees.
 - Implement remaining setup hooks, descriptor-producing graph ports and
   operation routes as their platform contracts become verifiable. The
   [coverage matrix](coverage.md) and [option catalogue](options.md) track status.

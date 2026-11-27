@@ -81,6 +81,9 @@ fn io_uring_only() {
                 | K::RawFcntl
                 | K::RawIoctl
                 | K::SetOption
+                | K::AeadEncrypt
+                | K::AeadDecrypt
+                | K::Hash
         );
         let expected = (!other_backends).then_some(Backend::LinuxIoUring);
         assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -109,7 +112,14 @@ fn copies_prefer_cpu_bound_to_the_pool() {
     assert_eq!(order, [Backend::CpuBound, Backend::BlockingPool]);
     assert_eq!(select(SyscallOpKind::MemCopy, B::BLOCKING_POOL), Some(Backend::BlockingPool));
     for kind in SyscallOpKind::ALL {
-        let expected = matches!(kind, SyscallOpKind::MemCopy | SyscallOpKind::Transfer);
+        let expected = matches!(
+            kind,
+            SyscallOpKind::MemCopy
+                | SyscallOpKind::Transfer
+                | SyscallOpKind::AeadEncrypt
+                | SyscallOpKind::AeadDecrypt
+                | SyscallOpKind::Hash
+        );
         assert_eq!(capable(kind).contains(B::CPU_BOUND), expected, "{kind:?}");
     }
 }

@@ -695,6 +695,11 @@ pub(crate) struct Driver<'env> {
     messages: Box<[udp::Slot]>,
     /// Marker, ancillary storage and header for each slot.
     rights: Box<[rights_linux::Slot]>,
+    /// Per-slot kTLS `msghdr`, `iovec` and control record buffers.
+    tls_slots: Box<[super::unix::tls::ring::Slot]>,
+    /// In-flight kTLS receive slots whose `TLS_GET_RECORD_TYPE` cmsg must be
+    /// decoded on completion.
+    tls_rx: BySlot<()>,
     /// Descriptors held for in-flight path and message operations.
     dirs: BySlot<Dirs>,
     /// Zero-copy sends whose result has arrived but whose release
@@ -777,6 +782,8 @@ impl<'env> Driver<'env> {
                 .collect(),
             messages: (0..capacity).map(|_| udp::Slot::new()).collect(),
             rights: (0..capacity).map(|_| rights_linux::Slot::new()).collect(),
+            tls_slots: (0..capacity).map(|_| super::unix::tls::ring::Slot::new()).collect(),
+            tls_rx: BySlot::new(usize_from(capacity)),
             dirs: BySlot::new(usize_from(capacity)),
             sent: BySlot::new(usize_from(capacity)),
             unreleased: 0,
@@ -1013,6 +1020,15 @@ impl<'env> Driver<'env> {
                     None,
                 ];
             }
+            Request::TlsSend { target, buf, content_type } => {
+                dirs = [
+                    Some(self.prepare_tls_send(&mut sqe, cookie, target, buf, content_type)?),
+                    None,
+                ];
+            }
+            Request::TlsRecv { target, buf } => {
+                dirs = [Some(self.prepare_tls_recv(&mut sqe, cookie, target, buf)?), None];
+            }
             Request::SendHandles { target, ref rights } => {
                 dirs = [
                     Some(self.prepare_rights(
@@ -1146,6 +1162,8 @@ impl<'env> Driver<'env> {
             // No opcode: the resolver runs in user space; none maps.
             // `Bind` and `Listen` run `Inline` (their opcodes are planned).
             // `fcntl(2)` has no opcode.
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => return Err(Start::Declined),
             Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
@@ -1178,6 +1196,48 @@ impl<'env> Driver<'env> {
             #[cfg(test)]
             fixed_vectored,
         })
+    }
+
+    fn prepare_tls_send(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        buf: RawBuf,
+        content_type: crate::net::TlsContentType,
+    ) -> Result<HeldDescriptor, Start> {
+        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let index = usize_from(cookie.slot().value());
+        let slot = self.tls_slots.get(index).ok_or(Start::Rejected(Errno::BUSY.into()))?;
+        // SAFETY: slot is reserved and `buf` outlives the terminal CQE.
+        let header = unsafe { slot.stage_send(buf, content_type) }
+            .map_err(|errno| Start::Rejected(errno.into()))?;
+        sqe.opcode = IoringOp::Sendmsg;
+        sqe.fd = descriptor.borrow().as_raw_fd();
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(header.as_ptr().cast());
+        sqe.len.len = 1;
+        sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
+        Ok(descriptor)
+    }
+
+    fn prepare_tls_recv(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        buf: RawBuf,
+    ) -> Result<HeldDescriptor, Start> {
+        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let index = usize_from(cookie.slot().value());
+        let slot = self.tls_slots.get(index).ok_or(Start::Rejected(Errno::BUSY.into()))?;
+        // SAFETY: slot is reserved and `buf` outlives the terminal CQE.
+        let header =
+            unsafe { slot.stage_receive(buf) }.map_err(|errno| Start::Rejected(errno.into()))?;
+        sqe.opcode = IoringOp::Recvmsg;
+        sqe.fd = descriptor.borrow().as_raw_fd();
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(header.as_ptr().cast());
+        sqe.len.len = 1;
+        Ok(descriptor)
     }
 
     fn prepare_message(
@@ -1369,15 +1429,23 @@ impl<'env> Driver<'env> {
         self.dirs.insert(cookie, dirs).map_err(|_| Start::Rejected(Errno::BUSY.into()))
     }
 
-    /// Remembers a signal wait until `cookie` completes, to submit it again
-    /// if the kernel gives up on it.
+    /// Remembers a signal wait or kTLS receive until `cookie` completes.
     fn track(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Result<(), Start> {
-        let Request::SignalWait { target, out, .. } = *request else {
-            return Ok(());
-        };
-        let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };
-        // As for `keep`: only a bug elsewhere makes this fail.
-        self.waits.insert(cookie, read).map_err(|_| Start::Rejected(Errno::BUSY.into()))
+        if let Request::SignalWait { target, out, .. } = *request {
+            let read = SignalRead { fd: target.descriptor.as_raw_fd(), out, canceled: false };
+            // As for `keep`: only a bug elsewhere makes this fail.
+            return self
+                .waits
+                .insert(cookie, read)
+                .map_err(|_| Start::Rejected(Errno::BUSY.into()));
+        }
+        if matches!(*request, Request::TlsRecv { .. }) {
+            return self
+                .tls_rx
+                .insert(cookie, ())
+                .map_err(|()| Start::Rejected(Errno::BUSY.into()));
+        }
+        Ok(())
     }
 
     /// The result to report for `cookie`'s completion entry `res`, or
@@ -1518,6 +1586,7 @@ impl<'env> Driver<'env> {
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
+                self.tls_rx.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -1569,7 +1638,9 @@ impl<'env> Driver<'env> {
         let fixed_before = self.fixed_transfers.get();
         let last = chain.len().saturating_sub(1);
         for (position, (cookie, request)) in chain.clone().enumerate() {
-            let status = if position < last && matches!(request, Request::SendMsgZeroCopy { .. }) {
+            let status = if matches!(request, Request::TlsSend { .. } | Request::TlsRecv { .. })
+                || (position < last && matches!(request, Request::SendMsgZeroCopy { .. }))
+            {
                 Start::Declined
             } else {
                 match self.prepare(cookie, request) {
@@ -1697,6 +1768,7 @@ impl DriverTrait for Driver<'_> {
             Err(errno) => {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
+                self.tls_rx.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -1843,6 +1915,14 @@ impl Driver<'_> {
         // The matching held descriptor also guards against stale cookies.
         let held = self.dirs.remove(cookie);
         let index = usize_from(cookie.slot().value());
+        if self.tls_rx.remove(cookie).is_some()
+            && let (Some(_descriptor), Ok(n)) = (held.as_ref(), result)
+            && let Some(slot) = self.tls_slots.get(index)
+        {
+            // SAFETY: terminal CQE published the completed kTLS header/control buffer.
+            let ready = unsafe { slot.receive_result(n) }.map_err(Error::from);
+            return Some(Event::readiness(cookie, ready));
+        }
         if cookie.kind() == Some(SyscallOpKind::RecvMsg)
             && let (Some(_descriptor), Ok(n)) = (held.as_ref(), result)
             && let Some((slot, name)) = self.messages.get(index).zip(self.addresses.get(index))
@@ -1953,6 +2033,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Send { .. }
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
+        | Request::TlsSend { .. }
+        | Request::TlsRecv { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
         | Request::SendHandles { .. }
@@ -1966,6 +2048,8 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::Timeout { .. } => true,
         // `io_openat_force_async`: creating or truncating forces a worker.
         Request::OpenAt { disposition, .. } => !disposition.modifies(),
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => false,
         Request::Shutdown { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
@@ -2051,8 +2135,11 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         // No opcode; `Inline` or the pool calls `fcntl(2)`.
         | K::RawFcntl
         | K::RawIoctl
-        // A CPU copy: `Inline` or the pool.
+        // A CPU copy or software crypto: `Inline`, `CpuBound` or the pool.
         | K::MemCopy
+        | K::AeadEncrypt
+        | K::AeadDecrypt
+        | K::Hash
         // Lowered at submit to one of the kinds above.
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
@@ -2123,6 +2210,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
             sqe.off_or_addr2.addr2 = io_uring_ptr::new(to.as_ptr().cast_mut().cast());
             // `rename_flags` stays empty: replace, as `rename(2)` does.
         }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Start::Declined),
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
@@ -2135,6 +2224,8 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Send { .. }
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
+        | Request::TlsSend { .. }
+        | Request::TlsRecv { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
         | Request::SendHandles { .. }
@@ -2206,6 +2297,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
                 splice_input(&mut dirs, from)?;
             sqe.len.len = len;
         }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Start::Declined),
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
@@ -2218,6 +2311,8 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Send { .. }
         | Request::SendMsg { .. }
         | Request::RecvMsg { .. }
+        | Request::TlsSend { .. }
+        | Request::TlsRecv { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
         | Request::SendHandles { .. }

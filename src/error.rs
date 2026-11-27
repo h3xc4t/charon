@@ -92,6 +92,10 @@ pub enum ErrorKind {
     /// kind is always uncertain: a fault while copying out may already
     /// have consumed what was read (a datagram, an eventfd count).
     BadAddress,
+    /// Data failed validation or cryptographic authentication (`EBADMSG` on
+    /// Unix kTLS receive, or software AEAD / TLS record authentication
+    /// failure).
+    InvalidData,
     /// Anything else; see [`Error::os_code`].
     Other,
 }
@@ -195,6 +199,7 @@ impl From<rustix::io::Errno> for Error {
             Errno::NOTEMPTY => ErrorKind::DirectoryNotEmpty,
             Errno::XDEV => ErrorKind::CrossesDevices,
             Errno::FAULT => ErrorKind::BadAddress,
+            Errno::BADMSG => ErrorKind::InvalidData,
             _ => ErrorKind::Other,
         };
         Self { kind, os_code: errno.raw_os_error() }
@@ -308,6 +313,7 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
             std::io::ErrorKind::CrossesDevices => ErrorKind::CrossesDevices,
             std::io::ErrorKind::OutOfMemory => ErrorKind::OutOfMemory,
+            std::io::ErrorKind::InvalidData => ErrorKind::InvalidData,
             _ => ErrorKind::Other,
         };
         Self::new(kind)

@@ -603,6 +603,8 @@ pub(crate) fn perform_blocking(
         Request::WritevDirect { ref bufs, offset, .. } => {
             transferv(raw, bufs, offset, super::Direction::Write, local)
         }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => Err(Error::new(ErrorKind::InvalidInput)),
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
@@ -655,6 +657,13 @@ pub(crate) fn perform_blocking(
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
+}
+
+/// Windows has no kTLS offload route here; always reports [`KernelTls::Off`].
+pub(crate) const fn probe_descriptor_tls(
+    _handle: crate::op::BorrowedDescriptor<'_>,
+) -> crate::graph::KernelTls {
+    crate::graph::KernelTls::Off
 }
 
 /// No backend fills a metadata buffer on Windows yet.

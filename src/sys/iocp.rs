@@ -1480,6 +1480,8 @@ impl DriverTrait for Driver<'_> {
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
                 self.start_connect(cookie, target, address)
             }
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
             // a Unix-domain connect has no route here.
             Request::FsSync { .. }

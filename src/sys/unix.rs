@@ -7,6 +7,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub(crate) mod message;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) mod tls;
 
 use core::ffi::CStr;
 use core::ptr::NonNull;
@@ -953,6 +955,12 @@ pub(crate) fn perform_blocking(
         }
         // Advice names memory, not a descriptor (`madvise`); a copy names
         // two buffers.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { .. } | Request::TlsRecv { .. } => {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Error::new(ErrorKind::InvalidInput)),
         Request::MemAdvise { .. }
         | Request::MemCopy { .. }
         | Request::Vm { .. }
@@ -1601,6 +1609,18 @@ pub(crate) fn ready_check<'m>(
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsSend { .. } => Ok(if allows(fd, Direction::Write)? {
+            Readiness::Ready(None)
+        } else {
+            Readiness::Forbidden
+        }),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsRecv { .. } => Ok(if allows(fd, Direction::Read)? {
+            Readiness::Ready(None)
+        } else {
+            Readiness::Forbidden
+        }),
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -2111,6 +2131,10 @@ pub(crate) fn attempt_ready(
             // SAFETY: the engine holds the output buffer through the terminal event.
             unsafe { rights::receive(fd, buf) }
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsSend { buf, content_type } => tls::send(fd, buf, content_type),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsRecv { buf } => return tls::receive(fd, buf),
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }?;
@@ -2348,6 +2372,10 @@ pub(crate) fn perform_ready(
         // estimate must never shorten a datagram on either side.
         Request::Recv { buf, .. } => recv_nowait(fd, buf)?,
         Request::Send { buf, .. } => send_nowait(fd, buf)?,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { .. } | Request::TlsRecv { .. } => return Err(Errno::INVAL),
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Errno::INVAL),
         Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
@@ -2599,6 +2627,28 @@ mod socket_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../tests/unit/linux/sys/unix.rs"]
 mod tests;
+
+/// Probes direction-specific kTLS state on `fd` (Linux and FreeBSD only).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd")),
+    expect(clippy::missing_const_for_fn, reason = "calls getsockopt on Linux and FreeBSD")
+)]
+pub(crate) fn probe_descriptor_tls(fd: BorrowedFd<'_>) -> crate::graph::KernelTls {
+    core::cfg_select! {
+        any(target_os = "linux", target_os = "freebsd") => {
+            if cfg!(miri) {
+                let _ = fd;
+                crate::graph::KernelTls::Off
+            } else {
+                tls::probe_descriptor_tls(fd)
+            }
+        }
+        _ => {
+            let _ = fd;
+            crate::graph::KernelTls::Off
+        }
+    }
+}
 
 /// Whether the kernel attaches the upper-layer protocol `name` to a TCP
 /// socket of this process (`"tls"` for `HardwareCaps::KTLS`): `TCP_ULP` on a new,

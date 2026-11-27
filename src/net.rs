@@ -230,6 +230,100 @@ impl core::fmt::Debug for UnixAddress {
     }
 }
 
+/// TLS record content type carried in TLS 1.3 inner plaintext and in Linux /
+/// FreeBSD kTLS control messages (`TLS_SET_RECORD_TYPE`, `TLS_GET_RECORD_TYPE`,
+/// `TLS_GET_RECORD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TlsContentType {
+    /// Legacy `ChangeCipherSpec` (`20`).
+    ChangeCipherSpec = 20,
+    /// Alert record (`21`).
+    Alert = 21,
+    /// Handshake record (`22`).
+    Handshake = 22,
+    /// Application data record (`23`).
+    ApplicationData = 23,
+}
+
+impl TlsContentType {
+    /// Decodes a raw TLS content-type byte; returns `None` for any unknown
+    /// discriminant (AGENTS §10).
+    #[must_use]
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            20 => Some(Self::ChangeCipherSpec),
+            21 => Some(Self::Alert),
+            22 => Some(Self::Handshake),
+            23 => Some(Self::ApplicationData),
+            _ => None,
+        }
+    }
+
+    /// Raw wire/ABI content-type byte.
+    #[must_use]
+    pub const fn as_byte(self) -> u8 {
+        match self {
+            Self::ChangeCipherSpec => 20,
+            Self::Alert => 21,
+            Self::Handshake => 22,
+            Self::ApplicationData => 23,
+        }
+    }
+}
+
+/// Direction of a TLS record stream on a TCP socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlsDirection {
+    /// Outbound records encrypted before transmission (`TLS_TX` / `TCP_TXTLS_ENABLE`).
+    Tx,
+    /// Inbound records authenticated and decrypted on receive (`TLS_RX` / `TCP_RXTLS_ENABLE`).
+    Rx,
+}
+
+/// Kernel zero-copy receive mechanism requested for
+/// [`SyscallOp::RecvZeroCopy`](crate::op::SyscallOp::RecvZeroCopy).
+///
+/// Models receive-side zero-copy primitives in current kernels without silently
+/// degrading to a copying receive. Submitting a mode whose kernel primitive
+/// and engine driver are unavailable returns [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+/// with the operation intact.
+///
+/// Linux `ZCRX_REG_NODEV` (software-copying mode without a netdev) is
+/// intentionally not modeled here because it always copies in the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RecvZeroCopyMode {
+    /// Linux `io_uring` zero-copy receive (`IORING_OP_RECV_ZC` with
+    /// `IORING_REGISTER_ZCRX_IFQ` and `IORING_REGISTER_ZCRX_CTRL`, Linux 6.15+).
+    ///
+    /// Requires a NIC hardware RX queue with header-data split and RSS/flow
+    /// steering.
+    IoUringIfq {
+        /// Network interface index (`if_nametoindex`).
+        interface: core::num::NonZeroU32,
+        /// Hardware RX queue index bound to the interface queue.
+        rx_queue: u32,
+        /// Optional requested RX buffer/page size (`ZCRX_FEATURE_RX_PAGE_SIZE`).
+        rx_buf_len: Option<core::num::NonZeroU32>,
+        /// Back the receive area with a `dma-buf` (`IORING_ZCRX_AREA_DMABUF`)
+        /// rather than host memory.
+        dmabuf: bool,
+    },
+    /// Linux device-memory TCP receive (`MSG_SOCK_DEVMEM` with
+    /// `SCM_DEVMEM_DMABUF` / `SCM_DEVMEM_LINEAR` and `SO_DEVMEM_DONTNEED`,
+    /// Linux 6.12+) delivering payloads directly into NIC-bound `dma-buf`
+    /// memory.
+    DevmemTcp,
+    /// Linux legacy page-remapping TCP zero-copy receive
+    /// (`getsockopt(IPPROTO_TCP, TCP_ZEROCOPY_RECEIVE)`), requiring page-aligned
+    /// `mmap` management and synchronous socket calls.
+    TcpMmap,
+    /// Windows Registered I/O (`RIOReceive` on `Backend::WinRio`) over
+    /// pre-registered buffer slices.
+    WinRio,
+}
+
 /// A name that cannot be a Unix-domain address is the caller's input.
 fn invalid<E>(_: E) -> Error {
     Error::new(crate::error::ErrorKind::InvalidInput)

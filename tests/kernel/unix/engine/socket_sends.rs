@@ -18,6 +18,11 @@ fn sockets_send_and_receive() {
             match done.done {
                 Done::Recv(buf) => received = Some(buf.as_slice().to_vec()),
                 Done::Send(buf) => assert_eq!(buf.as_slice(), b"styx", "unchanged"),
+                #[cfg(feature = "crypto")]
+                other @ (Done::Buffer(_)
+                | Done::Aead { .. }
+                | Done::Hash { .. }
+                | Done::TlsRecord { .. }) => panic!("unexpected completion: {other:?}"),
                 other @ (Done::Read(_)
                 | Done::ReadDirect(_)
                 | Done::WriteDirect(_)
@@ -29,6 +34,7 @@ fn sockets_send_and_receive() {
                 | Done::RecvMsg { .. }
                 | Done::SendZeroCopy(_)
                 | Done::SendMsgZeroCopy(_)
+                | Done::RecvZeroCopy(_)
                 | Done::SendHandles(_)
                 | Done::RecvHandles(_)
                 | Done::MemAdvise(_)

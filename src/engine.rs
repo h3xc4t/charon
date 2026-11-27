@@ -48,21 +48,34 @@ use std::time::Instant;
 use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
+#[cfg(feature = "crypto")]
+use zeroize::Zeroize as _;
+
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
+#[cfg(feature = "crypto")]
+use crate::buf::CpuView;
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
+#[cfg(feature = "crypto")]
+use crate::cpu::CryptoRequest;
 use crate::cpu::{CpuPool, MemCopy};
+#[cfg(feature = "crypto")]
+use crate::crypto::{TLS_MAX_PLAINTEXT_LEN, TLS_RECORD_OVERHEAD, TlsTrafficKey};
 use crate::error::{Error, ErrorKind};
+#[cfg(feature = "crypto")]
+use crate::graph::TlsEncryptInput;
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
-    FusedRole, GraphOp, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget,
-    PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket,
-    VectoredLinks, map_fused_outcome,
+    FusedRole, GraphOp, KernelTls, KtlsMask, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp,
+    OpGraph, OutcomeTarget, PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId,
+    RepeatTicket, VectoredLinks, map_fused_outcome,
 };
 use crate::inline::Inline;
+#[cfg(feature = "crypto")]
+use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
@@ -394,6 +407,7 @@ enum Held<S: KernelSource, P: Phase> {
     RecvMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    RecvZeroCopy(IoBuf<S, InFlight<P>>),
     #[cfg(unix)]
     SendHandles(crate::op::HandleList),
     #[cfg(windows)]
@@ -467,6 +481,36 @@ enum Held<S: KernelSource, P: Phase> {
     FusedSplice {
         partner: CompletionCookie,
     },
+    #[cfg(feature = "crypto")]
+    AeadSeal {
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    AeadOpen {
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    Hash(IoBuf<S, InFlight<P>>),
+    /// Unfused graph TLS 1.3 record encryption (owns caller buffer when input is `Buf`).
+    #[cfg(feature = "crypto")]
+    TlsEncrypt(Option<IoBuf<S, InFlight<P>>>),
+    /// Unfused graph TLS 1.3 record decryption.
+    #[cfg(feature = "crypto")]
+    TlsDecrypt(IoBuf<S, InFlight<P>>),
+    /// Fused `TlsEncrypt -> SendSequential` lowered to kTLS TX `sendmsg`.
+    #[cfg(feature = "crypto")]
+    FusedTlsSend {
+        buf: Option<IoBuf<S, InFlight<P>>>,
+        partner: CompletionCookie,
+    },
+    /// Fused `RecvSequential -> TlsDecrypt` lowered to kTLS RX `recvmsg`.
+    #[cfg(feature = "crypto")]
+    FusedTlsRecv {
+        out: IoBuf<S, InFlight<P>>,
+        partner: CompletionCookie,
+    },
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
@@ -518,6 +562,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SendMsgZeroCopy { bufs, .. } => {
                 Self::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::submit).collect())
             }
+            SyscallOp::RecvZeroCopy { buf, .. } => Self::RecvZeroCopy(buf.submit()),
             #[cfg(any(unix, windows))]
             SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
             #[cfg(unix)]
@@ -561,6 +606,16 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
             SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
+            #[cfg(feature = "crypto")]
+            SyscallOp::AeadSeal { src, dst, .. } => {
+                Self::AeadSeal { src: src.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::AeadOpen { src, dst, .. } => {
+                Self::AeadOpen { src: src.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::Hash { buf, .. } => Self::Hash(buf.submit()),
         }
     }
 
@@ -606,6 +661,10 @@ impl<S: KernelSource> Held<S, Running> {
             op @ (SyscallOp::SendHandles { .. } | SyscallOp::RecvHandles { .. }) => {
                 Self::submit(op)
             }
+            #[cfg(feature = "crypto")]
+            op @ (SyscallOp::AeadSeal { .. }
+            | SyscallOp::AeadOpen { .. }
+            | SyscallOp::Hash { .. }) => Self::submit(op),
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -616,6 +675,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::RecvMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::SendMsgZeroCopy { .. }
+            | SyscallOp::RecvZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
@@ -678,6 +738,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SendMsgZeroCopy(bufs) => {
                 Held::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::cancel).collect())
             }
+            Self::RecvZeroCopy(buf) => Held::RecvZeroCopy(buf.cancel()),
             #[cfg(any(unix, windows))]
             Self::SendHandles(handles) => Held::SendHandles(handles),
             #[cfg(any(unix, windows))]
@@ -719,6 +780,24 @@ impl<S: KernelSource> Held<S, Running> {
             Self::HandoffSend => Held::HandoffSend,
             Self::FusedCopyFileRange { partner } => Held::FusedCopyFileRange { partner },
             Self::FusedSplice { partner } => Held::FusedSplice { partner },
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { src, dst } => Held::AeadSeal { src: src.cancel(), dst: dst.cancel() },
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { src, dst } => Held::AeadOpen { src: src.cancel(), dst: dst.cancel() },
+            #[cfg(feature = "crypto")]
+            Self::Hash(buf) => Held::Hash(buf.cancel()),
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(buf) => Held::TlsEncrypt(buf.map(IoBuf::cancel)),
+            #[cfg(feature = "crypto")]
+            Self::TlsDecrypt(out) => Held::TlsDecrypt(out.cancel()),
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { buf, partner } => {
+                Held::FusedTlsSend { buf: buf.map(IoBuf::cancel), partner }
+            }
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { out, partner } => {
+                Held::FusedTlsRecv { out: out.cancel(), partner }
+            }
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
@@ -741,6 +820,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
             Self::VmDecommit(range) => Some((range, Change::Decommit)),
             Self::MemMap(range) => Some((range, Change::Map)),
@@ -759,6 +846,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Connect(_)
@@ -816,6 +904,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RecvMsg(_) => SyscallOpKind::RecvMsg,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
+            Self::RecvZeroCopy(_) => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
             Self::SendHandles(_) => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
@@ -844,6 +933,16 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
             Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::TlsEncrypt(_) => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { .. } | Self::TlsDecrypt(_) => SyscallOpKind::AeadDecrypt,
+            #[cfg(feature = "crypto")]
+            Self::Hash(_) => SyscallOpKind::Hash,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { .. } => SyscallOpKind::RecvMsg,
             Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::TransferCopy { .. }
@@ -869,6 +968,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
@@ -884,6 +991,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
@@ -937,6 +1045,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => FailureEffect::NoEffect,
             // As for the operation it lowered to.
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
@@ -963,6 +1079,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Bind
@@ -1032,6 +1149,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
             Self::Connect(_) | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
@@ -1048,6 +1173,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Bind
@@ -1159,6 +1285,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                     bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect(),
                 )
             }
+            Self::RecvZeroCopy(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller; the driver wrote `transferred` bytes.
+                Done::RecvZeroCopy(unsafe { buf.complete_with_len(len) })
+            }
             #[cfg(any(unix, windows))]
             Self::SendHandles(handles) => Done::SendHandles(handles),
             #[cfg(any(unix, windows))]
@@ -1238,6 +1369,50 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffSend
             | Self::FusedCopyFileRange { .. }
             | Self::FusedSplice { .. } => Done::Handoff,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { src, dst } | Self::AeadOpen { src, dst } => Done::Aead {
+                // SAFETY: forwarded from the caller.
+                src: unsafe { src.complete() },
+                // SAFETY: forwarded from the caller; on error `transferred == 0`
+                // and `aead_open` already wiped `dst`.
+                dst: unsafe { dst.complete_with_len(usize_from(transferred)) },
+            },
+            #[cfg(feature = "crypto")]
+            Self::Hash(buf) => Done::Hash {
+                // SAFETY: forwarded from the caller.
+                buf: unsafe { buf.complete() },
+                digest: None,
+            },
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(Some(buf)) | Self::FusedTlsSend { buf: Some(buf), .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::Buffer(unsafe { buf.complete() })
+            }
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(None) | Self::FusedTlsSend { buf: None, .. } => Done::Handoff,
+            #[cfg(feature = "crypto")]
+            Self::TlsDecrypt(out) => Done::TlsRecord {
+                // SAFETY: forwarded from the caller; `TlsRecordCipher::open_record`
+                // never touches `out` on authentication failure (`transferred == 0`).
+                buf: unsafe { out.complete_with_len(usize_from(transferred)) },
+                content_type: None,
+            },
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { out, .. } => {
+                if !matches!(outcome, TerminalOutcome::Completed(_))
+                    && matches!(out.cpu_view(), CpuView::ReadWrite)
+                {
+                    let (ptr, cap, _) = out.raw_parts();
+                    // SAFETY: backend finished with `out`, which allows CPU writes
+                    // across `cap` bytes; wipe any partial/unauthenticated bytes.
+                    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
+                }
+                Done::TlsRecord {
+                    // SAFETY: forwarded from the caller.
+                    buf: unsafe { out.complete_with_len(usize_from(transferred)) },
+                    content_type: None,
+                }
+            }
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(_) => Done::VmCommit,
@@ -1260,10 +1435,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     }
 
     const fn fused_partner(&self) -> Option<CompletionCookie> {
-        let (Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner }) = *self else {
-            return None;
-        };
-        Some(partner)
+        match *self {
+            Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner } => Some(partner),
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
+                Some(partner)
+            }
+            _ => None,
+        }
     }
 
     const fn take_vectored(&mut self) -> Option<VectoredCarrier> {
@@ -1277,6 +1456,40 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             None
         }
     }
+}
+
+const fn apply_event_payload<S: KernelSource>(
+    done: &mut Done<S>,
+    outcome: TerminalOutcome,
+    event: &Event,
+) {
+    if let Done::RecvMsg { message, .. } = done {
+        *message = event.message;
+    }
+    #[cfg(feature = "crypto")]
+    if let Done::Hash { digest, .. } = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *digest = event.digest;
+    }
+    #[cfg(feature = "crypto")]
+    if let Done::TlsRecord { content_type, .. } = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *content_type = event.tls_record_type;
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = outcome;
+}
+
+const fn take_fused_partner_done<S: KernelSource>(done: &mut Done<S>) -> Done<S> {
+    #[cfg(feature = "crypto")]
+    if matches!(done, Done::Buffer(_)) {
+        return core::mem::replace(done, Done::Handoff);
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = done;
+    Done::Handoff
 }
 
 fn complete_readv_bufs<S: KernelSource, P: Phase>(
@@ -1422,6 +1635,7 @@ struct GraphBuf {
     memory: GraphMemory,
     len: u32,
     holders: u64,
+    exact_send: bool,
 }
 
 #[derive(Debug)]
@@ -1498,6 +1712,12 @@ impl Expect {
             Request::Timeout { .. } => Self::Never,
             #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => Self::Bytes(1),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { buf, .. } => Self::Bytes(buf.len),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsRecv { .. } => Self::Success,
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => Self::Success,
             Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1579,6 +1799,20 @@ enum PlannedOp<'env, S: KernelSource> {
         len: u32,
         partner: CompletionCookie,
     },
+    #[cfg(feature = "crypto")]
+    FusedTlsSend {
+        stream: Registered<'env, crate::resource::Sequential>,
+        input: TlsEncryptInput<S>,
+        content_type: TlsContentType,
+        partner: CompletionCookie,
+    },
+    #[cfg(feature = "crypto")]
+    FusedTlsRecv {
+        stream: Registered<'env, crate::resource::Sequential>,
+        out: IoBuf<S, Unsubmitted>,
+        max_len: u32,
+        partner: CompletionCookie,
+    },
 }
 
 impl<'env, S: KernelSource> PlannedOp<'env, S> {
@@ -1588,6 +1822,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::Vectored { op, .. } => op.kind(),
             Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::FusedSplice { .. } => SyscallOpKind::Splice,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { .. } => SyscallOpKind::RecvMsg,
         }
     }
 
@@ -1597,6 +1835,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::Vectored { op, .. } => op.registrations(),
             Self::FusedCopyFileRange { from, to, .. } => [Some(from.id()), Some(to.id())],
             Self::FusedSplice { from, to, .. } => [Some(*from), Some(*to)],
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { stream, .. } | Self::FusedTlsRecv { stream, .. } => {
+                [Some(stream.id()), None]
+            }
         }
     }
 
@@ -1604,6 +1846,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
         match *self {
             Self::Direct(_) | Self::Vectored { .. } => None,
             Self::FusedCopyFileRange { partner, .. } | Self::FusedSplice { partner, .. } => {
+                Some(partner)
+            }
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
                 Some(partner)
             }
         }
@@ -1870,6 +2116,19 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
             unstarted_syscall(op)
         }
         PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Done::Read(buf.unread()),
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), .. })
+        | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Buf(buf), .. } => {
+            Done::Buffer(buf.unsent())
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(_), .. })
+        | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(_), .. } => Done::Handoff,
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { out, .. })
+        | PlannedOp::FusedTlsRecv { out, .. } => {
+            Done::TlsRecord { buf: out.unread(), content_type: None }
+        }
         PlannedOp::Direct(
             GraphOp::StreamItem { .. }
             | GraphOp::ReadSeekable { .. }
@@ -1913,6 +2172,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SendMsgZeroCopy { bufs, .. } => {
             Done::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::unsent).collect())
         }
+        SyscallOp::RecvZeroCopy { buf, .. } => Done::RecvZeroCopy(buf.unsent()),
         #[cfg(any(unix, windows))]
         SyscallOp::SendHandles { handles, .. } => Done::SendHandles(handles),
         #[cfg(unix)]
@@ -1969,6 +2229,12 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
             buf.clear();
             Done::ResolveDns { host, buf }
         }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadSeal { src, dst, .. } | SyscallOp::AeadOpen { src, dst, .. } => {
+            Done::Aead { src: src.unsent(), dst: dst.unread() }
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Hash { buf, .. } => Done::Hash { buf: buf.unsent(), digest: None },
     }
 }
 
@@ -2945,10 +3211,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         let inline = RegisteredFile::classify(&descriptor);
+        let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
             direct,
+            tls,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
@@ -2973,6 +3241,63 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let registered =
             self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         Ok(registered.direct)
+    }
+
+    /// Per-descriptor kernel TLS state probed at registration and updated by
+    /// `enable_ktls` (under the `crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more).
+    pub fn descriptor_tls(&self, id: impl Into<ResourceId<'env>>) -> Result<KernelTls, Error> {
+        let id = id.into();
+        let registered =
+            self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        Ok(registered.tls)
+    }
+
+    /// Installs TLS 1.3 kernel offload on a registered sequential socket for
+    /// one direction (`Tx` or `Rx`), returning the updated per-descriptor
+    /// [`KernelTls`] state.
+    ///
+    /// Independent TX and RX installation allows directional fallback: if the
+    /// kernel accepts TX and refuses RX (or vice versa), the accepted
+    /// direction lowers in [`submit_graph`](Self::submit_graph) while the
+    /// other stays on the software AEAD route.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::BadDescriptor`] if `stream` is not registered.
+    /// * [`ErrorKind::Busy`] if any operation naming `stream` is in flight.
+    /// * [`ErrorKind::Unsupported`] on platforms without kTLS or when the
+    ///   kernel refuses the TLS ULP / cipher option.
+    #[cfg(feature = "crypto")]
+    pub fn enable_ktls(
+        &mut self,
+        stream: Registered<'env, crate::resource::Sequential>,
+        direction: TlsDirection,
+        key: &TlsTrafficKey,
+    ) -> Result<KernelTls, Error> {
+        let id = stream.id();
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        self.primary.flush()?;
+        let Some(registered) = self.files.get_mut(id.index, id.generation) else {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        };
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let fd = std::os::fd::AsFd::as_fd(&registered.descriptor);
+            let tls = crate::sys::unix::tls::enable_ktls(fd, direction, key)?;
+            registered.tls = tls;
+            Ok(tls)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = (direction, key);
+            Err(Error::new(ErrorKind::Unsupported))
+        }
     }
 }
 
@@ -3693,11 +4018,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
         let vectored_cont = graph_vectored_mask(&graph, scatter_page());
+        let ktls = self.graph_ktls_masks(&graph);
         let planned = graph.shape().plan_for_engine(
             self.plan_caps(),
             pipe_nodes,
             splice_peers,
             vectored_cont,
+            ktls,
         );
         let descriptor = match graph_descriptor_plan(&graph, &planned) {
             Ok(descriptor) => descriptor,
@@ -3985,8 +4312,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<(PlannedGraph, heapless::Vec<u64, MAX_NODES>, PlanSources), Error> {
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(graph);
         let vectored = graph_vectored_mask(graph, scatter_page());
-        let planned =
-            graph.shape().plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers, vectored);
+        let planned = graph.shape().plan_for_engine(
+            self.plan_caps(),
+            pipe_nodes,
+            splice_peers,
+            vectored,
+            KtlsMask::NONE,
+        );
         let preds = planned.preds();
         let sources = planned_sources(&planned);
         let buffers = self.check_planned_graph(graph, &planned, &preds, &sources, claimant)?;
@@ -4383,6 +4715,39 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (pipes, peers)
     }
 
+    fn graph_ktls_masks(&self, graph: &OpGraph<'env, S>) -> KtlsMask {
+        let can_tx = cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && self.primary.supports(SyscallOpKind::SendMsg);
+        let can_rx = cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && self.primary.supports(SyscallOpKind::RecvMsg);
+        if !can_tx && !can_rx {
+            return KtlsMask::NONE;
+        }
+        let mut tx = 0_u64;
+        let mut rx = 0_u64;
+        for (node, op) in graph.ops().iter().enumerate() {
+            let bit = steps::bit(node);
+            if let GraphOp::SendSequential { stream, .. } = op
+                && can_tx
+                && self
+                    .files
+                    .get(stream.id().index, stream.id().generation)
+                    .is_some_and(|r| r.tls.has_tx())
+            {
+                tx |= bit;
+            } else if let GraphOp::RecvSequential { stream, .. } = op
+                && can_rx
+                && self
+                    .files
+                    .get(stream.id().index, stream.id().generation)
+                    .is_some_and(|r| r.tls.has_rx())
+            {
+                rx |= bit;
+            }
+        }
+        KtlsMask { tx, rx }
+    }
+
     /// Whether every operation of `planned` could be accepted: a backend runs
     /// its kind, what it names is registered, and any unfused handoff buffer
     /// length fits [`Config::handoff_buffer_size`]. Returns how many
@@ -4416,7 +4781,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                         .ops()
                         .get(usize::from(*cons))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-                    self.check_fused_node(p_node.op, prod_op, cons_op)?;
+                    self.check_fused_node(graph, p_node.op, prod_op, cons_op)?;
                 }
                 PlanSource::Vectored(members) => {
                     self.check_vectored_node(graph, p_node.op, members, pred, &mut buffers_needed)?;
@@ -4450,6 +4815,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | NodeOp::SendSequential { .. }
             | NodeOp::RecvSequential { .. }
             | NodeOp::AeadEncrypt { .. }
+            | NodeOp::AeadDecrypt { .. }
             | NodeOp::CpuTransform { .. }
             | NodeOp::Splice
             | NodeOp::CopyFileRange
@@ -4515,12 +4881,49 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
                 self.check_handoff_write(stream.id(), None, false, len)?;
             }
+            #[cfg(feature = "crypto")]
+            GraphOp::TlsEncrypt { input, .. } => {
+                self.ensure_routable(SyscallOpKind::AeadEncrypt)?;
+                let pt_len = match input {
+                    TlsEncryptInput::Buf(buf) => {
+                        let loads = matches!(buf.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+                        loads.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        let (_, _, used) = buf.raw_parts();
+                        (used <= TLS_MAX_PLAINTEXT_LEN)
+                            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        u32::try_from(used).map_err(|_| Error::new(ErrorKind::InvalidInput))?
+                    }
+                    TlsEncryptInput::Handoff(source) => {
+                        let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
+                        (usize_from(len) <= TLS_MAX_PLAINTEXT_LEN)
+                            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        len
+                    }
+                };
+                let overhead = u32::try_from(TLS_RECORD_OVERHEAD)
+                    .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                let wire_len = pt_len
+                    .checked_add(overhead)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+                if self.handoff_pool.total() > 0 && wire_len > self.handoff_pool.buffer_size() {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            #[cfg(feature = "crypto")]
+            GraphOp::TlsDecrypt { out, .. } => {
+                self.ensure_routable(SyscallOpKind::AeadDecrypt)?;
+                let stores = matches!(out.cpu_view(), CpuView::ReadWrite);
+                stores.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                raw(out, Flow::In)?;
+            }
         }
         Ok(())
     }
 
     fn check_fused_node(
         &self,
+        graph: &OpGraph<'env, S>,
         planned_op: NodeOp,
         prod: &GraphOp<'env, S>,
         cons: &GraphOp<'env, S>,
@@ -4555,6 +4958,51 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             resolve(&self.files, to.into())?;
             return Ok(());
         }
+        #[cfg(feature = "crypto")]
+        if matches!(planned_op, NodeOp::SendSequential { .. })
+            && let (GraphOp::TlsEncrypt { input, .. }, GraphOp::SendSequential { stream, .. }) =
+                (prod, cons)
+        {
+            if !cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || !self.primary.supports(SyscallOpKind::SendMsg)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let target = resolve(&self.files, (*stream).into())?;
+            let tx_ok = target.registered.is_some_and(|r| r.tls.has_tx());
+            tx_ok.ok_or(Error::new(ErrorKind::Unsupported))?;
+            match input {
+                TlsEncryptInput::Buf(buf) => {
+                    let raw_buf = raw(buf, Flow::Out)?;
+                    (usize_from(raw_buf.len) <= TLS_MAX_PLAINTEXT_LEN)
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                }
+                TlsEncryptInput::Handoff(source) => {
+                    let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
+                    (usize_from(len) <= TLS_MAX_PLAINTEXT_LEN)
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "crypto")]
+        if matches!(planned_op, NodeOp::RecvSequential { .. })
+            && let (GraphOp::RecvSequential { stream, .. }, GraphOp::TlsDecrypt { out, .. }) =
+                (prod, cons)
+        {
+            if !cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || !self.primary.supports(SyscallOpKind::RecvMsg)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let target = resolve(&self.files, (*stream).into())?;
+            let rx_ok = target.registered.is_some_and(|r| r.tls.has_rx());
+            rx_ok.ok_or(Error::new(ErrorKind::Unsupported))?;
+            raw(out, Flow::In)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "crypto"))]
+        let _ = graph;
         Err(Error::new(ErrorKind::InvalidInput))
     }
 
@@ -6755,9 +7203,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let mut done = unsafe { flight.phase.complete(outcome, created) };
-        if let Done::RecvMsg { message, .. } = &mut done {
-            *message = event.message;
-        }
+        apply_event_payload(&mut done, outcome, &event);
         Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
         self.take_graph_descriptor(member, &mut done);
         self.end_change(change, outcome);
@@ -6780,7 +7226,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Some(Completion { cookie, outcome: carrier_outcome, done: carrier_done });
         }
         let reported_outcome = if let Some(partner) = fused_partner {
-            self.resolve_fused_partner(partner, outcome);
+            let partner_done = take_fused_partner_done(&mut done);
+            self.resolve_fused_partner(partner, outcome, partner_done);
             map_fused_outcome(outcome, FusedRole::Consumer)
         } else {
             outcome
@@ -6847,10 +7294,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
-    fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
+    fn resolve_fused_partner(
+        &mut self,
+        partner: CompletionCookie,
+        outcome: TerminalOutcome,
+        partner_done: Done<S>,
+    ) {
         let producer_outcome = map_fused_outcome(outcome, FusedRole::Producer);
         self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
-            phase: FlightPhase::Resolved(producer_outcome, Done::Handoff),
+            phase: FlightPhase::Resolved(producer_outcome, partner_done),
             ..flight
         });
         self.ready.push_back(Event::new(partner, Ok(0)));
@@ -6871,6 +7323,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
             #[cfg(all(windows, charon_hazmat))]
             other @ Done::DeviceIoControl(_) => return (outcome, other),
+            #[cfg(feature = "crypto")]
+            other @ (Done::Buffer(_)
+            | Done::Aead { .. }
+            | Done::Hash { .. }
+            | Done::TlsRecord { .. }) => return (outcome, other),
             other @ (Done::Read(_)
             | Done::Write(_)
             | Done::ReadDirect(_)
@@ -6881,6 +7338,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::RecvMsg { .. }
             | Done::SendZeroCopy(_)
             | Done::SendMsgZeroCopy(_)
+            | Done::RecvZeroCopy(_)
             | Done::Socket(_)
             | Done::Accept(_)
             | Done::Connect
@@ -7427,7 +7885,7 @@ fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Resu
 /// parked.
 /// [`describe`] for every operation of a chain.
 fn describe_all<'a, S: KernelSource, const N: usize>(
-    ops: &[SyscallOp<'_, 'a, S>; N],
+    ops: &'a [SyscallOp<'_, 'a, S>; N],
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
@@ -7478,6 +7936,12 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         Request::DeviceIoControl { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => {
+            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+        }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => None,
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -7572,7 +8036,7 @@ fn has_connect_setup<S: KernelSource>(op: &SyscallOp<'_, '_, S>) -> bool {
 
 #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
 fn describe<'a, S: KernelSource>(
-    op: &SyscallOp<'_, 'a, S>,
+    op: &'a SyscallOp<'_, 'a, S>,
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
@@ -7659,6 +8123,9 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
+        // Zero-copy receive never degrades silently to a copying receive;
+        // refused until an active driver implements a verified kernel primitive.
+        SyscallOp::RecvZeroCopy { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
         SyscallOp::Accept { target, .. } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
@@ -7800,6 +8267,18 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
         SyscallOp::ResolveDns { ref host, port, family, ref buf } => {
             Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadSeal { ref key, nonce, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::aead_seal(key, nonce, aad.as_bytes(), src, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadOpen { ref key, nonce, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::aead_open(key, nonce, aad.as_bytes(), src, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Hash { algorithm, ref buf } => {
+            Request::Crypto(CryptoRequest::hash(algorithm, buf)?)
         }
     })
 }
@@ -7965,11 +8444,17 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
             reject_direct(from_t)?;
             reject_direct(to_t)?;
+            let from_ktls_rx =
+                files.get(from.id().index, from.id().generation).is_some_and(|r| r.tls.has_rx());
+            // Keep pipe-splice zero-copy TX-only for kTLS sockets: RX kTLS
+            // sockets carry TLS record-type control messages that splice cannot
+            // surface cleanly.
             let splice_ok = has_splice
-                && matches!(
-                    (medium(from_t), medium(to_t)),
-                    (Medium::Pipe, Medium::Pipe | Medium::Socket) | (Medium::Socket, Medium::Pipe)
-                );
+                && match (medium(from_t), medium(to_t)) {
+                    (Medium::Pipe, Medium::Pipe | Medium::Socket) => true,
+                    (Medium::Socket, Medium::Pipe) => !from_ktls_rx,
+                    _ => false,
+                };
             if splice_ok {
                 splice(from_t, None, to_t, None)
             } else {
@@ -8069,6 +8554,8 @@ fn vectored_member_meta<'e, S: KernelSource>(
             buf,
             offset,
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
@@ -8222,7 +8709,22 @@ fn node_splice_flags<S: KernelSource>(
 ) -> (bool, bool) {
     match op {
         GraphOp::ReadSeekable { .. } | GraphOp::WriteSeekable { .. } => (false, true),
-        GraphOp::RecvSequential { stream, .. } | GraphOp::SendSequential { stream, .. } => {
+        GraphOp::RecvSequential { stream, .. } => {
+            let Ok(target) = resolve(files, stream.id().into()) else {
+                return (false, false);
+            };
+            // Keep splice zero-copy TX-only on kTLS sockets: RX kTLS stays on
+            // recvmsg/FusedTlsRecv so non-application-data records are decoded.
+            let rx_ktls = files
+                .get(stream.id().index, stream.id().generation)
+                .is_some_and(|r| r.tls.has_rx());
+            match medium(target) {
+                Medium::Pipe => (true, true),
+                Medium::Socket if !rx_ktls => (false, true),
+                Medium::Socket | Medium::Other => (false, false),
+            }
+        }
+        GraphOp::SendSequential { stream, .. } => {
             let Ok(target) = resolve(files, stream.id().into()) else {
                 return (false, false);
             };
@@ -8232,6 +8734,8 @@ fn node_splice_flags<S: KernelSource>(
                 Medium::Other => (false, false),
             }
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => (false, false),
         GraphOp::ReadOpened { .. } | GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => {
             (false, false)
         }
@@ -8346,10 +8850,26 @@ fn lease_graph_buffers<S: KernelSource>(
     let mut holders = [0_u64; MAX_NODES];
     let mut needs_buf = [false; MAX_NODES];
     for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
-        let Some(PlannedOp::Direct(op)) = slot else {
-            continue;
-        };
-        record_buffer_holder(files, op, node, has_copy, has_splice, &mut holders, &mut needs_buf);
+        match slot {
+            Some(PlannedOp::Direct(op)) => {
+                record_buffer_holder(
+                    files,
+                    op,
+                    node,
+                    has_copy,
+                    has_splice,
+                    &mut holders,
+                    &mut needs_buf,
+                );
+            }
+            #[cfg(feature = "crypto")]
+            Some(PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(source), .. })
+                if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+            {
+                *mask |= steps::bit(node);
+            }
+            _ => {}
+        }
     }
     let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
     for (node, (&need, &mask)) in needs_buf.iter().zip(holders.iter()).enumerate().take(planned_len)
@@ -8361,11 +8881,24 @@ fn lease_graph_buffers<S: KernelSource>(
                 memory: GraphMemory::Stream { source: *stream, lease: None },
                 len: 0,
                 holders: mask,
+                exact_send: false,
             });
         } else if need
             && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take())
         {
-            *slot = Some(GraphBuf { memory: GraphMemory::Heap(memory), len: 0, holders: mask });
+            #[cfg(feature = "crypto")]
+            let exact_send = matches!(
+                planned_ops.get(node),
+                Some(Some(PlannedOp::Direct(GraphOp::TlsEncrypt { .. })))
+            );
+            #[cfg(not(feature = "crypto"))]
+            let exact_send = false;
+            *slot = Some(GraphBuf {
+                memory: GraphMemory::Heap(memory),
+                len: 0,
+                holders: mask,
+                exact_send,
+            });
         }
     }
     buffers
@@ -8386,6 +8919,21 @@ fn record_buffer_holder<S: KernelSource>(
         | GraphOp::RecvSequential { .. } => {
             set_mask_and_need(holders, needs_buf, node);
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input, .. } => {
+            set_mask_and_need(holders, needs_buf, node);
+            if let TlsEncryptInput::Handoff(source) = input
+                && let Some(mask) = holders.get_mut(usize::from(*source))
+            {
+                *mask |= steps::bit(node);
+            }
+        }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsDecrypt { source, .. }
+            if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+        {
+            *mask |= steps::bit(node);
+        }
         GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
             if let Some(mask) = holders.get_mut(usize::from(*source)) =>
         {
@@ -8399,6 +8947,8 @@ fn record_buffer_holder<S: KernelSource>(
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsDecrypt { .. } => {}
         GraphOp::ReadOpened { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. }
@@ -8643,6 +9193,8 @@ const fn handoff_in_end<'e, S: KernelSource>(
     match *op {
         GraphOp::ReadSeekable { file, offset, len } => Some((file.id(), Some(offset), len)),
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -8657,6 +9209,8 @@ const fn handoff_out_end<'e, S: KernelSource>(
     match *op {
         GraphOp::WriteSeekable { file, offset, .. } => Some((file.id(), Some(offset))),
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -8694,7 +9248,7 @@ fn build_planned_ops<'env, S: KernelSource>(
             PlanSource::Fused(Some(prod), Some(cons)) => {
                 let prod_op = orig_slots.get_mut(usize::from(*prod)).and_then(Option::take);
                 let cons_op = orig_slots.get_mut(usize::from(*cons)).and_then(Option::take);
-                build_fused_op(p_node.op, prod_op.as_ref(), cons_op.as_ref(), placeholder)
+                build_fused_op(planned, p_node.op, prod_op, cons_op, placeholder)
             }
             PlanSource::Vectored(members) => build_vectored_op(p_node.op, &mut orig_slots, members),
             PlanSource::Unset | PlanSource::Fused(..) => None,
@@ -8748,6 +9302,10 @@ fn extract_vectored_member<'e, S: KernelSource>(
         }
         #[cfg(all(windows, charon_hazmat))]
         (_, SyscallOp::DeviceIoControl(_)) => None,
+        #[cfg(feature = "crypto")]
+        (_, SyscallOp::AeadSeal { .. } | SyscallOp::AeadOpen { .. } | SyscallOp::Hash { .. }) => {
+            None
+        }
         (
             _,
             SyscallOp::Read { .. }
@@ -8764,6 +9322,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::RecvMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::SendMsgZeroCopy { .. }
+            | SyscallOp::RecvZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
@@ -8819,6 +9378,7 @@ fn build_vectored_op<'env, S: KernelSource>(
         | NodeOp::SendSequential { .. }
         | NodeOp::RecvSequential { .. }
         | NodeOp::AeadEncrypt { .. }
+        | NodeOp::AeadDecrypt { .. }
         | NodeOp::CpuTransform { .. }
         | NodeOp::Splice
         | NodeOp::CopyFileRange
@@ -8860,9 +9420,28 @@ fn build_vectored_op<'env, S: KernelSource>(
     })
 }
 
+const fn handoff_source_mut<'a, S: KernelSource>(
+    op: &'a mut GraphOp<'_, S>,
+) -> Option<&'a mut u16> {
+    match op {
+        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
+            Some(source)
+        }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(source), .. }
+        | GraphOp::TlsDecrypt { source, .. } => Some(source),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => None,
+        GraphOp::Syscall(_)
+        | GraphOp::StreamItem { .. }
+        | GraphOp::ReadOpened { .. }
+        | GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. } => None,
+    }
+}
+
 fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphOp<'_, S>) {
-    let (GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }) = op
-    else {
+    let Some(source) = handoff_source_mut(op) else {
         return;
     };
     if let Some(OutcomeTarget::Direct(prod_p)) = planned.outcome_target(usize::from(*source)) {
@@ -8870,10 +9449,11 @@ fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphO
     }
 }
 
-const fn build_fused_op<'env, S: KernelSource>(
+fn build_fused_op<'env, S: KernelSource>(
+    planned: &PlannedGraph,
     node_op: NodeOp,
-    prod_op: Option<&GraphOp<'env, S>>,
-    cons_op: Option<&GraphOp<'env, S>>,
+    prod_op: Option<GraphOp<'env, S>>,
+    cons_op: Option<GraphOp<'env, S>>,
     partner: CompletionCookie,
 ) -> Option<PlannedOp<'env, S>> {
     let (Some(prod), Some(cons)) = (prod_op, cons_op) else {
@@ -8883,7 +9463,7 @@ const fn build_fused_op<'env, S: KernelSource>(
         && let (
             GraphOp::ReadSeekable { file: from, offset: from_offset, len },
             GraphOp::WriteSeekable { file: to, offset: to_offset, .. },
-        ) = (prod, cons)
+        ) = (&prod, &cons)
     {
         return Some(PlannedOp::FusedCopyFileRange {
             from: *from,
@@ -8896,10 +9476,36 @@ const fn build_fused_op<'env, S: KernelSource>(
     }
     if matches!(node_op, NodeOp::Splice)
         && let (Some((from, from_offset, len)), Some((to, to_offset))) =
-            (handoff_in_end(prod), handoff_out_end(cons))
+            (handoff_in_end(&prod), handoff_out_end(&cons))
     {
         return Some(PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, partner });
     }
+    #[cfg(feature = "crypto")]
+    match (node_op, prod, cons) {
+        (
+            NodeOp::SendSequential { .. },
+            GraphOp::TlsEncrypt { mut input, content_type, .. },
+            GraphOp::SendSequential { stream, .. },
+        ) => {
+            if let TlsEncryptInput::Handoff(ref mut source) = input
+                && let Some(OutcomeTarget::Direct(prod_p)) =
+                    planned.outcome_target(usize::from(*source))
+            {
+                *source = prod_p;
+            }
+            return Some(PlannedOp::FusedTlsSend { stream, input, content_type, partner });
+        }
+        (
+            NodeOp::RecvSequential { .. },
+            GraphOp::RecvSequential { stream, len },
+            GraphOp::TlsDecrypt { out, .. },
+        ) => {
+            return Some(PlannedOp::FusedTlsRecv { stream, out, max_len: len, partner });
+        }
+        _ => {}
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = planned;
     None
 }
 
@@ -8907,10 +9513,15 @@ const fn set_fused_partner<S: KernelSource>(
     op: &mut PlannedOp<'_, S>,
     new_partner: CompletionCookie,
 ) {
-    if let PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } =
-        op
-    {
-        *partner = new_partner;
+    match op {
+        PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } => {
+            *partner = new_partner;
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { partner, .. } | PlannedOp::FusedTlsRecv { partner, .. } => {
+            *partner = new_partner;
+        }
+        PlannedOp::Direct(_) | PlannedOp::Vectored { .. } => {}
     }
 }
 
@@ -8944,7 +9555,7 @@ fn chain_candidate<'a, S: KernelSource>(
     graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
-    slots: &Slots<Flight<'_, S>>,
+    slots: &'a Slots<Flight<'_, S>>,
     has_inline: bool,
     has_copy: bool,
     has_splice: bool,
@@ -8969,6 +9580,8 @@ fn chain_candidate<'a, S: KernelSource>(
         PlannedOp::Direct(
             GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. },
         ) => pending_reads.get(usize::from(*source)).copied().flatten(),
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { .. } | PlannedOp::FusedTlsRecv { .. } => return None,
         PlannedOp::Direct(_)
         | PlannedOp::Vectored { .. }
         | PlannedOp::FusedCopyFileRange { .. }
@@ -9032,7 +9645,11 @@ fn planned_bounce_plan<S: KernelSource>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "disjoint engine borrows keep lanes free")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "disjoint engine borrows keep lanes free; one arm per planned graph node kind"
+)]
 fn start_node_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
@@ -9041,7 +9658,7 @@ fn start_node_request<'a, S: KernelSource>(
     pcb: &ProcessControlBlock,
     has_copy: bool,
     has_splice: bool,
-    op: &PlannedOp<'_, S>,
+    op: &'a PlannedOp<'_, S>,
     member: Option<Member>,
     override_len: Option<u32>,
 ) -> Result<(Request<'a>, Expect), Error> {
@@ -9106,18 +9723,93 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::SendSequential { stream, source }) => {
-            let request = graph_write_request(
-                files,
-                graphs,
-                member,
-                stream.id(),
-                None,
-                false,
-                *source,
-                override_len,
-            )?;
-            let expect = Expect::of(&request);
+            let (request, exact_send, len) =
+                graph_send_request(files, graphs, member, stream.id(), *source, override_len)?;
+            let expect = if exact_send { Expect::Bytes(len) } else { Expect::of(&request) };
             Ok((request, expect))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input, cipher, content_type }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let record = graphs
+                .get(member.graph.0, member.graph.1)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let dst_entry = record
+                .buffers
+                .get(member.node)
+                .and_then(Option::as_ref)
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let GraphMemory::Heap(dst_heap) = &dst_entry.memory else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            let dst = RawBuf::new(dst_heap.as_ptr(), dst_heap.capacity());
+            let src = match input {
+                TlsEncryptInput::Buf(buf) => raw(buf, Flow::Out)?,
+                TlsEncryptInput::Handoff(source) => {
+                    graph_source_raw(graphs, member, *source, override_len)?
+                }
+            };
+            let wire_len = crate::crypto::tls13_wire_len(usize_from(src.len))?;
+            let wire_u32 =
+                u32::try_from(wire_len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            (usize_from(dst.len) >= wire_len).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            Ok((
+                Request::Crypto(CryptoRequest::TlsSealRecord {
+                    cipher,
+                    content_type: *content_type,
+                    src,
+                    dst,
+                }),
+                Expect::Bytes(wire_u32),
+            ))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { source, cipher, out }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let wire = graph_source_raw(graphs, member, *source, override_len)?;
+            let dst = raw(out, Flow::In)?;
+            Ok((
+                Request::Crypto(CryptoRequest::TlsOpenRecord { cipher, wire, dst }),
+                Expect::Success,
+            ))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { stream, input, content_type, .. } => {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let target = resolve(files, (*stream).into())?;
+                let buf = match input {
+                    TlsEncryptInput::Buf(buf) => raw(buf, Flow::Out)?,
+                    TlsEncryptInput::Handoff(source) => {
+                        let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        graph_source_raw(graphs, member, *source, override_len)?
+                    }
+                };
+                Ok((
+                    Request::TlsSend { target, buf, content_type: *content_type },
+                    Expect::Bytes(buf.len),
+                ))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                let _ = (stream, input, content_type);
+                Err(Error::new(ErrorKind::Unsupported))
+            }
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsRecv { stream, out, max_len, .. } => {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let target = resolve(files, (*stream).into())?;
+                let raw_out = raw(out, Flow::In)?;
+                let buf = RawBuf { len: raw_out.len.min(*max_len), ..raw_out };
+                Ok((Request::TlsRecv { target, buf }, Expect::Success))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                let _ = (stream, out, max_len);
+                Err(Error::new(ErrorKind::Unsupported))
+            }
         }
         PlannedOp::FusedCopyFileRange { from, from_offset, to, to_offset, len, .. } => {
             let request = Request::CopyFileRange {
@@ -9182,19 +9874,53 @@ fn graph_write_request<'a>(
     override_len: Option<u32>,
 ) -> Result<Request<'a>, Error> {
     let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let raw = graph_source_raw(graphs, member, source, override_len)?;
+    end_request(files, id, offset, seekable, raw, Flow::Out)
+}
+
+fn graph_send_request<'a>(
+    files: &'a Slots<RegisteredFile>,
+    graphs: &Slots<GraphRecord>,
+    member: Option<Member>,
+    id: ResourceId<'_>,
+    source: u16,
+    override_len: Option<u32>,
+) -> Result<(Request<'a>, bool, u32), Error> {
+    let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
     let buf = graphs
         .get(member.graph.0, member.graph.1)
         .and_then(|record| record.buffers.get(usize::from(source)))
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let raw = match &buf.memory {
+    let exact_send = buf.exact_send;
+    let raw = graph_buf_raw(buf, override_len)?;
+    let len = raw.len;
+    let request = end_request(files, id, None, false, raw, Flow::Out)?;
+    Ok((request, exact_send, len))
+}
+
+fn graph_source_raw(
+    graphs: &Slots<GraphRecord>,
+    member: Member,
+    source: u16,
+    override_len: Option<u32>,
+) -> Result<RawBuf, Error> {
+    let buf = graphs
+        .get(member.graph.0, member.graph.1)
+        .and_then(|record| record.buffers.get(usize::from(source)))
+        .and_then(Option::as_ref)
+        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    graph_buf_raw(buf, override_len)
+}
+
+fn graph_buf_raw(buf: &GraphBuf, override_len: Option<u32>) -> Result<RawBuf, Error> {
+    match &buf.memory {
         GraphMemory::Heap(heap) => RawBuf::new(heap.as_ptr(), heap.capacity())
             .subrange(0, override_len.unwrap_or(buf.len))
-            .ok_or(Error::new(ErrorKind::InvalidInput))?,
-        GraphMemory::Stream { lease: Some(lease), .. } => lease.raw,
-        GraphMemory::Stream { lease: None, .. } => return Err(Error::new(ErrorKind::InvalidInput)),
-    };
-    end_request(files, id, offset, seekable, raw, Flow::Out)
+            .ok_or(Error::new(ErrorKind::InvalidInput)),
+        GraphMemory::Stream { lease: Some(lease), .. } => Ok(lease.raw),
+        GraphMemory::Stream { lease: None, .. } => Err(Error::new(ErrorKind::InvalidInput)),
+    }
 }
 
 fn end_request<'a>(
@@ -9266,6 +9992,25 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::Direct(GraphOp::SendSequential { .. }) => Held::HandoffSend,
         PlannedOp::FusedCopyFileRange { partner, .. } => Held::FusedCopyFileRange { partner },
         PlannedOp::FusedSplice { partner, .. } => Held::FusedSplice { partner },
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input, .. }) => Held::TlsEncrypt(match input {
+            TlsEncryptInput::Buf(buf) => Some(buf.submit()),
+            TlsEncryptInput::Handoff(_) => None,
+        }),
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { out, .. }) => Held::TlsDecrypt(out.submit()),
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { input, partner, .. } => Held::FusedTlsSend {
+            buf: match input {
+                TlsEncryptInput::Buf(buf) => Some(buf.submit()),
+                TlsEncryptInput::Handoff(_) => None,
+            },
+            partner,
+        },
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsRecv { out, partner, .. } => {
+            Held::FusedTlsRecv { out: out.submit(), partner }
+        }
     }
 }
 
@@ -9277,6 +10022,19 @@ fn handoff_producer_len<S: KernelSource>(
     match graph.ops().get(usize::from(source)) {
         Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
         Some(GraphOp::StreamItem { .. }) => u32::try_from(stream_buffer_size).unwrap_or(u32::MAX),
+        #[cfg(feature = "crypto")]
+        Some(GraphOp::TlsEncrypt { input, .. }) => {
+            let pt = match input {
+                TlsEncryptInput::Buf(buf) => u32::try_from(buf.raw_parts().2).unwrap_or(u32::MAX),
+                TlsEncryptInput::Handoff(inner) => {
+                    handoff_producer_len(graph, *inner, stream_buffer_size)
+                }
+            };
+            let overhead = u32::try_from(TLS_RECORD_OVERHEAD).unwrap_or(u32::MAX);
+            pt.saturating_add(overhead)
+        }
+        #[cfg(feature = "crypto")]
+        Some(GraphOp::TlsDecrypt { .. }) => 0,
         Some(
             GraphOp::Syscall(_)
             | GraphOp::ReadOpened { .. }

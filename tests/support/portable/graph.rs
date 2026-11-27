@@ -30,18 +30,29 @@ impl<S: KernelSource> OpGraph<'_, S> {
     /// buffer: the producer itself plus every downstream consumer referencing it.
     pub(crate) fn buffer_holders(&self) -> [u64; MAX_NODES] {
         let mut holders = [0_u64; MAX_NODES];
+        let mut mark = |idx: usize, node: usize| {
+            if let Some(slot) = holders.get_mut(idx) {
+                *slot |= steps::bit(node);
+            }
+        };
         for (node, op) in self.ops.iter().enumerate() {
-            let producer = match *op {
+            match op {
                 GraphOp::ReadSeekable { .. }
                 | GraphOp::RecvSequential { .. }
-                | GraphOp::StreamItem { .. } => node,
+                | GraphOp::StreamItem { .. } => mark(node, node),
                 GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
-                    usize::from(source)
+                    mark(usize::from(*source), node);
                 }
-                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } => continue,
-            };
-            if let Some(slot) = holders.get_mut(producer) {
-                *slot |= steps::bit(node);
+                #[cfg(feature = "crypto")]
+                GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(source), .. } => {
+                    mark(node, node);
+                    mark(usize::from(*source), node);
+                }
+                #[cfg(feature = "crypto")]
+                GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => mark(node, node),
+                #[cfg(feature = "crypto")]
+                GraphOp::TlsDecrypt { source, .. } => mark(usize::from(*source), node),
+                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } => {}
             }
         }
         holders

@@ -194,6 +194,9 @@ enum Work {
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
     MemCopy(cpu::MemCopy),
+    /// Audited software AEAD or SHA-2 work on engine-owned buffers.
+    #[cfg(feature = "crypto")]
+    Crypto(cpu::CpuCrypto),
     /// `mprotect(2)` and, by default, `MADV_POPULATE_WRITE` on Linux, or
     /// `VirtualAlloc`: they touch only the reservation's granules, which
     /// are changing, so nothing else refers to them; populating maps a
@@ -400,6 +403,8 @@ impl Work {
                 unsafe { sys::os::prefetch(buf) }
             }
             Self::MemCopy(copy) => Ok(copy.run()),
+            #[cfg(feature = "crypto")]
+            Self::Crypto(_) => Ok(0),
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
@@ -517,6 +522,8 @@ impl Work {
             Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { .. } => return Err(invalid()),
+            #[cfg(feature = "crypto")]
+            Self::Crypto(_) => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             #[cfg(windows)]
@@ -659,6 +666,10 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         }
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return None,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { .. } | Request::TlsRecv { .. } => return None,
         Request::Read { .. }
         | Request::Write { .. }
         | Request::ReadDirect { .. }
@@ -1102,6 +1113,26 @@ impl Pool {
     }
 }
 
+fn run_worker_job(cookie: CompletionCookie, work: &Work, local: &sys::os::Local) -> Event {
+    #[cfg(feature = "crypto")]
+    if let Work::Crypto(job) = work {
+        return match catch_unwind(AssertUnwindSafe(|| job.run(cookie))) {
+            Ok(event) => event,
+            Err(_) => Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            },
+        };
+    }
+    match catch_unwind(AssertUnwindSafe(|| work.report(local))) {
+        Ok((result, moved)) => Event { moved, ..Event::new(cookie, result) },
+        // The work panicked part-way: nobody knows what it did.
+        Err(_) => {
+            Event { moved: Moved::Unknown, ..Event::new(cookie, Err(Error::new(ErrorKind::Other))) }
+        }
+    }
+}
+
 impl Worker {
     fn run(self) {
         // This worker's own, for every job it runs.
@@ -1114,18 +1145,10 @@ impl Worker {
             let started = route.state(cookie).is_some_and(|state| {
                 state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
             });
-            let event = if !started {
-                Event::canceled(cookie)
-            } else if let Ok((result, moved)) =
-                catch_unwind(AssertUnwindSafe(|| work.report(&local)))
-            {
-                Event { moved, ..Event::new(cookie, result) }
+            let event = if started {
+                run_worker_job(cookie, &work, &local)
             } else {
-                // The work panicked part-way: nobody knows what it did.
-                Event {
-                    moved: Moved::Unknown,
-                    ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
-                }
+                Event::canceled(cookie)
             };
             // Close the duplicate before reporting, so the descriptor is
             // released by the time the caller sees the completion.
@@ -1146,6 +1169,14 @@ impl Driver for Pool {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        let crypto_ok = cfg!(feature = "crypto")
+            || !matches!(
+                kind,
+                SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
+            );
+        if !crypto_ok {
+            return false;
+        }
         (coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
             && (kind != SyscallOpKind::MemMap || self.maps()))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
@@ -1225,6 +1256,16 @@ impl Driver for Pool {
                 return self.offer(cookie, self.vm_work(range, change));
             }
             Request::MemCopy { copy } => return self.enqueue(cookie, Work::MemCopy(copy)),
+            #[cfg(feature = "crypto")]
+            Request::Crypto(crypto) => {
+                let job = match crypto.into_owned() {
+                    Ok(job) => job,
+                    Err(err) => return Start::Rejected(err),
+                };
+                return self.enqueue(cookie, Work::Crypto(job));
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             Request::RawFcntl { target, call, may_block } => {
                 let work = self.raw_control(target, may_block).map(|held| {
                     held.map(|descriptor| Work::RawFcntl { descriptor, call, may_block })
@@ -1325,6 +1366,10 @@ impl Driver for Pool {
             }
             #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd")))]
             Request::Fallocate { .. } => return Start::Declined,
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => return Start::Declined,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             Request::Splice { .. }
             | Request::MemMap { .. }
             | Request::Tee { .. }

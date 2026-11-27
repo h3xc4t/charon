@@ -59,6 +59,10 @@ impl Inline {
                     && matches!(target.registered, Some(registered) if registered.inline)
             }
             Request::MemCopy { copy } => copy.len() <= INLINE_COPY_MAX,
+            #[cfg(feature = "crypto")]
+            Request::Crypto(crypto) => crypto.fits_inline(),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => false,
             // The table's word: a command that cannot wait.
             Request::RawFcntl { may_block, .. } => !may_block && cfg!(unix),
             Request::Bind { .. }
@@ -239,7 +243,13 @@ impl Driver for Inline {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
+        let crypto_ok = cfg!(feature = "crypto")
+            || !matches!(
+                kind,
+                SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
+            );
+        crypto_ok
+            && coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
             && (kind != SyscallOpKind::SetOption || options::TYPED_TCP_SETUP)
     }
 
@@ -255,6 +265,16 @@ impl Driver for Inline {
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             Request::MemCopy { copy } => return self.copy(cookie, copy),
+            #[cfg(feature = "crypto")]
+            Request::Crypto(crypto) => {
+                if !crypto.fits_inline() {
+                    return Start::Declined;
+                }
+                self.ready.push_back(crypto.run(cookie));
+                return Start::Accepted;
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             #[cfg(unix)]
             Request::RawFcntl { target, may_block: false, .. } => {
                 let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
