@@ -77,24 +77,28 @@ Consequences:
 - A sent handle must not be associated with any completion port, the
   sender's included. The engine refuses a registered descriptor as a
   source; `Engine::detach` first removes the association.
-- The caller supplies the target as a process handle with
-  `PROCESS_DUP_HANDLE`, never a PID, so PID reuse cannot redirect it.
-  Over Windows `AF_UNIX`, the engine checks that `SIO_AF_UNIX_GETPEERPID`
-  matches `GetProcessId` of that handle before duplicating. The ioctl
-  returned the peer's PID with both ends in one process; a two-process
-  check belongs to the route's tests.
+- The caller supplies an open target process handle with
+  `PROCESS_DUP_HANDLE` and permission for `GetProcessId`. Compare its
+  PID with `SIO_AF_UNIX_GETPEERPID` before duplicating. The two-process
+  Windows 11 ARM64 probe (build 26200) returned the peer's nonzero PID
+  on both ends and reported zero bytes returned. Initialize the
+  `ULONG` output to zero and require it to equal the target PID.
+- The same probe duplicated a non-inheritable event. The child
+  signaled and closed the copy, and the parent observed the original
+  event signal. An originally non-inheritable UDP socket yielded an
+  inheritable socket in the child after `WSADuplicateSocketW` and
+  `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)`.
 
 Proposed shape:
 
-- **Duplication:** `DuplicateHandle` with `bInheritHandle = FALSE` for
-  handles. Sockets have two choices, neither free:
-  - `DuplicateHandle` gives a non-inheritable copy and a documented
-    rollback, but bypasses the socket's provider: `Target::duplicate`
-    refuses sockets for that reason. It is correct only with no layered
-    service provider, which the probe had.
-  - `WSADuplicateSocketW` goes through the provider, but leaves the copy
-    inheritable, which a concurrent `CreateProcess` with inheritance can
-    leak (P10), and its rollback relies on an undocumented field.
+- **Duplication:** Start with ordinary handles via `DuplicateHandle`
+  and `bInheritHandle = FALSE`. Microsoft directs sockets through
+  `WSADuplicateSocketW`, which goes through the provider.
+  Keep the socket route planned until it has an inheritance gate (P10)
+  and a cleanup contract for transfer failure. Both tested Windows
+  builds produce an inheritable copy. The observed raw rollback uses
+  `dwProviderReserved` outside its documented contract.
+  [Microsoft duplication contract](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)
 - **Framing:** one record per message on the connected stream: the marker
   byte, a count byte, then per handle a kind byte (socket or handle) and
   the 64-bit little-endian handle value. The engine sends the whole

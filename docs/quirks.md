@@ -594,13 +594,11 @@ See the [socket catalogue](sockets.md) for the current routes.
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
   them. Q13 covers this effect too.
-- **Windows `AF_UNIX` has no `SCM_RIGHTS`:** `WSADuplicateSocketW`
-  requires the target PID and creates a fresh socket via
-  `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)` (Native);
-  `DuplicateHandle` requires an open target process handle with
-  `PROCESS_DUP_HANDLE`, and adopting a raw handle value sent by an IPC
-  peer requires a T2 `unsafe` vouch; handles already bound to IOCP
-  cannot be cleanly detached on the sender.
+- **Windows handle transport (planned):** `AF_UNIX` has no
+  `SCM_RIGHTS`. Raw handle adoption requires a T2 `unsafe` vouch
+  that the value is a fresh duplicate owned by the receiver. Winsock
+  socket adoption needs its own ownership and inheritance contract.
+  [Windows transport](roadmap/cross-process-handle-transfer.md#windows-transport-planned)
 - **Shared buffer views (`HandleSource`):** zero-copy cross-process
   buffers pass as `HandleSource` and are viewed via `MemMap` into
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe
