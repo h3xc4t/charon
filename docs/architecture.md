@@ -127,6 +127,13 @@ the header, marker and ancillary bytes in the operation slot. It retains
 the transport until the terminal CQE and matches the generation before
 publishing the output.
 
+Windows IOCP uses a registered, connected `AF_UNIX` stream. The sender
+checks the peer PID against the retained process and duplicates ordinary
+handles as non-inheritable. Each slot has a stable frame and continues
+after short reads or writes. A failed send rolls back undisclosed copies.
+A partial frame reports an uncertain effect. The target-bound
+`WinHandleReceive` vouches for fresh receiver-owned handles (T2).
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per

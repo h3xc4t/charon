@@ -7,11 +7,13 @@
 //! check: a mismatch fails a bind with no effect, and a connect
 //! `Uncertain`, like any failed connect.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod handles;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use handles::RawHandleBuf;
-#[cfg(unix)]
+#[cfg(windows)]
+pub use handles::WinHandleReceive;
+#[cfg(any(unix, windows))]
 pub use handles::{HandleBuf, HandleReceipt};
 
 use crate::error::Error;

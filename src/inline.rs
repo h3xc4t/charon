@@ -49,7 +49,7 @@ impl Inline {
     /// next backend (so linked graph lowering preserves `Inline` priority).
     pub(crate) const fn handles(request: &Request<'_>) -> bool {
         match *request {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => false,
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => false,
@@ -243,7 +243,7 @@ impl Driver for Inline {
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf) = match *request {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
             #[cfg(all(windows, charon_hazmat))]
             Request::DeviceIoControl { .. } => return Start::Declined,

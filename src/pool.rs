@@ -611,7 +611,7 @@ fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
 #[cfg(unix)]
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let work = match *request {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Request::SendHandles { .. } | Request::RecvHandles { .. } => return None,
         Request::Socket { domain, kind, setup: None } => Ok(Work::Socket { domain, kind }),
         // `Inline` creates a socket with a setup, before anything sees it.
@@ -1142,7 +1142,7 @@ impl Driver for Pool {
     )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, offset) = match *request {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
             Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
                 (target, offset)
@@ -1268,7 +1268,7 @@ impl Driver for Pool {
             Err(error) => return Start::Rejected(error),
         };
         let work = match *request {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => return Start::Declined,
             Request::Read { buf, offset, .. } => Work::Read { descriptor, buf, offset },
             Request::Write { buf, offset, .. } => Work::Write { descriptor, buf, offset },

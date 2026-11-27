@@ -42,6 +42,8 @@ mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 pub(crate) mod fcntl;
+#[cfg(any(windows, kani))]
+mod handle_wire;
 #[cfg(windows)]
 pub(crate) mod iocp;
 #[cfg(kqueue)]
@@ -649,20 +651,23 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         message: RecvMsg,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     SendHandles {
         target: Target<'a>,
+        #[cfg(unix)]
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
             expect(dead_code, reason = "this target has no handle send route")
         )]
         rights: unix::rights::Send,
+        #[cfg(windows)]
+        message: windows::handles::SendInput<'a>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     RecvHandles {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            not(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
             expect(dead_code, reason = "this target has no rights receive route")
         )]
         buf: crate::net::RawHandleBuf,
@@ -1054,6 +1059,8 @@ impl<'a> Request<'a> {
                 not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
             ))]
             Self::RecvHandles { .. } => return None,
+            #[cfg(windows)]
+            Self::SendHandles { .. } | Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -1122,9 +1129,9 @@ impl<'a> Request<'a> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::SendHandles { .. } => SyscallOpKind::SendHandles,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::RecvHandles { .. } => SyscallOpKind::RecvHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,

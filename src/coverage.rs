@@ -276,6 +276,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Send,
             K::SendMsg,
             K::RecvMsg,
+            K::SendHandles,
+            K::RecvHandles,
             K::Accept,
             K::Connect,
             K::Shutdown,
@@ -463,6 +465,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
         }
+        // A peer-supplied Windows handle value needs an ownership vouch.
+        (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
         // Q6: a commit that only allows access, its pages coming on first
         // touch (P10); built on the Unix pool (Linux's default populates).
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {

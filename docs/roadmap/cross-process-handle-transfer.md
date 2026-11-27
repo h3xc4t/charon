@@ -23,8 +23,11 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] On macOS, receive with late `FD_CLOEXEC` under the T1 opt-in
   `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13). The native arm64 handle
   suite passed in debug and release, including both Q13 settings.
-- [ ] Send and adopt Windows handles and sockets as specified in
-  [Windows transport](#windows-transport-planned).
+- [x] Send and adopt ordinary Windows handles on IOCP using the T2
+  receive API. Verify the parent-child transfer, wrong-peer refusal,
+  cancellation and partial-frame effects.
+- [ ] Add Winsock socket transfer with an inheritance and rollback
+  contract. See [Windows transport](#windows-transport).
 - [x] Keep peer-writable bytes outside safe CPU views, and test two-process
   round trips, multiple handles, peer exit, truncation, cancellation,
   stale registration, a full descriptor table and no descriptor leaks on
@@ -52,7 +55,7 @@ Linux and FreeBSD both set `FD_CLOEXEC` on receipt with
 `FD_CLOEXEC` successfully after receipt, which is the path the T1
 opt-in must gate. This probe exercised one descriptor per message.
 
-## Windows transport (planned)
+## Windows transport
 
 Windows has no `SCM_RIGHTS`: the sender places a copy in the receiver's
 handle table and sends its value as bytes. Probed on Windows Server 2025
@@ -89,26 +92,17 @@ Consequences:
   inheritable socket in the child after `WSADuplicateSocketW` and
   `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)`.
 
-Proposed shape:
+Ordinary handle messages use a marker, count and sixteen little-endian
+64-bit slots, with zero padding after the last handle. IOCP continues
+until the complete record arrives. The sender uses `DuplicateHandle`
+with `bInheritHandle = FALSE` and closes undisclosed copies with
+`DUPLICATE_CLOSE_SOURCE`. A partial transfer reports an uncertain
+effect. `WinHandleReceive::new` authorizes adoption for one record on
+its target and requires a trusted, exclusively framed peer.
 
-- **Duplication:** Start with ordinary handles via `DuplicateHandle`
-  and `bInheritHandle = FALSE`. Microsoft directs sockets through
-  `WSADuplicateSocketW`, which goes through the provider.
-  Keep the socket route planned until it has an inheritance gate (P10)
-  and a cleanup contract for transfer failure. Both tested Windows
-  builds produce an inheritable copy. The observed raw rollback uses
-  `dwProviderReserved` outside its documented contract.
-  [Microsoft duplication contract](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)
-- **Framing:** one record per message on the connected stream: the marker
-  byte, a count byte, then per handle a kind byte (socket or handle) and
-  the 64-bit little-endian handle value. The engine sends the whole
-  record with the existing IOCP `Send`, continuing after short writes.
-- **Rollback:** if no byte of the record was sent (refusal, failure or
-  cancellation), the engine closes every copy with
-  `DUPLICATE_CLOSE_SOURCE` and the completion reports `NoEffect`. After
-  a partial record, the receiver may hold some values, so the engine
-  closes nothing: the completion reports `Uncertain` and the stream is
-  out of frame.
-- **Receipt:** a T2 `unsafe` receive reads one record and adopts each
-  value as an `OwnedDescriptor` (`OwnedSocket` or `OwnedHandle` by kind),
-  closing it exactly once. The safe `RecvHandles` refuses on Windows.
+Socket transfer remains planned. Microsoft directs sockets through
+`WSADuplicateSocketW`. Both tested Windows builds produce inheritable
+copies, and the observed raw rollback relies on `dwProviderReserved`
+outside its documented contract. The socket route needs an explicit
+inheritance gate (P10) and cleanup contract for transfer failure.
+[Microsoft duplication contract](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)

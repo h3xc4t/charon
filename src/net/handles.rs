@@ -1,4 +1,4 @@
-//! Reusable storage for a Unix descriptor message.
+//! Reusable storage for a descriptor message.
 
 #![allow(unsafe_code, reason = "own a stable allocation for receive output")]
 
@@ -6,15 +6,23 @@ use core::ptr::NonNull;
 
 use crate::op::HandleList;
 
-/// What one Unix descriptor receive consumed.
+/// What one descriptor receive consumed.
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::large_enum_variant,
+        reason = "caller-allocated receive storage keeps the list inline"
+    )
+)]
 #[derive(Debug)]
 pub enum HandleReceipt {
     /// A complete one-byte marker and the descriptors carried with it.
     Message {
         /// The marker byte sent by the peer.
         marker: u8,
-        /// Owned descriptors, all closed on exec (on macOS, marked after
-        /// receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
+        /// Owned descriptors. Unix copies close on exec (on macOS, marked
+        /// after receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
+        /// Windows ordinary copies are non-inheritable.
         handles: HandleList,
     },
     /// The payload or control data was truncated. All delivered handles
@@ -28,7 +36,7 @@ pub enum HandleReceipt {
     NoMarker,
 }
 
-/// Reusable storage for the result of a Unix descriptor receive.
+/// Reusable storage for the result of a descriptor receive.
 #[derive(Debug)]
 pub struct HandleBuf {
     receipt: NonNull<Option<HandleReceipt>>,
@@ -73,10 +81,34 @@ impl Drop for HandleBuf {
     }
 }
 
+/// One Windows receive whose caller vouches for the peer's handle ownership.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinHandleReceive<'e, 'fd> {
+    pub(crate) target: crate::op::TargetDescriptor<'e, 'fd>,
+    pub(crate) buf: HandleBuf,
+}
+
+#[cfg(windows)]
+impl<'e, 'fd> WinHandleReceive<'e, 'fd> {
+    /// Authorize adoption for one record from the selected transport.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the transport is exclusively framed for this
+    /// receive. Each encoded value must be a fresh non-inheritable ordinary
+    /// handle belonging solely to the receiver. The peer and any other
+    /// threads must neither close nor use those handles after transfer.
+    #[must_use]
+    pub const unsafe fn new(target: crate::op::TargetDescriptor<'e, 'fd>, buf: HandleBuf) -> Self {
+        Self { target, buf }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawHandleBuf(
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+        not(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
         expect(dead_code, reason = "only Unix readiness drivers receive rights")
     )]
     NonNull<Option<HandleReceipt>>,
@@ -89,7 +121,7 @@ impl RawHandleBuf {
     ///
     /// The engine owns the live buffer and neither references nor other
     /// writers can reach its allocation until completion.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     pub(crate) unsafe fn publish(mut self, receipt: HandleReceipt) {
         // SAFETY: the driver receives exclusive access until the terminal event.
         *unsafe { self.0.as_mut() } = Some(receipt);

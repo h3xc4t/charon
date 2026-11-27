@@ -284,12 +284,11 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_RIO) // RIOSend
             .union(B::WIN_IOCP), // TransmitFile / TransmitPackets
         K::SendMsgZeroCopy => B::LINUX_IO_URING,
-        K::SendHandles => {
-            B::LINUX_IO_URING.union(B::LINUX_EPOLL).union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE)
-        }
-        K::RecvHandles => {
-            B::LINUX_IO_URING.union(B::LINUX_EPOLL).union(B::DARWIN_KQUEUE).union(B::BSD_KQUEUE) // Q13 on macOS
-        }
+        K::SendHandles | K::RecvHandles => B::LINUX_IO_URING
+            .union(B::LINUX_EPOLL)
+            .union(B::DARWIN_KQUEUE)
+            .union(B::BSD_KQUEUE)
+            .union(B::WIN_IOCP),
         K::RecvZeroCopy => URING_OR_POOL.union(B::WIN_RIO),
         K::Shutdown => URING_OR_POOL.union(B::WIN_IOCP),
 
@@ -565,11 +564,11 @@ mod tests {
         );
         assert_eq!(
             unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::SendHandles, K::RecvHandles, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
-            [K::SendMsgZeroCopy, K::SendHandles, K::RecvHandles, K::LinkTimeout, K::RawUringCmd]
+            [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
         );
         assert_eq!(
             unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE),

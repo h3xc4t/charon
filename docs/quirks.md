@@ -29,9 +29,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
-| `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides cross-checked for macOS, native macOS run pending |
+| `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
 | `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
-| `RecvHandles` on Windows adopting a `DuplicateHandle`-transferred handle value sent over IPC | T2 | P1 (the caller vouches the IPC peer duplicated a valid unaliased handle into this process rather than forging or aliasing an existing handle value) | Planned |
+| Windows `RecvHandles` adopting `DuplicateHandle` copies | T2 | P1 (the caller vouches for exclusive framing and each fresh receiver-owned handle) | `WinHandleReceive::new` binds the vouch to its transport |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
@@ -594,11 +594,10 @@ See the [socket catalogue](sockets.md) for the current routes.
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
   them. Q13 covers this effect too.
-- **Windows handle transport (planned):** `AF_UNIX` has no
-  `SCM_RIGHTS`. Raw handle adoption requires a T2 `unsafe` vouch
-  that the value is a fresh duplicate owned by the receiver. Winsock
-  socket adoption needs its own ownership and inheritance contract.
-  [Windows transport](roadmap/cross-process-handle-transfer.md#windows-transport-planned)
+- **Windows ordinary handles:** `WinHandleReceive::new` vouches for
+  exclusive framing and fresh receiver-owned duplicates. Windows refuses
+  socket sources before sending. Winsock socket transfer is planned.
+  [Socket catalogue](sockets.md#5-cross-process-handle-descriptor-and-buffer-transfer-sendhandles-recvhandles)
 - **Shared buffer views (`HandleSource`):** zero-copy cross-process
   buffers pass as `HandleSource` and are viewed via `MemMap` into
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe

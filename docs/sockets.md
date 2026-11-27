@@ -147,9 +147,9 @@ refuse the operation intact.
     `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
     Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
-    so a registered socket closes with `closesocket`; Windows registers
-    IPv4 and IPv6 stream sockets only and refuses any other socket with
-    `Unsupported`. Blocking-mode
+    so a registered socket closes with `closesocket`. Windows registers
+    IPv4 and IPv6 UDP and TCP sockets and connected `AF_UNIX` streams.
+    Other socket families are refused with `Unsupported`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
     `Netmap` on FreeBSD, STREAMS `DLPI` on Solaris/illumos) are never
@@ -174,7 +174,17 @@ the receipt.
 `HandleBuf::take` returns the receipt. A truncated message reports the
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no
-descriptors. Windows routes are planned.
+descriptors.
+
+On Windows, IOCP sends ordinary handles as non-inheritable copies into
+a retained peer process. The caller supplies the process handle with
+`PROCESS_DUP_HANDLE` and query access, and keeps each direction of the
+registered `AF_UNIX` stream exclusively framed. `WinHandleReceive::new`
+is unsafe because the peer controls the values in the frame. It binds
+the ownership vouch to the selected transport. A zero-byte failure
+rolls back copies the peer never saw. Treat an uncertain partial frame
+as a failed session and close the transport. Windows socket transfer
+is planned.
 
 - **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
   - Distinct from `Transfer` (intra-process byte movement),
@@ -197,7 +207,7 @@ descriptors. Windows routes are planned.
 | **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` send; receive refused unless Q13 is set | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`; accepted by `Quirks::RECV_HANDLES_LATE_CLOEXEC`); XNU `msg_control` truncation can leak excess fds into the receiver's fd table (same opt-in) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
-| **Windows** | `AF_UNIX` has **no `SCM_RIGHTS`**. (1) Sockets: `WSADuplicateSocketW` (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over IPC (`AF_UNIX` stream or named pipe) -> `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)`. (2) General handles / section handles: `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target handle with `PROCESS_DUP_HANDLE`) + raw handle value over IPC | Planned IOCP over the IPC channel (`AF_UNIX` stream or named pipe) | `WSA_FLAG_NO_HANDLE_INHERIT` / `bInheritHandle = FALSE`; `DuplicateHandle` receiver adoption is a **T2 (`unsafe`) trust boundary** (peer sends a raw handle integer rather than kernel allocating a fresh fd) | `CreateFileMappingW` file-mapping section handles, regular files | `Engine::unregister` and `Engine::detach` remove the IOCP association before the handle leaves the engine |
+| **Windows** | Connected `AF_UNIX` stream with a bounded frame and `DuplicateHandle` | IOCP on registered overlapped streams | Copies are non-inheritable; receiver adoption requires the T2 ownership vouch | File-mapping section handles and regular files; typed range helper planned | Winsock socket transfer planned; detach a source from its completion port before transferring it |
 | **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned `SolarisEventPorts` / `SolarisDevPoll` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
 
 - **Buffer and ownership contract:**
