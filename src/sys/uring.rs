@@ -1818,7 +1818,7 @@ impl Driver<'_> {
         // The helper only observes the ring, so publish it before parking.
         let pending = self.ring.pending();
         if pending > 0 && self.ring.enter(pending, 0)? != pending {
-            return Err(Error::new(ErrorKind::Busy));
+            return Err(Error::new(crate::error::ErrorKind::Busy));
         }
         if self.wake_armed {
             return Ok(());
@@ -1828,7 +1828,7 @@ impl Driver<'_> {
         self.arm_wake();
         let pending = self.ring.pending();
         if !self.wake_armed || self.ring.enter(pending, 0)? != pending {
-            return Err(Error::new(ErrorKind::Busy));
+            return Err(Error::new(crate::error::ErrorKind::Busy));
         }
         Ok(())
     }
