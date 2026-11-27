@@ -2456,6 +2456,10 @@ fn set_transfer(sqe: &mut io_uring_sqe, address: NonNull<u8>, len: u32, offset: 
 #[path = "../../tests/unit/linux/sys/uring.rs"]
 mod tests;
 
+#[cfg(all(test, not(miri)))]
+#[path = "../../tests/kernel/linux/sys/uring.rs"]
+mod kernel_tests;
+
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
 #[cfg(kani)]
 #[path = "../../tests/kani/linux/sys/uring.rs"]
