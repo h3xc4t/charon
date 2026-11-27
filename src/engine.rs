@@ -40,7 +40,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::task::{Context, Poll};
+use core::task::Poll;
 use core::time::Duration;
 use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
@@ -6043,18 +6043,20 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.task_waiter.is_some()
     }
 
-    pub(crate) fn start_task_waiter(&mut self) -> Result<(), Error> {
+    pub(crate) fn start_task_waiter(&mut self) -> Result<Arc<atomic_waker::AtomicWaker>, Error> {
         if self.has_task_waiter() {
             return Err(Error::new(ErrorKind::Busy));
         }
         let source = self.primary.wait_source(&self.wake)?;
-        self.task_waiter = Some(crate::task::readiness::Waiter::new(source)?);
-        Ok(())
+        let waiter = crate::task::readiness::Waiter::new(source)?;
+        let waker = waiter.waker();
+        self.task_waiter = Some(waiter);
+        Ok(waker)
     }
 
-    pub(crate) fn poll_task_waiter(&mut self, context: &Context<'_>) -> Poll<Result<bool, Error>> {
+    pub(crate) fn poll_task_waiter(&mut self) -> Poll<Result<bool, Error>> {
         let waiter = self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?;
-        let Poll::Ready(notification) = waiter.poll(context) else {
+        let Poll::Ready(notification) = waiter.poll() else {
             return Poll::Pending;
         };
         let Some(notification) = notification? else {
@@ -6064,9 +6066,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         Poll::Ready(Ok(true))
     }
 
-    pub(crate) fn arm_task_waiter(&mut self, context: &Context<'_>) -> Result<(), Error> {
+    pub(crate) fn arm_task_waiter(&mut self) -> Result<(), Error> {
         let timeout = self.primary.readiness_timeout();
-        self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(context, timeout)
+        self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(timeout)
     }
 
     pub(crate) fn notify_task_waiter(&self) {

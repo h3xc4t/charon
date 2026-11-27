@@ -33,7 +33,8 @@ Run `cargo test --lib --features tokio,async-io -- task_readiness_tests`
 on Linux, macOS, FreeBSD and Windows. The portable fixture exercises each
 applicable primary, slot reuse, remote wakes around registration, earlier
 deadlines, dropped futures, pool completions and coexistence with a foreign
-future. On Windows, run `cargo test --lib -- readiness_registration` and
+future. On Unix, run `cargo test --lib -- readiness_delivers_a_native_pipe_completion`
+to verify native I/O wakes. On Windows, run `cargo test --lib -- readiness_registration` and
 `cargo test --lib -- registration_is_forgotten` to check recovery of a staged
 IOCP packet at release and scope teardown.
 

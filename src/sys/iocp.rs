@@ -42,6 +42,7 @@ use core::mem::offset_of;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
+use core::time::Duration;
 
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle,

@@ -337,3 +337,7 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
 )]
 #[path = "../tests/kernel/unix/task.rs"]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/support/portable/task.rs"]
+pub(crate) mod test_support;

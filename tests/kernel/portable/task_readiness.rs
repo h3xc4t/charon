@@ -1,47 +1,15 @@
-#![expect(clippy::expect_used, reason = "failed kernel test setup and assertions panic")]
-
-use alloc::sync::Arc;
-use alloc::task::Wake;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::thread::{self, Thread};
-use std::time::Instant;
+use std::thread;
 
 use super::shared_tests::{ALL, POLLERS, each};
 use super::{BackendMask, Config, Engine, ErrorKind, SyscallOp, TerminalOutcome};
 use crate::buf::{Heap, IoBuf};
 use crate::process::ProcessControlBlock;
 use crate::task::Driver;
-
-struct Unpark(Thread);
-
-impl Wake for Unpark {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-pub(super) fn thread_waker() -> Waker {
-    Waker::from(Arc::new(Unpark(thread::current())))
-}
-
-/// Minimal local executor that fails a lost wake instead of hanging.
-pub(super) fn local<T>(future: impl Future<Output = T>) -> T {
-    let waker = thread_waker();
-    let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    let deadline = Instant::now().checked_add(Duration::from_secs(10)).expect("deadline");
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "local task lost its wake");
-        thread::park_timeout(remaining);
-    }
-}
+use crate::task::test_support::{local, thread_waker};
 
 #[test]
 fn completion_survives_slot_reuse_before_first_poll() {
@@ -80,7 +48,9 @@ fn wake_before_and_after_registration() {
         let mut context = Context::from_waker(&waker);
         // Consume any native counterpart of the first wake before exercising
         // the empty-source registration.
-        while readiness.poll_turn(&mut context).is_ready() {}
+        while let Poll::Ready(result) = readiness.poll_turn(&mut context) {
+            assert_eq!(result.expect("drain wake"), 0);
+        }
         thread::spawn(move || remote.wake()).join().expect("remote");
         assert_eq!(local(poll_fn(|cx| readiness.poll_turn(cx))).expect("registered wake"), 0);
         drop(readiness);

@@ -120,16 +120,10 @@ impl Waiter {
         }
     }
 
-    pub(crate) fn poll(
-        &mut self,
-        context: &Context<'_>,
-    ) -> Poll<Result<Option<Notification>, Error>> {
+    pub(crate) fn poll(&mut self) -> Poll<Result<Option<Notification>, Error>> {
         if !self.armed {
             return Poll::Ready(Ok(None));
         }
-        // Register first so either this poll sees the result or the waiter
-        // wakes this waker after posting it.
-        self.waker.register(context.waker());
         let result = match self.ready.try_recv() {
             Ok(result) => result.map(Some),
             Err(TryRecvError::Empty) => return Poll::Pending,
@@ -139,16 +133,15 @@ impl Waiter {
         Poll::Ready(result)
     }
 
-    pub(crate) fn arm(
-        &mut self,
-        context: &Context<'_>,
-        timeout: Option<Duration>,
-    ) -> Result<(), Error> {
+    pub(crate) fn arm(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
         debug_assert!(!self.armed, "a wait is already armed");
-        self.waker.register(context.waker());
         self.arm.try_send(timeout).map_err(|_| Error::new(ErrorKind::Other))?;
         self.armed = true;
         Ok(())
+    }
+
+    pub(crate) fn waker(&self) -> Arc<AtomicWaker> {
+        Arc::clone(&self.waker)
     }
 
     pub(crate) fn shutdown(self, interrupt: impl FnOnce()) -> Option<Notification> {
@@ -177,12 +170,13 @@ impl Waiter {
 #[must_use = "keep the registration alive while driving the engine"]
 pub struct Readiness<'e, 'env, S: KernelSource> {
     driver: Driver<'e, 'env, S>,
+    waker: Arc<AtomicWaker>,
 }
 
 impl<'e, 'env, S: KernelSource> Readiness<'e, 'env, S> {
     pub(super) fn new(driver: &Driver<'e, 'env, S>) -> Result<Self, Error> {
-        driver.shared.borrow_mut().engine.start_task_waiter()?;
-        Ok(Self { driver: driver.clone() })
+        let waker = driver.shared.borrow_mut().engine.start_task_waiter()?;
+        Ok(Self { driver: driver.clone(), waker })
     }
 
     /// Drains engine completions without blocking and dispatches task wakes.
@@ -195,10 +189,12 @@ impl<'e, 'env, S: KernelSource> Readiness<'e, 'env, S> {
     ///
     /// Returns an error if the native wait fails or the waiter exits.
     pub fn poll_turn(&mut self, context: &mut Context<'_>) -> Poll<Result<usize, Error>> {
+        // Register before checking the result. Registration can wake this
+        // waker synchronously if it races a notification, so do it unborrowed.
+        self.waker.register(context.waker());
         // Don't drain the primary while the waiter is armed. The kernel
         // wake might be what interrupts it for a newly submitted deadline.
-        let Poll::Ready(notified) =
-            self.driver.shared.borrow_mut().engine.poll_task_waiter(context)
+        let Poll::Ready(notified) = self.driver.shared.borrow_mut().engine.poll_task_waiter()
         else {
             return Poll::Pending;
         };
@@ -208,7 +204,7 @@ impl<'e, 'env, S: KernelSource> Readiness<'e, 'env, S> {
         if delivered != 0 || shared.engine.take_remote_wakeup() || notified {
             return Poll::Ready(Ok(delivered));
         }
-        shared.engine.arm_task_waiter(context)?;
+        shared.engine.arm_task_waiter()?;
         Poll::Pending
     }
 
@@ -237,6 +233,7 @@ impl<'e, 'env, S: KernelSource> Readiness<'e, 'env, S> {
 
 impl<S: KernelSource> Drop for Readiness<'_, '_, S> {
     fn drop(&mut self) {
+        drop(self.waker.take());
         self.driver.shared.borrow_mut().engine.stop_task_waiter();
     }
 }
