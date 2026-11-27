@@ -9,6 +9,7 @@ fn load_map_slot_offset_is_aligned_and_in_bounds() {
         value_size: kani::any(),
         max_entries: kani::any(),
         map_flags: kani::any(),
+        ..BpfMapInfo::default()
     };
     let shard_index: u32 = kani::any();
     if let Ok(offset) = info.validate_load_map(shard_index) {
@@ -33,6 +34,7 @@ fn sockarray_validation_enforces_abi_and_bounds() {
         value_size: kani::any(),
         max_entries: kani::any(),
         map_flags: kani::any(),
+        ..BpfMapInfo::default()
     };
     let shard_index: u32 = kani::any();
     if let Ok(kind) = info.validate_sockarray(shard_index) {

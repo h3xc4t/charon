@@ -231,17 +231,70 @@ fn applies_connect_and_accept_setups_over_loopback() {
 }
 
 #[test]
+#[ignore = "requires permission to create a Linux BPF reuseport map"]
+fn reuseport_listener_slot_is_exclusive_until_close() {
+    use std::os::fd::FromRawFd as _;
+
+    const BPF_MAP_CREATE: libc::c_long = 0;
+    const BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: u32 = 20;
+    for value_size in [4_u32, 8] {
+        // The BPF_MAP_CREATE prefix ends at map_flags.
+        let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, 1, 0];
+        // SAFETY: the kernel reads this five-u32 prefix and treats
+        // the absent tail as zero.
+        let raw = unsafe {
+            libc::syscall(libc::SYS_bpf, BPF_MAP_CREATE, attr.as_ptr(), size_of_val(&attr))
+        };
+        assert!(raw >= 0, "BPF_MAP_CREATE: {}", std::io::Error::last_os_error());
+        let raw = i32::try_from(raw).expect("map fd");
+        // SAFETY: the successful BPF_MAP_CREATE returns a new fd.
+        let map = unsafe { rustix::fd::OwnedFd::from_raw_fd(raw) };
+        let info = bpf_map_info(map.as_fd()).expect("read map metadata");
+        assert_eq!(info.value_size, value_size);
+        assert_ne!(info.id, 0);
+
+        let first = tcp_v4();
+        let second = tcp_v4();
+        sockopt::set_socket_reuseport(&first, true).expect("first SO_REUSEPORT");
+        sockopt::set_socket_reuseport(&second, true).expect("second SO_REUSEPORT");
+        let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        rustix::net::bind(&first, &endpoint).expect("bind first");
+        let endpoint = rustix::net::getsockname(&first).expect("assigned endpoint");
+        rustix::net::bind(&second, &endpoint).expect("bind second");
+        rustix::net::listen(&first, 4).expect("first listen");
+        rustix::net::listen(&second, 4).expect("second listen");
+
+        let alias = first.try_clone().expect("duplicate first listener");
+        linux::insert_reuseport_listener(map.as_fd(), 0, first.as_fd()).expect("insert first");
+        drop(first);
+        let duplicate = linux::insert_reuseport_listener(map.as_fd(), 0, second.as_fd())
+            .expect_err("occupied slot");
+        assert_eq!(duplicate.os_code(), libc::EEXIST);
+        drop(alias);
+        linux::insert_reuseport_listener(map.as_fd(), 0, second.as_fd())
+            .expect("slot released by final close");
+    }
+}
+
+#[test]
 fn ebpf_steering_rejects_non_bpf_or_unprivileged() {
     let (r_fd, _w_fd) = rustix::pipe::pipe().expect("pipe");
     let listener = tcp_v4();
 
-    // `fdinfo` validation rejects non-BPF descriptors cleanly.
+    // Kernel metadata rejects a non-BPF descriptor. Unprivileged
+    // kernels may refuse the BPF command before looking up the fd.
     let insert_err =
         linux::insert_reuseport_listener(r_fd.as_fd(), 0, listener.as_fd()).unwrap_err();
-    assert_eq!(insert_err.kind(), ErrorKind::InvalidInput);
+    core::assert_matches!(
+        insert_err.kind(),
+        ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    );
 
     let map_err = linux::CounterSlot::map(r_fd.as_fd(), 0).unwrap_err();
-    assert_eq!(map_err.kind(), ErrorKind::InvalidInput);
+    core::assert_matches!(
+        map_err.kind(),
+        ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    );
 
     // `apply_socket` with a non-BPF `prog` descriptor fails cleanly.
     let mut bad_ebpf = SocketSetup::default();
@@ -256,14 +309,5 @@ fn ebpf_steering_rejects_non_bpf_or_unprivileged() {
     core::assert_matches!(
         attach_err.kind(),
         ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
-    );
-
-    // Raw `bpf(BPF_MAP_UPDATE_ELEM)` on an unprivileged process (or bad map
-    // fd) fails cleanly with `PermissionDenied` or `BadDescriptor` /
-    // `InvalidInput`.
-    let raw_err = linux::bpf_map_update_elem(&linux::BpfMapElemAttr::default()).unwrap_err();
-    core::assert_matches!(
-        raw_err.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::BadDescriptor | ErrorKind::InvalidInput
     );
 }

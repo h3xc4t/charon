@@ -35,10 +35,15 @@ Complete typed setup for resources the engine owns. See the current
 - [ ] Verify and add `SetOption` on NT, DragonFly and other Apple targets
   when their registered TCP admission checks are available. Audit later
   socket and file options individually before adding them.
-- [ ] Define Linux reuseport map validation, listener insertion/removal
-  and load-counter ownership. Use an isolated native fixture for attach,
-  refusal and teardown. Check shared port behavior where the platform
-  promises it.
+- [x] Validate reuseport map metadata through the descriptor. Insert only
+  into empty shards. Exercise both kernel value widths, collision refusal,
+  and slot release on final close with two listeners on one port.
+- [ ] Integrate reuseport insertion at the listener boundary. Define
+  descriptor ownership on attach refusal and registration teardown.
+  Verify a loaded program selects the intended listener.
+- [ ] Define the owner of each load counter and the lifetime being
+  counted. Verify connect, accept, close, cancellation and teardown on
+  the isolated Linux fixture.
 
 Update architecture, coverage and quirks alongside the route. Record
 native execution separately from cross-target checks.

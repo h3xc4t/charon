@@ -213,13 +213,16 @@ The caller loads an `SK_REUSEPORT` program, a
 of per-shard counters. The program chooses a least-loaded shard with
 `bpf_sk_select_reuseport`. Closing-listener migration is program policy.
 
-The planned listener lifecycle validates map types, dimensions, flags and
-shard bounds at setup, inserts the listening descriptor using
-`BPF_MAP_UPDATE_ELEM` before the first accept, and maps the shard counter.
-Accept and close publish the active count with a relaxed atomic store. A
-stale count affects balancing only. A failed privileged insert closes the
-listener and reports the kernel error. Without a program, `SharedPort` uses
-the kernel hash.
+The Linux map helpers query descriptor metadata with
+`BPF_OBJ_GET_INFO_BY_FD`. Insertion uses `BPF_NOEXIST` to reserve an
+empty shard. An occupied shard keeps its listener. The kernel releases
+its entry when the listener's final descriptor closes, including any
+duplicates. [Linux reuseport array implementation](https://github.com/torvalds/linux/blob/v6.8/kernel/bpf/reuseport_array.c)
+
+The planned engine lifecycle inserts the listener after `listen` and before
+the first accept. It maps a shard counter for the advisory active-connection
+count. The counter can lag without changing connection correctness.
+Without a steering program, `SharedPort` uses the kernel hash.
 
 ## Other areas
 
