@@ -1,6 +1,6 @@
 # Typed socket messages and ancillary data
 
-Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-process handle lifecycle for its own plan.
+Ordinary typed datagrams use `SendMsg` and `RecvMsg`. Descriptor passing uses the separate [handle transfer contract](../sockets.md).
 
 ## Implementation and acceptance
 
@@ -94,8 +94,7 @@ control storage used 24 bytes for IPv4 and 40 for IPv6.
 On control truncation, the provider reported the required control
 length even when the supplied buffer was smaller or absent. Bound
 decoding by the supplied capacity. Preserve the copied payload and
-report independent truncation flags. Repeat the send and receive
-provider cases and engine suites on Windows Server x64.
+report independent truncation flags.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
