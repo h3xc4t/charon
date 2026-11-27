@@ -346,13 +346,13 @@ Windows routes only `WillNeed`, to
 It is a hint that can fail in whole or in part, and access never depends
 on it. Other advice is refused with `Unsupported`:
 
-| Advice | Windows candidate | Why it is not routed |
-|---|---|---|
-| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages |
-| `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`); planned |
-| `Cold` | — | No call |
-| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage |
-| `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range |
+| Advice | Windows candidate | Why it is not routed | Status |
+|---|---|---|---|
+| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | No opt-in planned |
+| `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`) | Planned |
+| `Cold` | — | No call | Absent |
+| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | No opt-in planned |
+| `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range | Absent |
 
 ### Files mapped into a reservation
 
@@ -371,9 +371,13 @@ enables fixed replacement of regular files in `KernelOnly` reservations.
 See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
 
 kqueue systems refuse CPU-visible file mappings with `Unsupported`. A CPU
-view needs every page mapped while the map can still fail. macOS and
-DragonFly have no call that does this. FreeBSD's `MAP_PREFAULT_READ` maps
-only resident pages for reading and reports nothing
+view needs every page mapped while the map can still fail, and charon
+routes no call that does this there.
+[`mlock(2)`](https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2)
+reports a shortage at the call, but is capped by `RLIMIT_MEMLOCK` and
+`vm.max_user_wired` and can be disabled for unprivileged users. FreeBSD's `MAP_PREFAULT_READ` maps
+only pages already resident, for read access; other pages and first writes
+still fault later
 ([`mmap(2)`](https://man.freebsd.org/cgi/man.cgi?query=mmap&sektion=2)).
 A shortage would then surface at a later load or store instead of at the map.
 

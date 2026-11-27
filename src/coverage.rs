@@ -534,6 +534,10 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
+        // Windows routes no `DontNeed`, so only the T1 case applies.
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Windows) => {
+            Some(planned(OptInTier::T1))
+        }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
             Some(planned(OptInTier::T2))
         }
