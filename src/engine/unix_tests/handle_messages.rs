@@ -525,7 +525,11 @@ fn receive_refuses_a_non_unix_transport_before_reading() {
     each_q13(&ROUTES, |engine| {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
         socket.connect(socket.local_addr().expect("address")).expect("connect to self");
+        socket.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
         socket.send(b"d").expect("queue a datagram");
+        let mut byte = [0_u8];
+        assert_eq!(socket.peek(&mut byte).expect("datagram is queued"), 1);
+        assert_eq!(byte, *b"d");
         let refused = engine
             .submit(SyscallOp::RecvHandles {
                 target: socket.as_fd().into(),
@@ -535,8 +539,7 @@ fn receive_refuses_a_non_unix_transport_before_reading() {
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
         core::assert_matches!(refused.op, SyscallOp::RecvHandles { .. });
         assert!(engine.reap().is_none());
-        socket.set_nonblocking(true).expect("nonblocking");
-        let mut byte = [0_u8];
+        byte.fill(0);
         assert_eq!(socket.recv(&mut byte).expect("queued datagram remains"), 1);
         assert_eq!(byte, *b"d");
     });
