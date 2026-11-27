@@ -1933,14 +1933,14 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 
 /// Checks which connect options the backend can apply after connection.
 pub(crate) fn validate_connect(
-    #[cfg(target_os = "linux")] target: crate::sys::Target<'_>,
-    #[cfg(not(target_os = "linux"))] _target: crate::sys::Target<'_>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))] target: crate::sys::Target<'_>,
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))] _target: crate::sys::Target<'_>,
     setup: &ConnectSetup,
 ) -> Result<(), Error> {
     if *setup == ConnectSetup::new() {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
 
@@ -1964,7 +1964,7 @@ pub(crate) fn validate_connect(
             && socket_type == SocketType::STREAM)
             .ok_or(Error::new(ErrorKind::InvalidInput))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         Err(Error::new(ErrorKind::Unsupported))
     }

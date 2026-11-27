@@ -1,14 +1,16 @@
 # Resource setup by system
 
 Charon applies typed setup to resources it creates. Callers configure
-their own descriptors directly. On Unix, `Inline` applies `SocketSetup`
-during socket creation and closes the new socket if setup fails.
-`AcceptSetup` applies before accepted sockets reach the caller.
+their own descriptors directly. `Inline` applies `SocketSetup` during
+socket creation on Unix and for IPv4 and IPv6 TCP sockets on Windows.
+It closes the new socket if setup fails. `AcceptSetup` applies before
+accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned work includes connect setup, post-creation options, non-IP family
-options, and wiring the eBPF map helpers into the listener lifecycle.
+Planned work includes additional connect fields, post-creation options,
+non-IP family options, and wiring the eBPF map helpers into the listener
+lifecycle.
 A setup naming either steering map currently returns `Unsupported`.
 
 ## Tiers
@@ -65,15 +67,16 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
   side; the peer saw a connection open and close).
-- **`ConnectSetup`.** On Linux, `SyscallOp::ConnectWithSetup` accepts
-  `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive timing on registered IPv4
-  and IPv6 TCP stream sockets. Admission checks the socket family, protocol
+- **`ConnectSetup`.** On Linux and FreeBSD, `SyscallOp::ConnectWithSetup`
+  accepts `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive parameters on
+  registered IPv4 and IPv6 TCP stream sockets. Admission checks the socket family, protocol
   and type, and rejects raw TCP sockets and unsupported fields before
   connecting. The engine applies options after connect and before reporting
   success. If an option
   fails, the socket stays connected and earlier options may remain applied,
-  reported as `FailureEffect::Uncertain`. Empty setup uses the plain connect
-  route. Use an operation graph for dependencies that wait for setup.
+  reported as `FailureEffect::Uncertain`. Other platforms accept only empty
+  setup. Empty setup uses the plain connect route on every platform. Use
+  an operation graph for dependencies that wait for setup.
 - **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
@@ -85,9 +88,10 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   `Inline` (a `setsockopt` does not block), io_uring may use
   `SOCKET_URING_OP_SETSOCKOPT` where its probe reports it. Engine-set
   options stay out of its type, as out of every tier.
-- **Accepted sockets.** Which options an accepted socket inherits from
-  its listener differs per system (research, under "Open questions");
-  `AcceptSetup` sets what the caller names regardless.
+- **Accepted sockets.** `AcceptSetup` sets only the options the caller
+  names. The Unix accept fixture checks that a child inherits
+  `SO_KEEPALIVE` and receives its requested `TCP_NODELAY` without changing
+  the listener. Other inherited options depend on the kernel.
 
 **Source** says how the option's existence was checked here: `libc`
 0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
@@ -352,9 +356,6 @@ does not promise it, so it is a copy route, not a clone.
 
 ## Open questions
 
-- **Accepted sockets.** Which options a socket accepted from a listener
-  inherits differs per system; to be researched per option before
-  `AcceptSetup` documents what it adds to the inherited set.
 - **Verification.** Every *unverified* entry is checked against the
   system's headers or documentation before it becomes a field; existence
   says nothing of behaviour, which each field's tests pin.

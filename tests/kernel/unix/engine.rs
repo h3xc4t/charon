@@ -1398,6 +1398,264 @@ fn staged_connects_on_registered_sockets() {
     });
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn registered_connect_applies_setup_before_completion() {
+    use crate::options::{ConnectFlags, KeepAlive};
+    use rustix::net::sockopt;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
+        let idle = Duration::from_secs(17);
+        setup.common.keepalive = Some(KeepAlive { idle: Some(idle), ..KeepAlive::default() });
+
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("connect");
+        assert_eq!(engine.unregister(id).expect_err("setup still pending").kind(), ErrorKind::Busy);
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+        assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
+        assert_eq!(sockopt::tcp_keepidle(&retained), Ok(idle));
+        drop(listener.accept().expect("peer connected"));
+        drop(engine.unregister(id).expect("setup released registration"));
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn connect_setup_refuses_unsupported_options_before_connect() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::TCP_FASTOPEN;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("preflight");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            listener.accept().expect_err("no connection").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let setup = ConnectSetup::new();
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("empty setup");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        drop(listener.accept().expect("peer connected"));
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn connect_setup_refuses_datagram_before_connect() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(OwnedFd::from(socket)).expect("register UDP");
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let address = peer.local_addr().expect("peer address");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("reject UDP before connecting");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rustix::net::getpeername(&retained), Err(rustix::io::Errno::NOTCONN));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_setup_refuses_raw_tcp_before_connect() {
+    use crate::options::ConnectFlags;
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, getpeername, ipproto, socket_with};
+
+    let raw_socket = || {
+        socket_with(AddressFamily::INET, SocketType::RAW, SocketFlags::CLOEXEC, Some(ipproto::TCP))
+    };
+    // Raw sockets require CAP_NET_RAW.
+
+    each(&POLLERS, |engine| {
+        let socket = match raw_socket() {
+            Ok(socket) => socket,
+            Err(Errno::PERM | Errno::ACCESS) => return,
+            other => other.expect("raw TCP socket"),
+        };
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(socket).expect("register");
+        let (_listener, address) = listener();
+        let before = getpeername(&retained);
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("raw TCP socket must be rejected before connect");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(getpeername(&retained), before);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAlive {
+    // FreeBSD rejects a duration whose conversion to ticks cannot fit.
+    #[cfg(target_os = "freebsd")]
+    idle: Some(Duration::from_secs(1 << 31)),
+    #[cfg(target_os = "linux")]
+    idle: None,
+    interval: None,
+    // Linux rejects more than 127 probes after enabling keepalive.
+    #[cfg(target_os = "linux")]
+    count: core::num::NonZeroU32::new(128),
+    #[cfg(target_os = "freebsd")]
+    count: None,
+};
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn connect_setup_failure_reports_the_live_connection() {
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.keepalive = Some(REJECTED_TCP_KEEPALIVE);
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("submit");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
+        );
+        drop(listener.accept().expect("peer connected"));
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(rustix::net::sockopt::socket_keepalive(socket), Ok(true));
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn canceled_connect_setup_only_applies_on_success() {
+    use crate::options::ConnectFlags;
+    use rustix::net::sockopt;
+
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("connect");
+        let cookie = ticket.cookie();
+        let _canceling = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, cookie);
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Completed(0) | TerminalOutcome::Canceled(CancelEffect::Uncertain)
+        );
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(
+            sockopt::tcp_nodelay(&socket),
+            Ok(done.outcome == TerminalOutcome::Completed(0))
+        );
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn graph_waits_for_connect_setup_before_starting_dependents() {
+    use crate::options::CommonConnectSetup;
+
+    const SETUP: ConnectSetup = ConnectSetup {
+        common: CommonConnectSetup {
+            keepalive: Some(REJECTED_TCP_KEEPALIVE),
+            ..CommonConnectSetup::new()
+        },
+        ..ConnectSetup::new()
+    };
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let graph = OpGraph::build(|graph| {
+            let connect = graph.add(
+                SyscallOp::ConnectWithSetup {
+                    target: id.into(),
+                    address: address.into(),
+                    setup: &SETUP,
+                },
+                &[],
+            )?;
+            graph.add(
+                SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both },
+                &[connect],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let done = graph_done(engine, &tickets);
+        core::assert_matches!(
+            done.as_slice(),
+            [
+                Completion {
+                    outcome: TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. },
+                    ..
+                },
+                Completion { outcome: SKIPPED, .. }
+            ]
+        );
+    });
+}
+
 /// A connect that fails at once (wrong address family) is a
 /// completion, not a rejection, on readiness backends too.
 #[test]
@@ -2744,6 +3002,8 @@ fn files_are_opened_written_and_closed() {
 
 #[test]
 fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() {
+    use std::io::Read as _;
+
     use rustix::net::sockopt;
 
     use crate::options::AcceptFlags;
@@ -2753,6 +3013,8 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
 
     each(&POLLERS, |engine| {
         let (listener, address) = listener();
+        sockopt::set_socket_keepalive(&listener, true).expect("set listener keepalive");
+        sockopt::set_tcp_nodelay(&listener, false).expect("set listener nodelay");
         let _accept = engine
             .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: Some(&setup) })
             .expect("accept with setup");
@@ -2761,6 +3023,8 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         let accepted = created(done);
         assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+        assert_eq!(sockopt::socket_keepalive(&accepted), Ok(true));
+        assert_eq!(sockopt::tcp_nodelay(&listener), Ok(false));
 
         // Applying `TCP_NODELAY` on a Unix domain socket fails `apply_accept`,
         // drops the accepted fd, and turns the completion into `Failed`.
@@ -2771,14 +3035,16 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
         let _bad_accept = engine
             .submit(SyscallOp::Accept { target: unix_listener.as_fd().into(), setup: Some(&setup) })
             .expect("submit unix accept");
-        let _unix_client =
+        let mut unix_client =
             std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
+        unix_client.set_read_timeout(Some(Duration::from_secs(1))).expect("read timeout");
         let bad_done = only(engine);
         core::assert_matches!(
             bad_done.outcome,
             TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
         );
         core::assert_matches!(bad_done.done, Done::Accept(None));
+        assert_eq!(unix_client.read(&mut [0]).expect("read peer close"), 0);
     });
 }
 

@@ -1,14 +1,39 @@
 # Remaining typed setup and listener steering
 
-Complete setup where the engine already owns the resource. Coordinate Windows connect with its socket registration plan and Linux TCP connect with PR #19.
+Complete typed setup for resources the engine owns. See the current
+[option catalogue](../options.md) for individual flags and values.
+
+## Route inventory
+
+| Phase | Current route | Remaining fields or behavior |
+|---|---|---|
+| `SocketSetup` at creation | Unix `Inline` and Windows IPv4/IPv6 TCP `Inline` apply common and platform fields before exposing the socket. | Linux `Steering::Ebpf` refuses a socket array or load map. Windows creation is limited to IP TCP streams. Non-IP family options belong to the socket-family work. |
+| `AcceptSetup` after accepting | Single-shot and streaming apply the requested fields to the new descriptor before reporting it. A failed setup closes that descriptor. | Check kernel inheritance per option when exposing a guarantee. DragonFly declares an empty system tier. |
+| `ConnectSetup` before connecting | Linux and FreeBSD preflight a registered IPv4 or IPv6 TCP stream for `NODELAY`, `KEEPALIVE` and `KeepAlive` parameters. | Linux and FreeBSD refuse every other field, including all family and system fields. Apple, DragonFly and NT refuse every nonempty setup. Audit phase-sensitive fields individually. |
+| `ConnectSetup` after connecting | Linux and FreeBSD apply the admitted subset before reporting success. | A native setup failure retains the connection and reports an uncertain effect. Any new field needs rejection-before-connect and failure-after-connect fixtures. |
 
 ## Implementation and acceptance
 
-- [ ] Inventory unused Socket, Accept and Connect fields by platform and by application phase. Add tests for accepted-socket inheritance, option rejection before side effects, and setup failure after creation or connection.
-- [ ] Design the typed SetOption subset for registered resources with explicit effects and mode guards. Stage bounded, verifiable options first. Keep setup routing and capability reporting in sync.
-- [ ] Define Linux reuseport map validation, listener insertion/removal and load-counter ownership. Use an isolated native fixture for attach, refusal and teardown; check shared port behavior where the platform promises it.
+- [x] Extend the registered TCP connect subset to FreeBSD. Exercise
+  successful setup, preflight refusal, cancellation, post-connect
+  failure, and graph dependencies on the FreeBSD kqueue route.
+- [x] Verify Unix accepted-socket inheritance for `SO_KEEPALIVE`, an
+  explicit `TCP_NODELAY` override, and descriptor closure on setup
+  failure. Track pending native runs in [PR #42](https://github.com/h3xc4t/charon/pull/42).
+- [ ] For Apple, DragonFly and NT, identify a side-effect-free check for
+  registered IPv4 and IPv6 TCP stream sockets, then enable and test each
+  supported route. Keep unsupported fields refused before connecting.
+- [ ] Design and implement a typed `SetOption` subset. Start with one
+  reversible option on a registered TCP stream. Validate family, type and
+  protocol before mutation. Define ordering with in-flight operations and
+  graph dependencies, then test success, refusal, stale registration,
+  and failure effects before adding batch options.
+- [ ] Define Linux reuseport map validation, listener insertion/removal
+  and load-counter ownership. Use an isolated native fixture for attach,
+  refusal and teardown. Check shared port behavior where the platform
+  promises it.
 
-Update the affected architecture, coverage and quirks alongside the route.
-Record native execution separately from cross-target checks.
+Update architecture, coverage and quirks alongside the route. Record
+native execution separately from cross-target checks.
 
 [Options](../options.md) · [Quirks](../quirks.md) · [Architecture](../architecture.md)

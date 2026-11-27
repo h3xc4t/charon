@@ -274,8 +274,11 @@ partial allocation. See [FreeBSD reservation limits](quirks.md#file-size).
 
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
-Close it on setup failure. Descriptor configuration outside engine ownership
-belongs to the caller. See [setup options](options.md) and [sockets](sockets.md).
+Close it on setup failure. On Linux and FreeBSD, configured TCP connect
+checks the registered socket before connecting and applies options before
+completion. If setup then fails, the socket stays connected and the result
+is uncertain. Descriptor configuration outside engine ownership belongs
+to the caller. See [setup options](options.md) and [sockets](sockets.md).
 
 ## Signals and name lookups
 
