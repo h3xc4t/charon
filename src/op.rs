@@ -284,7 +284,8 @@ pub enum SocketType {
 #[non_exhaustive]
 pub enum Advice {
     /// The memory will be used soon; start reading it in
-    /// (`MADV_WILLNEED`).
+    /// (`MADV_WILLNEED` on Unix, `PrefetchVirtualMemory` on Windows).
+    /// This is a hint and gives no residency guarantee.
     WillNeed,
     /// The contents are no longer needed: the kernel frees the pages, and
     /// private anonymous memory reads as zero afterwards (`MADV_DONTNEED`).
@@ -1654,6 +1655,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
     /// io_uring or the blocking pool. On kqueue systems the pool supports
     /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// The Windows pool also accepts only `WillNeed`.
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,

@@ -942,12 +942,12 @@ pub(crate) enum Request<'a> {
     },
     MemAdvise {
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         buf: RawBuf,
         #[cfg_attr(
-            not(any(target_os = "linux", kqueue)),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "no memory advice route here")
         )]
         advice: crate::op::Advice,

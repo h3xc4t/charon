@@ -101,7 +101,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | N T1? | – | P T1? |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | P T2? |
+| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T2? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | P | P | – | N |
 | `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | P T2? | – | P T2? |

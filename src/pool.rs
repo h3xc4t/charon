@@ -186,6 +186,11 @@ enum Work {
         buf: RawBuf,
         advice: rustix::mm::Advice,
     },
+    /// Prefetches whole pages without changing their bytes or access.
+    #[cfg(windows)]
+    Prefetch {
+        buf: RawBuf,
+    },
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
     MemCopy(cpu::MemCopy),
@@ -391,6 +396,11 @@ impl Work {
                 // (checked when the engine described it).
                 unsafe { sys::os::madvise(buf, advice) }
             }
+            #[cfg(windows)]
+            Self::Prefetch { buf } => {
+                // SAFETY: the engine owns the live buffer and checked whole pages.
+                unsafe { sys::os::prefetch(buf) }
+            }
             Self::MemCopy(copy) => Ok(copy.run()),
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
@@ -511,6 +521,8 @@ impl Work {
             Self::CopyFileRange { .. } => return Err(invalid()),
             #[cfg(target_os = "linux")]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
+            #[cfg(windows)]
+            Self::Prefetch { .. } => return Err(invalid()),
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
@@ -1191,6 +1203,10 @@ impl Driver for Pool {
                     cookie,
                     Work::MemAdvise { buf, advice: rustix::mm::Advice::WillNeed },
                 );
+            }
+            #[cfg(windows)]
+            Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
+                return self.enqueue(cookie, Work::Prefetch { buf });
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,

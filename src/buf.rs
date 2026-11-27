@@ -715,7 +715,7 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     }
 
     /// The pages mapping the memory ([`KernelSource::page_size`]).
-    #[cfg(any(target_os = "linux", kqueue))]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     pub(crate) fn page_size(&self) -> PageSize {
         self.source.page_size()
     }

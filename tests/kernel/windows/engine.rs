@@ -1718,3 +1718,79 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
 
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
+
+/// Prefetch preserves bytes and checks the complete pages before submission.
+#[test]
+fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
+    for backends in ALL {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let rejected = engine.submit(SyscallOp::MemAdvise {
+                buf: filled(b"x"),
+                advice: Advice::WillNeed,
+            }).expect_err("partial page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"x");
+
+            let page = crate::sys::os::page_size();
+            let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+            buf.fill_from(b"keep");
+            let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
+                .expect_err("destructive advice is unavailable");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            let SyscallOp::MemAdvise { buf, .. } = rejected.op else { panic!("advice") };
+            assert_eq!(buf.as_slice(), b"keep");
+            assert!(engine.reap().is_none());
+
+            let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+                .expect("prefetch");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::MemAdvise(buf) if buf.as_slice() == b"keep" && buf.capacity() == page);
+            assert!(engine.reap().is_none());
+        }).expect("engine");
+    }
+}
+
+/// The reservation sheds access on decommit and regains access on recommit.
+#[test]
+fn windows_reservation_access_tracks_commit_decommit_and_live_slice() {
+    use core::num::NonZeroU32;
+
+    use crate::slab::GranuleOrder;
+    use crate::vm::{Reservation, VmRange, VmSlice};
+
+    for backends in ALL {
+        let reservation =
+            Reservation::new(GranuleOrder::new(16).expect("granule order"), 2).expect("reserve");
+        assert!(reservation.take(0).is_none());
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let region = engine.register_reservation(&reservation).expect("register");
+            let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("commit");
+            core::assert_matches!(
+                only(engine),
+                Completion { outcome: TerminalOutcome::Completed(0), done: Done::VmCommit, .. }
+            );
+            assert!(reservation.take(1).is_none());
+            let mut live = IoBuf::new(reservation.take(0).expect("committed page"));
+            live.fill_from(b"initialized");
+            let refused =
+                engine.submit(SyscallOp::VmDecommit { range }).expect_err("page is leased");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert_eq!(live.as_slice(), b"initialized");
+            drop(live);
+
+            let _ticket = engine.submit(refused.op).expect("retry decommit");
+            core::assert_matches!(
+                only(engine),
+                Completion { outcome: TerminalOutcome::Completed(0), done: Done::VmDecommit, .. }
+            );
+            assert!(reservation.take(0).is_none());
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("recommit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(reservation.take(0).is_some());
+        })
+        .expect("engine");
+    }
+}

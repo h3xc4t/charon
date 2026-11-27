@@ -182,7 +182,8 @@ intermediate buffers and their reuse.
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns
 address space and tracks the mapping state of each granule. Operations on a
 registered range reserve the granules before submission and settle them on
-completion. Align commit, decommit and advice to the affected granules. Restrict
+completion. Align commit, decommit and advice to the affected granules.
+Windows `WillNeed` is a pool prefetch hint. It leaves bytes and access intact. Restrict
 CPU views according to the reservation's access type and backing. Mapping an
 arbitrary file for CPU access requires the caller's unsafe `Vouch` guarantee.
 Keep pinning, failed replacement and neighbouring-page effects explicit in

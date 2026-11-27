@@ -56,6 +56,26 @@ pub(crate) fn page_size() -> usize {
     usize::try_from(info.dwPageSize).unwrap_or(usize::MAX)
 }
 
+/// Hints that the process will need the pages in `buf`.
+///
+/// # Safety
+///
+/// `buf` spans whole accessible pages kept alive throughout the call.
+pub(crate) unsafe fn prefetch(buf: RawBuf) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let range = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: buf.ptr.as_ptr().cast(),
+        NumberOfBytes: usize_from(buf.len),
+    };
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the one range record and its checked pages outlive the call.
+    let result = unsafe { PrefetchVirtualMemory(process, 1, &raw const range, 0) };
+    check(result).map(|()| 0).map_err(Error::from_win32)
+}
+
 /// Reserves `len` bytes of address space with no access, for a
 /// [`Reservation`](crate::vm::Reservation).
 pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
