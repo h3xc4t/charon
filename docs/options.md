@@ -241,8 +241,24 @@ listener, and a listener republished in that shard receives the next
 one. It passed as root on Linux 6.1 x86_64 with epoll and io_uring; a
 selector naming the other shard fails it.
 
-Advisory load-counter publication is planned. It needs a defined owner
-for each slot and a connection lifetime the engine can observe.
+Pass the load map to `Engine::register_reuseport_listener` to publish
+the shard's advisory connection count. The engine is the only writer of
+that slot while the listener is registered. It counts only connections
+the caller registers through `Engine::register_connection`, which names
+the listener: an accepted socket leaves the engine as an owned value, so
+the engine cannot see its lifetime otherwise. Registration publishes 0.
+Each counted connection adds one while registered and uncounts when
+unregistered or detached. Unregistering or detaching the listener, or the
+end of the engine's scope, publishes 0. A connection still registered
+then stays uncounted. The engine stores the count with a relaxed store
+into the mmapped slot, not a read-modify-write, so a second writer is
+overwritten. A refused registration leaves both maps unchanged.
+
+`reuseport_listener_publishes_registered_connections` checks those values
+through `BPF_MAP_LOOKUP_ELEM`, a refused occupied shard, a cancelled
+accept, a listener without a load map and a stale listener. It passed as
+root on Linux 6.1 x86_64 with epoll and io_uring; without the final store
+of 0 it fails.
 Without a steering program, `SharedPort` uses the kernel hash.
 
 ## Other areas

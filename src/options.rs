@@ -982,7 +982,9 @@ pub mod linux {
         pub sockarray: Option<BorrowedDescriptor<'a>>,
         /// Optional `BPF_MAP_TYPE_ARRAY` (`BPF_F_MMAPABLE`, 4-byte `u32`
         /// values) map descriptor for publishing active-connection counts.
-        /// Not built yet: refused as `sockarray` is.
+        /// A `Socket` setup naming it is refused as one naming `sockarray`
+        /// is. To publish counts, pass it to
+        /// [`Engine::register_reuseport_listener`](crate::engine::Engine::register_reuseport_listener).
         pub load_map: Option<BorrowedDescriptor<'a>>,
         /// Index in `sockarray` and `load_map` belonging to this shard.
         pub shard_index: u32,
@@ -1275,24 +1277,15 @@ pub mod linux {
     /// Mapped atomic `u32` counter slot inside a `BPF_F_MMAPABLE`
     /// `BPF_MAP_TYPE_ARRAY` for publishing a shard's active connection count.
     #[derive(Debug)]
-    #[cfg_attr(
-        any(not(test), miri),
-        expect(dead_code, reason = "unwired until Listen/AcceptMultishot lands")
-    )]
     pub(crate) struct CounterSlot {
         base: NonNull<core::ffi::c_void>,
         len: usize,
-        #[cfg_attr(
-            not(kani),
-            expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")
-        )]
         offset: usize,
     }
 
     impl CounterSlot {
         /// Validates `map_fd` and maps the page(s)
         /// covering `shard_index`.
-        #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
         pub(crate) fn map(map_fd: BorrowedFd<'_>, shard_index: u32) -> Result<Self, Error> {
             let info = bpf_map_info(map_fd)?;
             let offset = info.validate_load_map(shard_index)?;
@@ -1321,7 +1314,6 @@ pub mod linux {
             Ok(Self { base, len: mapped_len, offset })
         }
 
-        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         fn counter(&self) -> &AtomicU32 {
             let ptr = self.base.as_ptr().wrapping_byte_add(self.offset).cast::<AtomicU32>();
             // SAFETY: `self.base..self.base + self.len` is an active
@@ -1335,15 +1327,8 @@ pub mod linux {
         ///
         /// Uses `Ordering::Relaxed`: the counter is an advisory hint read by the
         /// eBPF reuseport program without cross-thread synchronization.
-        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         pub(crate) fn store(&self, active_connections: u32) {
             self.counter().store(active_connections, Ordering::Relaxed);
-        }
-
-        /// Reads the shard's published connection count (`Ordering::Relaxed`).
-        #[expect(dead_code, reason = "unwired until Listen lands")]
-        pub(crate) fn load(&self) -> u32 {
-            self.counter().load(Ordering::Relaxed)
         }
     }
 

@@ -2784,31 +2784,109 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// descriptor releases the shard. Keep the program or map alive to
     /// retain the routing configuration.
     ///
+    /// With `load_map`, a `BPF_F_MMAPABLE` `BPF_MAP_TYPE_ARRAY` of `u32`
+    /// values, the engine publishes 0 at `shard_index` and then the number
+    /// of connections registered through
+    /// [`register_connection`](Self::register_connection) that name this
+    /// listener. Unregistering or detaching the listener, or the end of the
+    /// scope, publishes 0 again.
+    ///
     /// # Errors
     ///
     /// Returns the listener on refusal. In addition to registration
     /// errors, the kernel can refuse an occupied shard, an incompatible
-    /// socket or map, or insufficient BPF permissions.
+    /// socket or map, or insufficient BPF permissions. A refused
+    /// registration leaves both maps unchanged.
     #[cfg(target_os = "linux")]
     pub fn register_reuseport_listener(
         &mut self,
         listener: impl Into<OwnedDescriptor>,
         sockarray: BorrowedDescriptor<'_>,
+        load_map: Option<BorrowedDescriptor<'_>>,
         shard_index: u32,
     ) -> Result<Registered<'env, crate::resource::Listener>, (Error, OwnedDescriptor)> {
         use std::os::fd::AsFd as _;
 
-        self.register_owned(listener.into(), Some(ResourceKind::Listener), |_, _, socket| {
-            let fd = socket.as_fd();
-            let protocol = rustix::net::sockopt::socket_protocol(fd)?;
-            (protocol == Some(rustix::net::ipproto::TCP))
-                .ok_or(Error::new(ErrorKind::InvalidInput))?;
-            // Publishing is the last fallible step. An ordinary descriptor
-            // needs no ring update, so collision leaves no kernel attachment.
-            crate::options::linux::insert_reuseport_listener(sockarray, shard_index, fd)?;
-            Ok(Attachment::Plain)
-        })
-        .map(|(id, _)| Registered::new(id))
+        let mut mapped = None;
+        let (id, _) =
+            self.register_owned(listener.into(), Some(ResourceKind::Listener), |_, _, socket| {
+                let fd = socket.as_fd();
+                let protocol = rustix::net::sockopt::socket_protocol(fd)?;
+                (protocol == Some(rustix::net::ipproto::TCP))
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                mapped = load_map
+                    .map(|map| crate::options::linux::CounterSlot::map(map, shard_index))
+                    .transpose()?;
+                // Publishing is the last fallible step. An ordinary descriptor
+                // needs no ring update, so collision leaves no kernel attachment.
+                crate::options::linux::insert_reuseport_listener(sockarray, shard_index, fd)?;
+                Ok(Attachment::Plain)
+            })?;
+        if let Some(slot) = mapped
+            && let Some(file) = self.files.get_mut(id.index, id.generation)
+        {
+            file.load = crate::sys::Load::Listener(crate::sys::PublishedLoad::new(slot));
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Register a connected stream socket, typically one accepted from
+    /// `listener`, and count it in the load `listener` publishes (see
+    /// [`register_reuseport_listener`](Self::register_reuseport_listener)).
+    /// Unregistering or detaching the connection uncounts it. A connection
+    /// still registered when its listener leaves the engine is no longer
+    /// counted anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection, with nothing counted, on any registration
+    /// error, and with [`ErrorKind::BadDescriptor`] if `listener` is not
+    /// registered (any more) or [`ErrorKind::InvalidInput`] if it publishes
+    /// no load.
+    #[cfg(target_os = "linux")]
+    pub fn register_connection(
+        &mut self,
+        connection: impl Into<OwnedDescriptor>,
+        listener: Registered<'env, crate::resource::Listener>,
+    ) -> Result<Registered<'env, crate::resource::Sequential>, (Error, OwnedDescriptor)> {
+        use crate::sys::Load;
+
+        let connection = connection.into();
+        let listener = listener.id();
+        let count = match self.files.get(listener.index, listener.generation) {
+            Some(RegisteredFile { load: Load::Listener(published), .. }) => published.count,
+            Some(_) => return Err((Error::new(ErrorKind::InvalidInput), connection)),
+            None => return Err((Error::new(ErrorKind::BadDescriptor), connection)),
+        };
+        let Some(count) = count.checked_add(1) else {
+            return Err((Error::new(ErrorKind::Busy), connection));
+        };
+        let (id, _) =
+            self.register_owned(connection, Some(ResourceKind::Sequential), Primary::register)?;
+        if let Some(file) = self.files.get_mut(id.index, id.generation) {
+            file.load = Load::Connection { index: listener.index, generation: listener.generation };
+        }
+        if let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+            self.files.get_mut(listener.index, listener.generation)
+        {
+            published.publish(count);
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Uncounts a connection leaving the engine from the listener that
+    /// counts it, if that listener is still registered.
+    #[cfg(target_os = "linux")]
+    fn uncount(&mut self, load: &crate::sys::Load) {
+        use crate::sys::Load;
+
+        if let Load::Connection { index, generation } = *load
+            && let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+                self.files.get_mut(index, generation)
+            && let Some(count) = published.count.checked_sub(1)
+        {
+            published.publish(count);
+        }
     }
 
     /// Classifies `descriptor`, checks it is `expected` if one is given,
@@ -2873,6 +2951,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             attachment,
             mode,
             flights: 0,
+            #[cfg(target_os = "linux")]
+            load: crate::sys::Load::None,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -2928,10 +3008,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        self.files
-            .remove(id.index, id.generation)
-            .and_then(|registered| Arc::into_inner(registered.descriptor))
-            .ok_or(Error::new(ErrorKind::Busy))
+        let registered =
+            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
+        #[cfg(target_os = "linux")]
+        self.uncount(&registered.load);
+        Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))
     }
 
     /// Takes a registered descriptor out of this engine as a
@@ -3250,6 +3331,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        #[cfg(target_os = "linux")]
+        self.uncount(&file.load);
         let Some(descriptor) = Arc::into_inner(file.descriptor) else {
             parcel_commit_lost();
         };

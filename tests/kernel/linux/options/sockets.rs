@@ -231,12 +231,23 @@ fn applies_connect_and_accept_setups_over_loopback() {
 }
 
 fn reuseport_test_map(value_size: u32, entries: u32) -> rustix::fd::OwnedFd {
+    const BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: u32 = 20;
+    test_map([BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, entries, 0])
+}
+
+/// An mmapable `BPF_MAP_TYPE_ARRAY` of `entries` `u32` load counters.
+fn load_test_map(entries: u32) -> rustix::fd::OwnedFd {
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
+    const BPF_F_MMAPABLE: u32 = 1 << 10;
+    test_map([BPF_MAP_TYPE_ARRAY, 4, 4, entries, BPF_F_MMAPABLE])
+}
+
+/// Creates a map from the `BPF_MAP_CREATE` prefix that ends at
+/// `map_flags`: type, key size, value size, entries and flags.
+fn test_map(attr: [u32; 5]) -> rustix::fd::OwnedFd {
     use std::os::fd::FromRawFd as _;
 
     const BPF_MAP_CREATE: libc::c_long = 0;
-    const BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: u32 = 20;
-    // The BPF_MAP_CREATE prefix ends at map_flags.
-    let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, entries, 0];
     // SAFETY: the kernel reads this five-u32 prefix and treats
     // the absent tail as zero.
     let raw =
@@ -245,6 +256,35 @@ fn reuseport_test_map(value_size: u32, entries: u32) -> rustix::fd::OwnedFd {
     let raw = i32::try_from(raw).expect("map fd");
     // SAFETY: the successful BPF_MAP_CREATE returns a new fd.
     unsafe { rustix::fd::OwnedFd::from_raw_fd(raw) }
+}
+
+/// Reads (`BPF_MAP_LOOKUP_ELEM`) or, with `update`, writes
+/// (`BPF_MAP_UPDATE_ELEM`) the `u32` at `key` in an array map.
+fn map_u32(map: std::os::fd::BorrowedFd<'_>, key: u32, update: Option<u32>) -> u32 {
+    use std::os::fd::AsRawFd as _;
+
+    /// The element-command prefix of `union bpf_attr`.
+    #[repr(C)]
+    struct Elem {
+        map_fd: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
+    }
+    const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+    const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+    let mut value = update.unwrap_or(0);
+    let attr = Elem {
+        map_fd: map.as_raw_fd().cast_unsigned(),
+        key: u64::try_from((&raw const key).addr()).expect("address"),
+        value: u64::try_from((&raw mut value).addr()).expect("address"),
+        flags: 0,
+    };
+    let command = if update.is_some() { BPF_MAP_UPDATE_ELEM } else { BPF_MAP_LOOKUP_ELEM };
+    // SAFETY: `attr` names live `key` and `value` buffers for the call.
+    let done = unsafe { libc::syscall(libc::SYS_bpf, command, &raw const attr, size_of::<Elem>()) };
+    assert_eq!(done, 0, "bpf element command: {}", std::io::Error::last_os_error());
+    value
 }
 
 #[test]
@@ -313,13 +353,14 @@ fn exercise_reuseport_registration(engine: &mut crate::engine::Engine<'_, crate:
     rustix::net::listen(&first, 4).expect("first listen");
 
     let (error, second) = engine
-        .register_reuseport_listener(second, map.as_fd(), 0)
+        .register_reuseport_listener(second, map.as_fd(), None, 0)
         .expect_err("the second socket is not yet listening");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
 
     let alias = first.try_clone().expect("retain alias");
-    let first =
-        engine.register_reuseport_listener(first, map.as_fd(), 0).expect("enroll first listener");
+    let first = engine
+        .register_reuseport_listener(first, map.as_fd(), None, 0)
+        .expect("enroll first listener");
     let address = SocketAddrV4::try_from(endpoint).expect("IPv4 endpoint").into();
     let _client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .expect("connect to enrolled listener");
@@ -336,17 +377,17 @@ fn exercise_reuseport_registration(engine: &mut crate::engine::Engine<'_, crate:
 
     rustix::net::listen(&second, 4).expect("second listen");
     let (error, second) = engine
-        .register_reuseport_listener(second, map.as_fd(), 0)
+        .register_reuseport_listener(second, map.as_fd(), None, 0)
         .expect_err("registration table full");
     assert_eq!(error.kind(), ErrorKind::Busy);
     drop(engine.unregister(first).expect("unregister first"));
     let (error, second) = engine
-        .register_reuseport_listener(second, map.as_fd(), 0)
+        .register_reuseport_listener(second, map.as_fd(), None, 0)
         .expect_err("alias keeps the shard occupied");
     assert_eq!(error.os_code(), libc::EEXIST);
     drop(alias);
     let second = engine
-        .register_reuseport_listener(second, map.as_fd(), 0)
+        .register_reuseport_listener(second, map.as_fd(), None, 0)
         .expect("retry the same returned socket");
     drop(engine.unregister(second).expect("unregister second"));
 }
@@ -447,14 +488,15 @@ fn reuseport_selector_picks_the_published_shard() {
 fn accept_waiting<'e>(
     engine: &mut crate::engine::Engine<'e, crate::buf::Heap>,
     target: crate::op::TargetDescriptor<'e, 'static>,
-) {
+) -> crate::op::OwnedDescriptor {
     use crate::op::{Done, SyscallOp, TerminalOutcome};
 
     let ticket = engine.submit(SyscallOp::Accept { target, setup: None }).expect("submit accept");
     let completion = engine.wait().expect("wait for accept").expect("completion");
     assert_eq!(completion.cookie, ticket.cookie());
     assert_eq!(completion.outcome, TerminalOutcome::Completed(0));
-    core::assert_matches!(completion.done, Done::Accept(Some(_)));
+    let Done::Accept(Some(socket)) = completion.done else { panic!("{:?}", completion.done) };
+    socket
 }
 
 fn exercise_reuseport_selector(engine: &mut crate::engine::Engine<'_, crate::buf::Heap>) {
@@ -491,14 +533,14 @@ fn exercise_reuseport_selector(engine: &mut crate::engine::Engine<'_, crate::buf
     rustix::net::listen(&second, 4).expect("second listen");
     let first_alias = first.try_clone().expect("first alias");
     let second_alias = second.try_clone().expect("second alias");
-    let first = engine.register_reuseport_listener(first, map.as_fd(), 0).expect("shard 0");
-    let second = engine.register_reuseport_listener(second, map.as_fd(), 1).expect("shard 1");
+    let first = engine.register_reuseport_listener(first, map.as_fd(), None, 0).expect("shard 0");
+    let second = engine.register_reuseport_listener(second, map.as_fd(), None, 1).expect("shard 1");
 
     let client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .expect("connect through the selector");
     assert!(readable(&second_alias, 2), "the selected shard receives the connection");
     assert!(!readable(&first_alias, 0), "the other shard stays idle");
-    accept_waiting(engine, second.into());
+    drop(accept_waiting(engine, second.into()));
     drop(client);
 
     drop(engine.unregister(second).expect("unregister shard 1"));
@@ -510,15 +552,135 @@ fn exercise_reuseport_selector(engine: &mut crate::engine::Engine<'_, crate::buf
 
     rustix::net::listen(&third, 4).expect("third listen");
     let third_alias = third.try_clone().expect("third alias");
-    let third = engine.register_reuseport_listener(third, map.as_fd(), 1).expect("reinsert");
+    let third = engine.register_reuseport_listener(third, map.as_fd(), None, 1).expect("reinsert");
     let client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .expect("connect to the republished shard");
     assert!(readable(&third_alias, 2), "the republished shard receives the connection");
     assert!(!readable(&first_alias, 0), "the other shard stays idle");
-    accept_waiting(engine, third.into());
+    drop(accept_waiting(engine, third.into()));
     drop(client);
     drop(engine.unregister(third).expect("unregister third"));
     drop(engine.unregister(first).expect("unregister first"));
+}
+
+/// Connects a client to `address` and accepts it on `listener`.
+fn connect_to<'e>(
+    engine: &mut crate::engine::Engine<'e, crate::buf::Heap>,
+    listener: crate::resource::Registered<'e, crate::resource::Listener>,
+    address: SocketAddr,
+) -> (std::net::TcpStream, crate::op::OwnedDescriptor) {
+    let client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2));
+    (client.expect("connect"), accept_waiting(engine, listener.into()))
+}
+
+/// A listener registered with a load map publishes 0, then how many
+/// connections registered through it remain, and 0 again when it leaves
+/// the engine or the scope ends, on each Linux primary.
+#[test]
+#[ignore = "requires permission to create Linux BPF maps"]
+fn reuseport_listener_publishes_registered_connections() {
+    use crate::backend::BackendMask;
+    use crate::buf::Heap;
+    use crate::engine::{Config, Engine};
+    use crate::process::ProcessControlBlock;
+
+    let pcb = ProcessControlBlock::new();
+    for primary in [BackendMask::LINUX_EPOLL, BackendMask::LINUX_IO_URING] {
+        let sockarray = reuseport_test_map(8, 2);
+        let load = load_test_map(2);
+        map_u32(load.as_fd(), 1, Some(7));
+        let config = Config::default()
+            .with_registered_files(6)
+            .with_backends(primary.union(BackendMask::BLOCKING_POOL));
+        Engine::<Heap>::scope(&pcb, &config, |engine| {
+            exercise_load_counter(engine, sockarray.as_fd(), load.as_fd());
+        })
+        .expect("engine");
+        assert_eq!(map_u32(load.as_fd(), 1, None), 0, "the end of the scope publishes 0");
+        assert_eq!(map_u32(load.as_fd(), 0, None), 0, "other shards stay untouched");
+    }
+}
+
+fn exercise_load_counter(
+    engine: &mut crate::engine::Engine<'_, crate::buf::Heap>,
+    sockarray: std::os::fd::BorrowedFd<'_>,
+    load: std::os::fd::BorrowedFd<'_>,
+) {
+    use crate::op::{Done, SyscallOp, TerminalOutcome};
+
+    let count = || map_u32(load, 1, None);
+    let listening = || {
+        let socket = tcp_v4();
+        sockopt::set_socket_reuseport(&socket, true).expect("SO_REUSEPORT");
+        socket
+    };
+    let first = listening();
+    rustix::net::bind(&first, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let endpoint = rustix::net::getsockname(&first).expect("assigned endpoint");
+    let address: SocketAddr = SocketAddrV4::try_from(endpoint.clone()).expect("IPv4").into();
+    rustix::net::listen(&first, 8).expect("listen");
+    let listener = engine
+        .register_reuseport_listener(first, sockarray, Some(load), 1)
+        .expect("register with a load map");
+    assert_eq!(count(), 0, "registration publishes 0");
+
+    let (_client_a, a) = connect_to(engine, listener, address);
+    let a = engine.register_connection(a, listener).expect("count a");
+    assert_eq!(count(), 1);
+    let (_client_b, b) = connect_to(engine, listener, address);
+    let b = engine.register_connection(b, listener).expect("count b");
+    assert_eq!(count(), 2);
+
+    // An occupied shard refuses before the load map changes.
+    let second = listening();
+    rustix::net::bind(&second, &endpoint).expect("bind the same port");
+    rustix::net::listen(&second, 8).expect("listen");
+    let (error, second) = engine
+        .register_reuseport_listener(second, sockarray, Some(load), 1)
+        .expect_err("occupied shard");
+    assert_eq!(error.os_code(), libc::EEXIST);
+    assert_eq!(count(), 2, "a refused registration publishes nothing");
+
+    // A cancelled accept registers nothing.
+    let ticket = engine
+        .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+        .expect("submit accept");
+    let cookie = ticket.cookie();
+    let _canceling = engine.cancel(ticket);
+    let done = engine.wait().expect("wait for cancel").expect("completion");
+    assert_eq!(done.cookie, cookie);
+    core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_));
+    core::assert_matches!(done.done, Done::Accept(None));
+    assert_eq!(count(), 2);
+
+    // Only a listener publishing load counts, and only while registered.
+    let plain = listening();
+    rustix::net::bind(&plain, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    rustix::net::listen(&plain, 8).expect("listen");
+    let plain = engine.register_as::<crate::resource::Listener>(plain).expect("plain listener");
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("stream pair");
+    let (error, stream) =
+        engine.register_connection(stream, plain).expect_err("listener without load");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    drop(engine.unregister(plain).expect("unregister plain"));
+    let (error, stream) = engine.register_connection(stream, plain).expect_err("stale listener");
+    assert_eq!(error.kind(), ErrorKind::BadDescriptor);
+    drop(stream);
+    assert_eq!(count(), 2);
+
+    drop(engine.unregister(a).expect("unregister a"));
+    assert_eq!(count(), 1, "unregistering uncounts");
+    drop(engine.unregister(listener).expect("unregister listener"));
+    assert_eq!(count(), 0, "unregistering the listener publishes 0");
+    drop(engine.unregister(b).expect("unregister b"));
+    assert_eq!(count(), 0, "a connection outliving its listener uncounts nothing");
+
+    // The released shard takes a new listener whose count the scope's end clears.
+    let listener =
+        engine.register_reuseport_listener(second, sockarray, Some(load), 1).expect("reinsert");
+    let (_client_c, c) = connect_to(engine, listener, address);
+    engine.register_connection(c, listener).expect("count c");
+    assert_eq!(count(), 1);
 }
 
 #[test]

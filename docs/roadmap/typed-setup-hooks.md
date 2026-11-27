@@ -48,10 +48,11 @@ Complete typed setup for resources the engine owns. See the current
   It selects the published shard, refuses connections while the shard is
   empty and selects a republished listener, on epoll and io_uring.
   Passed as root on Linux 6.1 x86_64; a flipped index fails it.
-- [ ] Define one writer per load-counter slot and the lifetime it counts.
-  Accepted descriptors can leave the engine as owned values. Account for
-  that ownership before publishing active counts, and verify cancellation
-  and teardown for single-shot and streaming accepts.
+- [x] Publish a shard's load through the listener's registration. The
+  engine writes the slot alone and counts connections registered through
+  `Engine::register_connection`. Checked through `BPF_MAP_LOOKUP_ELEM` on
+  epoll and io_uring: 0 at registration, after unregistering the listener
+  and at the end of the scope; refusal and cancellation change nothing.
 
 Run `cargo test --lib reuseport_listener -- --ignored` and the matching
 release command with Linux BPF map creation privileges. The fixture covers

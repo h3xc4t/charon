@@ -290,7 +290,12 @@ On Linux, `Engine::register_reuseport_listener` publishes a caller-chosen
 shard as the last fallible registration step. Socket-array membership is part
 of the socket's routing configuration and follows the socket through
 unregister and transfer until its final close. The driver uses the ordinary
-descriptor to avoid a fallible fixed-file update after publication.
+descriptor to avoid a fallible fixed-file update after publication. With a
+load map, the listener's registration owns the shard's mapped counter slot.
+`Engine::register_connection` links a connection's registration to the
+listener's slot and generation, and the count follows those registrations
+(`RegisteredFile::load`). Dropping the listener's record publishes 0 before
+the slot is unmapped.
 
 ## Signals and name lookups
 
