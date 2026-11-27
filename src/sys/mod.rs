@@ -716,6 +716,14 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         backlog: u32,
     },
+    SetOption {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+            expect(dead_code, reason = "SetOption is refused on this target")
+        )]
+        option: crate::options::SocketOption,
+    },
     Shutdown {
         target: Target<'a>,
         how: std::net::Shutdown,
@@ -1094,6 +1102,7 @@ impl<'a> Request<'a> {
             | Self::WritevDirect { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
+            | Self::SetOption { .. }
             | Self::Shutdown { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
@@ -1154,6 +1163,7 @@ impl<'a> Request<'a> {
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
+            Self::SetOption { .. } => SyscallOpKind::SetOption,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,

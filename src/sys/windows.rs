@@ -646,6 +646,7 @@ pub(crate) fn perform_blocking(
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

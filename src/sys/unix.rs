@@ -979,6 +979,7 @@ pub(crate) fn perform_blocking(
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
         // it.
         Request::Timeout { .. }
+        | Request::SetOption { .. }
         | Request::RawUringCmd { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -2381,6 +2382,7 @@ pub(crate) fn perform_ready(
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

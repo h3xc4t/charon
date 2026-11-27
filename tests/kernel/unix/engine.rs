@@ -1132,6 +1132,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::Connect
         | Done::Bind
         | Done::Listen
+        | Done::SetOption
         | Done::Shutdown
         | Done::WatchVnode(_)
         | Done::Close(_)
@@ -1450,6 +1451,148 @@ fn registered_connect_applies_setup_before_completion() {
             drop(engine.unregister(id).expect("setup released registration"));
         });
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let option = SocketOption::TcpNoDelay(true);
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: socket.as_fd().into(), option })
+            .expect_err("borrowed socket");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+
+        let id = engine.register(socket).expect("register TCP");
+        for enabled in [true, false] {
+            let ticket = engine
+                .submit(SyscallOp::SetOption {
+                    target: id.into(),
+                    option: SocketOption::TcpNoDelay(enabled),
+                })
+                .expect("set TCP_NODELAY");
+            let cookie = ticket.cookie();
+            let _canceled = engine.cancel(ticket);
+            let done = only(engine);
+            assert_eq!((done.cookie, done.outcome), (cookie, TerminalOutcome::Completed(0)));
+            core::assert_matches!(done.done, Done::SetOption);
+            assert_eq!(sockopt::tcp_nodelay(&retained), Ok(enabled));
+        }
+        for _ in 0..engine.capacity() {
+            let _ticket = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect("fill Inline completion slots");
+        }
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: id.into(), option })
+            .expect_err("full engine");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+        for _ in 0..engine.capacity() {
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+        drop(engine.unregister(id).expect("unregister"));
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: id.into(), option })
+            .expect_err("stale registration");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn set_option_checks_udp_before_running_any_graph_node() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let tcp = engine.register(socket).expect("register TCP");
+        let udp = std::net::UdpSocket::bind((core::net::Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
+        let udp = engine.register(udp).expect("register UDP");
+        let option = SocketOption::TcpNoDelay(true);
+        let graph = OpGraph::build(|graph| {
+            let tcp = graph.add(SyscallOp::SetOption { target: tcp.into(), option }, &[])?;
+            graph.add(SyscallOp::SetOption { target: udp.into(), option }, &[tcp])?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let rejected = engine.submit_graph(graph).expect_err("UDP is not TCP");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn set_option_reports_a_native_failure_once() {
+    use crate::options::SocketOption;
+
+    // An ordinary file lets the kernel refuse this already-admitted request.
+    // Public engine admission rejects this descriptor before it gets here.
+    let file = scratch_file();
+    let target = Target { descriptor: file.as_fd(), registered: None };
+    let request = Request::SetOption { target, option: SocketOption::TcpNoDelay(true) };
+    let mut inline = Inline::new(1);
+    let cookie = CompletionCookie::new_with_raw_value(0);
+    core::assert_matches!(inline.start(cookie, &request), Start::Accepted);
+    let mut events = VecDeque::new();
+    inline.poll(&mut events, Wait::No).expect("poll Inline");
+    assert_eq!(events.len(), 1);
+    let event = events.pop_front().expect("terminal event");
+    let error = event.result.expect_err("setsockopt refuses a file");
+    assert_eq!(error.os_code(), libc::ENOTSOCK);
+    let held = Held::<Heap, Running>::SetOption;
+    assert_eq!(
+        outcome(event, held.quiet_failure(), held.quiet_cancel()),
+        TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn set_option_graph_orders_option_changes() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let id = engine.register(socket).expect("register TCP");
+        let graph = OpGraph::build(|graph| {
+            let first = graph.add(
+                SyscallOp::SetOption { target: id.into(), option: SocketOption::TcpNoDelay(true) },
+                &[],
+            )?;
+            graph.add(
+                SyscallOp::SetOption { target: id.into(), option: SocketOption::TcpNoDelay(false) },
+                &[first],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        assert_eq!(
+            engine.unregister(id).expect_err("graph pins the socket").kind(),
+            ErrorKind::Busy
+        );
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+        let done = graph_done(engine, &tickets);
+        assert!(done.iter().all(|event| matches!(event.done, Done::SetOption)
+            && event.outcome == TerminalOutcome::Completed(0)));
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+    });
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]

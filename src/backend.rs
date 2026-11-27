@@ -278,6 +278,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // (Linux 6.11) are planned, for the sockets `Inline` declines.
         K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
+        K::SetOption => B::INLINE,
         K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
         K::SendMsg | K::RecvMsg => NET,
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC

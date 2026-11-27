@@ -194,6 +194,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             // socket with a setup, Unix-domain sockets, and `fcntl(2)`
             // commands that cannot wait).
             let set = set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]));
+            let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd);
+            let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
             if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[

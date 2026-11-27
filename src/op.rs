@@ -8,7 +8,7 @@ use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::net::SocketAddress;
-use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketSetup};
+use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketOption, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -240,6 +240,8 @@ flat_enum! {
         /// Run an io_uring driver command on a descriptor
         /// (`IORING_OP_URING_CMD`, `charon::hazmat`).
         RawUringCmd,
+        /// Change a typed option on a registered socket.
+        SetOption,
     }
 }
 
@@ -1305,6 +1307,15 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// How many connections may wait to be accepted.
         backlog: u32,
     },
+    /// Change one typed option on a registered IPv4 or IPv6 TCP stream.
+    /// Runs inline on Linux, macOS and FreeBSD. It does not wait for
+    /// unrelated in-flight operations. Use graph dependencies to order it.
+    SetOption {
+        /// The registered socket. Borrowed targets are rejected.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The option to change.
+        option: SocketOption,
+    },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. On Windows the completion port runs it at once on a
     /// registered IPv4 or IPv6 stream socket; any other target is
@@ -2306,6 +2317,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::Listen { target: t, backlog }
             }
+            Self::SetOption { target, option } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SetOption { target, option });
+                };
+                SyscallOp::SetOption { target: t, option }
+            }
             Self::Shutdown { target, how } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Shutdown { target, how });
@@ -2472,6 +2489,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::ConnectWithSetup { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
+            | Self::SetOption { .. }
             | Self::Shutdown { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
@@ -2529,6 +2547,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::ConnectWithSetup { target, .. }
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }
+            | Self::SetOption { target, .. }
             | Self::Shutdown { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
@@ -2601,6 +2620,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
+            Self::SetOption { .. } => SyscallOpKind::SetOption,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -2724,6 +2744,8 @@ pub enum Done<S: KernelSource> {
     Bind,
     /// Nothing to return.
     Listen,
+    /// Nothing to return.
+    SetOption,
     /// Nothing to return.
     Shutdown,
     /// The events that ended the watch, never empty, or `None` if it

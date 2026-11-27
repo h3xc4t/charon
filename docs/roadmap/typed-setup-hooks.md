@@ -28,11 +28,13 @@ Complete typed setup for resources the engine owns. See the current
 - [ ] For other Apple targets, DragonFly and NT, verify a side-effect-free check for
   registered IPv4 and IPv6 TCP stream sockets, then enable and test each
   supported route. Keep unsupported fields refused before connecting.
-- [ ] Design and implement a typed `SetOption` subset. Start with one
-  reversible option on a registered TCP stream. Validate family, type and
-  protocol before mutation. Define ordering with in-flight operations and
-  graph dependencies, then test success, refusal, stale registration,
-  and failure effects before adding batch options.
+- [x] Run the reversible `TCP_NODELAY` update inline on registered TCP
+  streams on Linux, macOS and FreeBSD. Cover both values, stale and
+  incompatible targets, native error reporting, cancellation and graph
+  ordering.
+- [ ] Verify and add `SetOption` on NT, DragonFly and other Apple targets
+  when their registered TCP admission checks are available. Audit later
+  socket and file options individually before adding them.
 - [ ] Define Linux reuseport map validation, listener insertion/removal
   and load-counter ownership. Use an isolated native fixture for attach,
   refusal and teardown. Check shared port behavior where the platform

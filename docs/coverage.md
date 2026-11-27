@@ -117,6 +117,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
+| `SetOption` | N | P | – | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -135,6 +136,10 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
+
+`SetOption` runs inline on Linux, macOS and FreeBSD. The
+[option catalogue](options.md#after-creation) lists the admitted targets
+and option values.
 
 ## Inventory
 

@@ -81,13 +81,16 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
-- **`SetOption` (planned).** A `SyscallOpKind` on a registered socket or file,
-  for options that change later (pacing, low-water marks, keepalive).
-  As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in
-  `src/coverage.rs` and `docs/coverage.md`; most backends run it
-  `Inline` (a `setsockopt` does not block), io_uring may use
-  `SOCKET_URING_OP_SETSOCKOPT` where its probe reports it. Engine-set
-  options stay out of its type, as out of every tier.
+- **`SetOption`.** `SyscallOp::SetOption` applies one
+  `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
+  macOS and FreeBSD admit registered IPv4 and IPv6 TCP streams after
+  checking the socket type, address family and TCP support. A stale
+  registration returns `BadDescriptor`. Borrowed sockets and incompatible
+  descriptors are refused before mutation. A failed option call returns
+  its normalized OS error as a completion. Canceling after Inline ran
+  leaves the original result. The operation does not wait for unrelated
+  work on the socket. Use a graph edge to order it before or after
+  another operation. Engine-managed options are outside its scope.
 - **Accepted sockets.** `AcceptSetup` sets only the options the caller
   names. The Unix accept fixture checks that a child inherits
   `SO_KEEPALIVE` and receives its requested `TCP_NODELAY` without changing

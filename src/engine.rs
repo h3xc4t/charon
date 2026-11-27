@@ -407,6 +407,7 @@ enum Held<S: KernelSource, P: Phase> {
     Connect(Option<ConnectSetup>),
     Bind,
     Listen,
+    SetOption,
     Shutdown,
     WatchVnode,
     OpenAt {
@@ -531,6 +532,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
+            SyscallOp::SetOption { .. } => Self::SetOption,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
@@ -620,6 +622,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
@@ -684,6 +687,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Connect(setup) => Held::Connect(setup),
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
+            Self::SetOption => Held::SetOption,
             Self::Shutdown => Held::Shutdown,
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
@@ -760,6 +764,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -820,6 +825,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
+            Self::SetOption => SyscallOpKind::SetOption,
             Self::Shutdown => SyscallOpKind::Shutdown,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -881,6 +887,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Close(_)
@@ -960,6 +967,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Statx { .. }
@@ -1044,6 +1052,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -1164,6 +1173,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
+            Self::SetOption => Done::SetOption,
             Self::Shutdown => Done::Shutdown,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
@@ -1498,6 +1508,7 @@ impl Expect {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::Shutdown { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
@@ -1919,6 +1930,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Connect { .. } | SyscallOp::ConnectWithSetup { .. } => Done::Connect,
         SyscallOp::Bind { .. } => Done::Bind,
         SyscallOp::Listen { .. } => Done::Listen,
+        SyscallOp::SetOption { .. } => Done::SetOption,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
@@ -6749,6 +6761,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Connect
             | Done::Bind
             | Done::Listen
+            | Done::SetOption
             | Done::Shutdown
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
@@ -7360,6 +7373,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
+        | Request::SetOption { target, .. }
         | Request::Shutdown { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
@@ -7535,6 +7549,11 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Listen { target, backlog } => {
             Request::Listen { target: resolve(files, target)?, backlog }
+        }
+        SyscallOp::SetOption { target, option } => {
+            let target = resolve(files, target)?;
+            crate::options::validate_registered_tcp(target)?;
+            Request::SetOption { target, option }
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
@@ -8626,6 +8645,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
