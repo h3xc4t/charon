@@ -124,7 +124,7 @@ fn dropping_a_future_cancels_but_keeps_the_buffer_until_the_backend_is_done() {
             let shared = driver.shared.borrow();
             assert_eq!(shared.engine.in_flight(), 1);
             assert_eq!(shared.engine.in_limbo(), 1);
-            core::assert_matches!(shared.watches.get_slot(0), Some((_, Watch::Detached)));
+            assert!(shared.watches.get_slot(0).is_none());
         }
 
         // The terminal completion releases everything.

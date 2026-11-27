@@ -85,7 +85,7 @@ blocking the engine. Assign one waiter per signal when opting in.
 | Choice | Behaviour | Cost |
 |---|---|---|
 | Refuse (default) | `SignalWait` on Apple systems is `Unsupported` (the coverage matrix shows `R T1`) | No signal waits there |
-| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active it caps the time spent in `kevent` at 10 ms to check for thread-directed signals. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
+| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active the driver rechecks pending signals every 10 ms during direct waits and executor readiness waits. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
 
 Native macOS tests cover rejection, process-directed delivery without sender
 information (`tests/process/unix/sigterm.rs`), and thread-directed wakeups

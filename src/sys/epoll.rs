@@ -95,6 +95,14 @@ impl core::fmt::Debug for Driver<'_> {
 }
 
 impl<'env> Driver<'env> {
+    pub(crate) fn readiness_fd(&self) -> Result<OwnedFd, Error> {
+        Ok(self.epoll.try_clone()?)
+    }
+
+    pub(crate) fn readiness_timeout(&mut self) -> Option<core::time::Duration> {
+        self.timers.next_timeout()
+    }
+
     pub(crate) fn new(
         eventfd: BorrowedFd<'env>,
         capacity: usize,

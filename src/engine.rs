@@ -40,6 +40,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
+use core::task::{Context, Poll};
 use core::time::Duration;
 use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
@@ -2564,6 +2565,8 @@ pub struct Engine<'env, S: KernelSource> {
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
     wake: Receiver<()>,
+    /// Owned here so scope teardown shuts it down even if the task forgot it.
+    task_waiter: Option<crate::task::readiness::Waiter>,
     /// From [`Config::quirks`].
     quirks: Quirks,
     /// From [`Config::release_grace`].
@@ -2840,6 +2843,7 @@ impl<'env> Parts<'env> {
             stream_ready: VecDeque::with_capacity(cap_usize),
             remote,
             wake,
+            task_waiter: None,
             quirks: self.quirks,
             release_grace: self.release_grace,
             caps: self.pcb.hardware_caps(),
@@ -5976,8 +5980,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if let Some(completion) = self.reap() {
                 return Ok(Wakeup::Completion(completion));
             }
-            // Acquire pairs with the Release store in `Remote::wake`.
-            if self.remote.requested.swap(false, Ordering::Acquire) {
+            if self.take_remote_wakeup() {
                 return Ok(Wakeup::Remote);
             }
             let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
@@ -6029,6 +6032,61 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         self.sort_incoming();
         Ok(true)
+    }
+
+    pub(crate) fn take_remote_wakeup(&self) -> bool {
+        // Acquire pairs with the Release swap in `Remote::wake`.
+        self.remote.requested.swap(false, Ordering::Acquire)
+    }
+
+    pub(crate) const fn has_task_waiter(&self) -> bool {
+        self.task_waiter.is_some()
+    }
+
+    pub(crate) fn start_task_waiter(&mut self) -> Result<(), Error> {
+        if self.has_task_waiter() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let source = self.primary.wait_source(&self.wake)?;
+        self.task_waiter = Some(crate::task::readiness::Waiter::new(source)?);
+        Ok(())
+    }
+
+    pub(crate) fn poll_task_waiter(&mut self, context: &Context<'_>) -> Poll<Result<bool, Error>> {
+        let waiter = self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?;
+        let Poll::Ready(notification) = waiter.poll(context) else {
+            return Poll::Pending;
+        };
+        let Some(notification) = notification? else {
+            return Poll::Ready(Ok(false));
+        };
+        notification.deliver(self);
+        Poll::Ready(Ok(true))
+    }
+
+    pub(crate) fn arm_task_waiter(&mut self, context: &Context<'_>) -> Result<(), Error> {
+        let timeout = self.primary.readiness_timeout();
+        self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(context, timeout)
+    }
+
+    pub(crate) fn notify_task_waiter(&self) {
+        if self.has_task_waiter() {
+            self.remote.notify();
+        }
+    }
+
+    pub(crate) fn stop_task_waiter(&mut self) {
+        if let Some(waiter) = self.task_waiter.take()
+            && let Some(notification) = waiter.shutdown(|| self.remote.notify())
+        {
+            notification.deliver(self);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn receive_task_packet(&mut self, packet: &crate::sys::iocp::PortPacket) {
+        self.primary.receive_packet(packet, &mut self.incoming);
+        self.sort_incoming();
     }
 
     /// A handle that wakes [`wait_or_wake`](Self::wait_or_wake) from any
@@ -7661,6 +7719,7 @@ impl<S: KernelSource> Engine<'_, S> {
 
 impl<S: KernelSource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
+        self.stop_task_waiter();
         if self.drain().is_err() {
             // A backend may still write into these buffers; never free
             // them.
@@ -10491,6 +10550,9 @@ mod tests;
 #[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
 #[path = "../tests/kernel/portable/engine.rs"]
 mod shared_tests;
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/kernel/portable/task_readiness.rs"]
+mod task_readiness_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/kernel/unix/engine.rs"]
 mod unix_tests;

@@ -1789,3 +1789,60 @@ fn windows_reservation_access_tracks_commit_decommit_and_live_slice() {
         .expect("engine");
     }
 }
+
+#[test]
+fn dropping_an_armed_readiness_registration_preserves_the_iocp_packet() {
+    staged_readiness_packet(false);
+}
+
+#[test]
+fn engine_teardown_recovers_an_iocp_packet_if_registration_is_forgotten() {
+    staged_readiness_packet(true);
+}
+
+fn staged_readiness_packet(forget_registration: bool) {
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::task::{Context, Waker};
+    use std::io::Write as _;
+    use std::thread::{self, Thread};
+    use std::time::Instant;
+
+    use crate::task::Driver;
+
+    struct Observe(AtomicBool, Thread);
+
+    impl Wake for Observe {
+        fn wake(self: Arc<Self>) {
+            // Release pairs with the Acquire in the waiting test thread.
+            self.0.store(true, Ordering::Release);
+            self.1.unpark();
+        }
+    }
+
+    each(&POLLERS, |engine| {
+        let (server, mut client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        let driver = Driver::new(engine);
+        let read = driver.submit(read_op(id.into(), 16)).expect("submit");
+        let mut readiness = driver.readiness().expect("readiness");
+        let observe = Arc::new(Observe(AtomicBool::new(false), thread::current()));
+        let waker = Waker::from(Arc::clone(&observe));
+        assert!(readiness.poll_turn(&mut Context::from_waker(&waker)).is_pending());
+        client.write_all(b"obol").expect("write");
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).expect("deadline");
+        while !observe.0.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "IOCP packet was not staged");
+            thread::park_timeout(remaining);
+        }
+
+        if forget_registration {
+            core::mem::forget(readiness);
+            return;
+        }
+        drop(readiness);
+        let done = driver.block_on(read).expect("recover staged packet");
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
+    });
+}
