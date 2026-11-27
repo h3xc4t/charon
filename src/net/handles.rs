@@ -74,7 +74,7 @@ impl Drop for HandleBuf {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawHandleBuf(
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "freebsd")),
+        not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
         expect(
             dead_code,
             reason = "only Unix readiness drivers with atomic close-on-exec receive rights"
@@ -90,7 +90,7 @@ impl RawHandleBuf {
     ///
     /// The engine owns the live buffer and neither references nor other
     /// writers can reach its allocation until completion.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     pub(crate) unsafe fn publish(mut self, receipt: HandleReceipt) {
         // SAFETY: the driver receives exclusive access until the terminal event.
         *unsafe { self.0.as_mut() } = Some(receipt);

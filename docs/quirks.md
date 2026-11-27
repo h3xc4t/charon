@@ -29,8 +29,8 @@ pinning tests yet; until it lands, its route is refused as described.
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
-| `RecvHandles` on macOS and Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window) | Planned |
-| `RecvHandles` on macOS (XNU) when a peer sends more `SCM_RIGHTS` descriptors than fit in `msg_control` | T1 | P10 (on truncation, XNU may leak excess received descriptors into the receiver's descriptor table instead of closing them cleanly) | Planned |
+| `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides cross-checked for macOS, native macOS run pending |
+| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
 | `RecvHandles` on Windows adopting a `DuplicateHandle`-transferred handle value sent over IPC | T2 | P1 (the caller vouches the IPC peer duplicated a valid unaliased handle into this process rather than forging or aliasing an existing handle value) | Planned |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
@@ -584,11 +584,12 @@ See the [socket catalogue](sockets.md) for the current routes.
   routes close process descriptors attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
-  races a concurrent `fork`+`exec` (planned T1 opt-in).
+  races a concurrent `fork`+`exec`. See Q13 for macOS; Solaris and
+  illumos wait for their readiness backends.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
-  them (planned T1 opt-in).
+  them. Q13 covers this effect too.
 - **Windows `AF_UNIX` has no `SCM_RIGHTS`:** `WSADuplicateSocketW`
   requires the target PID and creates a fresh socket via
   `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)` (Native);
@@ -783,3 +784,26 @@ linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both
 sides are tested on Linux io_uring and epoll and on FreeBSD and macOS arm64
 kqueue (`unix_domain::a_path_connect_needs_q12`). Linux tests abstract-name
 connect without the flag (`an_abstract_name_connects_without_q12`).
+
+## Q13: macOS marks received descriptors close-on-exec after `recvmsg`
+
+macOS has no `MSG_CMSG_CLOEXEC`. Descriptors from an `SCM_RIGHTS` record
+arrive inheritable, and a concurrent `fork` + `exec` in another thread
+can pass them to a child before `fcntl(FD_CLOEXEC)` runs (P10). When a
+peer sends more descriptors than fit in the control buffer, XNU may also
+leave the excess open in the receiver, where the engine cannot see or
+close them.
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | macOS kqueue declines `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
+| `Quirks::RECV_HANDLES_LATE_CLOEXEC` | `recvmsg` without `MSG_CMSG_CLOEXEC`, then `FD_CLOEXEC` on every delivered descriptor; a failed mark turns the receipt into `Truncated` and closes all of them | The inheritance window above, and possible excess descriptors on control truncation |
+
+The gate is in the engine, before any primary sees the request, and
+covers linked submissions. `EMFILE` and `ENFILE` report an unknown
+effect, as on FreeBSD. Other systems receive atomically and ignore the
+flag; the Linux and FreeBSD receive tests run with it set.
+`receive_without_q13_refuses_before_reading` and the receive tests under
+`each_q13` cover both sides on macOS kqueue; they are cross-checked for
+macOS and await a native run. The inheritance window is a race and has no
+deterministic test.

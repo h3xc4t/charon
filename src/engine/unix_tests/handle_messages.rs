@@ -20,6 +20,19 @@ const ROUTES: [BackendMask; 2] = [ROUTE, BackendMask::LINUX_IO_URING];
 #[cfg(not(target_os = "linux"))]
 const ROUTES: [BackendMask; 1] = [ROUTE];
 
+/// Runs `test` on each route with Q13 accepted. The flag changes nothing
+/// where receives are atomic.
+fn each_q13(backends: &[BackendMask], test: impl Fn(&mut Engine<'_, Heap>)) {
+    for &backends in backends {
+        let config = config(backends).with_quirks(Quirks::RECV_HANDLES_LATE_CLOEXEC);
+        Engine::scope(&PCB, &config, |engine| {
+            assert_eq!(engine.active_backends(), backends);
+            test(engine);
+        })
+        .expect("engine");
+    }
+}
+
 fn receive_rights(socket: &impl AsFd) -> (u8, HandleList) {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_HANDLES))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -130,13 +143,14 @@ fn canceling_a_pending_handle_send_returns_the_originals() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
-fn receive_adopts_rights_with_atomic_close_on_exec() {
+fn receive_adopts_rights_close_on_exec() {
     use crate::net::{HandleBuf, HandleReceipt};
     use rustix::io::{FdFlags, fcntl_getfd};
 
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
+        assert!(engine.supports(SyscallOpKind::RecvHandles));
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let recv = engine
@@ -219,8 +233,9 @@ fn truncated_rights_close_every_delivered_copy() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn receive_without_atomic_close_on_exec_refuses_before_reading() {
+fn receive_without_q13_refuses_before_reading() {
     each(&ROUTES, |engine| {
+        assert!(!engine.supports(SyscallOpKind::RecvHandles));
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let _send = engine
@@ -236,7 +251,7 @@ fn receive_without_atomic_close_on_exec_refuses_before_reading() {
                 target: receiver.as_fd().into(),
                 buf: crate::net::HandleBuf::new(),
             })
-            .expect_err("native atomic close-on-exec is unavailable");
+            .expect_err("received descriptors would be inheritable until marked");
         assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
         core::assert_matches!(refused.op, SyscallOp::RecvHandles { .. });
         assert!(engine.reap().is_none());
@@ -251,7 +266,7 @@ fn receive_without_atomic_close_on_exec_refuses_before_reading() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn descriptor_message_survives_sender_process_exit() {
     use crate::net::{HandleBuf, HandleReceipt};
@@ -275,7 +290,7 @@ fn descriptor_message_survives_sender_process_exit() {
         return;
     }
 
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
         let (transport, child_transport) = UnixStream::pair().expect("stream pair");
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
@@ -451,10 +466,10 @@ fn ring_links_descriptor_messages_with_separate_slot_storage() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn receive_refuses_a_non_unix_transport_before_reading() {
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
         socket.connect(socket.local_addr().expect("address")).expect("connect to self");
         socket.send(b"d").expect("queue a datagram");
@@ -474,13 +489,13 @@ fn receive_refuses_a_non_unix_transport_before_reading() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn a_canceled_receive_takes_no_message() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     use std::io::IoSlice;
 
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let ticket = engine
             .submit(SyscallOp::RecvHandles {
@@ -508,14 +523,14 @@ fn a_canceled_receive_takes_no_message() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
     use crate::net::{HandleBuf, HandleReceipt};
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     use std::io::IoSlice;
 
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let (exported, mut witness) = UnixStream::pair().expect("observable descriptor");
         let rights = [exported.as_fd()];
@@ -557,12 +572,12 @@ fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 #[test]
 fn registered_transports_carry_rights_and_go_stale() {
     use crate::net::{HandleBuf, HandleReceipt};
 
-    each(&ROUTES, |engine| {
+    each_q13(&ROUTES, |engine| {
         let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
         let sender = engine.register(OwnedFd::from(sender)).expect("register sender");
         let receiver = engine.register(OwnedFd::from(receiver)).expect("register receiver");

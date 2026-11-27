@@ -102,7 +102,7 @@ pub(super) unsafe fn receive(
 /// # Safety
 ///
 /// The engine owns the output buffer until the terminal event.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", darwin_msg_nosignal))]
 pub(super) unsafe fn receive(
     socket: std::os::fd::BorrowedFd<'_>,
     out: crate::net::RawHandleBuf,
@@ -118,7 +118,11 @@ pub(super) unsafe fn receive(
         socket,
         &mut [IoSliceMut::new(&mut marker)],
         &mut ancillary,
-        RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+        // macOS has no atomic close-on-exec; Q13 marks each descriptor below.
+        core::cfg_select! {
+            target_vendor = "apple" => RecvFlags::DONTWAIT,
+            _ => RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+        },
     )?;
     let mut truncated = result.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC);
     let mut handles = HandleList::new();
@@ -131,13 +135,21 @@ pub(super) unsafe fn receive(
             }
         }
     }
+    // A descriptor left inheritable would break the receipt's promise.
+    if cfg!(target_vendor = "apple")
+        && !handles
+            .iter()
+            .all(|handle| rustix::io::fcntl_setfd(handle, rustix::io::FdFlags::CLOEXEC).is_ok())
+    {
+        truncated = true;
+    }
     let marker = (result.bytes != 0).then_some(marker[0]);
     // SAFETY: the caller guarantees exclusive access to this live output.
     unsafe { out.publish(receipt(marker, truncated, handles)) };
     Ok(u32::from(marker.is_some()))
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 fn receipt(marker: Option<u8>, truncated: bool, handles: HandleList) -> crate::net::HandleReceipt {
     use crate::net::HandleReceipt;
 

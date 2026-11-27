@@ -325,9 +325,9 @@ impl<'env> Driver<'env> {
                 },
                 Ok(transferred) => Ok(transferred),
                 // FreeBSD may consume the message before failing to
-                // install its descriptors.
+                // install its descriptors; macOS is unverified.
                 Err(errno @ (Errno::MFILE | Errno::NFILE))
-                    if cfg!(target_os = "freebsd")
+                    if cfg!(any(target_os = "freebsd", target_vendor = "apple"))
                         && cookie.kind() == Some(SyscallOpKind::RecvHandles) =>
                 {
                     moved = Moved::Unknown;
@@ -560,8 +560,9 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
-        if kind == SyscallOpKind::RecvHandles && !cfg!(target_os = "freebsd") {
-            return false;
+        // macOS receives behind the engine's Q13 gate.
+        if kind == SyscallOpKind::RecvHandles {
+            return cfg!(any(target_os = "freebsd", darwin_msg_nosignal));
         }
         // Other kqueue targets have no native verification for this route.
         if kind == SyscallOpKind::WatchVnode

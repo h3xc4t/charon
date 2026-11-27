@@ -2621,6 +2621,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if kind == SyscallOpKind::Transfer {
             return TRANSFER_ROUTES.iter().any(|&route| self.supports(route));
         }
+        if kind == SyscallOpKind::RecvHandles && late_cloexec_refused(self.quirks) {
+            return false;
+        }
         if kind == SyscallOpKind::AcceptMultishot {
             return self.primary.supports(SyscallOpKind::AcceptMultishot)
                 || self.primary.supports(SyscallOpKind::Accept);
@@ -3419,7 +3422,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
             *deadline == Deadline::Linked && !self.primary.bounds(request)
-        }) || requests.iter().any(|request| path_connect_refused(self.quirks, request))
+        }) || requests.iter().any(|request| primary_refused(self.quirks, request))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
@@ -7164,7 +7167,7 @@ impl Lanes<'_, '_> {
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
-            Lane::Primary if path_connect_refused(self.quirks, request) => Start::Declined,
+            Lane::Primary if primary_refused(self.quirks, request) => Start::Declined,
             Lane::Primary => match entry {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
@@ -7201,12 +7204,29 @@ impl Lanes<'_, '_> {
     }
 }
 
+/// Whether the primary must decline `request` without the quirk that
+/// covers its effect (Q12, Q13).
+const fn primary_refused(quirks: Quirks, request: &Request<'_>) -> bool {
+    #[cfg(unix)]
+    if matches!(request, Request::RecvHandles { .. }) && late_cloexec_refused(quirks) {
+        return true;
+    }
+    path_connect_refused(quirks, request)
+}
+
 /// Whether the primary must decline `request`: a Unix-domain connect to a
 /// path, whose lookup runs on the engine thread, without
 /// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`] (Q12, P6).
 const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
     matches!(request, Request::Connect { address, .. } if address.names_a_path())
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
+}
+
+/// Whether macOS must refuse descriptor receives: received descriptors
+/// become close-on-exec only after `recvmsg` returns, unless
+/// [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] accepts that (Q13, P10).
+const fn late_cloexec_refused(quirks: Quirks) -> bool {
+    cfg!(target_vendor = "apple") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.

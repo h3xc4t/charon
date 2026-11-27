@@ -387,11 +387,12 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
 /// can resolve a name, but the resolver may wait without bound (Q5); the
 /// pool of the kqueue systems can allow access to a reservation, but not
-/// map its pages so that a shortage fails the commit (Q6).
+/// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
+/// can receive descriptors, but not atomically close-on-exec (Q13).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
     matches!(
         (kind, backend),
-        (SyscallOpKind::SignalWait, Backend::DarwinKqueue)
+        (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
@@ -454,9 +455,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // the resolver may wait without bound (P8). Windows resolves
         // natively on IOCP; its pool does not resolve (planned below).
         // Q12: look a Unix-domain connect's path up on the engine thread
-        // (P6); Windows connects no Unix-domain socket yet.
+        // (P6); Windows connects no Unix-domain socket yet. Q13: mark
+        // received descriptors close-on-exec after `recvmsg` on macOS (P10).
         (K::SendZeroCopy | K::SendMsgZeroCopy, B::LinuxIoUring)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
+        | (K::RecvHandles, B::DarwinKqueue)
         | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
         }
@@ -765,6 +768,10 @@ mod tests {
         assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
         assert_eq!(
             cell(K::SignalWait, B::DarwinKqueue, Os::Apple),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
+        );
+        assert_eq!(
+            cell(K::RecvHandles, B::DarwinKqueue, Os::Apple),
             Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(

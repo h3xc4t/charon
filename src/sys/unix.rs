@@ -1511,7 +1511,7 @@ pub(crate) fn ready_check<'m>(
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
@@ -2018,7 +2018,7 @@ pub(crate) fn attempt_ready(
             // SAFETY: the engine holds the sent descriptors until this attempt ends.
             unsafe { rights.send(fd) }
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::RecvHandles(buf) => {
             // SAFETY: the engine holds the output buffer through the terminal event.
             unsafe { rights::receive(fd, buf) }

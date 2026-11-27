@@ -47,6 +47,8 @@ macOS and FreeBSD.
 
 The `Connect` T1 on io_uring, epoll and kqueue is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
+The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
+descriptors close-on-exec after `recvmsg`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -91,7 +93,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
 | `SendHandles` | – | – | N | N | – | – | N | N | – | – | – | – |
-| `RecvHandles` | – | – | N | N | – | – | – | N | – | – | – | – |
+| `RecvHandles` | – | – | N | N | – | – | R T1 | N | – | – | – | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |

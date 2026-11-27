@@ -277,7 +277,7 @@ pub(crate) enum Attempt {
     #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     SendHandles(unix::rights::Send),
     /// Receive owned descriptors over a Unix socket.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     RecvHandles(crate::net::RawHandleBuf),
     /// Accept one connection.
     Accept,
@@ -298,7 +298,7 @@ impl Attempt {
             Self::Vectored { direction, .. } => direction,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::SendHandles(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::RecvHandles(_) => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
@@ -662,7 +662,7 @@ pub(crate) enum Request<'a> {
     RecvHandles {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
+            not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
             expect(dead_code, reason = "this target has no atomic rights receive route")
         )]
         buf: crate::net::RawHandleBuf,
@@ -1047,9 +1047,12 @@ impl<'a> Request<'a> {
                 not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
             ))]
             Self::SendHandles { .. } => return None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::RecvHandles { target, buf } => (target, Attempt::RecvHandles(buf)),
-            #[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
+            #[cfg(all(
+                unix,
+                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+            ))]
             Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.

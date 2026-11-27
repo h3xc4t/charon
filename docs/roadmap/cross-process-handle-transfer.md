@@ -18,9 +18,9 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
   the truncation receipt on Linux and the kernel error and uncertain
   effect on FreeBSD.
 - [ ] Verify the system-wide descriptor limit on a disposable kernel.
-- [ ] On macOS, add the T1 opt-in for setting
-  `FD_CLOEXEC` after receipt once the truncation cleanup contract is
-  pinned. Test opt-in delivery and the accepted fork/exec window.
+- [x] On macOS, add the T1 opt-in for setting `FD_CLOEXEC` after
+  receipt (`Quirks::RECV_HANDLES_LATE_CLOEXEC`, Q13). Cross-checked for
+  macOS; the native macOS run of both settings is pending.
 - [ ] For Windows sockets, use `WSADuplicateSocketW` and create a fresh socket with `WSASocketW` and `WSA_FLAG_NO_HANDLE_INHERIT`.
 - [ ] Gate Windows raw-handle adoption after `DuplicateHandle` behind a T2 unsafe API. The caller vouches that the peer freshly duplicated a valid handle into the receiver and transferred exclusive ownership of that handle value. Verify that peer identity and target PID checks accompany this obligation. Specify transport and rollback for both Windows routes. Test that the safe API refuses raw-handle adoption and that the T2 path closes the received duplicate exactly once.
 - [x] Keep peer-writable bytes outside safe CPU views, and test two-process
