@@ -383,7 +383,8 @@ pub(crate) enum ModeChange {
 }
 
 impl ModeChange {
-    /// Takes two possible readiness claims with at most one kernel change.
+    /// Takes two possible readiness claims with up to two kernel changes.
+    /// On error, the returned modes are the claims that still stand.
     #[cfg_attr(
         not(any(target_os = "linux", kqueue)),
         expect(clippy::missing_const_for_fn, reason = "only readiness drivers change the mode")
@@ -391,14 +392,14 @@ impl ModeChange {
     pub(crate) fn for_socket_pair(
         descriptors: [&OwnedDescriptor; 2],
         pcb: &ProcessControlBlock,
-    ) -> Result<[Self; 2], Error> {
+    ) -> Result<[Self; 2], (Error, [Self; 2])> {
         core::cfg_select! {
             any(target_os = "linux", kqueue) => {
                 os::nonblocking_socket_pair(descriptors.map(std::os::fd::AsFd::as_fd), pcb.modes())
             }
             _ => {
                 let _ = (descriptors, pcb);
-                Err(Error::new(ErrorKind::Unsupported))
+                Err((Error::new(ErrorKind::Unsupported), [Self::Kept; 2]))
             }
         }
     }

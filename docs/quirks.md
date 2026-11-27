@@ -705,8 +705,11 @@ Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and
 Unix socket keys. Other families remain unverified. Registration, teardown,
 detach/adopt, parcel drop and borrowed accepts have tests. Readiness pair
-tests check shared flags and independent counts for duplicate registrations.
-On XNU, two blocking descriptors are refused because the socket key is hashed.
+tests check shared flags and independent counts for duplicate registrations,
+and two distinct blocking sockets each restored on release. On XNU, two
+blocking descriptors with equal keys are refused because the key is hashed.
+If the second flag change fails, the first is undone; if that undo fails,
+the refused parcel keeps the first claim. Neither failure path has a test.
 Kani proves `join_and_leave_count` and `pair_claims_fit_exactly_if_neither_count_overflows`. The connect
 hold lacks a dedicated test.
 

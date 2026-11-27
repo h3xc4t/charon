@@ -2239,10 +2239,10 @@ fn descriptor_pair_preserves_both_registrations_on_refusal() {
     .expect("destination engine");
 }
 
-/// Readiness setup for two unclaimed sockets is refused before either mode
-/// changes. The whole pair remains available to a pool engine.
+/// Readiness adoption makes two distinct blocking sockets nonblocking and
+/// restores each when its registration lets go.
 #[test]
-fn descriptor_pair_refuses_two_distinct_blocking_sockets() {
+fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
     use crate::op::Endpoint;
     use crate::resource::Sequential;
     let from = stream_socket();
@@ -2265,20 +2265,16 @@ fn descriptor_pair_refuses_two_distinct_blocking_sockets() {
             .expect("detach pair")
     })
     .expect("pool engine");
-    let pair = Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
-        let rejected = engine.adopt_pair(pair).expect_err("two mode claims");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        assert!(engine.files.is_empty());
-        rejected.pair
+    assert!(kept.iter().all(|socket| !nonblocking(socket)));
+    Engine::<Heap>::scope(&PCB, &config(READINESS), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("two mode changes");
+        assert!(kept.iter().all(nonblocking));
+        drop(engine.unregister(adopted.first).expect("release source claim"));
+        assert!(!nonblocking(&kept[0]) && nonblocking(&kept[1]));
+        drop(engine.unregister(adopted.second).expect("release target claim"));
     })
     .expect("readiness engine");
     assert!(kept.iter().all(|socket| !nonblocking(socket)));
-    Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
-        let adopted = engine.adopt_pair(pair).expect("adopt without changing modes");
-        drop(engine.unregister(adopted.first).expect("source remains owned"));
-        drop(engine.unregister(adopted.second).expect("target remains owned"));
-    })
-    .expect("pool engine");
 }
 
 /// Two registrations of one socket share its one flag change and hold

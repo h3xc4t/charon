@@ -20,8 +20,10 @@ Complete descriptor-facing engine contracts before expanding drivers that depend
   both IDs and use ordinary descriptors for fixed entries already cleared.
 - [x] Move a pair through IOCP when at most one handle needs association
   or dissociation. Check both slots and both handle modes before association.
-- [ ] Extend pair admission to two IOCP associations or dissociations and
-  to readiness adoption requiring flag changes on two distinct sockets.
+- [x] Extend readiness pair adoption to flag changes on two distinct
+  sockets. Undo the first change if the second fails; if the undo fails,
+  the refused parcel keeps the first claim.
+- [ ] Extend IOCP pair admission to two associations or dissociations.
   Establish recovery after a partially successful native update.
 - [x] Hand a graph-owned descriptor from one read-only open to one positional
   read. Preserve the open's path and the read's buffer in their completions.

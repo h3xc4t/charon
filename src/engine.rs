@@ -3132,9 +3132,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the whole pair on refusal. Both slots must be free on the
     /// original process block. IOCP refuses two handles that need a port
-    /// association. At most one socket may need its flags changed for readiness.
-    /// Two descriptors for one socket can share a flag change when the
-    /// kernel exposes an exact socket identity.
+    /// association. Readiness can change the flags of both sockets; if the
+    /// second change fails, the first is undone. If that undo fails, the
+    /// refused parcel keeps the first socket's mode claim until it is adopted
+    /// or dropped. Two descriptors for one socket share a flag change when
+    /// the kernel exposes an exact socket identity; Apple refuses them.
     /// io_uring uses ordinary file descriptors for both registrations.
     #[expect(
         clippy::result_large_err,
@@ -3195,10 +3197,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             (true, false) => Some((first, A::KIND)),
             (false, true) => Some((second, B::KIND)),
             (true, true) => {
-                let [a, b] =
-                    ModeChange::for_socket_pair([&first.descriptor, &second.descriptor], self.pcb)?;
+                let descriptors = [&first.descriptor, &second.descriptor];
+                let (result, [a, b]) = match ModeChange::for_socket_pair(descriptors, self.pcb) {
+                    Ok(modes) => (Ok(()), modes),
+                    Err((error, modes)) => (Err(error), modes),
+                };
+                // A claim whose undo failed travels with the refused parcel.
                 first.mode = a;
                 second.mode = b;
+                result?;
                 None
             }
         };

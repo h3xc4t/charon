@@ -1649,41 +1649,70 @@ pub(crate) fn nonblocking_socket(
     Ok(super::ModeChange::Nonblocking(claim.key))
 }
 
-/// Takes both claims together, changing the flags of at most one socket.
-/// Two descriptors can share a flag change on targets with exact socket identity.
+/// Takes both claims together, changing the flags of up to two sockets.
+/// Two descriptors share one flag change on targets with exact socket
+/// identity; Apple refuses equal keys, which may be a hash collision.
+///
+/// # Errors
+///
+/// If a probe or flag change fails, or a claim would overflow. Modes and
+/// counts are unchanged on error, except when undoing the first of two flag
+/// changes fails: that socket stays nonblocking and the returned modes keep
+/// its claim for the caller to release later.
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn nonblocking_socket_pair<'fd>(
     fds: [BorrowedFd<'fd>; 2],
     modes: &super::modes::Lock,
-) -> Result<[super::ModeChange; 2], Error> {
+) -> Result<[super::ModeChange; 2], (Error, [super::ModeChange; 2])> {
+    use super::ModeChange::{Kept, Nonblocking};
+    let refused = |error| (error, [Kept; 2]);
     let [first, second] = fds.map(SocketModeProbe::socket);
     let mut shared = modes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let claim = |probe: Option<SocketModeProbe<'fd>>| match probe {
         Some(probe) => probe.claim(&shared),
         None => Ok(None),
     };
-    let claims = [claim(first?)?, claim(second?)?];
+    let claims = [
+        claim(first.map_err(refused)?).map_err(refused)?,
+        claim(second.map_err(refused)?).map_err(refused)?,
+    ];
     let mut blocking = claims.into_iter().flatten().filter(|claim| claim.blocking);
-    let change = blocking.next();
-    // XNU's socket key is a truncated hash. A collision must not leave a
-    // distinct blocking socket admitted without its required flag change.
-    if change
-        .zip(blocking.next())
-        .is_some_and(|(a, b)| cfg!(target_vendor = "apple") || a.key != b.key)
+    let (change, mut second_change) = (blocking.next(), blocking.next());
+    if let (Some(a), Some(b)) = (change, second_change)
+        && a.key == b.key
     {
-        return Err(Error::new(ErrorKind::Unsupported));
+        // XNU's socket key is a truncated hash: equal keys may name distinct
+        // sockets, which must not share one flag change.
+        if cfg!(target_vendor = "apple") {
+            return Err(refused(Error::new(ErrorKind::Unsupported)));
+        }
+        second_change = None;
     }
     let keys = claims.map(|claim| claim.map(|claim| claim.key));
-    shared.join_pair(keys).ok_or(Error::new(ErrorKind::LimitReached))?;
-    if let Some(change) = change
-        && let Err(error) = set_nonblocking(change.fd, true)
-    {
+    shared.join_pair(keys).ok_or(Error::new(ErrorKind::LimitReached)).map_err(refused)?;
+    let leave = |shared: &mut super::modes::Shared, keys: [Option<_>; 2]| {
         for key in keys.into_iter().flatten() {
             let _: super::modes::Leave = shared.leave(key);
         }
-        return Err(error);
+    };
+    if let Some(change) = change
+        && let Err(error) = set_nonblocking(change.fd, true)
+    {
+        leave(&mut shared, keys);
+        return Err(refused(error));
     }
-    Ok(keys.map(|key| key.map_or(super::ModeChange::Kept, super::ModeChange::Nonblocking)))
+    if let (Some(change), Some(second)) = (change, second_change)
+        && let Err(error) = set_nonblocking(second.fd, true)
+    {
+        // Both claims are blocking sockets here: `change` is the first.
+        if set_nonblocking(change.fd, false).is_ok() {
+            leave(&mut shared, keys);
+            return Err(refused(error));
+        }
+        leave(&mut shared, [keys[1], None]);
+        return Err((error, [Nonblocking(change.key), Kept]));
+    }
+    Ok(keys.map(|key| key.map_or(Kept, Nonblocking)))
 }
 
 /// Counts one registration (or [`Hold`]) of the socket `key` fewer, and
