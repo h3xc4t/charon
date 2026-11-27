@@ -9317,6 +9317,10 @@ fn map_request<'a>(
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
+    #[cfg(kqueue)]
+    if !matches!(granules.backs(), Backs::AnyFile) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     // `off_t`, as for `Fallocate`.
     let end = u64::try_from(len)
         .ok()
@@ -9507,26 +9511,29 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
     buf.unreachable()
 }
 
-/// The range `madvise` gets for `buf`: its whole capacity, which must
+/// The memory advice range for `buf`: its whole capacity, which must
 /// start on a page and span whole pages of the size mapping it (the kernel
 /// rounds a base-page range up, which would reach memory the buffer does
 /// not own, and a huge-page range down, which would advise less) and fit the 32-bit
 /// length io_uring takes. `DontNeed` on a pinned slab is refused: the
 /// kernel would map fresh pages for the buffer while fixed transfers go on
 /// using the pinned ones.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
-    #[cfg_attr(kqueue, expect(unused_variables, reason = "only io_uring pins slabs"))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_variables, reason = "only io_uring pins slabs")
+    )]
     primary: &Primary<'_>,
 ) -> Result<RawBuf, Error> {
-    #[cfg(kqueue)]
+    #[cfg(any(kqueue, windows))]
     matches!(advice, Advice::WillNeed).ok_or(Error::new(ErrorKind::Unsupported))?;
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let (address, capacity, _) = buf.raw_parts();
     let page = match buf.page_size() {
-        crate::slab::PageSize::Base => rustix::param::page_size(),
+        crate::slab::PageSize::Base => crate::sys::os::page_size(),
         huge @ crate::slab::PageSize::Huge => huge.bytes(),
     };
     let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
@@ -9546,7 +9553,7 @@ fn advised<S: KernelSource>(
 }
 
 /// No backend advises memory on this target.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,

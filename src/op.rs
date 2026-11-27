@@ -284,7 +284,8 @@ pub enum SocketType {
 #[non_exhaustive]
 pub enum Advice {
     /// The memory will be used soon; start reading it in
-    /// (`MADV_WILLNEED`).
+    /// (`MADV_WILLNEED` on Unix, `PrefetchVirtualMemory` on Windows).
+    /// This is a hint and gives no residency guarantee.
     WillNeed,
     /// The contents are no longer needed: the kernel frees the pages, and
     /// private anonymous memory reads as zero afterwards (`MADV_DONTNEED`).
@@ -1654,6 +1655,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
     /// io_uring or the blocking pool. On kqueue systems the pool supports
     /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// The Windows pool also accepts only `WillNeed`.
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,
@@ -1705,9 +1707,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// leaves them reserved, its effect uncertain. A cancelled one, which
     /// never started, leaves them committed. Linux appears to keep
     /// the commit charge until the reservation is dropped, though the
-    /// pages are freed (read from the kernel source, not tested; Q6). On the blocking pool of Linux and Windows; elsewhere
-    /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
-    /// may keep the pages.
+    /// pages are freed (Q6).
+    ///
+    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
+    /// allows fixed anonymous replacement (Q15). A failed replacement
+    /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
+    /// Without the opt-in, the operation is [`ErrorKind::Unsupported`].
     VmDecommit {
         /// The granules.
         range: VmRange<'e>,
@@ -1728,7 +1734,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// hands each granule out as a buffer the kernel transfers through;
     /// past the end of the file it reports [`ErrorKind::BadAddress`].
     ///
-    /// Into a [`ReadOnly`](crate::state::ReadOnly) reservation the
+    /// On Linux, into a [`ReadOnly`](crate::state::ReadOnly) reservation the
     /// mapping is shared and read-only, and `target` must be a `memfd`
     /// sealed against writing and shrinking (`F_SEAL_WRITE`,
     /// `F_SEAL_SHRINK`) that reaches past the whole range, checked at
@@ -1761,7 +1767,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// must all be reserved ([`ErrorKind::InvalidInput`] otherwise), and
     /// none may be changing ([`ErrorKind::Busy`]).
     ///
-    /// The file is mapped where the system chooses, then moved onto the
+    /// On Linux, the file is mapped where the system chooses, then moved onto the
     /// granules, so a file the system refuses to map
     /// (`EACCES` for one opened read-only) fails with no effect and leaves
     /// them reserved. A map that meets a system limit (the limit of
@@ -1778,8 +1784,16 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`Quirks::MAP_MAY_LOSE_GRANULES`](crate::quirks::Quirks::MAP_MAY_LOSE_GRANULES)
     /// (Q7), which maps without names and loses the granules where a
     /// move refused at the limit cannot be told from one that unmapped
-    /// them; elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling
-    /// has an effect only before a worker starts it.
+    /// them.
+    ///
+    /// On macOS, FreeBSD and DragonFly BSD, Q7 enables a shared fixed
+    /// mapping of a regular file into a `KernelOnly` reservation. The
+    /// pool checks that the file is open for reading and writing before
+    /// replacing the reservation. CPU-visible views and the default
+    /// configuration refuse the operation with [`ErrorKind::Unsupported`].
+    /// A failed replacement is `Uncertain` and poisons the granules.
+    /// Other platforms return [`ErrorKind::Unsupported`]. Cancellation
+    /// takes effect only before a worker starts the operation.
     MemMap {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,
@@ -1802,7 +1816,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
     /// is `Uncertain` and poisons the granules, as for `MemMap`; a
     /// cancelled unmap, which never started, leaves the file mapped. On
-    /// the blocking pool of Linux.
+    /// the Linux blocking pool. On macOS, FreeBSD and DragonFly BSD, Q7
+    /// enables unmap by replacing the file mapping with inaccessible
+    /// anonymous pages. A failed replacement is `Uncertain` and poisons
+    /// the granules.
     MemUnmap {
         /// The granules.
         range: VmRange<'e>,

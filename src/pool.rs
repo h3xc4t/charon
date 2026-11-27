@@ -186,6 +186,11 @@ enum Work {
         buf: RawBuf,
         advice: rustix::mm::Advice,
     },
+    /// Prefetches whole pages without changing their bytes or access.
+    #[cfg(windows)]
+    Prefetch {
+        buf: RawBuf,
+    },
     /// A CPU copy between two buffers the engine holds, checked at submit
     /// (`cpu_view`, both lengths): a bounded `memcpy`, so it ends.
     MemCopy(cpu::MemCopy),
@@ -198,17 +203,15 @@ enum Work {
         range: sys::RawRange,
         commit: crate::vm::Commit,
     },
-    /// `mprotect(2)` then `MADV_DONTNEED`, or `VirtualFree`: as bounded.
-    #[cfg(any(target_os = "linux", windows))]
+    /// Returns committed pages while keeping the virtual range reserved.
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     VmDecommit {
         range: sys::RawRange,
     },
-    /// `mmap(2)` of a regular file or block device, then `mremap(2)`
-    /// onto the granules: mapping reads no page (no `MAP_POPULATE`), so it
-    /// ends as a read of the same file would, and the granules are
-    /// changing, so nothing else refers to them. The file is held for
-    /// the job.
-    #[cfg(target_os = "linux")]
+    /// Map a held file into the reserved granules. Linux stages the
+    /// mapping before moving it. The kqueue route uses fixed replacement
+    /// of a regular file. The granules stay inaccessible during the job.
+    #[cfg(any(target_os = "linux", kqueue))]
     MemMap {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -217,7 +220,7 @@ enum Work {
     },
     /// `mmap(2)` with `MAP_FIXED` of anonymous memory with no access over
     /// the granules: bounded as a decommit.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     MemUnmap {
         range: sys::RawRange,
     },
@@ -308,7 +311,7 @@ impl Work {
 
     /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", kqueue))]
         if let Self::MemMap { ref descriptor, offset, range, view } = *self {
             return map(descriptor, offset, range, view);
         }
@@ -316,7 +319,7 @@ impl Work {
         if let Self::VmCommit { range, commit } = *self {
             return commit_granules(range, commit);
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", kqueue, windows))]
         if let Self::VmDecommit { range } = *self {
             return decommit_granules(range);
         }
@@ -391,18 +394,23 @@ impl Work {
                 // (checked when the engine described it).
                 unsafe { sys::os::madvise(buf, advice) }
             }
+            #[cfg(windows)]
+            Self::Prefetch { buf } => {
+                // SAFETY: the engine owns the live buffer and checked whole pages.
+                unsafe { sys::os::prefetch(buf) }
+            }
             Self::MemCopy(copy) => Ok(copy.run()),
             // `report` keeps what a failure left; these drop it.
             #[cfg(any(unix, windows))]
             Self::VmCommit { range, commit } => commit_granules(range, commit).0,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; this drops it.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemMap { ref descriptor, offset, range, view } => {
                 map(descriptor, offset, range, view).0
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemUnmap { range } => {
                 // SAFETY: as for `VmCommit`; the granules map the file a
                 // `MemMap` mapped.
@@ -509,12 +517,14 @@ impl Work {
             Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { .. } => return Err(invalid()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
+            #[cfg(windows)]
+            Self::Prefetch { .. } => return Err(invalid()),
             Self::MemCopy(_) => return Err(invalid()),
             #[cfg(any(unix, windows))]
             Self::VmCommit { .. } => return Err(invalid()),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { .. } => return Err(invalid()),
@@ -539,12 +549,15 @@ fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
 }
 
 /// The work for a map: storage only, as for a read (mapping a socket or
-/// a device may wait on its driver), so `None` for anything else, and
-/// everywhere but Linux.
-#[cfg(target_os = "linux")]
+/// a device may wait on its driver). Fixed replacement uses regular files.
+#[cfg(any(target_os = "linux", kqueue))]
 fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let Request::MemMap { target, offset, range, view } = *request else { return None };
-    match sys::os::is_disk(target.descriptor) {
+    let eligible = core::cfg_select! {
+        target_os = "linux" => sys::os::is_disk(target.descriptor),
+        _ => sys::os::fixed_file_mapping(target.descriptor),
+    };
+    match eligible {
         Ok(true) => Some(target.persist().map(|descriptor| Work::MemMap {
             descriptor,
             offset,
@@ -556,8 +569,8 @@ fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     }
 }
 
-/// See the Linux version: nothing is mapped here (planned).
-#[cfg(not(target_os = "linux"))]
+/// There is no file mapping work on other targets.
+#[cfg(not(any(target_os = "linux", kqueue)))]
 const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
     None
 }
@@ -565,7 +578,7 @@ const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
 /// Maps the file a [`Work::MemMap`] holds: a failure that left the
 /// granules reserved moved nothing, one that left them unknown is
 /// reported as such.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 fn map(
     descriptor: &HeldDescriptor,
     offset: u64,
@@ -596,7 +609,7 @@ fn commit_granules(range: sys::RawRange, commit: crate::vm::Commit) -> (Result<u
 }
 
 /// Decommits granules, saying whether a failure left them as they were.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
     // SAFETY: as for `commit_granules`.
     match unsafe { sys::os::decommit(range) } {
@@ -955,10 +968,13 @@ impl Pool {
         self.names || self.quirks.contains(Quirks::MAP_MAY_LOSE_GRANULES)
     }
 
-    /// The job for a commit or decommit, or `None` where the pool cannot
-    /// keep its promise: a commit needs [`commit`](Self::commit), and a
-    /// decommit frees the pages only on Linux and Windows
-    /// (`MADV_DONTNEED` elsewhere may keep them; planned).
+    /// Whether the pool can release pages while keeping the reservation.
+    const fn decommits(&self) -> bool {
+        cfg!(any(target_os = "linux", windows))
+            || (cfg!(kqueue) && self.quirks.contains(Quirks::DECOMMIT_MAY_LOSE_GRANULES))
+    }
+
+    /// The job for an admitted reservation change.
     #[cfg_attr(
         not(any(unix, windows)),
         expect(clippy::unused_self, unused_variables, reason = "no system calls here")
@@ -972,15 +988,17 @@ impl Pool {
         match change {
             #[cfg(any(unix, windows))]
             Change::Commit => self.commit().map(|commit| Ok(Work::VmCommit { range, commit })),
-            #[cfg(any(target_os = "linux", windows))]
-            Change::Decommit => Some(Ok(Work::VmDecommit { range })),
+            #[cfg(any(target_os = "linux", kqueue, windows))]
+            Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
+            #[cfg(kqueue)]
+            Change::Unmap => self.maps().then_some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
             Change::Decommit => None,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", kqueue)))]
             Change::Unmap => None,
             // A map names its file: `Request::MemMap`.
             Change::Map => None,
@@ -1132,6 +1150,10 @@ impl Driver for Pool {
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
+            || (kind == SyscallOpKind::VmDecommit && self.decommits())
+            || (cfg!(kqueue)
+                && matches!(kind, SyscallOpKind::MemMap | SyscallOpKind::MemUnmap)
+                && self.maps())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
             || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
     }
@@ -1191,6 +1213,10 @@ impl Driver for Pool {
                     cookie,
                     Work::MemAdvise { buf, advice: rustix::mm::Advice::WillNeed },
                 );
+            }
+            #[cfg(windows)]
+            Request::MemAdvise { buf, advice: crate::op::Advice::WillNeed } => {
+                return self.enqueue(cookie, Work::Prefetch { buf });
             }
             #[cfg(not(target_os = "linux"))]
             Request::MemAdvise { .. } => return Start::Declined,

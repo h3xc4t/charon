@@ -279,7 +279,8 @@ The file system checks alignment and keeps the file's logical length.
 | Result | Linux | FreeBSD | macOS | Windows | Tier | Source |
 |---|---|---|---|---|---|---|
 | Large pages | `MAP_HUGETLB`, `MADV_HUGEPAGE` | `MAP_ALIGNED_SUPER` | *unverified* | `MEM_LARGE_PAGES` (needs `SeLockMemoryPrivilege`) | 1 | libc, windows-sys |
-| Populate now | `MAP_POPULATE`, `MADV_POPULATE_*` | `MAP_PREFAULT_READ` | — | `PrefetchVirtualMemory` *unverified* | 1 | libc |
+| Prefetch hint | `MADV_WILLNEED` | `MADV_WILLNEED` | `MADV_WILLNEED` | `PrefetchVirtualMemory` | Default on whole pages | [Windows API](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) |
+| Populate now | `MAP_POPULATE`, `MADV_POPULATE_*` | `MAP_PREFAULT_READ` | — | — | 1 | libc |
 | Leave out of core dumps | `MADV_DONTDUMP` | `MAP_NOCORE` | — | — | 2 (Unix) | libc |
 | Free lazily | `MADV_FREE` | same | same | `MEM_RESET` *unverified* | 1 | libc |
 | Executable JIT memory | — | — | `MAP_JIT` | — | 3 | libc |

@@ -306,13 +306,15 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::MemCopy,
         K::AsyncCancel,
     ]);
-    // Commits that fail up front: populated on Linux, charged on
-    // Windows. Decommits that free the pages.
+    // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
     if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
-        set = set.union(KindSet::of(&[K::Statx, K::MemAdvise]));
+        set = set.union(KindSet::of(&[K::Statx]));
+    }
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows) {
+        set = set.union(KindSet::of(&[K::MemAdvise]));
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
@@ -397,8 +399,14 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
-        || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
-            && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -475,6 +483,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
+        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
         (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
             Some(built(OptInTier::T1))
@@ -505,6 +516,14 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (`vm::Vouch`, T2): built on Linux, where the pool
         // maps, planned elsewhere; granules poisoned at the map-count
         // limit where the reservation cannot be named (Q7: T1, P10), built.
+        // A CPU-visible view wired with `mlock(2)` on the caller's word
+        // (T2), planned.
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(planned(OptInTier::T2))
+        }
+        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
@@ -520,6 +539,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
+        // Windows has no T2 case: `DontNeed` through `DiscardVirtualMemory`
+        // and `Populate*` through `PrefetchVirtualMemory` are T1.
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Windows) => {
+            Some(planned(OptInTier::T1))
+        }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
             Some(planned(OptInTier::T2))
         }
