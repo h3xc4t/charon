@@ -284,6 +284,12 @@ before completion. If setup fails, the socket stays connected and the
 result is uncertain. Descriptor configuration outside engine ownership
 belongs to the caller. See [setup options](options.md) and [sockets](sockets.md).
 
+On Linux, `Engine::register_reuseport_listener` publishes a caller-chosen
+shard as the last fallible registration step. Socket-array membership is part
+of the socket's routing configuration and follows the socket through
+unregister and transfer until its final close. The driver uses the ordinary
+descriptor to avoid a fallible fixed-file update after publication.
+
 ## Signals and name lookups
 
 Block signals before workers start so the intended backend can receive them.

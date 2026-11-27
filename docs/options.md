@@ -219,9 +219,15 @@ empty shard. An occupied shard keeps its listener. The kernel releases
 its entry when the listener's final descriptor closes, including any
 duplicates. [Linux reuseport array implementation](https://github.com/torvalds/linux/blob/v6.8/kernel/bpf/reuseport_array.c)
 
-The planned engine lifecycle inserts the listener after `listen` and before
-the first accept. It maps a shard counter for the advisory active-connection
-count. The counter can lag without changing connection correctness.
+Use `Engine::register_reuseport_listener` after `listen` and before
+accepting connections. It consumes an already listening TCP socket and
+returns it on refusal. The engine reserves registration space before
+insertion, then uses the ordinary descriptor on both Linux primaries.
+Unregister returns the still-enrolled socket. Close its last descriptor
+to release the shard. Keep the map alive while it is in use.
+
+Advisory load-counter publication is planned. It needs a defined owner
+for each slot and a connection lifetime the engine can observe.
 Without a steering program, `SharedPort` uses the kernel hash.
 
 ## Other areas

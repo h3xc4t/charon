@@ -976,8 +976,9 @@ pub mod linux {
         pub prog: BorrowedDescriptor<'a>,
         /// Optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` map descriptor, into
         /// whose `shard_index` charon is to insert the listening socket
-        /// after `listen`. Not built yet: a `Socket` setup naming it is
-        /// refused with [`ErrorKind::Unsupported`].
+        /// after `listen`. A `Socket` setup naming it is refused with
+        /// [`ErrorKind::Unsupported`]. To enroll a listening socket, use
+        /// [`Engine::register_reuseport_listener`](crate::engine::Engine::register_reuseport_listener).
         pub sockarray: Option<BorrowedDescriptor<'a>>,
         /// Optional `BPF_MAP_TYPE_ARRAY` (`BPF_F_MMAPABLE`, 4-byte `u32`
         /// values) map descriptor for publishing active-connection counts.
@@ -1232,7 +1233,6 @@ pub mod linux {
     /// Validates metadata on the map descriptor first so
     /// wrong map types, sizes, or out-of-range shard indices fail with
     /// [`ErrorKind::InvalidInput`]. An occupied shard keeps its listener.
-    #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
     pub(crate) fn insert_reuseport_listener(
         sockarray: BorrowedFd<'_>,
         shard_index: u32,

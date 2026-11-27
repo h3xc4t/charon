@@ -230,25 +230,28 @@ fn applies_connect_and_accept_setups_over_loopback() {
     assert_eq!(sockopt::tcp_cork(&accepted), Ok(false));
 }
 
-#[test]
-#[ignore = "requires permission to create a Linux BPF reuseport map"]
-fn reuseport_listener_slot_is_exclusive_until_close() {
+fn reuseport_test_map(value_size: u32) -> rustix::fd::OwnedFd {
     use std::os::fd::FromRawFd as _;
 
     const BPF_MAP_CREATE: libc::c_long = 0;
     const BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: u32 = 20;
-    for value_size in [4_u32, 8] {
-        // The BPF_MAP_CREATE prefix ends at map_flags.
-        let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, 1, 0];
-        // SAFETY: the kernel reads this five-u32 prefix and treats
-        // the absent tail as zero.
-        let raw = unsafe {
-            libc::syscall(libc::SYS_bpf, BPF_MAP_CREATE, attr.as_ptr(), size_of_val(&attr))
-        };
-        assert!(raw >= 0, "BPF_MAP_CREATE: {}", std::io::Error::last_os_error());
-        let raw = i32::try_from(raw).expect("map fd");
-        // SAFETY: the successful BPF_MAP_CREATE returns a new fd.
-        let map = unsafe { rustix::fd::OwnedFd::from_raw_fd(raw) };
+    // The BPF_MAP_CREATE prefix ends at map_flags.
+    let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, 1, 0];
+    // SAFETY: the kernel reads this five-u32 prefix and treats
+    // the absent tail as zero.
+    let raw =
+        unsafe { libc::syscall(libc::SYS_bpf, BPF_MAP_CREATE, attr.as_ptr(), size_of_val(&attr)) };
+    assert!(raw >= 0, "BPF_MAP_CREATE: {}", std::io::Error::last_os_error());
+    let raw = i32::try_from(raw).expect("map fd");
+    // SAFETY: the successful BPF_MAP_CREATE returns a new fd.
+    unsafe { rustix::fd::OwnedFd::from_raw_fd(raw) }
+}
+
+#[test]
+#[ignore = "requires permission to create a Linux BPF reuseport map"]
+fn reuseport_listener_slot_is_exclusive_until_close() {
+    for value_size in [4, 8] {
+        let map = reuseport_test_map(value_size);
         let info = bpf_map_info(map.as_fd()).expect("read map metadata");
         assert_eq!(info.value_size, value_size);
         assert_ne!(info.id, 0);
@@ -274,6 +277,78 @@ fn reuseport_listener_slot_is_exclusive_until_close() {
         linux::insert_reuseport_listener(map.as_fd(), 0, second.as_fd())
             .expect("slot released by final close");
     }
+}
+
+#[test]
+#[ignore = "requires permission to create a Linux BPF reuseport map"]
+fn reuseport_listener_registration_is_transactional() {
+    use crate::backend::BackendMask;
+    use crate::buf::Heap;
+    use crate::engine::{Config, Engine};
+    use crate::process::ProcessControlBlock;
+
+    let pcb = ProcessControlBlock::new();
+    for primary in [BackendMask::LINUX_EPOLL, BackendMask::LINUX_IO_URING] {
+        let config = Config::default()
+            .with_registered_files(1)
+            .with_backends(primary.union(BackendMask::BLOCKING_POOL));
+        Engine::<Heap>::scope(&pcb, &config, exercise_reuseport_registration).expect("engine");
+    }
+}
+
+fn exercise_reuseport_registration(engine: &mut crate::engine::Engine<'_, crate::buf::Heap>) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    use crate::op::{Done, SyscallOp, TerminalOutcome};
+
+    let map = reuseport_test_map(8);
+    let first = tcp_v4();
+    let second = tcp_v4();
+    sockopt::set_socket_reuseport(&first, true).expect("first reuseport");
+    sockopt::set_socket_reuseport(&second, true).expect("second reuseport");
+    let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    rustix::net::bind(&first, &local).expect("bind first");
+    let endpoint = rustix::net::getsockname(&first).expect("assigned endpoint");
+    rustix::net::bind(&second, &endpoint).expect("bind second");
+    rustix::net::listen(&first, 4).expect("first listen");
+
+    let (error, second) = engine
+        .register_reuseport_listener(second, map.as_fd(), 0)
+        .expect_err("the second socket is not yet listening");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let alias = first.try_clone().expect("retain alias");
+    let first =
+        engine.register_reuseport_listener(first, map.as_fd(), 0).expect("enroll first listener");
+    let address = SocketAddrV4::try_from(endpoint).expect("IPv4 endpoint").into();
+    let _client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .expect("connect to enrolled listener");
+    let mut ready = [PollFd::new(&alias, PollFlags::IN)];
+    assert_eq!(poll(&mut ready, Some(&Timespec { tv_sec: 2, tv_nsec: 0 })), Ok(1));
+    assert!(ready[0].revents().contains(PollFlags::IN));
+    let ticket = engine
+        .submit(SyscallOp::Accept { target: first.into(), setup: None })
+        .expect("submit accept");
+    let completion = engine.wait().expect("wait for accept").expect("completion");
+    assert_eq!(completion.cookie, ticket.cookie());
+    assert_eq!(completion.outcome, TerminalOutcome::Completed(0));
+    core::assert_matches!(completion.done, Done::Accept(Some(_)));
+
+    rustix::net::listen(&second, 4).expect("second listen");
+    let (error, second) = engine
+        .register_reuseport_listener(second, map.as_fd(), 0)
+        .expect_err("registration table full");
+    assert_eq!(error.kind(), ErrorKind::Busy);
+    drop(engine.unregister(first).expect("unregister first"));
+    let (error, second) = engine
+        .register_reuseport_listener(second, map.as_fd(), 0)
+        .expect_err("alias keeps the shard occupied");
+    assert_eq!(error.os_code(), libc::EEXIST);
+    drop(alias);
+    let second = engine
+        .register_reuseport_listener(second, map.as_fd(), 0)
+        .expect("retry the same returned socket");
+    drop(engine.unregister(second).expect("unregister second"));
 }
 
 #[test]

@@ -2754,7 +2754,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None).map(|(id, kind)| Resource::new(id, kind))
+        self.register_owned(descriptor.into(), None, Primary::register)
+            .map(|(id, kind)| Resource::new(id, kind))
     }
 
     /// Like [`register`](Self::register), for a descriptor the caller
@@ -2769,7 +2770,45 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), Some(K::KIND)).map(|(id, _)| Registered::new(id))
+        self.register_owned(descriptor.into(), Some(K::KIND), Primary::register)
+            .map(|(id, _)| Registered::new(id))
+    }
+
+    /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
+    /// reuseport socket-array shard. The listener must already use
+    /// `SO_REUSEPORT`. Configure the group's steering program separately.
+    ///
+    /// The engine uses the listener's ordinary descriptor on every
+    /// primary. Socket-array membership follows the kernel listener:
+    /// unregistering returns the enrolled socket, and closing its final
+    /// descriptor releases the shard. Keep the program or map alive to
+    /// retain the routing configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the listener on refusal. In addition to registration
+    /// errors, the kernel can refuse an occupied shard, an incompatible
+    /// socket or map, or insufficient BPF permissions.
+    #[cfg(target_os = "linux")]
+    pub fn register_reuseport_listener(
+        &mut self,
+        listener: impl Into<OwnedDescriptor>,
+        sockarray: BorrowedDescriptor<'_>,
+        shard_index: u32,
+    ) -> Result<Registered<'env, crate::resource::Listener>, (Error, OwnedDescriptor)> {
+        use std::os::fd::AsFd as _;
+
+        self.register_owned(listener.into(), Some(ResourceKind::Listener), |_, _, socket| {
+            let fd = socket.as_fd();
+            let protocol = rustix::net::sockopt::socket_protocol(fd)?;
+            (protocol == Some(rustix::net::ipproto::TCP))
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            // Publishing is the last fallible step. An ordinary descriptor
+            // needs no ring update, so collision leaves no kernel attachment.
+            crate::options::linux::insert_reuseport_listener(sockarray, shard_index, fd)?;
+            Ok(Attachment::Plain)
+        })
+        .map(|(id, _)| Registered::new(id))
     }
 
     /// Classifies `descriptor`, checks it is `expected` if one is given,
@@ -2778,6 +2817,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
+        attach: impl FnOnce(&mut Primary<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
@@ -2815,7 +2855,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
+        let attachment = match attach(&mut self.primary, vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the

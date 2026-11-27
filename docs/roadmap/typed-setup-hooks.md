@@ -38,12 +38,21 @@ Complete typed setup for resources the engine owns. See the current
 - [x] Validate reuseport map metadata through the descriptor. Insert only
   into empty shards. Exercise both kernel value widths, collision refusal,
   and slot release on final close with two listeners on one port.
-- [ ] Integrate reuseport insertion at the listener boundary. Define
-  descriptor ownership on attach refusal and registration teardown.
-  Verify a loaded program selects the intended listener.
-- [ ] Define the owner of each load counter and the lifetime being
-  counted. Verify connect, accept, close, cancellation and teardown on
-  the isolated Linux fixture.
+- [x] Publish a shard through `Engine::register_reuseport_listener`.
+  Check capacity before publishing. On refusal return the listener.
+  Keep membership tied to the kernel socket through unregister and close.
+- [ ] Load an `SK_REUSEPORT` selector in an isolated Linux fixture.
+  Register two listeners on one port and verify the program selects the
+  published shard, then verify teardown and reuse. Run on epoll and io_uring.
+- [ ] Define one writer per load-counter slot and the lifetime it counts.
+  Accepted descriptors can leave the engine as owned values. Account for
+  that ownership before publishing active counts, and verify cancellation
+  and teardown for single-shot and streaming accepts.
+
+Run `cargo test --lib reuseport_listener -- --ignored` and the matching
+release command with Linux BPF map creation privileges. The fixture covers
+both map widths and registers a listener on each Linux primary. Record
+native runs in [PR #42](https://github.com/h3xc4t/charon/pull/42).
 
 Update architecture, coverage and quirks alongside the route. Record
 native execution separately from cross-target checks.
