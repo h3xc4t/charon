@@ -27,6 +27,9 @@ fn thread_directed_signal(use_readiness: bool) {
     use crate::task::{Driver, test_support::local};
 
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
+    // Both modes opt in to the same process-wide signal.
+    static SIGNAL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SIGNAL_TEST.lock().expect("exclusive signal test");
     let signals = SignalSet::of(Signal::User1);
     let (ready, started) = std::sync::mpsc::channel();
     let (finished, keep_alive) = std::sync::mpsc::channel();
