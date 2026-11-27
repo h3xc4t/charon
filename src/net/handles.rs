@@ -13,11 +13,13 @@ pub enum HandleReceipt {
     Message {
         /// The marker byte sent by the peer.
         marker: u8,
-        /// Owned descriptors, all closed on exec.
+        /// Owned descriptors, all closed on exec (on macOS, marked after
+        /// receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
         handles: HandleList,
     },
     /// The payload or control data was truncated. All delivered handles
-    /// were closed.
+    /// were closed; on macOS under `Quirks::RECV_HANDLES_LATE_CLOEXEC`,
+    /// descriptors the kernel kept out of the control buffer may stay open.
     Truncated {
         /// The first payload byte, if the kernel returned one.
         marker: Option<u8>,
@@ -75,10 +77,7 @@ impl Drop for HandleBuf {
 pub(crate) struct RawHandleBuf(
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
-        expect(
-            dead_code,
-            reason = "only Unix readiness drivers with atomic close-on-exec receive rights"
-        )
+        expect(dead_code, reason = "only Unix readiness drivers receive rights")
     )]
     NonNull<Option<HandleReceipt>>,
 );

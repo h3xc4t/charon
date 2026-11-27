@@ -663,7 +663,7 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
-            expect(dead_code, reason = "this target has no atomic rights receive route")
+            expect(dead_code, reason = "this target has no rights receive route")
         )]
         buf: crate::net::RawHandleBuf,
     },

@@ -117,7 +117,10 @@ send one marker byte with a bounded `SCM_RIGHTS` record. The kernel creates
 copies for the peer. The completion returns the sender's originals. `RecvHandles`
 publishes through a caller-owned reusable slot. The readiness driver
 drains all delivered control records into owned descriptors and closes
-them on truncation before publishing the terminal event. io_uring stages
+them on truncation before publishing the terminal event. On macOS the
+engine declines the receive before any driver sees it unless
+`Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) is set; the driver then marks each
+descriptor close-on-exec after `recvmsg`. io_uring stages
 the header, marker and ancillary bytes in the operation slot. It retains
 the transport until the terminal CQE and matches the generation before
 publishing the output.
