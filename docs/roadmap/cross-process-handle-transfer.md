@@ -23,8 +23,8 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] On macOS, add the T1 opt-in for setting `FD_CLOEXEC` after
   receipt (`Quirks::RECV_HANDLES_LATE_CLOEXEC`, Q13). Cross-checked for
   macOS; the native macOS run of both settings is pending.
-- [ ] For Windows sockets, use `WSADuplicateSocketW` and create a fresh socket with `WSASocketW` and `WSA_FLAG_NO_HANDLE_INHERIT`.
-- [ ] Gate Windows raw-handle adoption after `DuplicateHandle` behind a T2 unsafe API. The caller vouches that the peer freshly duplicated a valid handle into the receiver and transferred exclusive ownership of that handle value. Verify that peer identity and target PID checks accompany this obligation. Specify transport and rollback for both Windows routes. Test that the safe API refuses raw-handle adoption and that the T2 path closes the received duplicate exactly once.
+- [ ] Send and adopt Windows handles and sockets as specified in
+  [Windows transport](#windows-transport-planned).
 - [x] Keep peer-writable bytes outside safe CPU views, and test two-process
   round trips, multiple handles, peer exit, truncation, cancellation,
   stale registration, a full descriptor table and no descriptor leaks on
@@ -51,3 +51,60 @@ Linux and FreeBSD both set `FD_CLOEXEC` on receipt with
 `MSG_CMSG_CLOEXEC`. macOS lacks the flag. The macOS probe set
 `FD_CLOEXEC` successfully after receipt, which is the path the T1
 opt-in must gate. This probe exercised one descriptor per message.
+
+## Windows transport (planned)
+
+Windows has no `SCM_RIGHTS`: the sender places a copy in the receiver's
+handle table and sends its value as bytes. Probed on Windows Server 2025
+x64 (`xprobe`, two processes):
+
+| Observation | Result |
+|---|---|
+| `WSADuplicateSocketW` | Creates the receiver's copy at once (handle count +1) |
+| `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)` | Returns the handle value in `dwProviderReserved`; the copy stays inheritable |
+| Forged `WSAPROTOCOL_INFOW` naming a socket the receiver owns | `WSASocketW` returns that socket: an alias |
+| Undelivered `WSADuplicateSocketW` copy | Keeps the connection open until the receiver exits; `DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE)` on `dwProviderReserved` closes it (undocumented field) |
+| `DuplicateHandle(..., bInheritHandle = FALSE)` | Non-inheritable copy; `DUPLICATE_CLOSE_SOURCE` closes an undelivered one |
+| `DuplicateHandle` of a TCP or `AF_UNIX` socket, no layered provider installed | The receiver associates it with its port, sends on it, finds it non-inheritable, and `closesocket` closes it |
+| Sender's handle associated with an IOCP | Receiver's `CreateIoCompletionPort` fails with `ERROR_INVALID_PARAMETER` (87), for sockets and files |
+| Target process handle without `PROCESS_DUP_HANDLE` | `DuplicateHandle` fails with `ERROR_ACCESS_DENIED` |
+
+Consequences:
+
+- Receipt adopts a handle value the peer chose, on both routes, so a
+  lying peer can alias a handle the receiver already owns. Adoption is T2
+  (`unsafe`) for sockets and handles alike.
+- A sent handle must not be associated with any completion port, the
+  sender's included. The engine refuses a registered descriptor as a
+  source; `Engine::detach` first removes the association.
+- The caller supplies the target as a process handle with
+  `PROCESS_DUP_HANDLE`, never a PID, so PID reuse cannot redirect it.
+  Over Windows `AF_UNIX`, the engine checks that `SIO_AF_UNIX_GETPEERPID`
+  matches `GetProcessId` of that handle before duplicating. The ioctl
+  returned the peer's PID with both ends in one process; a two-process
+  check belongs to the route's tests.
+
+Proposed shape:
+
+- **Duplication:** `DuplicateHandle` with `bInheritHandle = FALSE` for
+  handles. Sockets have two choices, neither free:
+  - `DuplicateHandle` gives a non-inheritable copy and a documented
+    rollback, but bypasses the socket's provider: `Target::duplicate`
+    refuses sockets for that reason. It is correct only with no layered
+    service provider, which the probe had.
+  - `WSADuplicateSocketW` goes through the provider, but leaves the copy
+    inheritable, which a concurrent `CreateProcess` with inheritance can
+    leak (P10), and its rollback relies on an undocumented field.
+- **Framing:** one record per message on the connected stream: the marker
+  byte, a count byte, then per handle a kind byte (socket or handle) and
+  the 64-bit little-endian handle value. The engine sends the whole
+  record with the existing IOCP `Send`, continuing after short writes.
+- **Rollback:** if no byte of the record was sent (refusal, failure or
+  cancellation), the engine closes every copy with
+  `DUPLICATE_CLOSE_SOURCE` and the completion reports `NoEffect`. After
+  a partial record, the receiver may hold some values, so the engine
+  closes nothing: the completion reports `Uncertain` and the stream is
+  out of frame.
+- **Receipt:** a T2 `unsafe` receive reads one record and adopts each
+  value as an `OwnedDescriptor` (`OwnedSocket` or `OwnedHandle` by kind),
+  closing it exactly once. The safe `RecvHandles` refuses on Windows.
