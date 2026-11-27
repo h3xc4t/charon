@@ -185,11 +185,20 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
 }
 
 /// The kinds `backend`'s driver itself runs when built for `os`.
+#[expect(clippy::too_many_lines, reason = "exhaustive backend/OS coverage table")]
 pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     use SyscallOpKind as K;
     match (backend, os) {
         (Backend::Inline, _) => {
-            let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
+            let set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::MemCopy,
+                K::AeadEncrypt,
+                K::AeadDecrypt,
+                K::Hash,
+                K::Timeout,
+            ]);
             // A socket, `bind` and `listen` on IP sockets (and on Unix a
             // socket with a setup, Unix-domain sockets, and `fcntl(2)`
             // commands that cannot wait).
@@ -289,7 +298,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
         ]),
         // Rayon's threads exist on every system (`rayon` feature).
-        (Backend::CpuBound, _) => KindSet::of(&[K::MemCopy]),
+        (Backend::CpuBound, _) => {
+            KindSet::of(&[K::MemCopy, K::AeadEncrypt, K::AeadDecrypt, K::Hash])
+        }
         (Backend::BlockingPool, _) => lowered_pool(os),
         _ => KindSet::EMPTY,
     }
@@ -306,6 +317,9 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::WritevDirect,
         K::FsSync,
         K::MemCopy,
+        K::AeadEncrypt,
+        K::AeadDecrypt,
+        K::Hash,
         K::AsyncCancel,
     ]);
     // Default commits and decommits on the blocking pool.

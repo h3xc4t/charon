@@ -87,9 +87,10 @@ cargo publish --dry-run              # what crates.io would receive
 actionlint                           # after changing .github/workflows
 ```
 
-With the `rayon` feature, run `clippy --all-targets`, `check-targets`,
-`test --lib` (both profiles), `doc`, Miri and the MSRV check once more
-with `--features rayon`; CI does. Miri with `rayon` runs under
+With the `rayon` and `crypto` features, run `clippy --all-targets`,
+`check-targets`, `test --lib` (both profiles), `doc`, nightly doctests, Miri
+and the MSRV check once more with `--features rayon`, `--features crypto`, and
+`--features crypto,rayon`; CI does. Miri with `rayon` runs under
 `MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks"`:
 crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global

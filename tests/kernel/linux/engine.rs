@@ -215,6 +215,12 @@ fn supported_kinds_follow_the_active_backends() {
                 K::AsyncCancel,
                 K::RawFcntl,
                 K::RawUringCmd,
+                #[cfg(feature = "crypto")]
+                K::AeadEncrypt,
+                #[cfg(feature = "crypto")]
+                K::AeadDecrypt,
+                #[cfg(feature = "crypto")]
+                K::Hash,
             ],
         ),
         // fsync and fallocate are not readiness operations; the pool
@@ -263,6 +269,12 @@ fn supported_kinds_follow_the_active_backends() {
                 K::SignalWait,
                 K::AsyncCancel,
                 K::RawFcntl,
+                #[cfg(feature = "crypto")]
+                K::AeadEncrypt,
+                #[cfg(feature = "crypto")]
+                K::AeadDecrypt,
+                #[cfg(feature = "crypto")]
+                K::Hash,
             ],
         ),
         (
@@ -297,6 +309,12 @@ fn supported_kinds_follow_the_active_backends() {
                 K::MemUnmap,
                 K::AsyncCancel,
                 K::RawFcntl,
+                #[cfg(feature = "crypto")]
+                K::AeadEncrypt,
+                #[cfg(feature = "crypto")]
+                K::AeadDecrypt,
+                #[cfg(feature = "crypto")]
+                K::Hash,
             ],
         ),
     ];

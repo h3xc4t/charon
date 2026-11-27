@@ -40,6 +40,16 @@ pub(crate) const fn u32_from_u8(value: u8) -> u32 {
     value as u32
 }
 
+/// Widens a `u16` to `usize` in a `const fn`, where `From` cannot be called.
+#[cfg_attr(
+    not(feature = "crypto"),
+    expect(dead_code, reason = "used by TLS record header arithmetic under feature `crypto`")
+)]
+#[expect(clippy::as_conversions, reason = "lossless: usize is at least 32 bits (asserted above)")]
+pub(crate) const fn usize_from_u16(value: u16) -> usize {
+    value as usize
+}
+
 /// The `MADV_*` number of `advice`, for io_uring's 32-bit advice field.
 #[cfg(target_os = "linux")]
 #[expect(

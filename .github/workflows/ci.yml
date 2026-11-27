@@ -53,6 +53,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features rayon -- -D warnings
+      - run: cargo clippy --locked --all-targets --features crypto -- -D warnings
+      - run: cargo clippy --locked --all-targets --features crypto,rayon -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
@@ -70,6 +72,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check-targets --locked -- -D warnings
       - run: cargo check-targets --locked --features rayon -- -D warnings
+      - run: cargo check-targets --locked --features crypto,rayon -- -D warnings
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
           check-targets --locked -- -D warnings
@@ -100,7 +103,9 @@ jobs:
         run: uname -a && ulimit -a
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
@@ -171,6 +176,9 @@ jobs:
       - run: cargo doc --locked --no-deps --features rayon
         env:
           RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --locked --no-deps --features crypto,rayon
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # Stable rustdoc does not check compile_fail error codes; nightly does.
   doctest-nightly:
@@ -184,6 +192,7 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +nightly test --locked --doc
+      - run: cargo +nightly test --locked --doc --features crypto
 
   miri:
     strategy:
@@ -196,10 +205,14 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: cargo +nightly miri setup
       - run: cargo +nightly miri test --locked --lib
+      - run: cargo +nightly miri test --locked --lib --features crypto
       # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
       # own intrusive list; charon's copies are checked under Tree Borrows.
       # Rayon's global threads never exit.
       - run: cargo +nightly miri test --locked --lib --features rayon
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
+      - run: cargo +nightly miri test --locked --lib --features crypto,rayon
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
@@ -235,6 +248,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +${{ env.MSRV }} check --locked --all-targets
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon
       - if: runner.os == 'Linux'
         run: >-
           cargo +${{ env.MSRV }} check --locked --lib

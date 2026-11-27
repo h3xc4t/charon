@@ -521,7 +521,7 @@ fn splice_rules_fuse_all_sequential_variants_only_with_eligible_pipe_mask() {
         Ok(())
     })
     .expect("shape");
-    let fused_to_file = recv_to_file.plan_for_engine(caps, 0b01, 0b11, 0);
+    let fused_to_file = recv_to_file.plan_for_engine(caps, 0b01, 0b11, 0, KtlsMask::NONE);
     assert_eq!(fused_to_file.len(), 1);
     assert_eq!(fused_to_file.nodes()[0].op, NodeOp::Splice);
 
@@ -531,7 +531,7 @@ fn splice_rules_fuse_all_sequential_variants_only_with_eligible_pipe_mask() {
         Ok(())
     })
     .expect("shape");
-    let fused_to_stream = recv_to_send.plan_for_engine(caps, 0b10, 0b11, 0);
+    let fused_to_stream = recv_to_send.plan_for_engine(caps, 0b10, 0b11, 0, KtlsMask::NONE);
     assert_eq!(fused_to_stream.len(), 1);
     assert_eq!(fused_to_stream.nodes()[0].op, NodeOp::Splice);
 
@@ -551,7 +551,7 @@ fn splice_rules_fuse_all_sequential_variants_only_with_eligible_pipe_mask() {
     .expect("mixed");
     let pipe_nodes = 0b01_1000;
     let splice_peers = 0b01_1111;
-    let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers, 0);
+    let planned = mixed.plan_for_engine(caps, pipe_nodes, splice_peers, 0, KtlsMask::NONE);
     assert_eq!(planned.len(), 5);
     core::assert_matches!(
         planned.nodes().iter().map(|n| n.op).collect::<Vec<_>>().as_slice(),
@@ -638,10 +638,57 @@ fn linear_read_write_chains_merge_up_to_max_iov() {
     .expect("direct chain");
     let dcaps =
         PlanCaps { vectored_read_direct: true, vectored_write_direct: true, ..PlanCaps::default() };
-    let dmerged = direct_chain.plan_for_engine(dcaps, u64::MAX, u64::MAX, 0b1010);
+    let dmerged = direct_chain.plan_for_engine(dcaps, u64::MAX, u64::MAX, 0b1010, KtlsMask::NONE);
     assert_eq!(dmerged.len(), 2);
     assert_eq!(dmerged.nodes()[0].op, NodeOp::ReadvDirect);
     assert_eq!(dmerged.nodes()[1].op, NodeOp::WritevDirect);
+}
+
+#[test]
+fn ktls_tx_and_rx_lower_independently_per_descriptor() {
+    let caps = PlanCaps::default();
+    let build = |tls: KernelTls| {
+        Shape::build(|b| {
+            let sock = b.sequential_source(tls, &[])?;
+            let plain = b.buffer_source(Ownership::Intermediate, &[])?;
+            let enc = b.aead_encrypt(plain, Ownership::Intermediate, &[])?;
+            let _send = b.send_to_sequential(sock, enc, Ownership::Intermediate, &[])?;
+            let recv = b.recv_from_sequential(sock, Ownership::Intermediate, &[])?;
+            let _dec = b.aead_decrypt(recv, Ownership::Observed, &[])?;
+            Ok(())
+        })
+        .expect("tls shape")
+    };
+
+    // Off: neither direction fuses (6 nodes).
+    let off = build(KernelTls::Off).plan(&caps);
+    assert_eq!(off.len(), 6);
+    assert!(off.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadEncrypt { .. })));
+    assert!(off.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadDecrypt { .. })));
+
+    // TX only: AeadEncrypt + SendSequential fuse, RX stays software (5 nodes).
+    let tx_only = build(KernelTls::Tx).plan(&caps);
+    assert_eq!(tx_only.len(), 5);
+    assert!(!tx_only.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadEncrypt { .. })));
+    assert!(tx_only.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadDecrypt { .. })));
+
+    // RX only: RecvSequential + AeadDecrypt fuse, TX stays software (5 nodes).
+    let rx_only = build(KernelTls::Rx).plan(&caps);
+    assert_eq!(rx_only.len(), 5);
+    assert!(rx_only.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadEncrypt { .. })));
+    assert!(!rx_only.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadDecrypt { .. })));
+    assert!(
+        rx_only
+            .nodes()
+            .iter()
+            .any(|n| matches!(n.op, NodeOp::RecvSequential { ownership: Ownership::Observed }))
+    );
+
+    // TX + RX: both directions fuse (4 nodes).
+    let both = build(KernelTls::TxRx).plan(&caps);
+    assert_eq!(both.len(), 4);
+    assert!(!both.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadEncrypt { .. })));
+    assert!(!both.nodes().iter().any(|n| matches!(n.op, NodeOp::AeadDecrypt { .. })));
 }
 
 #[test]

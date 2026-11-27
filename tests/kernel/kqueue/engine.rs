@@ -51,6 +51,12 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::RawFcntl,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,
+        #[cfg(feature = "crypto")]
+        K::AeadEncrypt,
+        #[cfg(feature = "crypto")]
+        K::AeadDecrypt,
+        #[cfg(feature = "crypto")]
+        K::Hash,
     ];
     let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout];
     let quirks = Quirks::DNS_MAY_BLOCK | Quirks::LAZY_COMMIT | Quirks::SIGNAL_WAIT_MAY_BLOCK;

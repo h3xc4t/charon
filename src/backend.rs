@@ -301,7 +301,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // A CPU copy between two buffers: small ones during `submit`,
         // larger ones on rayon's threads, or the pool's without `rayon`,
         // so the engine's own never stalls.
-        K::MemCopy => B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL),
+        K::MemCopy | K::AeadEncrypt | K::AeadDecrypt | K::Hash => {
+            B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL)
+        }
         // Lowered to one of these at submit, and routed as that one.
         K::Transfer => {
             let mut mask = B::empty();

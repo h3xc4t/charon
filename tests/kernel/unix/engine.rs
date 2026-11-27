@@ -1109,6 +1109,8 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
     assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no fd number as a count");
     let fd = match completion.done {
         Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
+        #[cfg(feature = "crypto")]
+        Done::Buffer(_) | Done::Aead { .. } | Done::Hash { .. } | Done::TlsRecord { .. } => None,
         Done::Read(_)
         | Done::ReadDirect(_)
         | Done::WriteDirect(_)
@@ -1127,6 +1129,7 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::RecvMsg { .. }
         | Done::SendZeroCopy(_)
         | Done::SendMsgZeroCopy(_)
+        | Done::RecvZeroCopy(_)
         | Done::SendHandles(_)
         | Done::RecvHandles(_)
         | Done::Connect
@@ -4592,6 +4595,9 @@ fn vectored_validation_returns_rejected_buffers() {
     });
 }
 
+#[cfg(feature = "crypto")]
+#[path = "engine/crypto_tls.rs"]
+mod crypto_tls;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[path = "engine/datagram_messages.rs"]
 mod datagram_messages;
@@ -4628,6 +4634,140 @@ fn portable_chain_cancels_followers_after_short_read() {
         core::assert_matches!(&done[0].done, Done::Read(buf) if buf.as_slice() == b"x");
         core::assert_matches!(&done[1].done, Done::Write(buf) if buf.as_slice() == b"never written");
         assert_eq!(rustix::fs::fstat(&target).expect("stat target").st_size, 0);
+    });
+}
+
+#[test]
+fn recv_zero_copy_rejects_every_mode_intact() {
+    use core::num::NonZeroU32;
+
+    use crate::net::RecvZeroCopyMode;
+    use crate::resource::Sequential;
+
+    let modes = [
+        RecvZeroCopyMode::IoUringIfq {
+            interface: NonZeroU32::new(1).expect("if_idx"),
+            rx_queue: 0,
+            rx_buf_len: NonZeroU32::new(4096),
+            dmabuf: false,
+        },
+        RecvZeroCopyMode::IoUringIfq {
+            interface: NonZeroU32::new(1).expect("if_idx"),
+            rx_queue: 1,
+            rx_buf_len: None,
+            dmabuf: true,
+        },
+        RecvZeroCopyMode::DevmemTcp,
+        RecvZeroCopyMode::TcpMmap,
+        RecvZeroCopyMode::WinRio,
+    ];
+    each(&ALL, |engine| {
+        assert!(
+            !engine.supports(SyscallOpKind::RecvZeroCopy),
+            "no active backend implements zero-copy receive yet"
+        );
+        let (a, _b) = tcp_pair();
+        let reg = engine.register_as::<Sequential>(a).expect("register socket");
+        for mode in modes {
+            let rejected = engine
+                .submit(SyscallOp::RecvZeroCopy {
+                    target: reg.into(),
+                    buf: IoBuf::new(Heap::new(64)),
+                    mode,
+                })
+                .expect_err("RecvZeroCopy must be refused as Unsupported");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            core::assert_matches!(
+                rejected.op,
+                SyscallOp::RecvZeroCopy { buf, mode: got, .. } if buf.capacity() == 64 && got == mode
+            );
+
+            let graph = OpGraph::build(|g| {
+                g.add(
+                    SyscallOp::RecvZeroCopy {
+                        target: reg.into(),
+                        buf: IoBuf::new(Heap::new(64)),
+                        mode,
+                    },
+                    &[],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("build RecvZeroCopy graph");
+            let rejected_graph = engine
+                .submit_graph(graph)
+                .expect_err("graph RecvZeroCopy must be refused as Unsupported");
+            assert_eq!(rejected_graph.error.kind(), ErrorKind::Unsupported);
+            assert_eq!(rejected_graph.graph.len(), 1);
+        }
+        engine.unregister(reg).expect("unregister socket");
+    });
+}
+
+#[test]
+fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
+    use crate::resource::Sequential;
+
+    each(&[POOL], |engine| {
+        let (sock, _peer) = tcp_pair();
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let sock_reg = engine.register_as::<Sequential>(sock).expect("register socket");
+        let reader_reg = engine.register_as::<Sequential>(reader).expect("register reader");
+        let writer_reg = engine.register_as::<Sequential>(writer).expect("register writer");
+
+        // Mark both TX and RX kTLS active on the registered socket.
+        let sock_id = sock_reg.id();
+        engine.files.get_mut(sock_id.index, sock_id.generation).expect("socket slot").tls =
+            KernelTls::TxRx;
+
+        assert_eq!(
+            node_splice_flags(
+                &engine.files,
+                &GraphOp::<Heap>::RecvSequential { stream: sock_reg, len: 64 }
+            ),
+            (false, false),
+            "kTLS RX socket must never fuse into RX splice"
+        );
+        assert_eq!(
+            node_splice_flags(
+                &engine.files,
+                &GraphOp::<Heap>::SendSequential { stream: sock_reg, source: 0 }
+            ),
+            (false, true),
+            "kTLS TX socket remains eligible for TX pipe splice"
+        );
+
+        let rx_route = transfer_end_to_end::<Heap>(
+            &engine.files,
+            &Endpoint::Sequential(sock_reg),
+            &Endpoint::Sequential(writer_reg),
+            64,
+            false,
+            true,
+        )
+        .expect("rx transfer route");
+        assert!(
+            matches!(rx_route, TransferRoute::Bounce(_)),
+            "kTLS RX socket -> pipe must bounce instead of RX splice"
+        );
+
+        let tx_route = transfer_end_to_end::<Heap>(
+            &engine.files,
+            &Endpoint::Sequential(reader_reg),
+            &Endpoint::Sequential(sock_reg),
+            64,
+            false,
+            true,
+        )
+        .expect("tx transfer route");
+        assert!(
+            matches!(tx_route, TransferRoute::Direct(Request::Splice { .. })),
+            "pipe -> kTLS TX socket keeps TX splice"
+        );
+
+        engine.unregister(writer_reg).expect("unregister writer");
+        engine.unregister(reader_reg).expect("unregister reader");
+        engine.unregister(sock_reg).expect("unregister socket");
     });
 }
 

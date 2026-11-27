@@ -281,6 +281,12 @@ pub(crate) enum Attempt {
     /// Receive owned descriptors over a Unix socket.
     #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
     RecvHandles(crate::net::RawHandleBuf),
+    /// Send one TLS record payload over a kTLS TX socket with `TLS_SET_RECORD_TYPE`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    TlsSend { buf: RawBuf, content_type: crate::net::TlsContentType },
+    /// Receive one TLS record payload over a kTLS RX socket with record-type control data.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    TlsRecv { buf: RawBuf },
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -302,6 +308,10 @@ impl Attempt {
             Self::SendHandles(_) => Direction::Write,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::RecvHandles(_) => Direction::Read,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsSend { .. } => Direction::Write,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsRecv { .. } => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -357,6 +367,9 @@ pub(crate) struct RegisteredFile {
     /// `Engine::detach` refuses while any does, on every primary.
     /// Bounded by the slot table, two per slot.
     pub(crate) flights: u32,
+    /// Direction-specific kernel TLS state probed on Linux/FreeBSD at
+    /// registration and updated by `Engine::enable_ktls`.
+    pub(crate) tls: crate::graph::KernelTls,
     /// Its part in a reuseport shard's published connection count.
     #[cfg(target_os = "linux")]
     pub(crate) load: Load,
@@ -701,6 +714,27 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         message: RecvMsg,
     },
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg_attr(
+        not(feature = "crypto"),
+        expect(dead_code, reason = "constructed by the crypto feature's kTLS route")
+    )]
+    TlsSend {
+        target: Target<'a>,
+        buf: RawBuf,
+        content_type: crate::net::TlsContentType,
+    },
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg_attr(
+        not(feature = "crypto"),
+        expect(dead_code, reason = "constructed by the crypto feature's kTLS route")
+    )]
+    TlsRecv {
+        target: Target<'a>,
+        buf: RawBuf,
+    },
+    #[cfg(feature = "crypto")]
+    Crypto(crate::cpu::CryptoRequest<'a>),
     #[cfg(any(unix, windows))]
     SendHandles {
         target: Target<'a>,
@@ -1117,6 +1151,14 @@ impl<'a> Request<'a> {
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsSend { target, buf, content_type } => {
+                (target, Attempt::TlsSend { buf, content_type })
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsRecv { target, buf } => (target, Attempt::TlsRecv { buf }),
+            #[cfg(feature = "crypto")]
+            Self::Crypto(_) => return None,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
             Self::SendHandles { target, rights } => (target, Attempt::SendHandles(rights)),
             #[cfg(all(
@@ -1198,6 +1240,12 @@ impl<'a> Request<'a> {
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
             Self::RecvMsg { .. } => SyscallOpKind::RecvMsg,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsSend { .. } => SyscallOpKind::SendMsg,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::TlsRecv { .. } => SyscallOpKind::RecvMsg,
+            #[cfg(feature = "crypto")]
+            Self::Crypto(crypto) => crypto.kind(),
             Self::Send { .. } => SyscallOpKind::Send,
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
@@ -1296,12 +1344,31 @@ pub(crate) struct Event {
     pub(crate) buf_id: Option<u16>,
     /// Metadata present only for a successful message receive.
     pub(crate) message: Option<crate::net::ReceivedMessage>,
+    /// Decoded TLS 1.3 content type for kTLS RX and software TLS record open.
+    #[cfg_attr(
+        not(feature = "crypto"),
+        expect(dead_code, reason = "read by the crypto feature's TLS record route")
+    )]
+    pub(crate) tls_record_type: Option<crate::net::TlsContentType>,
+    /// Computed digest for a completed `Hash` operation.
+    #[cfg(feature = "crypto")]
+    pub(crate) digest: Option<crate::crypto::Digest>,
 }
 
 impl Event {
     /// A result whose error, if any, moved nothing.
     pub(crate) const fn new(cookie: CompletionCookie, result: Result<u32, Error>) -> Self {
-        Self { cookie, result, moved: Moved::Nothing, more: false, buf_id: None, message: None }
+        Self {
+            cookie,
+            result,
+            moved: Moved::Nothing,
+            more: false,
+            buf_id: None,
+            message: None,
+            tls_record_type: None,
+            #[cfg(feature = "crypto")]
+            digest: None,
+        }
     }
 
     pub(crate) const fn canceled(cookie: CompletionCookie) -> Self {
@@ -1320,13 +1387,27 @@ impl Event {
         more: bool,
         buf_id: Option<u16>,
     ) -> Self {
-        Self { cookie, result, moved: Moved::Nothing, more, buf_id, message: None }
+        Self {
+            cookie,
+            result,
+            moved: Moved::Nothing,
+            more,
+            buf_id,
+            message: None,
+            tls_record_type: None,
+            #[cfg(feature = "crypto")]
+            digest: None,
+        }
     }
 
     #[cfg(any(target_os = "linux", kqueue))]
     pub(crate) const fn readiness(cookie: CompletionCookie, result: Result<Ready, Error>) -> Self {
         match result {
-            Ok(ready) => Self { message: ready.message, ..Self::new(cookie, Ok(ready.bytes)) },
+            Ok(ready) => Self {
+                message: ready.message,
+                tls_record_type: ready.tls_record_type,
+                ..Self::new(cookie, Ok(ready.bytes))
+            },
             Err(error) => Self::new(cookie, Err(error)),
         }
     }
@@ -1337,12 +1418,13 @@ impl Event {
 pub(crate) struct Ready {
     pub(crate) bytes: u32,
     pub(crate) message: Option<crate::net::ReceivedMessage>,
+    pub(crate) tls_record_type: Option<crate::net::TlsContentType>,
 }
 
 #[cfg(any(target_os = "linux", kqueue))]
 impl From<u32> for Ready {
     fn from(bytes: u32) -> Self {
-        Self { bytes, message: None }
+        Self { bytes, message: None, tls_record_type: None }
     }
 }
 

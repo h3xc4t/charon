@@ -574,6 +574,17 @@ it supports (`docs/sockets.md`):
   `AF_NETLINK` and `AF_ALG` *unverified* until built) and returns
   `Unsupported` rather than falling back to a copying send unless the
   planned T1 opt-in is set.
+- **`RecvZeroCopy` kernel primitives:** `SyscallOp::RecvZeroCopy` models
+  modern RX zero-copy mechanisms via `RecvZeroCopyMode` (`IoUringIfq` for
+  Linux 6.15+ `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` /
+  `IORING_REGISTER_ZCRX_CTRL` requiring NIC header-data split and flow
+  steering, `DevmemTcp` for Linux 6.12+ `MSG_SOCK_DEVMEM` / `SCM_DEVMEM_DMABUF`,
+  `TcpMmap` for legacy synchronous `TCP_ZEROCOPY_RECEIVE`, and `WinRio` for
+  Windows `RIOReceive`). Linux `ZCRX_REG_NODEV` always copies in software and
+  is excluded. Because no active driver implements an RX zero-copy kernel
+  primitive yet, `Engine::supports(SyscallOpKind::RecvZeroCopy)` returns
+  `false` and every submission returns `Unsupported` intact without degrading
+  to a copying `Recv` (P10).
 
 ### Cross-process handle and buffer transfers
 
@@ -839,6 +850,31 @@ Both settings run in the Windows ARM64 two-process fixture
 `iocp_socket_transfer_requires_q14_and_preserves_mixed_order`. It checks
 intact refusal, source ordering, clearing inheritance at adoption and
 datagram delivery through the received socket.
+
+## Kernel TLS (Linux and FreeBSD)
+
+Direction-specific kTLS preserves P1–P10 without an opt-in; when a kernel
+refuses TX, RX or both, the graph planner falls back independently per
+direction to the software TLS 1.3 AEAD route.
+
+| Aspect | Linux | FreeBSD |
+|---|---|---|
+| Host availability probe (`HardwareCaps::KTLS`) | Attaching `TCP_ULP` `"tls"` on a probe TCP socket (requires `tls` kernel module loaded) | `sysctl kern.ipc.tls.enable != 0` |
+| Per-descriptor TX/RX probe (`Engine::descriptor_tls`) | `getsockopt(SOL_TLS, TLS_TX / TLS_RX)` with 4-byte `struct tls_crypto_info` header (never copies key bytes out of the kernel) | `getsockopt(IPPROTO_TCP, TCP_TXTLS_MODE / TCP_RXTLS_MODE) != TCP_TLS_MODE_NONE` |
+| Enabling a direction (`Engine::enable_ktls`) | `TCP_ULP "tls"` then `SOL_TLS` `TLS_TX` / `TLS_RX` (AES-GCM splits the 12-byte RFC 8446 IV into 4-byte `salt` + 8-byte `iv`; ChaCha20-Poly1305 puts all 12 bytes in `iv`) | `IPPROTO_TCP` `TCP_TXTLS_ENABLE` / `TCP_RXTLS_ENABLE` with `struct tls_enable` |
+| TX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` |
+| RX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_GET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_GET_RECORD`, 6-byte `struct tls_get_record` (`tls_type` at byte 0, big-endian `tls_length` at bytes 4..6) |
+| Authentication failure error | `EBADMSG` normalized to `ErrorKind::InvalidData`; engine wipes output buffer and returns `len == 0` | `EBADMSG` normalized to `ErrorKind::InvalidData`; engine wipes output buffer and returns `len == 0` |
+
+Refusal of `enable_ktls` (for example `ENOENT` when `tls.ko` is not loaded on
+Linux, or `ENOPROTOOPT` / `EOPNOTSUPP` when `kern.ipc.tls.enable == 0` on
+FreeBSD) leaves the descriptor's `KernelTls` state unchanged so the software
+AEAD route handles that direction. TX zero-copy and pipe-splice optimizations
+remain TX-only: descriptors with RX kTLS active never fuse into RX `Splice`
+(`transfer_end_to_end` and `node_splice_flags` keep them on `Recv`/`FusedTlsRecv`
+so control records are never lost). On a short TLS record send (partial TX I/O),
+the graph enforces `Expect::Bytes(expected_len)` so dependent nodes are
+cancelled with `CancelEffect::NoEffect` instead of corrupting record framing.
 
 ## Q15: fixed decommit may lose its granules
 

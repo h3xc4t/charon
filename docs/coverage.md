@@ -118,6 +118,9 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
 | `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – |
+| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
+| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
+| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -140,6 +143,17 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 `SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
 and option values.
+
+`AeadEncrypt`, `AeadDecrypt` and `Hash` require the additive `crypto` Cargo
+feature (off by default); without it, `Engine::supports` returns `false`. With
+`crypto` enabled, payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
+`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`, and larger payloads run on
+`CpuBound` (`rayon` feature) or `BlockingPool`. Graph-level
+TLS 1.3 record routes (`OpBuilder::tls_encrypt_buf`, `tls_encrypt_handoff`,
+`tls_decrypt`) fuse independently per descriptor and direction onto Linux and
+FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
+when installed via `Engine::enable_ktls` and fall back to the software AEAD
+route otherwise; see [crypto and direction-specific kTLS](roadmap/crypto-and-ktls.md).
 
 ## Inventory
 

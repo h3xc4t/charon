@@ -36,10 +36,11 @@ bitflags! {
         /// Hardware SHA-2 acceleration (`sha` on `x86`/`x86_64`, `sha2` on
         /// `aarch64`).
         const SHA2 = 1 << 5;
-        /// Linux kernel TLS: the kernel attaches the `tls` upper-layer
-        /// protocol to a TCP socket of this process (`TCP_ULP`). Says
-        /// nothing about hardware offload, which is per NIC and per
-        /// socket, known only once `TLS_TX`/`TLS_RX` is set on it.
+        /// Kernel TLS: on Linux the kernel attaches the `tls` upper-layer
+        /// protocol to a TCP socket of this process (`TCP_ULP`); on FreeBSD
+        /// `kern.ipc.tls.enable` is active and `TCP_TXTLS_MODE` is recognised.
+        /// Says nothing about hardware offload or whether TX/RX is configured
+        /// on a particular socket (probed per descriptor and direction).
         const KTLS = 1 << 6;
         /// Linux DMA heaps: a heap under `/dev/dma_heap` opens for reading
         /// and writing. No buffer is allocated by the probe.
@@ -73,7 +74,7 @@ impl HardwareCaps {
     /// ISA detection runs.
     #[must_use]
     pub fn probe() -> Self {
-        probe_cpu().union(probe_linux())
+        probe_cpu().union(probe_os())
     }
 
     /// Returns `true` when hardware AES-GCM primitives (`AES` and `PCLMUL`)
@@ -168,7 +169,7 @@ const fn probe_cpu() -> HardwareCaps {
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
-fn probe_linux() -> HardwareCaps {
+fn probe_os() -> HardwareCaps {
     let mut caps = HardwareCaps::empty();
 
     if crate::sys::unix::ulp_attaches(b"tls") {
@@ -184,8 +185,17 @@ fn probe_linux() -> HardwareCaps {
     caps
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
-const fn probe_linux() -> HardwareCaps {
+#[cfg(all(target_os = "freebsd", not(miri)))]
+fn probe_os() -> HardwareCaps {
+    let mut caps = HardwareCaps::empty();
+    if crate::sys::unix::tls::freebsd_ktls_enabled() {
+        caps.insert(HardwareCaps::KTLS);
+    }
+    caps
+}
+
+#[cfg(not(any(all(target_os = "linux", not(miri)), all(target_os = "freebsd", not(miri)))))]
+const fn probe_os() -> HardwareCaps {
     HardwareCaps::empty()
 }
 
