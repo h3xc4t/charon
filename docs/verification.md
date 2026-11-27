@@ -127,7 +127,7 @@ unsafe modules, which are where proofs pay most.
 ## What is proven
 
 The module column names the implementation under proof. Run
-`cargo kani list --lib` on the target to list selected harnesses.
+`cargo kani list` on the target to list selected harnesses.
 
 | Module | Harness | Property |
 |---|---|---|
