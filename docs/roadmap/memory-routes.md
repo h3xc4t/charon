@@ -14,7 +14,14 @@ Extend the reservation and slab contracts by platform while keeping per-driver m
 - [ ] Audit decommit on Apple/BSD, file map and unmap beyond Linux, and
   Windows commit and additional advice modes. Pin failure effects, access,
   pinning and checked alignment before enabling a route.
-- [ ] Specify sparse binding, flush and invalidate as distinct phases with host-side metadata. Start with a pure transition model and leave unsupported device mechanisms unavailable until a target can verify them.
+- [x] Model sparse binding, flush and invalidate as separate operations
+  with metadata outside the managed memory. Binding leaves bytes
+  uninitialized. Flush makes host writes available to the device.
+  Invalidate makes device writes available to the host. Admission holds
+  the range exclusively until a matching terminal completion.
+- [ ] Connect the model to a driver once its native bindings and visibility
+  guarantees can be verified. Protect the grant through cancellation
+  and teardown, including failed or partial native updates.
 - [ ] Test granule limits, stale IDs, overlapping changes, partial platform failures, cancellation and teardown. Prove pure transitions and keep CPU access conditional on mapping, initialization and exclusive access.
 
 Update the affected architecture, coverage and quirks alongside the route.

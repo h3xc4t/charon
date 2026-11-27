@@ -814,6 +814,9 @@ unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 // which ends the process: no memory is touched).
 unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
 
+#[cfg(any(test, kani))]
+mod sparse;
+
 #[cfg(test)]
 #[path = "../tests/unit/portable/vm.rs"]
 mod tests;
