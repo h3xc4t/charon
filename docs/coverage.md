@@ -53,6 +53,20 @@ descriptors close-on-exec after `recvmsg`.
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
 
+## Executor readiness
+
+| Active backend | What wakes the readiness waiter |
+|---|---|
+| io_uring | Ring descriptor readable after CQ activity, including the engine's armed wake request |
+| epoll | Epoll descriptor readable, or the next userspace timer deadline |
+| Apple or BSD kqueue | Kqueue descriptor readable, including native timers and the wake filter. The Apple signal recheck follows [Q2](quirks.md#q2-signal-waits-on-apple-systems). |
+| Windows IOCP | One completion-port dequeue, or the next userspace timer deadline |
+| Pool-only or inline-only | Engine wake channel for worker results and remote messages |
+
+Pool and Rayon results notify the active primary after publication. Inline
+results are drained on the engine thread. This wait interface leaves each
+operation's admission and routing as shown in the matrix.
+
 ## Matrix
 
 <!-- matrix:begin -->

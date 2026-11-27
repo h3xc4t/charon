@@ -54,7 +54,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features rayon -- -D warnings
       - run: cargo clippy --locked --all-targets --features crypto -- -D warnings
-      - run: cargo clippy --locked --all-targets --features crypto,rayon -- -D warnings
+      - run: cargo clippy --locked --all-targets --features crypto,rayon,tokio,async-io -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
@@ -72,7 +72,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check-targets --locked -- -D warnings
       - run: cargo check-targets --locked --features rayon -- -D warnings
-      - run: cargo check-targets --locked --features crypto,rayon -- -D warnings
+      - run: cargo check-targets --locked --features crypto,rayon,tokio,async-io -- -D warnings
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
           check-targets --locked -- -D warnings
@@ -103,7 +103,7 @@ jobs:
         run: uname -a && ulimit -a
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
-      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,tokio,async-io
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
@@ -159,6 +159,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --release
+      - run: cargo test --locked --lib --features tokio,async-io -- task_readiness_tests
 
   doc:
     strategy:
@@ -176,7 +177,7 @@ jobs:
       - run: cargo doc --locked --no-deps --features rayon
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --locked --no-deps --features crypto,rayon
+      - run: cargo doc --locked --no-deps --features crypto,rayon,tokio,async-io
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -212,7 +213,7 @@ jobs:
       - run: cargo +nightly miri test --locked --lib --features rayon
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features crypto,rayon
+      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
@@ -248,7 +249,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +${{ env.MSRV }} check --locked --all-targets
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
-      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon,tokio,async-io
       - if: runner.os == 'Linux'
         run: >-
           cargo +${{ env.MSRV }} check --locked --lib

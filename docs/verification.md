@@ -27,6 +27,18 @@ to private implementation details. Include doctest Markdown at its Rustdoc
 item with `#[doc = include_str!(...)]` so the example renders there and runs
 with the documented platform and error-code requirements.
 
+## Executor readiness
+
+Run `cargo test --lib --features tokio,async-io -- task_readiness_tests`
+on Linux, macOS, FreeBSD and Windows. The portable fixture exercises each
+applicable primary, slot reuse, remote wakes around registration, earlier
+deadlines, dropped futures, pool completions and coexistence with a foreign
+future. On Linux the fixture also checks io_uring wake replacement after a
+registration is dropped. On Unix, run `cargo test --lib -- readiness_delivers_a_native_pipe_completion`
+to verify native I/O wakes. On Windows, run `cargo test --lib -- readiness_registration` and
+`cargo test --lib -- registration_is_forgotten` to check recovery of a staged
+IOCP packet at release and scope teardown.
+
 ## What charon needs from it
 
 Charon's soundness rests on three kinds of claim, and each needs a

@@ -43,6 +43,9 @@ rayon = ["dep:rayon"]
 # Audited software AEAD, SHA-2 hashing and TLS 1.3 record protection for
 # `charon::crypto` and direction-specific kTLS fallback (AGENTS.md §12).
 crypto = ["dep:aes-gcm", "dep:chacha20poly1305", "dep:sha2", "dep:zeroize"]
+# Local task executors. The runtime-neutral readiness contract is always available.
+tokio = ["dep:tokio"]
+async-io = ["dep:async-io"]
 
 # docs.rs builds one page per target with a driver.
 [package.metadata.docs.rs]
@@ -60,6 +63,11 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "ze
 # Bit fields with width-checked integer types (cookie layout); no native
 # bit fields or `uN` types.
 arbitrary-int = { version = "2.2.0", default-features = false }
+# Standalone async-io block_on for driving local futures.
+async-io = { version = "2.6.0", default-features = false, optional = true }
+# Registers the owner task's waker without blocking its poll or building
+# a second lock-free publication protocol.
+atomic-waker = { version = "1.1.2", default-features = false, features = ["portable-atomic"] }
 bitbybit = { version = "2.0.1", default-features = false }
 # Flag-set types (backend masks); no native flag sets.
 bitflags = { version = "2.13.2", default-features = false }
@@ -84,6 +92,8 @@ rayon = { version = "1.12.0", default-features = false, optional = true }
 # Audited pure-Rust SHA-256/384/512 for `crypto` `Hash` operations; `zeroize`
 # only, no `alloc` or OID tables (AGENTS.md §12).
 sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"], optional = true }
+# Tokio Runtime::block_on for driving local futures.
+tokio = { version = "1.54.1", default-features = false, features = ["rt"], optional = true }
 # Volatile zeroisation of key material and unauthenticated buffers on drop
 # or authentication failure (`crypto` feature; AGENTS.md §12).
 zeroize = { version = "1.9.2", default-features = false, optional = true }

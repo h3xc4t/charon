@@ -1809,6 +1809,10 @@ impl DriverTrait for Driver<'_> {
 }
 
 impl Driver<'_> {
+    pub(crate) fn readiness_fd(&self) -> Result<OwnedFd, Error> {
+        Ok(self.ring.fd.try_clone()?)
+    }
+
     /// Operations whose result has arrived but whose buffer the kernel
     /// still reads: zero-copy sends waiting for their notification.
     pub(crate) const fn unreleased(&self) -> u32 {

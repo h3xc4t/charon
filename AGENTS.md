@@ -96,6 +96,11 @@ crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
 threads never exit, which `-Zmiri-ignore-leaks` allows.
 
+Run native `test --lib --features tokio,async-io -- task_readiness_tests`
+and the cross-target, docs and MSRV gates with all features when touching
+executor adapters. Verify the Windows staged-packet cases and Unix pipe
+wakeup in [executor readiness](docs/verification.md#executor-readiness).
+
 With `--config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"`,
 run `clippy --all-targets`, `check-targets` and
 `test --lib -- raw_fcntl hazmat` once more: `charon::hazmat` (T3) is

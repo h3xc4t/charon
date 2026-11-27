@@ -389,11 +389,35 @@ See [crypto and direction-specific kTLS](roadmap/crypto-and-ktls.md).
 
 ## Layers and verification
 
-The engine owns submission, cancellation, completion and teardown. The
-optional future layer translates events to wakes on the engine's thread.
-Polling is nonblocking. Executor adapters must preserve eager submission and
-use the engine's readiness and wakeup facilities. Keep optional runtimes and
-audited crypto/protocol dependencies behind additive features.
+The engine owns submission, cancellation, completion and teardown.
+`task::Driver::submit` starts work eagerly. The operation future observes its
+own result after the engine frees its slot, so a completed future can be
+polled after the slot has been reused. Dropping an unfinished future requests
+cancellation, with the engine retaining kernel-visible resources until
+terminal completion.
+
+`Driver::readiness` attaches one registration across all clones of a driver.
+The owner first drains completions and registers the executor's waker, then
+arms one native wait. At the next poll it takes the wait result before
+draining again. A new submission or cancellation interrupts an armed wait
+so the owner can collect immediate events and recalculate deadlines. During
+registration, use `Readiness::poll_turn` for reactor integration or
+`Readiness::run` to drive a local future. Both poll without waiting for the
+kernel. `Driver::turn` and `Driver::block_on` return `Busy` while the
+registration owns the wait.
+
+Each registration uses one helper thread and one result slot. On Unix the
+helper observes readiness on a duplicated descriptor. On Windows it can
+dequeue one IOCP packet and stage its key, slot address and byte count for
+validation and processing by the owner. The engine interrupts and joins the
+helper at release or scope teardown, then accounts for any staged packet.
+Construct and release the registration outside the executor's poll loop.
+See [native wait sources](coverage.md#executor-readiness).
+
+The `tokio` feature exposes `Driver::block_on_tokio` with a caller-supplied
+runtime. `Driver::block_on_async_io` uses the `async-io` feature.
+`Readiness::run` also works inside an existing Tokio or Smol local executor.
+The driver and operation futures stay on the engine owner thread.
 
 Prove pure state transitions and arithmetic with Kani. Exercise kernel claims
 with native tests and distinguish execution from cross-target type checking.
@@ -417,10 +441,9 @@ commands.
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
   IoRing. Each new route must meet the same admission and completion contract.
-- Extend protocol routing beyond the initial TLS 1.3 record route, additional
-  crypto/compute graph rewrites, executor adapters and additional native
-  drivers. Probe each hardware or kernel service and preserve the operation's
-  guarantees.
+- Extend protocol routing beyond the initial TLS 1.3 record route. Add
+  crypto and compute graph rewrites and more native drivers. Probe each
+  hardware or kernel service and preserve the operation's guarantees.
 - Implement remaining setup hooks, descriptor-producing graph ports and
   operation routes as their platform contracts become verifiable. The
   [coverage matrix](coverage.md) and [option catalogue](options.md) track status.

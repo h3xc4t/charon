@@ -20,6 +20,8 @@
 //! through a [`Remote`], so a future waiting on
 //! something other than this driver's operations is polled again promptly
 //! even while operations are in flight.
+//! For external executors, [`Driver::readiness`] attaches a single native
+//! wait source and [`Readiness::run`] drives a local future on it.
 
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -32,58 +34,39 @@ use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Thread};
 
 use crate::buf::KernelSource;
-use crate::cookie::CompletionCookie;
 use crate::engine::{Engine, Rejected, Remote, Wakeup};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::op::{Completion, SyscallOp, Ticket};
 use crate::slots::BySlot;
 use crate::state::Running;
 
-/// What the driver knows about one submitted operation.
+pub(crate) mod readiness;
+pub use readiness::Readiness;
+
+/// What an operation future knows about its submission.
 #[derive(Debug)]
-enum Watch<S: KernelSource> {
-    /// A future is interested; wake it on completion.
-    Pending(Option<Waker>),
-    /// Completed, not yet collected by its future.
-    Ready(Completion<S>),
-    /// The future is gone; discard the completion when it arrives.
-    Detached,
+struct Watch<S: KernelSource> {
+    waker: Option<Waker>,
+    result: Option<Completion<S>>,
 }
 
 #[derive(Debug)]
 struct Shared<'e, 'env, S: KernelSource> {
     engine: &'e mut Engine<'env, S>,
-    /// One watch per engine slot.
-    watches: BySlot<Watch<S>>,
+    /// One watch per live engine slot. A terminal result belongs to its future
+    /// even after the engine reuses the slot.
+    watches: BySlot<Rc<RefCell<Watch<S>>>>,
 }
 
 impl<S: KernelSource> Shared<'_, '_, S> {
-    /// Sets the watch for `cookie`, replacing any earlier one.
-    fn watch(&mut self, cookie: CompletionCookie, watch: Watch<S>) {
-        drop(self.watches.remove(cookie));
-        // The slot was just emptied, so the insert cannot fail; if it did,
-        // the operation would simply complete unobserved.
-        self.watches.insert(cookie, watch).ok();
-    }
-
     /// Routes one completion to its watcher. Returns a waker to call once
     /// the `RefCell` borrow has ended.
     fn dispatch(&mut self, completion: Completion<S>) -> Option<Waker> {
-        let cookie = completion.cookie;
-        match self.watches.remove(cookie)? {
-            Watch::Pending(waker) => {
-                self.watch(cookie, Watch::Ready(completion));
-                waker
-            }
-            // Terminal completion of a dropped future: this is the point at
-            // which its buffer may finally be freed.
-            Watch::Detached => None,
-            Watch::Ready(earlier) => {
-                debug_assert!(false, "an operation completes once");
-                self.watch(cookie, Watch::Ready(earlier));
-                None
-            }
-        }
+        let watch = self.watches.remove(completion.cookie)?;
+        let mut watch = watch.borrow_mut();
+        debug_assert!(watch.result.is_none(), "an operation completes once");
+        watch.result = Some(completion);
+        watch.waker.take()
     }
 
     /// Takes finished operations from the engine and routes them. With
@@ -143,8 +126,13 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     ) -> Result<Operation<'e, 'env, S>, Rejected<'env, 'fd, S>> {
         let mut shared = self.shared.borrow_mut();
         let ticket = shared.engine.submit(op)?;
-        shared.watch(ticket.cookie(), Watch::Pending(None));
-        Ok(Operation { shared: Rc::clone(&self.shared), ticket: Some(ticket) })
+        // A finished future can outlive the engine slot it occupied. Give
+        // it its own result cell so reusing the slot cannot discard it.
+        let watch = Rc::new(RefCell::new(Watch { waker: None, result: None }));
+        let inserted = shared.watches.insert(ticket.cookie(), Rc::clone(&watch));
+        debug_assert!(inserted.is_ok(), "a new flight has no watch");
+        shared.engine.notify_task_waiter();
+        Ok(Operation { shared: Rc::clone(&self.shared), watch, ticket: Some(ticket) })
     }
 
     /// Delivers finished operations to their futures. With `wait`, blocks
@@ -155,12 +143,62 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     ///
     /// # Errors
     ///
-    /// If waiting in the kernel fails.
+    /// If waiting in the kernel fails, or a [`Readiness`] registration is
+    /// active on this driver (`Busy`). Drive that registration instead.
     pub fn turn(&self, wait: bool) -> Result<usize, Error> {
+        if self.shared.borrow().engine.has_task_waiter() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        self.collect(wait)
+    }
+
+    fn collect(&self, wait: bool) -> Result<usize, Error> {
         let (delivered, wakers) = self.shared.borrow_mut().collect(wait)?;
         // Wake outside the borrow: a waker may re-enter the driver.
         wakers.into_iter().for_each(Waker::wake);
         Ok(delivered)
+    }
+
+    /// Attaches a native wait to this driver for a local executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Busy` if any clone already has an active registration, or
+    /// the OS error if the waiter cannot start.
+    pub fn readiness(&self) -> Result<Readiness<'e, 'env, S>, Error> {
+        Readiness::new(self)
+    }
+
+    /// Runs a local future and this driver from outside a Tokio runtime.
+    ///
+    /// Use [`Readiness::run`] instead if already inside an executor.
+    ///
+    /// # Errors
+    ///
+    /// If readiness attachment or waiting fails.
+    ///
+    /// # Panics
+    ///
+    /// Tokio panics if a runtime already drives the current thread.
+    #[cfg(feature = "tokio")]
+    pub fn block_on_tokio<F: Future>(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        future: F,
+    ) -> Result<F::Output, Error> {
+        runtime.block_on(self.readiness()?.run(future))
+    }
+
+    /// Runs a local future and this driver with the async-io executor.
+    ///
+    /// Use [`Readiness::run`] to await it inside a Smol executor.
+    ///
+    /// # Errors
+    ///
+    /// If readiness attachment or waiting fails.
+    #[cfg(feature = "async-io")]
+    pub fn block_on_async_io<F: Future>(&self, future: F) -> Result<F::Output, Error> {
+        async_io::block_on(self.readiness()?.run(future))
     }
 
     /// Runs `future` to completion on the current thread, turning the
@@ -168,9 +206,14 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     ///
     /// # Errors
     ///
-    /// If waiting in the kernel fails.
+    /// If waiting in the kernel fails or a [`Readiness`] registration is active.
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Error> {
-        let remote = self.shared.borrow().engine.remote();
+        let shared = self.shared.borrow();
+        if shared.engine.has_task_waiter() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let remote = shared.engine.remote();
+        drop(shared);
         let signal =
             Arc::new(Signal { woken: AtomicBool::new(false), thread: thread::current(), remote });
         let waker = Waker::from(Arc::clone(&signal));
@@ -227,6 +270,7 @@ impl Wake for Signal {
 #[must_use = "dropping an operation requests its cancellation"]
 pub struct Operation<'e, 'env, S: KernelSource> {
     shared: Rc<RefCell<Shared<'e, 'env, S>>>,
+    watch: Rc<RefCell<Watch<S>>>,
     /// `None` once the completion has been handed out.
     ticket: Option<Ticket<'env, Running>>,
 }
@@ -243,21 +287,21 @@ impl<S: KernelSource> Future for Operation<'_, '_, S> {
     type Output = Completion<S>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(cookie) = self.ticket.as_ref().map(Ticket::cookie) else {
+        if self.ticket.is_none() {
             polled_after_completion();
-        };
-        let mut shared = self.shared.borrow_mut();
-        match shared.watches.remove(cookie) {
-            Some(Watch::Ready(completion)) => {
-                drop(shared);
-                self.ticket = None;
-                Poll::Ready(completion)
-            }
-            Some(Watch::Pending(_) | Watch::Detached) | None => {
-                shared.watch(cookie, Watch::Pending(Some(context.waker().clone())));
-                Poll::Pending
-            }
         }
+        let mut watch = self.watch.borrow_mut();
+        if let Some(completion) = watch.result.take() {
+            drop(watch);
+            self.ticket = None;
+            return Poll::Ready(completion);
+        }
+        if let Some(waker) = &mut watch.waker {
+            waker.clone_from(context.waker());
+        } else {
+            watch.waker = Some(context.waker().clone());
+        }
+        Poll::Pending
     }
 }
 
@@ -266,6 +310,9 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
+        if self.watch.borrow().result.is_some() {
+            return;
+        }
         let cookie = ticket.cookie();
         // A panic elsewhere may have left the driver borrowed; then the
         // watch simply stays and the completion is kept until the driver
@@ -273,15 +320,11 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
         let Ok(mut shared) = self.shared.try_borrow_mut() else {
             return;
         };
-        match shared.watches.remove(cookie) {
-            // Already terminal: dropping the completion frees the buffer.
-            Some(Watch::Ready(_)) | None => {}
-            Some(Watch::Pending(_) | Watch::Detached) => {
-                shared.watch(cookie, Watch::Detached);
-                // Best effort: the engine keeps the buffer until the
-                // terminal completion either way.
-                drop(shared.engine.cancel(ticket));
-            }
+        if shared.watches.remove(cookie).is_some() {
+            // Best effort: the engine keeps the buffer until the terminal
+            // completion whether or not it can cancel.
+            drop(shared.engine.cancel(ticket));
+            shared.engine.notify_task_waiter();
         }
     }
 }
@@ -294,3 +337,7 @@ impl<S: KernelSource> Drop for Operation<'_, '_, S> {
 )]
 #[path = "../tests/kernel/unix/task.rs"]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/support/portable/task.rs"]
+pub(crate) mod test_support;

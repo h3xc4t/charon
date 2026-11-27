@@ -124,7 +124,7 @@ fn dropping_a_future_cancels_but_keeps_the_buffer_until_the_backend_is_done() {
             let shared = driver.shared.borrow();
             assert_eq!(shared.engine.in_flight(), 1);
             assert_eq!(shared.engine.in_limbo(), 1);
-            core::assert_matches!(shared.watches.get_slot(0), Some((_, Watch::Detached)));
+            assert!(shared.watches.get_slot(0).is_none());
         }
 
         // The terminal completion releases everything.
@@ -187,5 +187,26 @@ fn rejection_passes_through() {
             driver.submit(SyscallOp::Timeout { duration: Duration::ZERO }).expect_err("full");
         assert_eq!(rejected.error.kind(), ErrorKind::Busy);
         drop(held);
+    });
+}
+
+#[test]
+fn readiness_delivers_a_native_pipe_completion() {
+    each_primary(|driver| {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let read = driver
+            .submit(SyscallOp::Read {
+                target: reader.as_fd().into(),
+                buf: IoBuf::new(Heap::new(16)),
+                offset: None,
+            })
+            .expect("submit");
+        let mut readiness = driver.readiness().expect("readiness");
+        let first = readiness.poll_turn(&mut Context::from_waker(Waker::noop()));
+        assert!(first.is_pending());
+        std::io::Write::write_all(&mut writer, b"styx").expect("write");
+
+        let completion = test_support::local(readiness.run(read)).expect("readiness result");
+        core::assert_matches!(completion.done, Done::Read(ref buf) if buf.as_slice() == b"styx");
     });
 }

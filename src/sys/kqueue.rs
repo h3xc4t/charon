@@ -261,6 +261,20 @@ impl core::fmt::Debug for Driver<'_> {
 }
 
 impl<'env> Driver<'env> {
+    pub(crate) fn readiness_fd(&self) -> Result<OwnedFd, Error> {
+        Ok(self.kq.try_clone_to_owned()?)
+    }
+
+    pub(crate) fn readiness_timeout(&self) -> Option<Duration> {
+        self.check_pending_signals().then_some(Duration::from_millis(10))
+    }
+
+    fn check_pending_signals(&self) -> bool {
+        cfg!(target_vendor = "apple")
+            && self.waits_for_signals()
+            && self.watched.iter().any(|&count| count != 0)
+    }
+
     pub(crate) fn new(
         kq: BorrowedFd<'env>,
         capacity: usize,
@@ -661,9 +675,7 @@ impl DriverTrait for Driver<'_> {
     )]
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
-        let check_pending = cfg!(target_vendor = "apple")
-            && self.waits_for_signals()
-            && self.watched.iter().any(|&count| count != 0);
+        let check_pending = self.check_pending_signals();
         let timeout = if wait == Wait::No || !out.is_empty() {
             Some(Duration::ZERO)
         } else {

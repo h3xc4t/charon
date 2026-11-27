@@ -93,8 +93,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **An explicit state machine.** Nothing happens unless the caller calls
   `submit`, `cancel`, `reap` or `wait`. Completions are values the caller
-  pulls out. Futures (`charon::task`) are an optional layer on top that owns
-  no buffers, so any executor, or none, can drive the same engine.
+  pulls out. The engine owns in-flight buffers. Drive it directly or use
+  `charon::task` with a local executor through
+  [`Driver::readiness`](docs/architecture.md#layers-and-verification).
 - **Typestates.** A buffer's type says who may touch it: the caller before
   submission, only the engine while the operation is in flight. A `Ticket`
   is the caller's proof that an operation was accepted.

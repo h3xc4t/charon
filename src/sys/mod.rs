@@ -1536,6 +1536,45 @@ pub(crate) enum Primary<'env> {
     _Phantom(core::marker::PhantomData<&'env ()>, core::convert::Infallible),
 }
 
+impl Primary<'_> {
+    pub(crate) fn wait_source(
+        &self,
+        wake: &crossbeam_channel::Receiver<()>,
+    ) -> Result<crate::task::readiness::WaitSource, Error> {
+        use crate::task::readiness::WaitSource;
+        Ok(match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            #[cfg(kqueue)]
+            Self::Kqueue(driver) => WaitSource::Fd(driver.readiness_fd()?),
+            #[cfg(windows)]
+            Self::Iocp(driver) => WaitSource::Port(driver.readiness_port()?),
+            _ => WaitSource::Pool(wake.clone()),
+        })
+    }
+
+    pub(crate) fn readiness_timeout(&mut self) -> Option<Duration> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.readiness_timeout(),
+            #[cfg(kqueue)]
+            Self::Kqueue(driver) => driver.readiness_timeout(),
+            #[cfg(windows)]
+            Self::Iocp(driver) => driver.readiness_timeout(),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn receive_packet(&mut self, packet: &iocp::PortPacket, out: &mut VecDeque<Event>) {
+        if let Self::Iocp(driver) = self {
+            driver.receive_packet(packet, out);
+        }
+    }
+}
+
 /// Calls `$body` with the driver inside a [`Primary`], or evaluates `$none`.
 macro_rules! with_primary {
     ($primary:expr, $driver:ident => $body:expr, None => $none:expr) => {
