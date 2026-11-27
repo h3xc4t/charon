@@ -2174,14 +2174,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             }
             #[cfg(unix)]
             Self::SendHandles { target, marker, handles } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendHandles { target, marker, handles });
                 };
                 SyscallOp::SendHandles { target: t, marker, handles }
             }
             #[cfg(unix)]
             Self::RecvHandles { target, buf } => {
-                let Some(t) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RecvHandles { target, buf });
                 };
                 SyscallOp::RecvHandles { target: t, buf }
