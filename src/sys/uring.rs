@@ -1302,12 +1302,6 @@ impl<'env> Driver<'env> {
         Ok((addr, len))
     }
 
-    #[cfg(all(test, not(miri)))]
-    pub(crate) fn fixed_vectored_opcodes(&self) -> [bool; 2] {
-        [OP_READV_FIXED, OP_WRITEV_FIXED]
-            .map(|opcode| self.opcodes.get(usize::from(opcode)).copied().unwrap_or(false))
-    }
-
     fn lower_vectored(
         &self,
         sqe: &mut io_uring_sqe,
@@ -1458,13 +1452,6 @@ impl<'env> Driver<'env> {
         self.ring.update_buffer(index, base, len)?;
         fixed.ranges.push((start, end));
         Ok(Pinning::Pinned)
-    }
-
-    /// Registers later files by descriptor number, as on a kernel without
-    /// a sparse table.
-    #[cfg(all(test, not(miri)))]
-    pub(crate) const fn forget_fixed_files(&mut self) {
-        self.fixed_files = None;
     }
 
     /// Empties a fixed-file entry before its descriptor is given back.
@@ -2349,3 +2336,7 @@ mod tests;
 #[cfg(kani)]
 #[path = "../../tests/kani/linux/sys/uring.rs"]
 mod proofs;
+
+#[cfg(all(test, not(miri)))]
+#[path = "../../tests/support/linux/uring.rs"]
+mod test_support;

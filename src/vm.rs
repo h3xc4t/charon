@@ -434,22 +434,6 @@ impl<A: Access> Reservation<A> {
         Self::reserve_with(order, count, sys::os::reserve)
     }
 
-    /// A reservation at `address`, where nothing else is mapped, for tests
-    /// that look at the address space after it is dropped: no other
-    /// test's mapping lands at a fixed low address.
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    pub(crate) fn at(order: GranuleOrder, count: u32, address: NonNull<u8>) -> Result<Self, Error> {
-        Self::reserve_with(order, count, |len| {
-            let range = sys::RawRange { ptr: address, len, tag: sys::Tag::of(address) };
-            // SAFETY: `MAP_FIXED_NOREPLACE` replaces nothing, so no memory
-            // anything refers to changes.
-            match unsafe { sys::os::reserve_again(range) } {
-                sys::os::Left::Reserved => Ok(address),
-                sys::os::Left::Unknown => Err(Error::new(ErrorKind::AlreadyExists)),
-            }
-        })
-    }
-
     /// Checks the shape, then reserves its address space with `reserve`.
     fn reserve_with(
         order: GranuleOrder,
@@ -490,13 +474,6 @@ impl<A: Access> Reservation<A> {
     #[must_use]
     pub const fn granules(&self) -> u32 {
         self.core.count
-    }
-
-    /// The granule table, for tests that change granules directly (none
-    /// runs under Miri).
-    #[cfg(all(test, not(miri)))]
-    pub(crate) const fn core(&self) -> &Granules {
-        &self.core
     }
 }
 
@@ -844,3 +821,11 @@ mod tests;
 #[cfg(kani)]
 #[path = "../tests/kani/portable/vm.rs"]
 mod proofs;
+
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/support/portable/vm.rs"]
+mod test_support;
+
+#[cfg(all(test, target_os = "linux", not(miri)))]
+#[path = "../tests/support/linux/vm.rs"]
+mod linux_test_support;

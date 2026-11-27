@@ -429,22 +429,6 @@ impl StreamBufPool {
         Ok(LeasedBuf::from_pool(ptr, len, buf_id, self))
     }
 
-    /// Copies `bytes` into an already-staged buffer and commits it as a
-    /// [`LeasedBuf`] for safe unit tests outside `unsafe`-enabled modules.
-    #[cfg(test)]
-    pub(crate) fn commit_test_bytes(
-        &self,
-        buf_id: u16,
-        bytes: &[u8],
-    ) -> Result<LeasedBuf<'_>, Error> {
-        (bytes.len() <= self.slab.buf_size()).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        let ptr = self.slab.buf_ptr(buf_id).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-        // SAFETY: `buf_id` is staged and exclusively held for this test write.
-        unsafe { ptr.as_ptr().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-        // SAFETY: write completed above; no kernel/worker touches `buf_id`.
-        unsafe { self.commit_staged(buf_id, bytes.len()) }
-    }
-
     fn recycle_from_drop(&self, buf_id: u16) {
         if let Ok(mut book) = self.book.try_borrow_mut() {
             // Best effort on drop: a mismatched ID leaves the book unchanged.
@@ -803,18 +787,6 @@ mod linux {
             Ok(LeasedBuf::from_ring(ptr, len, buf_id, self))
         }
 
-        /// Marks `buf_id` as acquired without wrapping it in a [`LeasedBuf`].
-        #[cfg(all(test, not(miri)))]
-        pub(crate) fn acquire_raw(&mut self, buf_id: u16) -> Result<(), PbufError> {
-            self.book.get_mut().acquire(buf_id)
-        }
-
-        /// Pointer to buffer `buf_id` for leak verification tests.
-        #[cfg(all(test, not(miri)))]
-        pub(super) fn test_buf_ptr(&self, buf_id: u16) -> Option<NonNull<u8>> {
-            self.slab.buf_ptr(buf_id)
-        }
-
         /// Recycles `buf_id` back into the ring at `(tail & mask)` and
         /// publishes the incremented `tail` with `Ordering::Release`.
         ///
@@ -931,3 +903,7 @@ pub(crate) use linux::cqe_buffer_id;
 #[cfg(test)]
 #[path = "../../tests/unit/portable/sys/pbuf.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/support/portable/pbuf.rs"]
+mod test_support;

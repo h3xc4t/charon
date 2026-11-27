@@ -6950,49 +6950,6 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.sort_incoming();
         Ok(())
     }
-
-    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
-    /// The backend running an operation, while it is in flight.
-    fn backend_of(&self, cookie: CompletionCookie) -> Option<Backend> {
-        self.slots.get(cookie.slot().value(), cookie.generation()).and_then(|flight| flight.backend)
-    }
-
-    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
-    pub(crate) fn stream_pool_available(&self) -> Option<u16> {
-        self.stream_pool.as_ref().map(StreamBufPool::available_count)
-    }
-
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
-    pub(crate) fn decline_on_uring(&mut self, kind: SyscallOpKind) {
-        if let Primary::Uring(driver) = &mut self.primary {
-            driver.declined = Some(kind);
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
-    pub(crate) fn forget_fixed_files_on_uring(&mut self) {
-        if let Primary::Uring(driver) = &mut self.primary {
-            driver.forget_fixed_files();
-        }
-    }
-
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    pub(crate) const fn handoff_buffers_available(&self) -> usize {
-        self.handoff_pool.available()
-    }
-
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    pub(crate) const fn handoff_buffers_total(&self) -> usize {
-        self.handoff_pool.total()
-    }
-
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    #[expect(clippy::missing_const_for_fn, reason = "matching a non-const enum with a destructor")]
-    pub(crate) fn linked_chains(&self) -> Option<u64> {
-        if let Primary::Uring(driver) = &self.primary { Some(driver.linked_chains) } else { None }
-    }
 }
 
 /// Slabs, for an engine whose buffers can hold slab slices.
@@ -9598,46 +9555,13 @@ const fn advised<S: KernelSource>(
     Err(Error::new(ErrorKind::Unsupported))
 }
 
+#[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+#[path = "../tests/support/unix/engine.rs"]
+mod unix_test_support;
+
 #[cfg(all(test, target_os = "linux", not(miri)))]
-impl<'env, S: KernelSource> Engine<'env, S> {
-    /// Fixed reads and writes io_uring has issued, if it is the primary.
-    const fn fixed_transfers(&self) -> Option<u32> {
-        if let Primary::Uring(driver) = &self.primary {
-            Some(driver.fixed_transfers.get())
-        } else {
-            None
-        }
-    }
-
-    /// Fixed vectored reads and writes (`READV_FIXED`/`WRITEV_FIXED`)
-    /// io_uring has issued, if it is the primary.
-    #[cfg(all(test, target_os = "linux", not(miri)))]
-    const fn fixed_vectored_transfers(&self) -> Option<u32> {
-        if let Primary::Uring(driver) = &self.primary {
-            Some(driver.fixed_vectored_transfers.get())
-        } else {
-            None
-        }
-    }
-
-    /// Zero-copy send results io_uring held back for their release
-    /// notification, if it is the primary.
-    const fn held_back(&self) -> Option<u32> {
-        if let Primary::Uring(driver) = &self.primary { Some(driver.held_back) } else { None }
-    }
-
-    /// Signal waits io_uring submitted again after `EAGAIN`, if it is the
-    /// primary.
-    const fn retried(&self) -> Option<u32> {
-        if let Primary::Uring(driver) = &self.primary { Some(driver.retried) } else { None }
-    }
-
-    /// How the primary holds a registered file.
-    fn attachment_of(&self, id: impl Into<ResourceId<'env>>) -> Option<Attachment> {
-        let id = id.into();
-        self.files.get(id.index, id.generation).map(|registered| registered.attachment)
-    }
-}
+#[path = "../tests/support/linux/engine.rs"]
+mod linux_test_support;
 
 /// The classification needs no kernel, so it also runs under Miri.
 #[cfg(test)]

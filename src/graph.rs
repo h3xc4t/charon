@@ -940,31 +940,6 @@ impl<'g> GraphBuilder<'g> {
             after,
         )
     }
-
-    #[cfg(test)]
-    pub(crate) fn add_syscall(
-        &mut self,
-        kind: SyscallOpKind,
-        after: &[NodeId<'g, NoData>],
-    ) -> Result<NodeId<'g, NoData>, Error> {
-        self.push_node(NodeOp::Syscall(kind), &[], after)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn add_syscall_after(
-        &mut self,
-        kind: SyscallOpKind,
-        stream_deps: &[NodeId<'g, NoData>],
-        after: &[NodeId<'g, NoData>],
-    ) -> Result<NodeId<'g, NoData>, Error> {
-        let mut edges: heapless::Vec<(u16, Port, EdgeKind), MAX_EDGES> = heapless::Vec::new();
-        for &dep in stream_deps {
-            edges
-                .push((dep.index, Port::NoData, EdgeKind::StreamOrder))
-                .map_err(|_| Error::new(ErrorKind::Busy))?;
-        }
-        self.push_node(NodeOp::Syscall(kind), &edges, after)
-    }
 }
 
 /// The shape of an operation graph: its nodes' kinds and its edges,
@@ -1535,28 +1510,6 @@ impl<'e, S: KernelSource> OpGraph<'e, S> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
-    }
-
-    /// For each node, the mask of nodes that hold its leased intermediate
-    /// buffer: the producer itself plus every downstream consumer referencing it.
-    #[cfg(test)]
-    pub(crate) fn buffer_holders(&self) -> [u64; MAX_NODES] {
-        let mut holders = [0_u64; MAX_NODES];
-        for (node, op) in self.ops.iter().enumerate() {
-            let producer = match *op {
-                GraphOp::ReadSeekable { .. }
-                | GraphOp::RecvSequential { .. }
-                | GraphOp::StreamItem { .. } => node,
-                GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
-                    usize::from(source)
-                }
-                GraphOp::Syscall(_) | GraphOp::ReadOpened { .. } => continue,
-            };
-            if let Some(slot) = holders.get_mut(producer) {
-                *slot |= steps::bit(node);
-            }
-        }
-        holders
     }
 
     /// The operations, in node order, taking the graph apart.
@@ -3031,3 +2984,7 @@ mod tests;
 #[cfg(kani)]
 #[path = "../tests/kani/portable/graph.rs"]
 mod proofs;
+
+#[cfg(test)]
+#[path = "../tests/support/portable/graph.rs"]
+mod test_support;

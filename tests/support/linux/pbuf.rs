@@ -19,3 +19,16 @@ pub(crate) unsafe fn write_slot_and_tail(
     // SAFETY: forwarded to caller's test contract.
     unsafe { store_ring_tail(ring_base, tail) };
 }
+
+#[cfg(not(miri))]
+impl KernelPbufRing {
+    /// Marks `buf_id` as acquired without wrapping it in a [`LeasedBuf`].
+    pub(crate) fn acquire_raw(&mut self, buf_id: u16) -> Result<(), PbufError> {
+        self.book.get_mut().acquire(buf_id)
+    }
+
+    /// Pointer to buffer `buf_id` for leak verification tests.
+    pub(in crate::sys::pbuf) fn test_buf_ptr(&self, buf_id: u16) -> Option<NonNull<u8>> {
+        self.slab.buf_ptr(buf_id)
+    }
+}
