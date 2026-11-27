@@ -4,10 +4,9 @@ Land ordinary typed datagram SendMsg and RecvMsg first. Reserve the cross-proces
 
 ## Implementation and acceptance
 
-- [ ] Define typed address and control records, checked aligned lengths, bounded scatter/gather buffers and explicit payload and ancillary truncation. Select initial controls with native fixtures and keep unknown records inside the decode boundary. Limit the first `RecvMsg` slice to verified IPv4 and IPv6 UDP sockets. Reject `AF_UNIX` before `recvmsg`, where the kernel can install `SCM_RIGHTS` descriptors before decoding starts.
-- [ ] Extend ordinary message I/O to the remaining BSD targets after their native contracts are pinned.
-- [ ] On Unix, queue a datagram carrying `SCM_RIGHTS` and confirm ordinary `RecvMsg` rejects it without consuming the datagram or increasing the receiver's open descriptor count.
-- [ ] Verify empty datagrams, short buffers, truncated/malformed control data, cancellation, delayed zero-copy release and resource cleanup. Compare ordinary and zero-copy semantics on capable and declining routes.
+- [x] Define typed address and control records, checked aligned lengths, bounded scatter/gather buffers and explicit payload and ancillary truncation. Select initial controls with native fixtures and keep unknown records inside the decode boundary. Limit the first `RecvMsg` slice to verified IPv4 and IPv6 UDP sockets. Reject `AF_UNIX` before `recvmsg`, where the kernel can install `SCM_RIGHTS` descriptors before decoding starts.
+- [x] On Unix, queue a datagram carrying `SCM_RIGHTS` and confirm ordinary `RecvMsg` rejects it without consuming the datagram or increasing the receiver's open descriptor count.
+- [x] Verify empty datagrams, short buffers, truncated/malformed control data, cancellation, delayed zero-copy release and resource cleanup. Compare ordinary and zero-copy semantics on capable and declining routes.
 
 - [x] Send ordinary typed IPv4 and IPv6 UDP messages through Linux epoll
   and macOS kqueue. Support a connected peer or explicit destination,
@@ -69,8 +68,10 @@ socket.
 ## Windows IOCP baseline
 
 The Windows 11 arm64 engine passed 237 library tests in debug, with one
-storage-fixture test ignored. The guest rebooted during release compilation.
-Rerun release on arm64 and both profiles on Windows Server x64.
+storage-fixture test ignored. The guest rebooted during release compilation;
+the arm64 release run remains open. Windows Server 2025 x64 (build 26100)
+passed 237 library tests in debug and release, with the resolver test that
+needs an unanswering server ignored.
 [Native verification](https://github.com/h3xc4t/charon/pull/42)
 
 On Windows 11 Pro ARM64 build 26200, `WSASendMsg` completed
