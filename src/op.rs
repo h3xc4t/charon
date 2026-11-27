@@ -88,6 +88,14 @@ descriptor_from!(Socket:
     std::net::UdpSocket
 );
 
+/// Maximum number of descriptors carried in one handle message.
+#[cfg(any(unix, windows))]
+pub const MAX_HANDLES: usize = 16;
+
+/// Owned descriptors carried by a handle message.
+#[cfg(any(unix, windows))]
+pub type HandleList = heapless::Vec<OwnedDescriptor, MAX_HANDLES>;
+
 /// Maximum number of buffer segments in a single vectored transfer
 /// ([`SyscallOp::Readv`], [`SyscallOp::Writev`]), and the maximum length of
 /// a contiguous read or write chain merged by [`OpGraph`](crate::graph::OpGraph).
@@ -177,6 +185,10 @@ flat_enum! {
         SendZeroCopy,
         /// Send a UDP message through the kernel's zero-copy message opcode.
         SendMsgZeroCopy,
+        /// Transfer copies of Unix descriptors with one marker byte.
+        SendHandles,
+        /// Receive a marker and owned Unix descriptors.
+        RecvHandles,
         /// Receive without copying out of kernel buffers.
         RecvZeroCopy,
         /// Shut down part of a connection.
@@ -1116,6 +1128,41 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
     },
+    #[cfg(any(unix, windows))]
+    /// Send a marker and copies of the handles over a connected Unix socket.
+    /// Windows requires a registered stream. Socket sources need
+    /// `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
+    /// Returns the originals unchanged.
+    SendHandles {
+        /// Connected transport socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// One byte that carries the ancillary message.
+        marker: u8,
+        #[cfg(unix)]
+        /// One to `MAX_HANDLES` open descriptors.
+        handles: HandleList,
+        #[cfg(windows)]
+        /// Reusable storage for one to `MAX_HANDLES` source handles.
+        handles: Box<HandleList>,
+        #[cfg(windows)]
+        /// The peer process, held open with duplication and query rights.
+        process: BorrowedDescriptor<'fd>,
+    },
+    #[cfg(any(unix, windows))]
+    /// Receive a marker and the transferred handles. Unix uses
+    /// `SCM_RIGHTS`; Windows requires an explicit ownership vouch.
+    /// The completion replaces the buffer's previous receipt, if any.
+    RecvHandles {
+        #[cfg(unix)]
+        /// Connected Unix stream or datagram transport.
+        target: TargetDescriptor<'e, 'fd>,
+        #[cfg(unix)]
+        /// Reusable storage for the received descriptors.
+        buf: crate::net::HandleBuf,
+        #[cfg(windows)]
+        /// Reusable storage with the caller's ownership vouch.
+        receive: crate::net::WinHandleReceive<'e, 'fd>,
+    },
     /// [`Send`](Self::Send), with the kernel reading `buf` in place
     /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
     /// until the kernel reports it has let go of the pages, which may be
@@ -2021,6 +2068,63 @@ impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
 }
 
 impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
+    /// Prepare a Unix descriptor message for a range named by `source`.
+    ///
+    /// The operation owns a copy of the descriptor and returns it on
+    /// completion. The source keeps ownership of its descriptor. Send the
+    /// returned `(offset, len)` through the caller's framing protocol.
+    /// This method checks that the extent fits in `u64`. It grants no CPU
+    /// access to the range and makes no promise about its contents.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if the extent overflows, or the OS error if
+    /// duplicating the descriptor fails.
+    #[cfg(unix)]
+    pub fn send_handle_range(
+        target: TargetDescriptor<'e, 'fd>,
+        marker: u8,
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(Self, (u64, u64)), Error> {
+        let range = Self::checked_handle_range(source)?;
+        let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
+        Ok((Self::SendHandles { target, marker, handles }, range))
+    }
+
+    /// Prepare a Windows handle message for a descriptor-backed range.
+    ///
+    /// The operation owns an ordinary handle copy and returns it on
+    /// completion. The source keeps ownership of its handle. Send the
+    /// returned `(offset, len)` through the caller's framing protocol.
+    /// The process handle requires duplication and query access.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an overflowing extent or the OS error
+    /// from duplicating the source handle.
+    #[cfg(windows)]
+    pub fn send_handle_range_to_process(
+        target: TargetDescriptor<'e, 'fd>,
+        process: BorrowedDescriptor<'fd>,
+        marker: u8,
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(Self, (u64, u64)), Error> {
+        let range = Self::checked_handle_range(source)?;
+        let handle = OwnedDescriptor::Handle(source.descriptor().try_clone_to_owned()?);
+        let handles = Box::new(core::iter::once(handle).collect());
+        Ok((Self::SendHandles { target, marker, handles, process }, range))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn checked_handle_range(
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(u64, u64), Error> {
+        let offset = source.offset();
+        let invalid_extent = Error::new(ErrorKind::InvalidInput);
+        let len = u64::try_from(source.capacity()).map_err(|_| invalid_extent)?;
+        offset.checked_add(len).ok_or(invalid_extent)?;
+        Ok((offset, len))
+    }
+
     /// The same operation under the brand `'b`, if it names nothing of
     /// its engine: no registered descriptor and no reservation's range.
     /// Otherwise hands it back unchanged.
@@ -2113,6 +2217,51 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
                 };
                 SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
+            }
+            #[cfg(any(unix, windows))]
+            Self::SendHandles {
+                target,
+                marker,
+                handles,
+                #[cfg(windows)]
+                process,
+            } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SendHandles {
+                        target,
+                        marker,
+                        handles,
+                        #[cfg(windows)]
+                        process,
+                    });
+                };
+                SyscallOp::SendHandles {
+                    target: t,
+                    marker,
+                    handles,
+                    #[cfg(windows)]
+                    process,
+                }
+            }
+            #[cfg(unix)]
+            Self::RecvHandles { target, buf } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::RecvHandles { target, buf });
+                };
+                SyscallOp::RecvHandles { target: t, buf }
+            }
+            #[cfg(windows)]
+            Self::RecvHandles { receive } => {
+                let Some(target) = mapped_target(receive.target, &map) else {
+                    return Err(Self::RecvHandles { receive });
+                };
+                SyscallOp::RecvHandles {
+                    receive: crate::net::WinHandleReceive {
+                        target,
+                        buf: receive.buf,
+                        accept_sockets: receive.accept_sockets,
+                    },
+                }
             }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = mapped_target(target, &map) else {
@@ -2288,6 +2437,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         let second = match self {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
+            #[cfg(any(unix, windows))]
+            Self::SendHandles { .. } | Self::RecvHandles { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -2347,6 +2498,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         match self {
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(call) => Some(call.target),
+            #[cfg(any(unix, windows))]
+            Self::SendHandles { target, .. } => Some(*target),
+            #[cfg(unix)]
+            Self::RecvHandles { target, .. } => Some(*target),
+            #[cfg(windows)]
+            Self::RecvHandles { receive } => Some(receive.target),
             Self::Read { target, .. }
             | Self::Write { target, .. }
             | Self::ReadDirect { target, .. }
@@ -2429,6 +2586,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(any(unix, windows))]
+            Self::SendHandles { .. } => SyscallOpKind::SendHandles,
+            #[cfg(any(unix, windows))]
+            Self::RecvHandles { .. } => SyscallOpKind::RecvHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
@@ -2536,6 +2697,15 @@ pub enum Done<S: KernelSource> {
     SendZeroCopy(IoBuf<S, Completed>),
     /// The source segments, returned unchanged after the kernel's release.
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    #[cfg(unix)]
+    /// The descriptors transmitted by copy, returned on every outcome.
+    SendHandles(HandleList),
+    #[cfg(windows)]
+    /// The original handle list and its allocation, returned on every outcome.
+    SendHandles(Box<HandleList>),
+    #[cfg(any(unix, windows))]
+    /// The receive buffer, empty after cancellation or syscall failure.
+    RecvHandles(crate::net::HandleBuf),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

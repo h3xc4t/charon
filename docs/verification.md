@@ -201,6 +201,14 @@ allocation).
 bytes and advances by its aligned length, even if the final record lacks
 padding.
 
+`windows_handle_frame_widths_fit_the_room` checks the count and socket
+bitmap, aligned record offsets and exact frame length.
+`windows_handle_frame_bounds_and_unique_ownership` proves that each
+accepted ordinary value fits, differs from every earlier value and
+leaves earlier entries intact. The Windows receive adopts only after
+the complete frame passes validation. The caller vouches for ownership
+and provider provenance.
+
 ## Writing a proof
 
 - Put harnesses in a `#[cfg(kani)] mod proofs` at the end of the module, so

@@ -136,9 +136,9 @@ use crate::state::{
 /// Device memory (a `VkDeviceMemory`, a `dma-buf` that is not mapped) or
 /// another process's memory is reached through a handle, not an address;
 /// its owner is still a buffer that a [buffer set](Cons) can carry and
-/// whose length an [`IoBuf`] tracks. Nothing in charon takes such a
-/// buffer to the kernel yet: every operation needs a [`KernelSource`],
-/// the address.
+/// whose length an [`IoBuf`] tracks. Address-based operations require a
+/// [`KernelSource`]. Descriptor messages can share a [`HandleSource`]
+/// range by descriptor.
 ///
 /// ```
 /// use charon::buf::{Heap, IoBuf, OpaqueSource};
@@ -415,14 +415,12 @@ pub unsafe trait CpuWritable: CpuAccessible {}
 /// branch that reaches memory through a descriptor instead of an
 /// address.
 ///
-/// The value lends the descriptor; it keeps it open and owns it. An
-/// operation that takes such a buffer (none does yet; mapping it is
-/// planned) gives the kernel the descriptor, the
-/// [`offset`](Self::offset) and the
-/// [`capacity`](OpaqueSource::capacity). Nothing is promised about the
-/// object's contents or who else reaches it: another process may map
-/// the same `memfd`. Code that adds the capacity to the offset checks
-/// the sum (`checked_add`); the contract does not bound it.
+/// The value owns the descriptor and lends access to it. The
+/// [`offset`](Self::offset) and [`capacity`](OpaqueSource::capacity)
+/// describe the range. Handle-range sends duplicate the descriptor
+/// and return the checked extent for caller framing. Another process
+/// may still reach the object, for example by mapping the same `memfd`.
+/// Code that adds capacity to offset checks the sum.
 ///
 /// ```
 /// # #[cfg(unix)] {
@@ -456,7 +454,7 @@ pub unsafe trait CpuWritable: CpuAccessible {}
 /// }
 /// ```
 ///
-/// and no engine takes it, since every operation needs an address:
+/// and it cannot serve as the engine's addressable buffer source:
 ///
 /// ```compile_fail,E0277
 /// use charon::buf::HandleSource;

@@ -1715,3 +1715,5 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
         assert!(engine.graphs.is_empty());
     });
 }
+
+mod handle_messages;

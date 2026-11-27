@@ -7,6 +7,15 @@
 //! check: a mismatch fails a bind with no effect, and a connect
 //! `Uncertain`, like any failed connect.
 
+#[cfg(any(unix, windows))]
+mod handles;
+#[cfg(any(unix, windows))]
+pub(crate) use handles::RawHandleBuf;
+#[cfg(windows)]
+pub use handles::WinHandleReceive;
+#[cfg(any(unix, windows))]
+pub use handles::{HandleBuf, HandleReceipt};
+
 use crate::error::Error;
 
 /// IPv4 or IPv6 source information for one UDP datagram.

@@ -394,6 +394,12 @@ enum Held<S: KernelSource, P: Phase> {
     RecvMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    #[cfg(unix)]
+    SendHandles(crate::op::HandleList),
+    #[cfg(windows)]
+    SendHandles(Box<crate::op::HandleList>),
+    #[cfg(any(unix, windows))]
+    RecvHandles(crate::net::HandleBuf),
     Socket,
     Accept {
         setup: Option<AcceptSetup>,
@@ -511,6 +517,12 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SendMsgZeroCopy { bufs, .. } => {
                 Self::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::submit).collect())
             }
+            #[cfg(any(unix, windows))]
+            SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
+            #[cfg(unix)]
+            SyscallOp::RecvHandles { buf, .. } => Self::RecvHandles(buf),
+            #[cfg(windows)]
+            SyscallOp::RecvHandles { receive } => Self::RecvHandles(receive.buf),
             SyscallOp::Socket { .. } => Self::Socket,
             SyscallOp::Accept { setup, .. } => Self::Accept { setup: setup.copied() },
             SyscallOp::Connect { .. } => Self::Connect(None),
@@ -588,6 +600,10 @@ impl<S: KernelSource> Held<S, Running> {
             },
             #[cfg(all(windows, charon_hazmat))]
             op @ SyscallOp::DeviceIoControl(_) => Self::submit(op),
+            #[cfg(any(unix, windows))]
+            op @ (SyscallOp::SendHandles { .. } | SyscallOp::RecvHandles { .. }) => {
+                Self::submit(op)
+            }
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -659,6 +675,10 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SendMsgZeroCopy(bufs) => {
                 Held::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::cancel).collect())
             }
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(handles) => Held::SendHandles(handles),
+            #[cfg(any(unix, windows))]
+            Self::RecvHandles(buf) => Held::RecvHandles(buf),
             Self::Socket => Held::Socket,
             Self::Accept { setup } => Held::Accept { setup },
             Self::Connect(setup) => Held::Connect(setup),
@@ -713,6 +733,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// reservation's.
     const fn change(&self) -> Option<(HeldRange, Change)> {
         match *self {
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(_) | Self::RecvHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
@@ -789,6 +811,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RecvMsg(_) => SyscallOpKind::RecvMsg,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(_) => SyscallOpKind::SendHandles,
+            #[cfg(any(unix, windows))]
+            Self::RecvHandles(_) => SyscallOpKind::RecvHandles,
             Self::Socket => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect(_) => SyscallOpKind::Connect,
@@ -833,6 +859,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// rather than a byte count.
     const fn creates_descriptor(&self) -> bool {
         match self {
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(_) | Self::RecvHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
@@ -898,6 +926,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// `connect` (some systems refuse to retry on it).
     const fn quiet_failure(&self) -> FailureEffect {
         match self {
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(_) | Self::RecvHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
             // As for the operation it lowered to.
@@ -990,6 +1020,8 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     /// in the network stack, which the cancel does not stop.
     const fn quiet_cancel(&self) -> CancelEffect {
         match self {
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(_) | Self::RecvHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
@@ -1117,6 +1149,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                 Done::SendMsgZeroCopy(
                     bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect(),
                 )
+            }
+            #[cfg(any(unix, windows))]
+            Self::SendHandles(handles) => Done::SendHandles(handles),
+            #[cfg(any(unix, windows))]
+            Self::RecvHandles(mut buf) => {
+                if !matches!(outcome, TerminalOutcome::Completed(_)) {
+                    drop(buf.take());
+                }
+                Done::RecvHandles(buf)
             }
             Self::Socket => Done::Socket(adopt()),
             Self::Accept { .. } => Done::Accept(adopt()),
@@ -1272,7 +1313,7 @@ const fn outcome(
         // A limit refuses before anything happens: the kernel takes the
         // new descriptor's number and file before it opens, accepts or
         // creates. A driver that cannot guarantee this reports `Unknown`
-        // with the opt-in (`tests/limits.rs`).
+        // (`tests/limits.rs`).
         Moved::Nothing if matches!(error.kind(), ErrorKind::LimitReached) => {
             FailureEffect::NoEffect
         }
@@ -1445,6 +1486,8 @@ impl Expect {
             Request::DeviceIoControl { out, .. } => Self::Bytes(out.len),
             Request::MemCopy { copy } => Self::Bytes(copy.len()),
             Request::Timeout { .. } => Self::Never,
+            #[cfg(any(unix, windows))]
+            Request::SendHandles { .. } | Request::RecvHandles { .. } => Self::Bytes(1),
             Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1858,6 +1901,18 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SendZeroCopy { buf, .. } => Done::SendZeroCopy(buf.unsent()),
         SyscallOp::SendMsgZeroCopy { bufs, .. } => {
             Done::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::unsent).collect())
+        }
+        #[cfg(any(unix, windows))]
+        SyscallOp::SendHandles { handles, .. } => Done::SendHandles(handles),
+        #[cfg(unix)]
+        SyscallOp::RecvHandles { mut buf, .. } => {
+            drop(buf.take());
+            Done::RecvHandles(buf)
+        }
+        #[cfg(windows)]
+        SyscallOp::RecvHandles { mut receive } => {
+            drop(receive.buf.take());
+            Done::RecvHandles(receive.buf)
         }
         SyscallOp::Socket { .. } => Done::Socket(None),
         SyscallOp::Accept { .. } => Done::Accept(None),
@@ -2574,6 +2629,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     pub fn supports(&self, kind: SyscallOpKind) -> bool {
         if kind == SyscallOpKind::Transfer {
             return TRANSFER_ROUTES.iter().any(|&route| self.supports(route));
+        }
+        if kind == SyscallOpKind::RecvHandles && late_cloexec_refused(self.quirks) {
+            return false;
         }
         if kind == SyscallOpKind::AcceptMultishot {
             return self.primary.supports(SyscallOpKind::AcceptMultishot)
@@ -3373,7 +3431,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
             *deadline == Deadline::Linked && !self.primary.bounds(request)
-        }) || requests.iter().any(|request| path_connect_refused(self.quirks, request))
+        }) || requests.iter().any(|request| primary_refused(self.quirks, request))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
         }
@@ -6685,6 +6743,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         done: Done<S>,
     ) -> (TerminalOutcome, Done<S>) {
         let (mode, bufs) = match done {
+            #[cfg(any(unix, windows))]
+            other @ (Done::SendHandles(_) | Done::RecvHandles(_)) => return (outcome, other),
             Done::Readv(bufs) => (VectoredMode::CachedRead, bufs),
             Done::Writev(bufs) => (VectoredMode::CachedWrite, bufs),
             Done::ReadvDirect(bufs) => (VectoredMode::DirectRead, bufs),
@@ -7116,7 +7176,7 @@ impl Lanes<'_, '_> {
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
-            Lane::Primary if path_connect_refused(self.quirks, request) => Start::Declined,
+            Lane::Primary if primary_refused(self.quirks, request) => Start::Declined,
             Lane::Primary => match entry {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
@@ -7153,12 +7213,29 @@ impl Lanes<'_, '_> {
     }
 }
 
+/// Whether the primary must decline `request` without the quirk that
+/// covers its effect (Q12, Q13).
+const fn primary_refused(quirks: Quirks, request: &Request<'_>) -> bool {
+    #[cfg(unix)]
+    if matches!(request, Request::RecvHandles { .. }) && late_cloexec_refused(quirks) {
+        return true;
+    }
+    path_connect_refused(quirks, request)
+}
+
 /// Whether the primary must decline `request`: a Unix-domain connect to a
 /// path, whose lookup runs on the engine thread, without
 /// [`Quirks::UNIX_PATH_CONNECT_MAY_BLOCK`] (Q12, P6).
 const fn path_connect_refused(quirks: Quirks, request: &Request<'_>) -> bool {
     matches!(request, Request::Connect { address, .. } if address.names_a_path())
         && !quirks.contains(Quirks::UNIX_PATH_CONNECT_MAY_BLOCK)
+}
+
+/// Whether macOS must refuse descriptor receives: received descriptors
+/// become close-on-exec only after `recvmsg` returns, unless
+/// [`Quirks::RECV_HANDLES_LATE_CLOEXEC`] accepts that (Q13, P10).
+const fn late_cloexec_refused(quirks: Quirks) -> bool {
+    cfg!(target_vendor = "apple") && !quirks.contains(Quirks::RECV_HANDLES_LATE_CLOEXEC)
 }
 
 /// When an accepted operation reaches the kernel.
@@ -7323,6 +7400,10 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
 /// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
     match *request {
+        #[cfg(any(unix, windows))]
+        Request::SendHandles { target, .. } | Request::RecvHandles { target, .. } => {
+            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+        }
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { target, .. } => {
             target.registered.map(|registered| Arc::clone(&registered.descriptor))
@@ -7484,6 +7565,26 @@ fn describe<'a, S: KernelSource>(
                 Request::SendMsg { target, message }
             }
         }
+        #[cfg(unix)]
+        SyscallOp::SendHandles { target, marker, ref handles } => Request::SendHandles {
+            target: resolve(files, target)?,
+            rights: crate::sys::unix::rights::Send::new(marker, handles)?,
+        },
+        #[cfg(windows)]
+        SyscallOp::SendHandles { target, marker, ref handles, process } => Request::SendHandles {
+            target: resolve(files, target)?,
+            message: crate::sys::windows::handles::SendInput::new(process, marker, handles)?,
+        },
+        #[cfg(unix)]
+        SyscallOp::RecvHandles { target, ref buf } => {
+            Request::RecvHandles { target: resolve(files, target)?, buf: buf.raw() }
+        }
+        #[cfg(windows)]
+        SyscallOp::RecvHandles { ref receive } => Request::RecvHandles {
+            target: resolve(files, receive.target)?,
+            buf: receive.buf.raw(),
+            accept_sockets: receive.accept_sockets,
+        },
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
@@ -8541,6 +8642,8 @@ fn extract_vectored_member<'e, S: KernelSource>(
     sys_op: SyscallOp<'e, 'static, S>,
 ) -> Option<VectoredMember<'e, S>> {
     match (mode, sys_op) {
+        #[cfg(any(unix, windows))]
+        (_, SyscallOp::SendHandles { .. } | SyscallOp::RecvHandles { .. }) => None,
         (VectoredMode::CachedRead, SyscallOp::Read { target, buf, offset }) => {
             let (_, cap, _) = buf.raw_parts();
             Some(VectoredMember { target, buf, offset, len: u32::try_from(cap).ok()? })
@@ -10025,6 +10128,8 @@ mod tests {
                     K::RecvMsg,
                     K::SendZeroCopy,
                     K::SendMsgZeroCopy,
+                    K::SendHandles,
+                    K::RecvHandles,
                     K::Shutdown,
                     K::Splice,
                     K::Tee,
@@ -10075,6 +10180,8 @@ mod tests {
                     K::SendMsg,
                     K::Recv,
                     K::RecvMsg,
+                    K::SendHandles,
+                    K::RecvHandles,
                     K::Shutdown,
                     K::CopyFileRange,
                     K::MemCopy,
@@ -11717,6 +11824,85 @@ mod tests {
                 assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
                 let ok = sealed(SEALED);
                 assert_eq!(map(engine, &ok, 0, range), TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
+    /// A peer process sends a sealed memfd and an unsealed one. The
+    /// sealed one maps into a read-only view whose bytes user code reads;
+    /// the unsealed one, which the peer could still write, never becomes
+    /// a safe CPU view and comes back intact.
+    #[test]
+    fn a_peer_memfd_maps_read_only_only_when_sealed() {
+        use crate::net::{HandleBuf, HandleReceipt};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        const NAME: &str = "engine::tests::a_peer_memfd_maps_read_only_only_when_sealed";
+        const CHILD: &str = "CHARON_TEST_PEER_MEMFD_CHILD";
+        let routes = [URING, EPOLL];
+        if std::env::var_os(CHILD).is_some() {
+            let transport = std::io::stdin();
+            for _ in routes {
+                Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+                    let handles = [OwnedFd::from(sealed(SEALED)), OwnedFd::from(mappable())];
+                    let send = SyscallOp::SendHandles {
+                        target: transport.as_fd().into(),
+                        marker: b'm',
+                        handles: handles.into_iter().collect(),
+                    };
+                    let _ticket = engine.submit(send).expect("send to parent");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+                })
+                .expect("engine");
+            }
+            return;
+        }
+
+        let (transport, child_transport) = UnixStream::pair().expect("stream pair");
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .stdin(Stdio::from(OwnedFd::from(child_transport)))
+            .status()
+            .expect("sender process");
+        assert!(status.success());
+        for backends in routes {
+            let reservation = read_only();
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
+                let recv = SyscallOp::RecvHandles {
+                    target: transport.as_fd().into(),
+                    buf: HandleBuf::new(),
+                };
+                let _ticket = engine.submit(recv).expect("receive");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+                let Done::RecvHandles(mut buf) = done.done else { panic!("receive buffer") };
+                let Some(HandleReceipt::Message { marker: b'm', handles }) = buf.take() else {
+                    panic!("two memfds");
+                };
+                let [sealed_file, open_file] = handles.into_array().expect("two handles");
+
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                let op = SyscallOp::MemMap {
+                    target: open_file.as_fd().into(),
+                    offset: 0,
+                    range,
+                    vouch: None,
+                };
+                let refused = engine.submit(op).expect_err("the peer could still write it");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                core::assert_matches!(refused.op, SyscallOp::MemMap { .. });
+
+                assert_eq!(map(engine, &sealed_file, 0, range), TerminalOutcome::Completed(0));
+                let mut view = IoBuf::new(reservation.take(0).expect("mapped"));
+                view.set_len(GRANULE);
+                assert!(view.as_slice().iter().all(|&byte| byte == 0x5a), "the peer's bytes");
+                drop(view);
+                let _ticket = engine.submit(SyscallOp::MemUnmap { range }).expect("unmap");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
             })
             .expect("engine");
         }

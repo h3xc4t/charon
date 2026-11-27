@@ -42,6 +42,8 @@ mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
 pub(crate) mod fcntl;
+#[cfg(any(windows, kani))]
+mod handle_wire;
 #[cfg(windows)]
 pub(crate) mod iocp;
 #[cfg(kqueue)]
@@ -273,6 +275,12 @@ pub(crate) enum Attempt {
     /// Receive one UDP datagram without blocking.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     RecvMsg(RecvMsg),
+    /// Send owned descriptors over a Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    SendHandles(unix::rights::Send),
+    /// Receive owned descriptors over a Unix socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    RecvHandles(crate::net::RawHandleBuf),
     /// Accept one connection.
     Accept,
     /// Collect the result of a connect the driver started (`SO_ERROR`).
@@ -290,6 +298,10 @@ impl Attempt {
         match self {
             Self::Transfer(transfer, _) => transfer.direction(),
             Self::Vectored { direction, .. } => direction,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::SendHandles(_) => Direction::Write,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::RecvHandles(_) => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
             #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -638,6 +650,29 @@ pub(crate) enum Request<'a> {
     RecvMsg {
         target: Target<'a>,
         message: RecvMsg,
+    },
+    #[cfg(any(unix, windows))]
+    SendHandles {
+        target: Target<'a>,
+        #[cfg(unix)]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            expect(dead_code, reason = "this target has no handle send route")
+        )]
+        rights: unix::rights::Send,
+        #[cfg(windows)]
+        message: windows::handles::SendInput<'a>,
+    },
+    #[cfg(any(unix, windows))]
+    RecvHandles {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(windows, target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)),
+            expect(dead_code, reason = "this target has no rights receive route")
+        )]
+        buf: crate::net::RawHandleBuf,
+        #[cfg(windows)]
+        accept_sockets: bool,
     },
     SendZeroCopy {
         target: Target<'a>,
@@ -1012,6 +1047,22 @@ impl<'a> Request<'a> {
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
             #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::SendHandles { target, rights } => (target, Attempt::SendHandles(rights)),
+            #[cfg(all(
+                unix,
+                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+            ))]
+            Self::SendHandles { .. } => return None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            Self::RecvHandles { target, buf } => (target, Attempt::RecvHandles(buf)),
+            #[cfg(all(
+                unix,
+                not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))
+            ))]
+            Self::RecvHandles { .. } => return None,
+            #[cfg(windows)]
+            Self::SendHandles { .. } | Self::RecvHandles { .. } => return None,
             Self::Accept { target } => (target, Attempt::Accept),
             // A read like any other, of the signalfd.
             #[cfg(target_os = "linux")]
@@ -1080,6 +1131,10 @@ impl<'a> Request<'a> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            #[cfg(any(unix, windows))]
+            Self::SendHandles { .. } => SyscallOpKind::SendHandles,
+            #[cfg(any(unix, windows))]
+            Self::RecvHandles { .. } => SyscallOpKind::RecvHandles,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::AcceptMultishot { .. } => SyscallOpKind::AcceptMultishot,

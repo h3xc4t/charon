@@ -29,9 +29,10 @@ pinning tests yet; until it lands, its route is refused as described.
 | A copying send in place of `SendZeroCopy` where `SEND_ZC` is missing or unsupported by the socket family (`AF_UNIX`, `AF_CAN`, `AF_NETLINK`, `AF_ALG`) | T1 | P10 | Planned |
 | Degrading zero-copy packet socket rings (`AF_XDP` UMEM, `PACKET_MMAP`) to copying socket paths | T1 | P10 | Planned |
 | Operations that can wait on another party on the blocking pool (`Recv`, `Send`, `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles`, `Accept`, `Connect`, `Timeout`; reads and writes on pipes and all socket families) | T1 | P8 (a worker can block until the peer acts or the deadline passes; teardown waits for it) | Planned |
-| `RecvHandles` on macOS and Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window) | Planned |
-| `RecvHandles` on macOS (XNU) when a peer sends more `SCM_RIGHTS` descriptors than fit in `msg_control` | T1 | P10 (on truncation, XNU may leak excess received descriptors into the receiver's descriptor table instead of closing them cleanly) | Planned |
-| `RecvHandles` on Windows adopting a `DuplicateHandle`-transferred handle value sent over IPC | T2 | P1 (the caller vouches the IPC peer duplicated a valid unaliased handle into this process rather than forging or aliasing an existing handle value) | Planned |
+| `RecvHandles` on macOS kqueue, where `MSG_CMSG_CLOEXEC` is missing (Q13) | T1 | P10 (setting `FD_CLOEXEC` via `fcntl` after `recvmsg` leaves a concurrent `fork`+`exec` inheritance window; on control truncation XNU may leave excess descriptors open in the receiver) | `Quirks::RECV_HANDLES_LATE_CLOEXEC`; both sides tested on macOS arm64 |
+| `RecvHandles` on Solaris/illumos, where `MSG_CMSG_CLOEXEC` is missing | T1 | P10 (as Q13) | Planned with their readiness backends |
+| Winsock socket transfer (Q14) | T1 | P10 (a copy can be inherited before adoption or stranded after an interrupted transfer) | `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` on both engines |
+| Windows `RecvHandles` | T2 | P1 (the caller vouches for exclusive framing, fresh receiver-owned handles and authentic provider records) | `WinHandleReceive::new` for ordinary handles; `WinHandleReceive::with_sockets` for Q14 |
 | Rings over 32768 entries, clamped by the kernel | T1 | P10 (a parameter substituted) | Planned |
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
@@ -564,8 +565,7 @@ it supports (`docs/sockets.md`):
 
 ### Cross-process handle and buffer transfers
 
-`SendHandles` and `RecvHandles` (`docs/sockets.md`; planned,
-unexecuted and unverified by test here):
+See the [socket catalogue](sockets.md) for the current routes.
 
 - **Linux `SCM_RIGHTS` and `io_uring` bounds:** `SCM_MAX_FD` caps each
   message at 253 descriptors; `AF_UNIX` `SOCK_STREAM` requires at least
@@ -573,23 +573,32 @@ unexecuted and unverified by test here):
   not carry `SCM_RIGHTS` (`Unsupported` or `InvalidInput`); and `io_uring`
   enforces fd/GC rules against passing `io_uring` ring fds or fixed-file
   indices inside `SCM_RIGHTS` (`InvalidInput`).
-- **Receiver descriptor limits:** receiving `SCM_RIGHTS` past
-  `RLIMIT_NOFILE` / `fs.file-max` reports `LimitReached` (and truncates
-  or fails without adopting forged fds).
+- **Truncated descriptor results:** Linux io_uring and epoll and FreeBSD kqueue
+  close every descriptor delivered with a truncated receipt. The
+  `truncated_rights_close_every_delivered_copy` test verifies that no
+  received copy keeps the peer open. With two descriptors queued and one
+  entry free under `RLIMIT_NOFILE`, Linux delivers a truncated receipt.
+  FreeBSD consumes the datagram and reports `EMFILE`; the completion
+  reports `LimitReached` with `FailureEffect::Uncertain`. The
+  `rights_at_descriptor_limit` test checks both outcomes and cleanup.
+  A full system file table (`fs.file-max`, `ENFILE`) does not bound a
+  receipt: it adds descriptors to files that already exist, so every
+  right arrives (`rights_at_system_file_limit`, Linux 6.1, io_uring and
+  epoll). The process descriptor `SO_PASSPIDFD` allocates at receipt
+  is unverified at that limit. Both Linux
+  routes close process descriptors attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`
-  races a concurrent `fork`+`exec` (planned T1 opt-in).
+  races a concurrent `fork`+`exec`. See Q13 for macOS; Solaris and
+  illumos wait for their readiness backends.
 - **XNU `msg_control` truncation (macOS):** sending more `SCM_RIGHTS`
   descriptors than fit in the receiver's control buffer can leak excess
   descriptors into the receiver's descriptor table instead of closing
-  them (planned T1 opt-in).
-- **Windows `AF_UNIX` has no `SCM_RIGHTS`:** `WSADuplicateSocketW`
-  requires the target PID and creates a fresh socket via
-  `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)` (Native);
-  `DuplicateHandle` requires an open target process handle with
-  `PROCESS_DUP_HANDLE`, and adopting a raw handle value sent by an IPC
-  peer requires a T2 `unsafe` vouch; handles already bound to IOCP
-  cannot be cleanly detached on the sender.
+  them. Q13 covers this effect too.
+- **Windows handles and sockets:** `WinHandleReceive` binds a T2
+  ownership vouch to the registered transport. Winsock socket transfer
+  also requires Q14.
+  [Socket catalogue](sockets.md#5-cross-process-handle-descriptor-and-buffer-transfer-sendhandles-recvhandles)
 - **Shared buffer views (`HandleSource`):** zero-copy cross-process
   buffers pass as `HandleSource` and are viewed via `MemMap` into
   `KernelOnly` (Native), write+shrink-sealed `ReadOnly` (Native), or `vm::Vouch` (T2 `unsafe`), never as safe
@@ -777,3 +786,47 @@ linked submissions too (`a_linked_path_connect_needs_q12`, io_uring). Both
 sides are tested on Linux io_uring and epoll and on FreeBSD and macOS arm64
 kqueue (`unix_domain::a_path_connect_needs_q12`). Linux tests abstract-name
 connect without the flag (`an_abstract_name_connects_without_q12`).
+
+## Q13: macOS marks received descriptors close-on-exec after `recvmsg`
+
+macOS has no `MSG_CMSG_CLOEXEC`. Descriptors from an `SCM_RIGHTS` record
+arrive inheritable, and a concurrent `fork` + `exec` in another thread
+can pass them to a child before `fcntl(FD_CLOEXEC)` runs (P10). When a
+peer sends more descriptors than fit in the control buffer, XNU may also
+leave the excess open in the receiver, where the engine cannot see or
+close them.
+
+| Choice | Behaviour | Cost |
+|---|---|---|
+| Refuse (default) | macOS kqueue declines `RecvHandles` before reading: `Unsupported`, the queued message and its descriptors untouched; `Engine::supports` reports false | Receive descriptors outside the engine |
+| `Quirks::RECV_HANDLES_LATE_CLOEXEC` | `recvmsg` without `MSG_CMSG_CLOEXEC`, then `FD_CLOEXEC` on every delivered descriptor; a failed mark turns the receipt into `Truncated` and closes all of them | The inheritance window above, and possible excess descriptors on control truncation |
+
+The gate is in the engine, before any primary sees the request, and
+covers linked submissions. `EMFILE` and `ENFILE` report an unknown
+effect, as on FreeBSD. Other systems receive atomically and ignore the
+flag; the Linux and FreeBSD receive tests run with it set.
+`receive_without_q13_refuses_before_reading` and the receive tests under
+`each_q13` cover both sides on macOS arm64 kqueue in debug and release.
+`q13_truncation_closes_every_reported_descriptor` compares the engine's
+descriptor count with direct `recvmsg` in an isolated child. Excess
+copies that XNU omits from the buffer stay bounded to that child.
+The inheritance window is a race and has no deterministic test.
+
+## Q14: Winsock socket transfer can leave an inheritable or open copy
+
+`WSADuplicateSocketW` creates a copy in the target process. Windows Server
+2025 x64 and Windows 11 ARM64 kept it inheritable after `WSASocketW`
+despite the requested no-inheritance flag. IOCP clears inheritance as
+soon as it adopts the socket. A concurrent process launch can still
+inherit it before that clear. The sender has no documented provider
+operation to close an undisclosed socket copy after an interrupted send.
+
+| Choice | Behaviour |
+|---|---|
+| Refuse (default) | A send containing sockets or a socket-capable receive returns `Unsupported` before touching the stream. Ordinary handles still transfer. |
+| `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK` | Transfer provider records with `WSADuplicateSocketW`. An undisclosed provider copy after an interrupted send reports `Uncertain`. It can stay open until the target process exits. |
+
+Both settings run in the Windows ARM64 two-process fixture
+`iocp_socket_transfer_requires_q14_and_preserves_mixed_order`. It checks
+intact refusal, source ordering, clearing inheritance at adoption and
+datagram delivery through the received socket.

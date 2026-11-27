@@ -26,6 +26,7 @@ use super::{RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
+pub(crate) mod handles;
 pub(crate) mod message;
 use crate::slab::PageSize;
 
@@ -212,8 +213,8 @@ pub(crate) fn classify(
     Ok(ResourceKind::Sequential)
 }
 
-/// A pipe, an IP UDP socket, or an IP stream socket classified by
-/// `SO_ACCEPTCONN`. Other sockets are `Unsupported`.
+/// Classifies a pipe, IP UDP socket, IP stream or connected `AF_UNIX`
+/// stream. Only IP streams can be registered as listeners.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     use windows_sys::Win32::Networking::WinSock::{
         SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, WSAENOTSOCK,
@@ -229,7 +230,9 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
         Err(error) => return Err(error),
     }
     if !ip_stream(handle) {
-        return Err(Error::new(ErrorKind::Unsupported));
+        return handles::peer_pid(handle)
+            .map(|_| ResourceKind::Sequential)
+            .map_err(|_| Error::new(ErrorKind::Unsupported));
     }
     if socket_option(handle, SO_ACCEPTCONN)? != 0 {
         return Ok(ResourceKind::Listener);
@@ -614,6 +617,8 @@ pub(crate) fn perform_blocking(
         | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
         | Request::SendMsgZeroCopy { .. }
+        | Request::SendHandles { .. }
+        | Request::RecvHandles { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -742,27 +747,9 @@ fn ip_socket_domain(
     kind: i32,
     protocol: Option<i32>,
 ) -> Option<crate::op::SocketDomain> {
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, SO_PROTOCOL_INFOW, SOL_SOCKET, WSAPROTOCOL_INFOW, getsockopt,
-    };
-    let mut info = WSAPROTOCOL_INFOW::default();
-    let Ok(mut len) = i32::try_from(size_of::<WSAPROTOCOL_INFOW>()) else { return None };
-    // SAFETY: the handle is valid for the duration of the borrow; `info`
-    // and `len` are writable for the call, and `len` is `info`'s size.
-    let result = unsafe {
-        getsockopt(
-            handle.as_raw_handle().addr(),
-            SOL_SOCKET,
-            SO_PROTOCOL_INFOW,
-            (&raw mut info).cast(),
-            &raw mut len,
-        )
-    };
-    if result != 0
-        || usize::try_from(len).ok() != Some(size_of::<WSAPROTOCOL_INFOW>())
-        || info.iSocketType != kind
-        || protocol.is_some_and(|protocol| protocol != info.iProtocol)
-    {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let info = socket_protocol(handle).ok()?;
+    if info.iSocketType != kind || protocol.is_some_and(|protocol| protocol != info.iProtocol) {
         return None;
     }
     if info.iAddressFamily == i32::from(AF_INET) {
@@ -772,6 +759,36 @@ fn ip_socket_domain(
     } else {
         None
     }
+}
+
+fn socket_protocol(
+    handle: BorrowedHandle<'_>,
+) -> Result<windows_sys::Win32::Networking::WinSock::WSAPROTOCOL_INFOW, Error> {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_PROTOCOL_INFOW, SOL_SOCKET, WSAGetLastError, WSAPROTOCOL_INFOW, getsockopt,
+    };
+    let mut info = WSAPROTOCOL_INFOW::default();
+    let mut len =
+        i32::try_from(size_of::<WSAPROTOCOL_INFOW>()).map_err(|_| Error::new(ErrorKind::Other))?;
+    // SAFETY: the handle is valid for the duration of the borrow; the
+    // outputs are writable and len is the buffer size.
+    let result = unsafe {
+        getsockopt(
+            handle.as_raw_handle().addr(),
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            (&raw mut info).cast(),
+            &raw mut len,
+        )
+    };
+    if result != 0 {
+        // SAFETY: reads thread-local state only.
+        return Err(Error::from_win32(unsafe { WSAGetLastError() }.cast_unsigned()));
+    }
+    if usize::try_from(len).ok() != Some(size_of::<WSAPROTOCOL_INFOW>()) {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    Ok(info)
 }
 
 /// A socket address in Winsock's layout, and its length.

@@ -201,6 +201,32 @@ bitflags! {
         /// it. No effect on Windows, which connects no Unix-domain socket
         /// yet.
         const UNIX_PATH_CONNECT_MAY_BLOCK = 1 << 10;
+
+        /// Q13: received descriptors may be marked close-on-exec only after
+        /// `recvmsg` returns (`docs/quirks.md`).
+        ///
+        /// macOS has no `MSG_CMSG_CLOEXEC`, so descriptors arrive without
+        /// `FD_CLOEXEC` and a concurrent `fork` + `exec` can inherit them
+        /// before `fcntl` marks them. A peer that sends more descriptors
+        /// than fit in the control buffer may also leave the excess open in
+        /// this process. Every received descriptor is promised close-on-exec
+        /// (P10), so by default
+        /// [`RecvHandles`](crate::op::SyscallOp::RecvHandles) is refused on
+        /// macOS with
+        /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported)
+        /// before any message is read.
+        ///
+        /// With this flag macOS kqueue receives descriptors and marks each
+        /// one close-on-exec straight after `recvmsg`. If marking fails,
+        /// the receipt is truncated and every delivered descriptor closed.
+        /// No effect on other systems, which receive atomically.
+        const RECV_HANDLES_LATE_CLOEXEC = 1 << 11;
+
+        /// **Q14, Winsock socket transfer.** Winsock can create an
+        /// inheritable socket in the receiver before it adopts the copy.
+        /// A failed transfer can strand the copy until that process exits.
+        /// No effect on ordinary handles or other systems.
+        const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
     }
 }
 

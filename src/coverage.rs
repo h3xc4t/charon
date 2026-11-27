@@ -213,6 +213,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SendMsg,
             K::SendZeroCopy,
             K::SendMsgZeroCopy,
+            K::SendHandles,
+            K::RecvHandles,
             K::Socket,
             K::Accept,
             K::AcceptMultishot,
@@ -234,21 +236,32 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
             K::RawUringCmd,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::SignalWait]))
-        }
+        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[
+            K::Send,
+            K::SendMsg,
+            K::RecvMsg,
+            K::SendHandles,
+            K::RecvHandles,
+            K::SignalWait,
+        ])),
         // FreeBSD supplies the datagram and vnode routes.
         // The driver gates them on other BSD targets.
         (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
             K::RecvMsg,
+            K::SendHandles,
+            K::RecvHandles,
             K::SignalWait,
             K::WatchVnode,
         ])),
-        (Backend::DarwinKqueue, Os::Apple) => {
-            READINESS.union(KindSet::of(&[K::Send, K::SendMsg, K::RecvMsg, K::WatchVnode]))
-        }
+        (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
+            K::Send,
+            K::SendMsg,
+            K::RecvMsg,
+            K::SendHandles,
+            K::WatchVnode,
+        ])),
         // `SignalWait` for Ctrl-Break, which is always delivered; Ctrl-C,
         // which can be disabled unseen, needs Q4, and the ending events Q3.
         // `ResolveDns` through `GetAddrInfoExW`, which can pend and discard results on cancellation.
@@ -263,6 +276,8 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Send,
             K::SendMsg,
             K::RecvMsg,
+            K::SendHandles,
+            K::RecvHandles,
             K::Accept,
             K::Connect,
             K::Shutdown,
@@ -374,11 +389,12 @@ const fn mechanism_absent(kind: SyscallOpKind, backend: Backend, os: Os) -> bool
 /// take one without the risk of blocking (Q2, `docs/quirks.md`); the pool
 /// can resolve a name, but the resolver may wait without bound (Q5); the
 /// pool of the kqueue systems can allow access to a reservation, but not
-/// map its pages so that a shortage fails the commit (Q6).
+/// map its pages so that a shortage fails the commit (Q6); Apple's kqueue
+/// can receive descriptors, but not atomically close-on-exec (Q13).
 const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bool {
     matches!(
         (kind, backend),
-        (SyscallOpKind::SignalWait, Backend::DarwinKqueue)
+        (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
         || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
@@ -441,12 +457,19 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // the resolver may wait without bound (P8). Windows resolves
         // natively on IOCP; its pool does not resolve (planned below).
         // Q12: look a Unix-domain connect's path up on the engine thread
-        // (P6); Windows connects no Unix-domain socket yet.
+        // (P6); Windows connects no Unix-domain socket yet. Q13: mark
+        // received descriptors close-on-exec after `recvmsg` on macOS (P10).
         (K::SendZeroCopy | K::SendMsgZeroCopy, B::LinuxIoUring)
         | (K::SignalWait, B::DarwinKqueue | B::WinIocp)
+        | (K::RecvHandles, B::DarwinKqueue)
         | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
         }
+        // Q14: Winsock transfer can temporarily create an inheritable
+        // socket and strand it after an interrupted transfer (P10).
+        (K::SendHandles, B::WinIocp) => Some(built(OptInTier::T1)),
+        // A peer-supplied Windows handle value needs an ownership vouch.
+        (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
         // Q6: a commit that only allows access, its pages coming on first
         // touch (P10); built on the Unix pool (Linux's default populates).
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
@@ -752,6 +775,10 @@ mod tests {
         assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
         assert_eq!(
             cell(K::SignalWait, B::DarwinKqueue, Os::Apple),
+            Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
+        );
+        assert_eq!(
+            cell(K::RecvHandles, B::DarwinKqueue, Os::Apple),
             Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
         );
         assert_eq!(

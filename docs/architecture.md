@@ -111,6 +111,32 @@ Each slot also holds the native header and bounded control storage.
 The ring verifies a retained descriptor before staging it and checks
 the completion cookie before reading a receive's returned metadata.
 
+For `SendHandles`, the engine slot owns the source descriptors until
+terminal completion. Readiness drivers retain the transport separately and
+send one marker byte with a bounded `SCM_RIGHTS` record. The kernel creates
+copies for the peer. The completion returns the sender's originals.
+`SyscallOp::send_handle_range` duplicates a borrowed `HandleSource`
+descriptor and returns the checked extent for caller framing.
+`RecvHandles` publishes through a caller-owned reusable slot. The readiness driver
+drains all delivered control records into owned descriptors and closes
+them on truncation before publishing the terminal event. On macOS the
+engine declines the receive before any driver sees it unless
+`Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) is set; the driver then marks each
+descriptor close-on-exec after `recvmsg`. io_uring stages
+the header, marker and ancillary bytes in the operation slot. It retains
+the transport until the terminal CQE and matches the generation before
+publishing the output.
+
+Windows IOCP uses a registered, connected `AF_UNIX` stream. The sender
+checks the peer PID against the retained process. Ordinary handles are
+duplicated as non-inheritable. Winsock provider records require Q14,
+which accepts an inheritance window and the risk of stranded copies.
+Each slot owns a stable bounded frame across short reads and writes.
+A failed send rolls back undisclosed ordinary copies. Partial frames
+and outstanding provider copies report an uncertain effect. The
+target-bound `WinHandleReceive` vouches for fresh receiver-owned handles
+and, with sockets, authentic provider records (T2).
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per

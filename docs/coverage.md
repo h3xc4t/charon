@@ -47,6 +47,8 @@ macOS and FreeBSD.
 
 The `Connect` T1 on io_uring, epoll and kqueue is Q12 and covers only a
 Unix-domain path; IP addresses and abstract names connect without it.
+The `RecvHandles` T1 on macOS kqueue is Q13, which marks received
+descriptors close-on-exec after `recvmsg`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
@@ -90,6 +92,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
 | `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
+| `SendHandles` | – | – | N | N | – | – | N | N | – | – | N T1 | – |
+| `RecvHandles` | – | – | N | N | – | – | R T1 | N | – | – | N T2 | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
@@ -346,12 +350,8 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  dedicated planned operations (`docs/sockets.md`) lowering
-  to `IORING_OP_SENDMSG`/`IORING_OP_RECVMSG` (`SCM_RIGHTS` +
-  `MSG_CMSG_CLOEXEC`) on `LinuxIoUring`, non-blocking `sendmsg`/`recvmsg`
-  on Unix readiness primaries, and `WSADuplicateSocketW`/`DuplicateHandle`
-  over IOCP IPC on Windows (joining `SyscallOpKind`, `OP_BACKEND_TABLE`
-  and the matrix above when built).
+  see the matrix and [socket catalogue](sockets.md) for Unix routes.
+  Windows handle transfer over IOCP is planned.
 - **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
   (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
   Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).

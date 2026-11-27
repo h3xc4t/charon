@@ -1127,6 +1127,8 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::RecvMsg { .. }
         | Done::SendZeroCopy(_)
         | Done::SendMsgZeroCopy(_)
+        | Done::SendHandles(_)
+        | Done::RecvHandles(_)
         | Done::Connect
         | Done::Bind
         | Done::Listen
@@ -3856,6 +3858,8 @@ pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap,
 mod copies;
 #[cfg(target_os = "freebsd")]
 mod copy_file_range;
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+mod handle_messages;
 mod handoffs;
 #[cfg(charon_hazmat)]
 mod hazmat;
@@ -3928,6 +3932,10 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (readiness
                         && kind == K::RecvMsg
                         && cfg!(any(target_os = "freebsd", target_os = "macos")))
+                    || (readiness
+                        && kind == K::SendHandles
+                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                    || (readiness && kind == K::RecvHandles && cfg!(target_os = "freebsd"))
                     || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")

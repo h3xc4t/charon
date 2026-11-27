@@ -147,9 +147,9 @@ refuse the operation intact.
     `Listener` once listening), `Datagram`/`SeqPacket`/`Raw`/`Rdm`
     sockets as `Datagram` (or `Listener` for listening `SeqPacket`). On
     Windows `OwnedDescriptor` holds an `OwnedHandle` or an `OwnedSocket`,
-    so a registered socket closes with `closesocket`; Windows registers
-    IPv4 and IPv6 stream sockets only and refuses any other socket with
-    `Unsupported`. Blocking-mode
+    so a registered socket closes with `closesocket`. Windows registers
+    IPv4 and IPv6 UDP and TCP sockets and connected `AF_UNIX` streams.
+    Other socket families are refused with `Unsupported`. Blocking-mode
     tracking (`docs/quirks.md`, Q8) applies across all socket families.
   - Non-socket interfaces for raw Layer-2 (`/dev/bpf*` on BSDs/macOS,
     `Netmap` on FreeBSD, STREAMS `DLPI` on Solaris/illumos) are never
@@ -159,8 +159,39 @@ refuse the operation intact.
 
 ## 5. Cross-process handle, descriptor and buffer transfer (`SendHandles`, `RecvHandles`)
 
-Planned cross-process transfer of OS handles/descriptors and
-`HandleSource`-backed buffers across processes.
+On Linux io_uring and epoll, FreeBSD kqueue and macOS kqueue
+(deployment target 11 or newer), `SendHandles` sends one caller-supplied marker byte and
+copies of up to `MAX_HANDLES` descriptors over a connected Unix stream
+or datagram socket. The engine keeps the originals open and returns
+them on every terminal outcome. Closing the originals after success
+makes the transfer a move at the application level.
+`RecvHandles` consumes one marker byte on Linux io_uring and epoll and
+FreeBSD kqueue, and uses `MSG_CMSG_CLOEXEC` to adopt descriptors atomically.
+macOS kqueue (deployment target 11 or newer) refuses reception before
+reading unless `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13) accepts marking
+each descriptor close-on-exec after `recvmsg`; a failed mark truncates
+the receipt.
+`HandleBuf::take` returns the receipt. A truncated message reports the
+marker if present and closes all descriptors delivered with it. An
+empty datagram or end of stream returns `NoMarker` and keeps no
+descriptors.
+
+On Windows, IOCP sends ordinary handles as non-inheritable copies into
+a retained peer process. The caller keeps a handle to the intended
+process while establishing the connection, with `PROCESS_DUP_HANDLE`
+and query access. The caller keeps each direction of the
+registered `AF_UNIX` stream exclusively framed. `WinHandleReceive::new`
+is unsafe because the peer controls the values in the frame. It binds
+the ownership vouch to the selected transport. A zero-byte failure
+rolls back ordinary copies the peer never saw. Treat an uncertain
+partial frame as a failed session and close the transport.
+
+Socket sources require `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`
+(Q14) on both engines and a `WinHandleReceive::with_sockets` vouch.
+The sender uses `WSADuplicateSocketW`, and the receiver adopts the
+provider record with `WSASocketW` and clears inheritance. The copy
+can be inherited before that clear or stay open in the receiver
+process after an interrupted transfer.
 
 - **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
   - Distinct from `Transfer` (intra-process byte movement),
@@ -177,21 +208,24 @@ Planned cross-process transfer of OS handles/descriptors and
 
 | OS | Transport & mechanism | Async path | Close-on-exec & truncation | Cross-process buffer backing (`HandleSource`) | Tier 3 / OS limits & quirks |
 |---|---|---|---|---|---|
-| **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | Native `io_uring` `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG`; `epoll` readiness + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
+| **Linux** | `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) `sendmsg`/`recvmsg` with `SCM_RIGHTS` | io_uring `SENDMSG`/`RECVMSG`; epoll with non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `memfd_create` (with optional seals), `dma-buf`, `shm_open`/tmpfs | Tier 3 pull: `pidfd_getfd(2)` (`PTRACE_MODE_ATTACH_REALCREDS`); `SCM_MAX_FD` (253) per message; ≥1 payload byte on `SOCK_STREAM`; `io_uring` fd/GC restrictions; `IORING_OP_SENDMSG_ZC` does not carry `SCM_RIGHTS` |
 | **FreeBSD** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open(SHM_ANON)`, `memfd_create`, regular files | Capsicum capability rights travel with the passed fd |
 | **OpenBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` (also `MSG_CMSG_CLOFORK`) | `shm_mkstemp`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **NetBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
 | **DragonFlyBSD** | `AF_UNIX` `SCM_RIGHTS` | Planned `kqueue` + non-blocking `sendmsg`/`recvmsg` | Atomic `MSG_CMSG_CLOEXEC` | `shm_open`, regular files | Same `AF_UNIX` payload and `SCM_MAX_FD` bounds |
-| **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk); XNU `msg_control` truncation can leak excess fds into receiver fd table (T1 quirk / bounded buffer) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
-| **Windows** | `AF_UNIX` has **no `SCM_RIGHTS`**. (1) Sockets: `WSADuplicateSocketW` (needs target PID) -> `WSAPROTOCOL_INFOW` bytes over IPC (`AF_UNIX` stream or named pipe) -> `WSASocketW(FROM_PROTOCOL_INFO, ..., WSA_FLAG_NO_HANDLE_INHERIT)`. (2) General handles / section handles: `DuplicateHandle(..., bInheritHandle = FALSE)` (needs target handle with `PROCESS_DUP_HANDLE`) + raw handle value over IPC | `WinIocp` over the IPC channel (`AF_UNIX` stream or named pipe) | `WSA_FLAG_NO_HANDLE_INHERIT` / `bInheritHandle = FALSE`; `DuplicateHandle` receiver adoption is a **T2 (`unsafe`) trust boundary** (peer sends a raw handle integer rather than kernel allocating a fresh fd) | `CreateFileMappingW` file-mapping section handles, regular files | `Engine::unregister` and `Engine::detach` remove the IOCP association before the handle leaves the engine |
+| **macOS** | `AF_UNIX` `SCM_RIGHTS` | `kqueue` send; receive refused unless Q13 is set | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`; accepted by `Quirks::RECV_HANDLES_LATE_CLOEXEC`); XNU `msg_control` truncation can leak excess fds into the receiver's fd table (same opt-in) | `shm_open`, regular files | Tier 3 native IPC: Mach port rights and out-of-line memory descriptors (`MACH_MSG_OOL_DESCRIPTOR`) |
+| **Windows** | Connected `AF_UNIX` stream with a bounded frame; `DuplicateHandle` and Q14 `WSADuplicateSocketW` | IOCP on registered overlapped streams | Ordinary copies are non-inheritable; socket copies are marked after receipt. Adoption requires a T2 vouch | `send_handle_range_to_process` prepares a file or section handle with a checked caller-framed extent | Detach source handles and sockets from their completion port before transferring them |
 | **Solaris & illumos** | `AF_UNIX` `SCM_RIGHTS` | Planned `SolarisEventPorts` / `SolarisDevPoll` + non-blocking `sendmsg`/`recvmsg` | **No `MSG_CMSG_CLOEXEC`** (post-`recvmsg` `fcntl(FD_CLOEXEC)` races concurrent `fork`+`exec`: T1 quirk) | `shm_open`, regular files | Same `AF_UNIX` payload bounds |
 
 - **Buffer and ownership contract:**
   - Plain `Heap`, anonymous `SlabSlice` and `VmSlice<ReadWrite>` buffers
     have no OS object handle and travel only by copying bytes inside the
-    IPC payload. Zero-copy cross-process buffer sharing takes a
-    `HandleSource` alongside caller-framed `(offset, len)`
-    payload metadata.
+    IPC payload. On Unix, `SyscallOp::send_handle_range` prepares one
+    descriptor message from a borrowed `HandleSource`. It duplicates the
+    descriptor, leaves the source open and returns `(offset, len)` as two
+    `u64` values for caller framing. Windows uses
+    `SyscallOp::send_handle_range_to_process` with the explicit process
+    handle. The peer must validate the extent before mapping.
   - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
     preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
     heap allocation). To view a received memory handle's bytes, the
