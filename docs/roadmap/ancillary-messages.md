@@ -67,11 +67,10 @@ socket.
 
 ## Windows IOCP baseline
 
-The Windows 11 arm64 engine passed 237 library tests in debug, with one
-storage-fixture test ignored. The guest rebooted during release compilation;
-the arm64 release run remains open. Windows Server 2025 x64 (build 26100)
-passed 237 library tests in debug and release, with the resolver test that
-needs an unanswering server ignored.
+The Windows 11 arm64 engine (build 26200) passed 237 library tests in
+debug and release, with one storage fixture ignored. Windows Server 2025
+x64 (build 26100) passed 237 library tests in both profiles, with one
+resolver fixture ignored.
 [Native verification](https://github.com/h3xc4t/charon/pull/42)
 
 On Windows 11 Pro ARM64 build 26200, `WSASendMsg` completed
