@@ -580,7 +580,11 @@ See the [socket catalogue](sockets.md) for the current routes.
   FreeBSD consumes the datagram and reports `EMFILE`; the completion
   reports `LimitReached` with `FailureEffect::Uncertain`. The
   `rights_at_descriptor_limit` test checks both outcomes and cleanup.
-  The system-wide `fs.file-max` limit remains unverified. Both Linux
+  A full system file table (`fs.file-max`, `ENFILE`) does not bound a
+  receipt: it adds descriptors to files that already exist, so every
+  right arrives (`rights_at_system_file_limit`, Linux 6.1, io_uring and
+  epoll). The process descriptor `SO_PASSPIDFD` allocates at receipt
+  is unverified at that limit. Both Linux
   routes close process descriptors attached by `SO_PASSPIDFD`.
 - **Missing `MSG_CMSG_CLOEXEC` (macOS, Solaris, illumos):** those systems
   lack atomic close-on-exec on `recvmsg`, so a post-hoc `fcntl(FD_CLOEXEC)`

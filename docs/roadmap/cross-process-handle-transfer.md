@@ -17,7 +17,9 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] Verify cleanup under `RLIMIT_NOFILE` on Linux and FreeBSD. Preserve
   the truncation receipt on Linux and the kernel error and uncertain
   effect on FreeBSD.
-- [ ] Verify the system-wide descriptor limit on a disposable kernel.
+- [x] Verify the system-wide descriptor limit on a disposable kernel
+  (`rights_at_system_file_limit`, Linux 6.1). `SO_PASSPIDFD` at that
+  limit needs Linux 6.5 or later and remains unverified.
 - [x] On macOS, add the T1 opt-in for setting `FD_CLOEXEC` after
   receipt (`Quirks::RECV_HANDLES_LATE_CLOEXEC`, Q13). Cross-checked for
   macOS; the native macOS run of both settings is pending.

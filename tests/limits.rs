@@ -82,6 +82,14 @@ mod linux {
     const SLACK: u64 = 8 << 20;
 
     pub(super) fn run() {
+        // Needs `fs.file-max` lowered by root and an unprivileged run: the
+        // limit does not apply with `CAP_SYS_ADMIN`.
+        if std::env::var_os("CHARON_TEST_SYSTEM_FILE_LIMIT").is_some() {
+            for (name, backends) in PRIMARIES.into_iter().take(2) {
+                super::unix::rights_at_system_file_limit(name, backends);
+            }
+            return;
+        }
         for (name, backends) in PRIMARIES {
             for transfer in Transfer::ALL {
                 let fate = fate_in_child(backends, transfer, false);
@@ -1151,6 +1159,61 @@ mod unix {
         })
         .expect("engine");
         println!("limits: rights at the descriptor limit on {name} ... ok");
+    }
+
+    /// With the system's file table full (`ENFILE`) and descriptor numbers
+    /// to spare, a receipt still installs every right: it adds descriptors
+    /// to files that already exist and allocates no new file.
+    #[cfg(target_os = "linux")]
+    pub(super) fn rights_at_system_file_limit(name: &str, backends: BackendMask) {
+        use charon::net::{HandleBuf, HandleReceipt};
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::io::IoSlice;
+        use std::os::unix::net::UnixDatagram;
+
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+            let receiver = engine.register(receiver).expect("register receiver").id();
+            let (first, second) = UnixDatagram::pair().expect("passed sockets");
+            let rights = [first.as_fd(), second.as_fd()];
+            let mut control = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+            let mut control = SendAncillaryBuffer::new(&mut control);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+            let sent = rustix::net::sendmsg(
+                &sender,
+                &[IoSlice::new(b"s")],
+                &mut control,
+                SendFlags::DONTWAIT,
+            );
+            assert_eq!(sent.expect("queue two rights"), 1);
+            drop((first, second));
+            let packet = engine
+                .queue(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+                .expect("arm the receive before filling the file table");
+
+            let mut filler = Vec::new();
+            let error = loop {
+                match File::open("/dev/null") {
+                    Ok(file) => filler.push(file),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ENFILE),
+                "file table full, not RLIMIT_NOFILE"
+            );
+            let completion = engine.wait();
+            drop(filler);
+            let completion = completion.expect("wait").expect("terminal receive");
+            assert_eq!(completion.cookie, packet.cookie());
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+            core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b's', handles })
+                if handles.len() == 2);
+        })
+        .expect("engine");
+        println!("limits: rights at the system file limit on {name} ... ok");
     }
 
     fn path(text: &str) -> KernelPath {
