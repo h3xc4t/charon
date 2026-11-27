@@ -2876,6 +2876,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Uncounts a connection leaving the engine from the listener that
     /// counts it, if that listener is still registered.
+    /// `unregister` and `take_detached_contents` are the only paths that
+    /// remove a registration before the engine drops.
     #[cfg(target_os = "linux")]
     fn uncount(&mut self, load: &crate::sys::Load) {
         use crate::sys::Load;

@@ -590,10 +590,10 @@ fn reuseport_listener_publishes_registered_connections() {
         let load = load_test_map(2);
         map_u32(load.as_fd(), 1, Some(7));
         let config = Config::default()
-            .with_registered_files(6)
+            .with_registered_files(4)
             .with_backends(primary.union(BackendMask::BLOCKING_POOL));
         Engine::<Heap>::scope(&pcb, &config, |engine| {
-            exercise_load_counter(engine, sockarray.as_fd(), load.as_fd());
+            exercise_load_counter(&pcb, engine, sockarray.as_fd(), load.as_fd());
         })
         .expect("engine");
         assert_eq!(map_u32(load.as_fd(), 1, None), 0, "the end of the scope publishes 0");
@@ -602,6 +602,7 @@ fn reuseport_listener_publishes_registered_connections() {
 }
 
 fn exercise_load_counter(
+    pcb: &crate::process::ProcessControlBlock,
     engine: &mut crate::engine::Engine<'_, crate::buf::Heap>,
     sockarray: std::os::fd::BorrowedFd<'_>,
     load: std::os::fd::BorrowedFd<'_>,
@@ -680,7 +681,21 @@ fn exercise_load_counter(
         engine.register_reuseport_listener(second, sockarray, Some(load), 1).expect("reinsert");
     let (_client_c, c) = connect_to(engine, listener, address);
     engine.register_connection(c, listener).expect("count c");
-    assert_eq!(count(), 1);
+    let (_client_d, fourth) = connect_to(engine, listener, address);
+    let fourth = engine.register_connection(fourth, listener).expect("count d");
+    assert_eq!(count(), 2);
+
+    // A full table returns the connection uncounted.
+    let (filler, _peer) = std::os::unix::net::UnixStream::pair().expect("stream pair");
+    let filler = engine.register(filler).expect("fill the table");
+    let (_client_e, fifth) = connect_to(engine, listener, address);
+    let (error, _fifth) = engine.register_connection(fifth, listener).expect_err("table full");
+    assert_eq!(error.kind(), ErrorKind::Busy);
+    assert_eq!(count(), 2, "a refused connection is not counted");
+    drop(engine.unregister(filler).expect("unregister filler"));
+
+    drop(engine.detach(pcb, fourth).expect("detach d"));
+    assert_eq!(count(), 1, "detaching uncounts");
 }
 
 #[test]

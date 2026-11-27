@@ -256,7 +256,8 @@ overwritten. A refused registration leaves both maps unchanged.
 
 `reuseport_listener_publishes_registered_connections` checks those values
 through `BPF_MAP_LOOKUP_ELEM`, a refused occupied shard, a cancelled
-accept, a listener without a load map and a stale listener. It passed as
+accept, a full registration table, a detached connection, a listener
+without a load map and a stale listener. It passed as
 root on Linux 6.1 x86_64 with epoll and io_uring; without the final store
 of 0 it fails.
 Without a steering program, `SharedPort` uses the kernel hash.
