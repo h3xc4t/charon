@@ -1123,7 +1123,10 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::Write(_)
         | Done::Recv(_)
         | Done::Send(_)
+        | Done::SendMsg(_)
+        | Done::RecvMsg { .. }
         | Done::SendZeroCopy(_)
+        | Done::SendMsgZeroCopy(_)
         | Done::Connect
         | Done::Bind
         | Done::Listen
@@ -3333,6 +3336,12 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && kind == K::Send
                         && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
                     || (readiness
+                        && kind == K::SendMsg
+                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                    || (readiness
+                        && kind == K::RecvMsg
+                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
+                    || (readiness
                         && kind == K::SignalWait
                         && (!cfg!(target_vendor = "apple")
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
@@ -4194,3 +4203,6 @@ fn linux_refuses_a_vnode_watch_intact() {
         core::assert_matches!(rejected.op, SyscallOp::WatchVnode { events, .. } if events.is_all());
     });
 }
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+mod datagram_messages;

@@ -63,6 +63,7 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_COMPRESSION;
 use windows_sys::Win32::System::Threading::INFINITE;
 
+use super::windows::message;
 use super::windows::{
     AddressRoom, MAX_SCATTER_PAGES, check, eof_as_zero, fill_scatter_segments,
     issue_scatter_gather, last_error, split_offset,
@@ -320,6 +321,8 @@ pub(crate) struct Driver<'env> {
     segments: RawArray<SegmentList>,
     /// Socket addresses `AcceptEx` writes and `ConnectEx` reads, by slot.
     addresses: RawArray<AddressRoom>,
+    /// Winsock datagram metadata retained by slot through completion.
+    messages: RawArray<message::Room>,
     /// Accepts and connects in flight, by slot.
     socket_calls: BySlot<SocketCall>,
     /// Handles kept open for operations in flight, by engine slot.
@@ -521,6 +524,7 @@ impl<'env> Driver<'env> {
             overlapped: RawArray::new(capacity),
             segments: RawArray::new(capacity),
             addresses: RawArray::new(capacity),
+            messages: RawArray::new(capacity),
             socket_calls: BySlot::new(capacity),
             pending: BySlot::new(capacity),
             #[cfg(charon_hazmat)]
@@ -672,6 +676,43 @@ impl<'env> Driver<'env> {
             unsafe { super::windows::connect_ex(target.descriptor, address, room, entry) };
         if let Err(error) = started {
             self.fail_socket_call(cookie, error);
+        }
+        Start::Accepted
+    }
+
+    fn start_message(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        operation: message::Operation<'_>,
+    ) -> Start {
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Start::Declined;
+        };
+        let Some(domain) = message::udp_domain(target.descriptor) else {
+            return Start::Declined;
+        };
+        if let Err(error) = operation.check(domain) {
+            return Start::Rejected(error);
+        }
+        let index = usize_from(cookie.slot().value());
+        let (Some(entry), Some(room)) = (self.overlapped.get(index), self.messages.get(index))
+        else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        // SAFETY: the reserved slot is idle and the entry is in bounds.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: the slot's room, entry and payload remain valid through
+        // completion, and pending retains the associated socket.
+        let started = unsafe { operation.issue(target.descriptor, room, entry) };
+        if let Err(error) = started {
+            self.pending.remove(cookie);
+            self.ready.push_back(Event::new(cookie, Err(error)));
         }
         Start::Accepted
     }
@@ -968,6 +1009,28 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, Self::on_socket_call(call, &handle, status)));
             return;
         }
+        if cookie.kind() == Some(SyscallOpKind::RecvMsg)
+            && let Some(room) = self.messages.get(index)
+        {
+            let error = (status < 0).then(|| {
+                // SAFETY: a pure status conversion.
+                unsafe { RtlNtStatusToDosError(status) }
+            });
+            // SAFETY: this terminal packet returns ownership of the room.
+            let room = unsafe { &*room };
+            let transferred = entry.dwNumberOfBytesTransferred;
+            let event = match room.received(transferred, error) {
+                Ok((bytes, message)) => {
+                    Event { message: Some(message), ..Event::new(cookie, Ok(bytes)) }
+                }
+                Err(error) => {
+                    let moved = NonZeroU32::new(transferred).map_or(Moved::Nothing, Moved::Bytes);
+                    Event { moved, ..Event::new(cookie, Err(error)) }
+                }
+            };
+            out.push_back(event);
+            return;
+        }
         #[cfg(charon_hazmat)]
         if cookie.kind() == Some(SyscallOpKind::RawIoctl) {
             let bytes = entry.dwNumberOfBytesTransferred;
@@ -991,7 +1054,7 @@ impl<'env> Driver<'env> {
         // An aborted or failed transfer still reports what it moved.
         let moved =
             NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
-        out.push_back(Event { cookie, result, moved, more: false, buf_id: None });
+        out.push_back(Event { moved, ..Event::new(cookie, result) });
     }
 }
 
@@ -1011,6 +1074,8 @@ impl Drop for Driver<'_> {
             unsafe { self.overlapped.free() };
             // SAFETY: as above; only accepts and connects use it.
             unsafe { self.addresses.free() };
+            // SAFETY: no datagram operation is in flight.
+            unsafe { self.messages.free() };
             #[cfg(charon_hazmat)]
             if let Some(event) = self.control_event.take() {
                 drop(ManuallyDrop::into_inner(event));
@@ -1072,6 +1137,10 @@ impl DriverTrait for Driver<'_> {
             }
             #[cfg(charon_hazmat)]
             Request::DeviceIoControl { target, out } => self.start_device_control(cookie, target, out),
+            Request::SendMsg { target, ref message } => self.start_message(cookie, target, message::Operation::Send(message)),
+            Request::RecvMsg { target, ref message } => {
+                self.start_message(cookie, target, message::Operation::Receive(message))
+            }
             Request::Timeout { duration } => self.start_timer(cookie, duration),
             Request::Shutdown { target, how } => self.shutdown(cookie, target, how),
             Request::Accept { target } => self.start_accept(cookie, target),
@@ -1085,6 +1154,7 @@ impl DriverTrait for Driver<'_> {
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
             | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
             | Request::Fallocate { .. }
             | Request::Splice { .. }
             | Request::Tee { .. }

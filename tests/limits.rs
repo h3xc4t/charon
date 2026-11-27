@@ -58,7 +58,7 @@ mod linux {
     use charon::buf::{Heap, IoBuf, KernelSource};
     use charon::engine::{Config, Engine};
     use charon::error::ErrorKind;
-    use charon::op::{Allocation, Done, SyscallOp, SyscallOpKind, TerminalOutcome};
+    use charon::op::{Allocation, Done, FailureEffect, SyscallOp, SyscallOpKind, TerminalOutcome};
     use charon::quirks::Quirks;
     use charon::slab::{GranuleOrder, PageSize, Pinning, Slab, SlabSlice};
     use charon::state::KernelOnly;
@@ -113,6 +113,7 @@ mod linux {
         println!(
             "limits: zero-copy send and pinning at the locked-memory limit on io_uring ... ok"
         );
+        locked_message();
         map_table();
     }
 
@@ -570,6 +571,55 @@ mod linux {
             let _ticket = engine.submit(send(buf)).expect("submit");
             let done = engine.wait().expect("wait").expect("in flight");
             assert_eq!(done.outcome, TerminalOutcome::Completed(4096), "sends once allowed");
+        })
+        .expect("engine");
+    }
+
+    fn locked_message() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("receiver");
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        socket.set_nonblocking(true).expect("non-blocking");
+        let destination = Some(socket.local_addr().expect("address"));
+        let config = Config::default().with_capacity(4).with_backends(PRIMARIES[0].1);
+        Engine::<Heap>::scope(&PCB, &config, |engine| {
+            if !engine.supports(SyscallOpKind::SendMsgZeroCopy) {
+                println!("limits: zero-copy message opcode unavailable");
+                return;
+            }
+            let mut buf = IoBuf::new(Heap::new(4096));
+            buf.fill_from(&[7; 4096]);
+            let old = set_limit(libc::RLIMIT_MEMLOCK, 0);
+            let ticket = engine.submit(SyscallOp::SendMsgZeroCopy {
+                target: sender.as_fd().into(),
+                bufs: [buf].into_iter().collect(),
+                destination,
+                packet_info: None,
+            });
+            let result = ticket.map(|_| engine.wait());
+            set_limit(libc::RLIMIT_MEMLOCK, old);
+            let done = result.expect("submit").expect("wait").expect("in flight");
+            // Linux 6.8 can send without charging this operation, while
+            // newer kernels can refuse it with ENOMEM.
+            let mut incoming = [0; 4096];
+            match done.outcome {
+                TerminalOutcome::Completed(4096) => {
+                    assert_eq!(socket.recv(&mut incoming).expect("datagram"), 4096);
+                    assert_eq!(incoming, [7; 4096]);
+                }
+                TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                    if error.kind() == ErrorKind::OutOfMemory
+                        && error.os_code() == libc::ENOMEM => {}
+                outcome @ (TerminalOutcome::Completed(_)
+                | TerminalOutcome::Canceled(_)
+                | TerminalOutcome::Failed { .. }) => panic!("zero-copy message: {outcome:?}"),
+            }
+            core::assert_matches!(
+                done.done, Done::SendMsgZeroCopy(bufs)
+                    if bufs.first().expect("buffer").as_slice() == [7; 4096]
+            );
+            let nothing = socket.recv(&mut [0]).expect_err("no extra datagram");
+            assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
+            println!("limits: zero-copy message at the locked-memory limit on io_uring ... ok");
         })
         .expect("engine");
     }

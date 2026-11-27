@@ -196,6 +196,11 @@ past the end, and a metadata read
 one element past the buffer (reported as a dereference outside the
 allocation).
 
+`control_record_progress_and_bounds` covers UDP ancillary records in
+`sys::unix::message`. An accepted record fits the reported control
+bytes and advances by its aligned length, even if the final record lacks
+padding.
+
 ## Writing a proof
 
 - Put harnesses in a `#[cfg(kani)] mod proofs` at the end of the module, so

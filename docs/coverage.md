@@ -36,9 +36,10 @@ every system and exists only with the `rayon` feature; without it the
 pool takes its copies. `Engine::supports` answers from
 the same table (io_uring also asks its probe, so an old kernel shows less).
 
-Darwin kqueue supplies `Send` when the build targets macOS 11 or later.
-`Engine::supports` reports it as unavailable on builds targeting an
-older macOS deployment or another Apple OS. The BSD pool's `Fallocate`
+Darwin kqueue supplies `Send` and `SendMsg` when the build targets macOS 11 or later.
+`RecvMsg` is available on macOS, including older supported deployments.
+FreeBSD supplies both datagram message routes. Other BSD and Apple
+targets decline them. The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
@@ -83,9 +84,12 @@ allows, clamped) are in `docs/quirks.md` only.
 | `Bind` | N | N | P | – | – | N | – | – | N | N | – | P |
 | `Listen` | N | N | P | – | – | – | – | – | – | – | – | – |
 | `Send` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `SendMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Recv` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
+| `RecvMsg` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `RecvMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
 | `SendZeroCopy` | – | – | N T1 | R T1? | – | R T1? | R T1? | R T1? | R T1? | R T1? | P T1? | R T1? |
+| `SendMsgZeroCopy` | – | – | N T1 | – | – | – | – | – | – | – | – | – |
 | `RecvZeroCopy` | – | – | P | – | – | – | – | – | – | – | – | – |
 | `Shutdown` | – | – | N | – | – | N | – | – | N | N | N | P |
 | `Splice` | – | – | N | P | – | P | – | – | P | P | – | P |
@@ -115,17 +119,17 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `AsyncCancel`
 - `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
-- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`
-- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`
+- `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
+- `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
 - `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
-- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
+- `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
-- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `Recv`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
+- `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
 ## Inventory
@@ -157,7 +161,7 @@ it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
 
 <!-- uring:begin -->
-36 of 63 opcodes have a kind.
+39 of 63 opcodes have a kind.
 
 | # | Opcode | Does | Kind |
 |---|---|---|---|
@@ -170,8 +174,8 @@ without it.
 | 6 | `IORING_OP_POLL_ADD` | readiness wait | no kind yet |
 | 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | no kind yet |
 | 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | no kind yet |
-| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | no kind yet |
-| 10 | `IORING_OP_RECVMSG` | receive a message | no kind yet |
+| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | `SendMsg` |
+| 10 | `IORING_OP_RECVMSG` | receive a message | `RecvMsg` |
 | 11 | `IORING_OP_TIMEOUT` | timer | `Timeout` |
 | 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | no kind yet |
 | 13 | `IORING_OP_ACCEPT` | accept a connection | `Accept` |
@@ -209,7 +213,7 @@ without it.
 | 45 | `IORING_OP_SOCKET` | create a socket | `Socket` |
 | 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | `RawUringCmd` |
 | 47 | `IORING_OP_SEND_ZC` | zero-copy send | `SendZeroCopy` |
-| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | no kind yet |
+| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | `SendMsgZeroCopy` |
 | 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | no kind yet |
 | 50 | `IORING_OP_WAITID` | wait for a child process | no kind yet |
 | 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | `FutexWait` |
@@ -288,7 +292,8 @@ not operations.
 | `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
 | `WaitCommEvent` | no kind yet |
 | `WSARecvFrom`, `WSASendTo` | no kind yet |
-| `WSASendMsg` (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG` | no kind yet |
+| `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
+| `LPFN_WSARECVMSG` | `RecvMsg` |
 | `LPFN_DISCONNECTEX` | no kind yet |
 | `LPFN_TRANSMITPACKETS` | no kind yet |
 | `WSAIoctl` | no kind yet |
@@ -336,9 +341,7 @@ Full socket-family coverage (`docs/sockets.md`) wires the
 existing "no kind yet" message and control entries in the inventories
 above:
 
-- **Linux io_uring:** `IORING_OP_SENDMSG`, `IORING_OP_RECVMSG`,
-  `IORING_OP_SENDMSG_ZC`,
-  plus `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
+- **Linux:** `AF_XDP` UMEM/rings and `AF_PACKET` `PACKET_MMAP`.
 - **Windows (IOCP / RIO):** `WSARecvFrom`, `WSASendTo`, `WSASendMsg`
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.

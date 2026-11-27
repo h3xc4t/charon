@@ -27,6 +27,8 @@ use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
+use super::unix::message::{self, ring as udp};
+
 use rustix::io::Errno;
 use rustix::io_uring::{
     IoringAcceptFlags, IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags,
@@ -682,13 +684,15 @@ pub(crate) struct Driver<'env> {
     /// so it cannot live on the stack. Only shared references are taken;
     /// the kernel writes nothing back.
     timespecs: Box<[UnsafeCell<KernelTimespec>]>,
-    /// One connect address per engine slot, for the same reason: the
-    /// kernel copies it when it prepares the entry.
+    /// One native address per slot. Connect and sends read it. Message
+    /// receives write it and leave it live through the terminal CQE.
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
     /// One `iovec` array per engine slot for vectored I/O, kept alive for the
     /// lifetime of staged/linked/in-flight SQEs.
     iovecs: Box<[UnsafeCell<[iovec; MAX_IOV]>]>,
-    /// Directories held for in-flight path operations, by engine slot.
+    /// Stable message headers and metadata indexed by engine slot.
+    messages: Box<[udp::Slot]>,
+    /// Descriptors held for in-flight path and message operations.
     dirs: BySlot<Dirs>,
     /// Zero-copy sends whose result has arrived but whose release
     /// notification has not: the kernel may still read the buffer.
@@ -768,6 +772,7 @@ impl<'env> Driver<'env> {
                     )
                 })
                 .collect(),
+            messages: (0..capacity).map(|_| udp::Slot::new()).collect(),
             dirs: BySlot::new(usize_from(capacity)),
             sent: BySlot::new(usize_from(capacity)),
             unreleased: 0,
@@ -971,6 +976,39 @@ impl<'env> Driver<'env> {
                 // A vanished peer is an `EPIPE` result, never a signal.
                 sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
             }
+            Request::SendMsg { target, ref message } => {
+                dirs = [
+                    Some(self.prepare_message(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        udp::Message::Send(message),
+                    )?),
+                    None,
+                ];
+            }
+            Request::SendMsgZeroCopy { target, ref message } => {
+                dirs = [
+                    Some(self.prepare_message(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        udp::Message::SendZeroCopy(message),
+                    )?),
+                    None,
+                ];
+            }
+            Request::RecvMsg { target, ref message } => {
+                dirs = [
+                    Some(self.prepare_message(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        udp::Message::Receive(message),
+                    )?),
+                    None,
+                ];
+            }
             // `Inline` creates a socket with a setup, before anything sees it.
             Request::Socket { setup: Some(_), .. } => return Err(Start::Declined),
             Request::Socket { domain, kind, setup: None } => {
@@ -1113,6 +1151,54 @@ impl<'env> Driver<'env> {
             #[cfg(test)]
             fixed_vectored,
         })
+    }
+
+    fn prepare_message(
+        &self,
+        sqe: &mut io_uring_sqe,
+        cookie: CompletionCookie,
+        target: Target<'_>,
+        input: udp::Message<'_>,
+    ) -> Result<HeldDescriptor, Start> {
+        let descriptor = target.duplicate().map_err(Start::Rejected)?;
+        let fd = descriptor.borrow();
+        let buffers = match input {
+            udp::Message::Send(send) | udp::Message::SendZeroCopy(send) => {
+                message::check(fd, send).map_err(Start::Rejected)?;
+                sqe.opcode = if matches!(input, udp::Message::SendZeroCopy(_)) {
+                    IoringOp::SendmsgZc
+                } else {
+                    IoringOp::Sendmsg
+                };
+                sqe.op_flags.send_flags = rustix::net::SendFlags::NOSIGNAL;
+                send.bufs.as_ref()
+            }
+            udp::Message::Receive(recv) => {
+                message::udp_family(fd).map_err(Start::Rejected)?;
+                sqe.opcode = IoringOp::Recvmsg;
+                Some(&recv.bufs)
+            }
+        };
+        let (vectors, count) = if let Some(buffers) = buffers {
+            let (address, count) = self.write_iovecs(cookie, buffers)?;
+            (address.as_ptr().cast(), count)
+        } else {
+            (ptr::null_mut(), 0)
+        };
+        let index = usize_from(cookie.slot().value());
+        let (slot, name) = self
+            .messages
+            .get(index)
+            .zip(self.addresses.get(index))
+            .ok_or(Start::Rejected(Errno::BUSY.into()))?;
+        // SAFETY: prepare runs with the engine's reserved slot. It can be
+        // repeated only before the entry is handed to the kernel.
+        let address = unsafe { slot.stage(input, name.get().cast(), vectors, count) }
+            .map_err(|errno| Start::Rejected(errno.into()))?;
+        sqe.fd = fd.as_raw_fd();
+        sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(address.as_ptr().cast());
+        sqe.len.len = 1;
+        Ok(descriptor)
     }
 
     fn prepare_vectored(
@@ -1429,15 +1515,20 @@ impl<'env> Driver<'env> {
             return Start::Accepted;
         }
         // Validate every entry before staging any, so a decline leaves the
-        // ring untouched. Preparing twice only rewrites the operations' own
-        // timespec and iovec slots.
+        // ring untouched. Preparing twice only rewrites reserved slots.
+        // A kernel link after a zero-copy message would run before its release.
         #[cfg(test)]
         let fixed_before = self.fixed_transfers.get();
-        for (cookie, request) in chain.clone() {
-            let status = match self.prepare(cookie, request) {
-                Ok(prepared) if prepared.extra.is_none() => continue,
-                Ok(_) => Start::Declined,
-                Err(start) => start,
+        let last = chain.len().saturating_sub(1);
+        for (position, (cookie, request)) in chain.clone().enumerate() {
+            let status = if position < last && matches!(request, Request::SendMsgZeroCopy { .. }) {
+                Start::Declined
+            } else {
+                match self.prepare(cookie, request) {
+                    Ok(prepared) if prepared.extra.is_none() => continue,
+                    Ok(_) => Start::Declined,
+                    Err(start) => start,
+                }
             };
             #[cfg(test)]
             self.fixed_transfers.set(fixed_before);
@@ -1449,7 +1540,6 @@ impl<'env> Driver<'env> {
             return Start::Rejected(Errno::BUSY.into());
         }
         let start = self.ring.sq_tail().load(Ordering::Relaxed);
-        let last = chain.len().saturating_sub(1);
         #[cfg(test)]
         let mut vectored_fixed = 0_u32;
         for (position, (cookie, request)) in chain.clone().enumerate() {
@@ -1522,7 +1612,9 @@ impl DriverTrait for Driver<'_> {
         // A zero-copy send also needs a timed wait (`EXT_ARG`), so that
         // `Quirks::LEAK_UNRELEASED_ZERO_COPY` can bound teardown; every
         // kernel with `SEND_ZC` has it, and one without is refused here.
-        if kind == SyscallOpKind::SendZeroCopy && !self.ring.ext_arg {
+        if matches!(kind, SyscallOpKind::SendZeroCopy | SyscallOpKind::SendMsgZeroCopy)
+            && !self.ring.ext_arg
+        {
             return false;
         }
         if kind == SyscallOpKind::RecvMultishot && self.pbuf_ring.is_none() {
@@ -1700,11 +1792,30 @@ impl Driver<'_> {
         // process, wanted or not, and the kernel gives up after 128 tries
         // (`APOLL_MAX_RETRY`) with `EAGAIN`; the wait goes on.
         let result = self.signal_retry(cookie, res)?;
-        // The kernel is done with the entry's descriptors.
-        self.dirs.remove(cookie);
+        // The matching held descriptor also guards against stale cookies.
+        let held = self.dirs.remove(cookie);
+        let index = usize_from(cookie.slot().value());
+        if cookie.kind() == Some(SyscallOpKind::RecvMsg)
+            && let (Some(_descriptor), Ok(n)) = (held.as_ref(), result)
+            && let Some((slot, name)) = self.messages.get(index).zip(self.addresses.get(index))
+        {
+            // SAFETY: a terminal CQE for a live receive publishes the slot.
+            let ready = unsafe { slot.receive_result(name.get().cast(), n) };
+            return Some(Event::readiness(cookie, Ok(ready)));
+        }
         Some(Event::new(cookie, result))
     }
 }
+
+// One iovec layout serves both vectored I/O and native message headers.
+const _: () = {
+    assert!(size_of::<SocketAddrStorage>() == size_of::<libc::sockaddr_storage>());
+    assert!(align_of::<SocketAddrStorage>() == align_of::<libc::sockaddr_storage>());
+    assert!(size_of::<iovec>() == size_of::<libc::iovec>());
+    assert!(align_of::<iovec>() == align_of::<libc::iovec>());
+    assert!(core::mem::offset_of!(iovec, iov_base) == core::mem::offset_of!(libc::iovec, iov_base));
+    assert!(core::mem::offset_of!(iovec, iov_len) == core::mem::offset_of!(libc::iovec, iov_len));
+};
 
 /// The largest completion queue the kernel creates (`IORING_MAX_CQ_ENTRIES`).
 const MAX_CQ_ENTRIES: u32 = 65536;
@@ -1784,7 +1895,10 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1836,7 +1950,10 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::RawUringCmd => Some(IoringOp::UringCmd),
         K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
+        K::SendMsg => Some(IoringOp::Sendmsg),
+        K::RecvMsg => Some(IoringOp::Recvmsg),
         K::SendZeroCopy => Some(IoringOp::SendZc),
+        K::SendMsgZeroCopy => Some(IoringOp::SendmsgZc),
         K::Socket => Some(IoringOp::Socket),
         K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
@@ -1956,7 +2073,10 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -2033,7 +2153,10 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::WritevDirect { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }

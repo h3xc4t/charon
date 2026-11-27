@@ -84,7 +84,8 @@ descriptor_from!(Handle:
 descriptor_from!(Socket:
     std::os::windows::io::OwnedSocket,
     std::net::TcpStream,
-    std::net::TcpListener
+    std::net::TcpListener,
+    std::net::UdpSocket
 );
 
 /// Maximum number of buffer segments in a single vectored transfer
@@ -164,12 +165,18 @@ flat_enum! {
         Listen,
         /// Send on a socket.
         Send,
+        /// Send a vectored UDP datagram with an optional destination and packet info.
+        SendMsg,
         /// Receive on a socket.
         Recv,
+        /// Receive a UDP datagram with its source address and optional packet info.
+        RecvMsg,
         /// Receive multiple chunks in a stream.
         RecvMultishot,
         /// Send without copying into kernel buffers.
         SendZeroCopy,
+        /// Send a UDP message through the kernel's zero-copy message opcode.
+        SendMsgZeroCopy,
         /// Receive without copying out of kernel buffers.
         RecvZeroCopy,
         /// Shut down part of a connection.
@@ -969,6 +976,21 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
     },
+    /// Receive one IPv4 or IPv6 UDP datagram into the buffers in order.
+    /// A successful result counts the bytes copied, including zero for
+    /// an empty datagram, and reports payload and control truncation separately.
+    ///
+    /// A missing, empty or read-only segment or a total larger than
+    /// `u32::MAX` is rejected with [`ErrorKind::InvalidInput`]. Other socket
+    /// types, including Unix-domain datagrams, are rejected before receipt.
+    RecvMsg {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The writable payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// Which control data to receive.
+        control: crate::net::ReceiveControl,
+    },
     /// Send the first `buf.len()` bytes on a socket. Sending to a peer that
     /// has gone away fails with [`ErrorKind::BrokenPipe`](crate::error::ErrorKind)
     /// and never raises `SIGPIPE` (`MSG_NOSIGNAL`); where the system cannot
@@ -978,6 +1000,22 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Send one IPv4 or IPv6 UDP datagram. The buffers are read in order
+    /// and returned at completion. An empty list sends an empty datagram.
+    ///
+    /// A zero-length segment or a total larger than `u32::MAX` is
+    /// rejected with [`ErrorKind::InvalidInput`]. Unsupported socket
+    /// types and address-family mismatches are rejected before sending.
+    SendMsg {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or `None` to use the socket's connected peer.
+        destination: Option<core::net::SocketAddr>,
+        /// Optional source address and interface control.
+        packet_info: Option<crate::net::SendPacketInfo>,
     },
     /// [`Send`](Self::Send), with the kernel reading `buf` in place
     /// instead of copying it (`IORING_OP_SEND_ZC`). The buffer is held
@@ -994,6 +1032,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// The bytes to send.
         buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Like [`SendMsg`](Self::SendMsg), using Linux's `IORING_OP_SENDMSG_ZC`.
+    /// The engine holds the source buffers through the kernel's release
+    /// notification. As with [`SendZeroCopy`](Self::SendZeroCopy), the
+    /// kernel can copy internally if the transport cannot use the pages.
+    ///
+    /// A backend without this opcode or a timed ring wait refuses the
+    /// request with [`ErrorKind::Unsupported`] and returns it intact.
+    /// Locked-memory accounting depends on the Linux version. A kernel
+    /// `ENOMEM` is reported as [`ErrorKind::OutOfMemory`].
+    SendMsgZeroCopy {
+        /// The UDP socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or `None` for the connected peer.
+        destination: Option<core::net::SocketAddr>,
+        /// Optional source address and interface control.
+        packet_info: Option<crate::net::SendPacketInfo>,
     },
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
@@ -1832,6 +1889,24 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 let Some(t) = unbranded(target) else { return Err(Self::Send { target, buf }) };
                 SyscallOp::Send { target: t, buf }
             }
+            Self::RecvMsg { target, bufs, control } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::RecvMsg { target, bufs, control });
+                };
+                SyscallOp::RecvMsg { target, bufs, control }
+            }
+            Self::SendMsg { target, bufs, destination, packet_info } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::SendMsg { target, bufs, destination, packet_info });
+                };
+                SyscallOp::SendMsg { target, bufs, destination, packet_info }
+            }
+            Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
+                let Some(target) = unbranded(target) else {
+                    return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
+                };
+                SyscallOp::SendMsgZeroCopy { target, bufs, destination, packet_info }
+            }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = unbranded(target) else {
                     return Err(Self::SendZeroCopy { target, buf });
@@ -2012,7 +2087,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::WritevDirect { .. }
             | Self::Recv { .. }
             | Self::Send { .. }
+            | Self::SendMsg { .. }
+            | Self::RecvMsg { .. }
             | Self::SendZeroCopy { .. }
+            | Self::SendMsgZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
@@ -2061,7 +2139,10 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::WritevDirect { target, .. }
             | Self::Recv { target, .. }
             | Self::Send { target, .. }
+            | Self::SendMsg { target, .. }
+            | Self::RecvMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
+            | Self::SendMsgZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::ConnectWithSetup { target, .. }
@@ -2125,8 +2206,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::ReadvDirect { .. } => SyscallOpKind::ReadvDirect,
             Self::WritevDirect { .. } => SyscallOpKind::WritevDirect,
             Self::Recv { .. } => SyscallOpKind::Recv,
+            Self::RecvMsg { .. } => SyscallOpKind::RecvMsg,
             Self::Send { .. } => SyscallOpKind::Send,
+            Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
+            Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
             Self::Socket { .. } => SyscallOpKind::Socket,
             Self::Accept { .. } => SyscallOpKind::Accept,
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
@@ -2221,8 +2305,19 @@ pub enum Done<S: KernelSource> {
     Recv(IoBuf<S, Completed>),
     /// The send buffer, unchanged.
     Send(IoBuf<S, Completed>),
+    /// The datagram's source buffers, in their original order and state.
+    SendMsg(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The receive buffers with their initialized lengths and optional metadata.
+    RecvMsg {
+        /// The payload segments, filled from first to last.
+        bufs: heapless::Vec<IoBuf<S, Completed>, MAX_IOV>,
+        /// Metadata on success. Absent on failure or cancellation before receipt.
+        message: Option<crate::net::ReceivedMessage>,
+    },
     /// The send buffer, unchanged, once the kernel no longer reads it.
     SendZeroCopy(IoBuf<S, Completed>),
+    /// The source segments, returned unchanged after the kernel's release.
+    SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
     /// The new socket, or `None` if the operation failed or was cancelled
     /// before creating one.
     Socket(Option<OwnedDescriptor>),

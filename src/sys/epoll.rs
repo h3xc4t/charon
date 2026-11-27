@@ -67,7 +67,7 @@ impl Pending<'_> {
         interest | EventFlags::ONESHOT
     }
 
-    fn attempt(&self) -> Result<u32, Errno> {
+    fn attempt(&self) -> Result<super::Ready, Errno> {
         super::unix::attempt_ready(&self.attempt, self.descriptor.borrow(), None)
     }
 }
@@ -168,7 +168,7 @@ impl<'env> Driver<'env> {
             Err(errno) => Err(errno.into()),
         };
         self.finish(cookie);
-        out.push_back(Event::new(cookie, result));
+        out.push_back(Event::readiness(cookie, result));
     }
 }
 

@@ -5,6 +5,9 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+pub(crate) mod message;
+
 use core::ffi::CStr;
 use core::ptr::NonNull;
 use std::os::fd::BorrowedFd;
@@ -12,7 +15,9 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::FileType;
 use rustix::io::Errno;
 
-use super::{Attempt, Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
+#[cfg(any(target_os = "linux", kqueue))]
+use super::{Attempt, Ready};
+use super::{Direction, Moved, RawBuf, RawBufs, RawRange, Request, Target};
 use crate::error::{Error, ErrorKind};
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
 use crate::op::Allocation;
@@ -894,7 +899,10 @@ pub(crate) fn perform_blocking(
         | Request::WatchVnode { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
+        | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Socket { .. }
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
@@ -1489,6 +1497,16 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        Attempt::SendMsg(ref msg) => {
+            message::check(fd, msg)?;
+            Ok(Readiness::Ready(None))
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+        Attempt::RecvMsg(_) => {
+            message::udp_family(fd)?;
+            Ok(Readiness::Ready(None))
+        }
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -1883,16 +1901,13 @@ pub(crate) fn start_connect(
 /// Performs `attempt` on a descriptor a readiness poller reported ready.
 /// Returns [`Errno::AGAIN`] if it is not ready after all. `limit` is as
 /// for [`perform_ready`].
-#[cfg_attr(
-    not(any(target_os = "linux", kqueue)),
-    expect(dead_code, reason = "no readiness driver on this target")
-)]
+#[cfg(any(target_os = "linux", kqueue))]
 pub(crate) fn attempt_ready(
     attempt: &Attempt,
     fd: BorrowedFd<'_>,
     limit: Option<usize>,
-) -> Result<u32, Errno> {
-    match *attempt {
+) -> Result<Ready, Errno> {
+    let transferred = match *attempt {
         Attempt::Transfer(transfer, buf) => {
             let target = Target { descriptor: fd, registered: None };
             perform_ready(&transfer.request(target, buf), fd, limit)
@@ -1900,9 +1915,14 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        Attempt::SendMsg(ref msg) => message::send(fd, msg),
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+        Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
-    }
+    }?;
+    Ok(Ready::from(transferred))
 }
 
 /// Accepts one connection on a non-blocking listener, as a result the
@@ -2153,7 +2173,10 @@ pub(crate) fn perform_ready(
         | Request::WriteDirect { .. }
         | Request::ReadvDirect { .. }
         | Request::WritevDirect { .. }
+        | Request::SendMsg { .. }
+        | Request::RecvMsg { .. }
         | Request::SendZeroCopy { .. }
+        | Request::SendMsgZeroCopy { .. }
         | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }

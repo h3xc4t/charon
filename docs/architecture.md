@@ -70,6 +70,28 @@ environmental probe permits the next route. Reject an impossible configuration.
 `active_backends` and `supports` expose the result. The [coverage matrix](coverage.md)
 records native, planned, refused and absent routes and their opt-in tiers.
 
+`SendMsg` keeps source buffers in the engine slot and a bounded copy of
+their descriptors with the readiness request. The driver validates the
+UDP socket before arming it. Each `sendmsg` attempt borrows stack-local
+address and control records for the duration of the syscall. IOCP
+retains the Winsock header, vectors, address and control in the
+slot until its completion packet, including after synchronous success.
+The [socket catalogue](sockets.md) specifies the available routes.
+
+`RecvMsg` uses the same bounded segment descriptors for writable buffers.
+Only verified IPv4 and IPv6 UDP sockets reach `recvmsg`. The readiness
+event carries the decoded source and control metadata to the terminal
+completion. The control decoder checks each record's length and alignment
+against the bytes reported by the kernel. It uses the ABI's control data
+offset and alignment for that platform. IOCP decodes the per-slot
+header after the terminal packet and bounds control data by the
+capacity supplied to Winsock.
+
+io_uring reuses its per-slot address and iovec tables for messages.
+Each slot also holds the native header and bounded control storage.
+The ring verifies a retained descriptor before staging it and checks
+the completion cookie before reading a receive's returned metadata.
+
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing
 typed values. Reserve io_uring completion space for up to three entries per
