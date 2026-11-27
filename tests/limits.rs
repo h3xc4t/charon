@@ -1191,28 +1191,28 @@ mod unix {
 
         let descriptor_count =
             || std::fs::read_dir("/proc/self/fd").expect("descriptor list").count();
-        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
-            if pass_pidfd {
-                let enabled = 1_i32;
-                // SAFETY: receiver and the option value stay live for the call.
-                let result = unsafe {
-                    libc::setsockopt(
-                        receiver.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_PASSPIDFD,
-                        (&raw const enabled).cast(),
-                        u32::try_from(size_of::<i32>()).expect("socket option size"),
-                    )
-                };
-                if result != 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT)
-                {
-                    println!("limits: SO_PASSPIDFD is unavailable on {name}");
-                    return;
-                }
-                assert_eq!(result, 0, "enable SO_PASSPIDFD");
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        if pass_pidfd {
+            let enabled = 1_i32;
+            // SAFETY: receiver and the option value stay live for the call.
+            let result = unsafe {
+                libc::setsockopt(
+                    receiver.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PASSPIDFD,
+                    (&raw const enabled).cast(),
+                    u32::try_from(size_of::<i32>()).expect("socket option size"),
+                )
+            };
+            if result != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT)
+            {
+                println!("limits: SO_PASSPIDFD is unavailable on {name}");
+                return;
             }
+            assert_eq!(result, 0, "enable SO_PASSPIDFD");
+        }
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
             let receiver = engine.register(receiver).expect("register receiver").id();
             let before = descriptor_count();
             queue_two(&sender);
