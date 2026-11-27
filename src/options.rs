@@ -1933,16 +1933,18 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 
 /// Checks which connect options the backend can apply after connection.
 pub(crate) fn validate_connect(
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))] target: crate::sys::Target<'_>,
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))] _target: crate::sys::Target<'_>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    target: crate::sys::Target<'_>,
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+    _target: crate::sys::Target<'_>,
     setup: &ConnectSetup,
 ) -> Result<(), Error> {
     if *setup == ConnectSetup::new() {
         return Ok(());
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     {
-        use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
+        use rustix::net::{AddressFamily, SocketType, sockopt};
 
         let supported = ConnectSetup {
             common: CommonConnectSetup {
@@ -1955,16 +1957,22 @@ pub(crate) fn validate_connect(
         if *setup != supported {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        target.registered.is_some().ok_or(Error::new(ErrorKind::InvalidInput))?;
-        let domain = sockopt::socket_domain(target.descriptor).map_err(Error::from)?;
-        let protocol = sockopt::socket_protocol(target.descriptor).map_err(Error::from)?;
-        let socket_type = sockopt::socket_type(target.descriptor).map_err(Error::from)?;
-        (matches!(domain, AddressFamily::INET | AddressFamily::INET6)
-            && protocol == Some(ipproto::TCP)
-            && socket_type == SocketType::STREAM)
-            .ok_or(Error::new(ErrorKind::InvalidInput))
+        let invalid = Error::new(ErrorKind::InvalidInput);
+        target.registered.is_some().ok_or(invalid)?;
+        let fd = target.descriptor;
+        (sockopt::socket_type(fd)? == SocketType::STREAM).ok_or(invalid)?;
+        let domain = core::cfg_select! {
+            target_os = "macos" => rustix::net::getsockname(fd)?.address_family(),
+            _ => sockopt::socket_domain(fd)?,
+        };
+        matches!(domain, AddressFamily::INET | AddressFamily::INET6).ok_or(invalid)?;
+        core::cfg_select! {
+            // XNU exposes a read-only TCP option query on unconnected streams.
+            target_os = "macos" => sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from),
+            _ => (sockopt::socket_protocol(fd)? == Some(rustix::net::ipproto::TCP)).ok_or(invalid),
+        }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
         Err(Error::new(ErrorKind::Unsupported))
     }

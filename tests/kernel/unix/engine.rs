@@ -1398,40 +1398,61 @@ fn staged_connects_on_registered_sockets() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+fn accept_connected(listener: &std::net::TcpListener) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // A client completion can arrive before the server queues the connection.
+    let mut readiness = [PollFd::new(listener, PollFlags::IN)];
+    let deadline = Timespec { tv_sec: 5, tv_nsec: 0 };
+    assert_eq!(poll(&mut readiness, Some(&deadline)), Ok(1), "listener ready");
+    drop(listener.accept().expect("peer connected"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn registered_connect_applies_setup_before_completion() {
     use crate::options::{ConnectFlags, KeepAlive};
     use rustix::net::sockopt;
 
-    each(&POLLERS, |engine| {
-        let (listener, address) = listener();
-        let socket = new_socket(engine);
-        let retained = socket.try_clone().expect("inspect socket");
-        let id = engine.register(socket).expect("register");
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
-        let idle = Duration::from_secs(17);
-        setup.common.keepalive = Some(KeepAlive { idle: Some(idle), ..KeepAlive::default() });
+    for (host, domain) in [("127.0.0.1", SocketDomain::Ipv4), ("::1", SocketDomain::Ipv6)] {
+        each(&POLLERS, |engine| {
+            let listener = std::net::TcpListener::bind((host, 0)).expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let address = listener.local_addr().expect("address");
+            let _socket = engine
+                .submit(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
+                .expect("create client");
+            let socket = created(only(engine));
+            let retained = socket.try_clone().expect("inspect socket");
+            let id = engine.register(socket).expect("register");
+            let mut setup = ConnectSetup::new();
+            setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
+            let idle = Duration::from_secs(17);
+            setup.common.keepalive = Some(KeepAlive { idle: Some(idle), ..KeepAlive::default() });
 
-        let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect("connect");
-        assert_eq!(engine.unregister(id).expect_err("setup still pending").kind(), ErrorKind::Busy);
-        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
-        assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
-        assert_eq!(sockopt::tcp_keepidle(&retained), Ok(idle));
-        drop(listener.accept().expect("peer connected"));
-        drop(engine.unregister(id).expect("setup released registration"));
-    });
+            let _ticket = engine
+                .submit(SyscallOp::ConnectWithSetup {
+                    target: id.into(),
+                    address: address.into(),
+                    setup: &setup,
+                })
+                .expect("connect");
+            assert_eq!(
+                engine.unregister(id).expect_err("setup still pending").kind(),
+                ErrorKind::Busy
+            );
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+            assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
+            assert_eq!(sockopt::tcp_keepidle(&retained), Ok(idle));
+            accept_connected(&listener);
+            drop(engine.unregister(id).expect("setup released registration"));
+        });
+    }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn connect_setup_refuses_unsupported_options_before_connect() {
     use crate::options::ConnectFlags;
@@ -1465,11 +1486,11 @@ fn connect_setup_refuses_unsupported_options_before_connect() {
             })
             .expect("empty setup");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-        drop(listener.accept().expect("peer connected"));
+        accept_connected(&listener);
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn connect_setup_refuses_datagram_before_connect() {
     use crate::options::ConnectFlags;
@@ -1491,6 +1512,29 @@ fn connect_setup_refuses_datagram_before_connect() {
             .expect_err("reject UDP before connecting");
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         assert_eq!(rustix::net::getpeername(&retained), Err(rustix::io::Errno::NOTCONN));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn connect_setup_refuses_local_stream_socket() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("local stream");
+        let id = engine.register(OwnedFd::from(socket)).expect("register");
+        let (_listener, address) = listener();
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("reject a local stream before connecting");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         assert_eq!(engine.in_flight(), 0);
     });
 }
@@ -1533,10 +1577,10 @@ fn connect_setup_refuses_raw_tcp_before_connect() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAlive {
-    // FreeBSD rejects a duration whose conversion to ticks cannot fit.
-    #[cfg(target_os = "freebsd")]
+    // FreeBSD bounds the tick count. macOS rejects the signed negative value.
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     idle: Some(Duration::from_secs(1 << 31)),
     #[cfg(target_os = "linux")]
     idle: None,
@@ -1544,11 +1588,11 @@ const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAl
     // Linux rejects more than 127 probes after enabling keepalive.
     #[cfg(target_os = "linux")]
     count: core::num::NonZeroU32::new(128),
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     count: None,
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn connect_setup_failure_reports_the_live_connection() {
     each(&POLLERS, |engine| {
@@ -1568,13 +1612,13 @@ fn connect_setup_failure_reports_the_live_connection() {
             only(engine).outcome,
             TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
         );
-        drop(listener.accept().expect("peer connected"));
+        accept_connected(&listener);
         let socket = engine.unregister(id).expect("release connection");
         assert_eq!(rustix::net::sockopt::socket_keepalive(socket), Ok(true));
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn canceled_connect_setup_only_applies_on_success() {
     use crate::options::ConnectFlags;
@@ -1609,7 +1653,7 @@ fn canceled_connect_setup_only_applies_on_success() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[test]
 fn graph_waits_for_connect_setup_before_starting_dependents() {
     use crate::options::CommonConnectSetup;

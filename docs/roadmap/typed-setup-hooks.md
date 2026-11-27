@@ -9,18 +9,23 @@ Complete typed setup for resources the engine owns. See the current
 |---|---|---|
 | `SocketSetup` at creation | Unix `Inline` and Windows IPv4/IPv6 TCP `Inline` apply common and platform fields before exposing the socket. | Linux `Steering::Ebpf` refuses a socket array or load map. Windows creation is limited to IP TCP streams. Non-IP family options belong to the socket-family work. |
 | `AcceptSetup` after accepting | Single-shot and streaming apply the requested fields to the new descriptor before reporting it. A failed setup closes that descriptor. | Check kernel inheritance per option when exposing a guarantee. DragonFly declares an empty system tier. |
-| `ConnectSetup` before connecting | Linux and FreeBSD preflight a registered IPv4 or IPv6 TCP stream for `NODELAY`, `KEEPALIVE` and `KeepAlive` parameters. | Linux and FreeBSD refuse every other field, including all family and system fields. Apple, DragonFly and NT refuse every nonempty setup. Audit phase-sensitive fields individually. |
-| `ConnectSetup` after connecting | Linux and FreeBSD apply the admitted subset before reporting success. | A native setup failure retains the connection and reports an uncertain effect. Any new field needs rejection-before-connect and failure-after-connect fixtures. |
+| `ConnectSetup` before connecting | Linux, macOS and FreeBSD preflight a registered IPv4 or IPv6 TCP stream for `NODELAY`, `KEEPALIVE` and `KeepAlive` parameters. | These routes refuse every other field, including all family and system fields. Other Apple targets, DragonFly and NT refuse every nonempty setup. Audit phase-sensitive fields individually. |
+| `ConnectSetup` after connecting | Linux, macOS and FreeBSD apply the admitted subset before reporting success. | A native setup failure retains the connection and reports an uncertain effect. Any new field needs rejection-before-connect and failure-after-connect fixtures. |
 
 ## Implementation and acceptance
 
 - [x] Extend the registered TCP connect subset to FreeBSD. Exercise
   successful setup, preflight refusal, cancellation, post-connect
   failure, and graph dependencies on the FreeBSD kqueue route.
+- [x] Extend registered TCP setup to macOS. Verify IPv4 and IPv6 option
+  readback, rejection of datagram and Unix stream sockets, cancellation,
+  post-connect failure, and graph dependencies. The
+  [XNU TCP implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/tcp_usrreq.c)
+  handles the read-only admission probe.
 - [x] Verify Unix accepted-socket inheritance for `SO_KEEPALIVE`, an
   explicit `TCP_NODELAY` override, and descriptor closure on setup
   failure. Track pending native runs in [PR #42](https://github.com/h3xc4t/charon/pull/42).
-- [ ] For Apple, DragonFly and NT, identify a side-effect-free check for
+- [ ] For other Apple targets, DragonFly and NT, verify a side-effect-free check for
   registered IPv4 and IPv6 TCP stream sockets, then enable and test each
   supported route. Keep unsupported fields refused before connecting.
 - [ ] Design and implement a typed `SetOption` subset. Start with one

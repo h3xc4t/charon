@@ -1256,8 +1256,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Connect as in [`Self::Connect`] and apply setup before reporting success.
     ///
-    /// On Linux and FreeBSD, nonempty setup requires a registered TCP stream
-    /// socket and supports `TCP_NODELAY` and keepalive. Other options are
+    /// On Linux, macOS and FreeBSD, nonempty setup requires a registered TCP
+    /// stream socket and supports `TCP_NODELAY` and keepalive. Other options are
     /// rejected before connect.
     /// If applying setup fails, the socket is connected and some options may
     /// have changed. The outcome is [`FailureEffect::Uncertain`].

@@ -67,16 +67,16 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
   side; the peer saw a connection open and close).
-- **`ConnectSetup`.** On Linux and FreeBSD, `SyscallOp::ConnectWithSetup`
-  accepts `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive parameters on
-  registered IPv4 and IPv6 TCP stream sockets. Admission checks the socket family, protocol
-  and type, and rejects raw TCP sockets and unsupported fields before
-  connecting. The engine applies options after connect and before reporting
-  success. If an option
-  fails, the socket stays connected and earlier options may remain applied,
-  reported as `FailureEffect::Uncertain`. Other platforms accept only empty
-  setup. Empty setup uses the plain connect route on every platform. Use
-  an operation graph for dependencies that wait for setup.
+- **`ConnectSetup`.** On Linux, macOS and FreeBSD,
+  `SyscallOp::ConnectWithSetup` accepts `TCP_NODELAY`, `SO_KEEPALIVE` and
+  TCP keepalive parameters on registered IPv4 and IPv6 TCP streams. It
+  checks the socket type, address family and TCP support before connect.
+  macOS uses a read-only `TCP_NODELAY` query on the unconnected stream.
+  Options apply after connect and before success. If an option fails,
+  the socket stays connected and earlier options may remain applied.
+  The result is `FailureEffect::Uncertain`. Empty setup uses the plain
+  connect route on every platform. Other platforms refuse nonempty setup.
+  Use an operation graph for dependencies that wait for setup.
 - **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,

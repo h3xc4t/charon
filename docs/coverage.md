@@ -317,10 +317,10 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 ### kqueue
 
-On FreeBSD, registered TCP `ConnectWithSetup` uses the kqueue `Connect`
-route and applies its [supported options](options.md#after-creation)
-before success. Apple and DragonFly accept empty setup through their
-usual `Connect` routes.
+On macOS and FreeBSD, registered TCP `ConnectWithSetup` uses the kqueue
+`Connect` route and applies its [supported options](options.md#after-creation)
+before success. DragonFly and other Apple targets accept empty setup
+through their usual `Connect` routes.
 
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
