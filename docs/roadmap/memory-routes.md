@@ -14,9 +14,12 @@ Extend the reservation and slab contracts by platform while keeping per-driver m
 - [x] Implement fixed-replacement decommit on kqueue systems under
   `DECOMMIT_MAY_LOSE_GRANULES`. Refuse by default and poison the affected
   span on an ambiguous native error.
-- [ ] Audit file map and unmap beyond Linux and additional Windows advice
-  modes. Pin failure effects, access, pinning and checked alignment before
-  enabling a route.
+- [x] Map and unmap regular files in `KernelOnly` reservations on kqueue
+  systems under `MAP_MAY_LOSE_GRANULES`. Check access before replacement,
+  preserve live slices, and poison granules on an ambiguous native error.
+- [ ] Audit CPU-visible file mappings on kqueue systems, Windows file map
+  and unmap, and additional Windows advice modes. Verify page population,
+  failure effects, access, pinning and alignment for each candidate.
 - [x] Model sparse binding, flush and invalidate as separate operations
   with metadata outside the managed memory. Binding leaves bytes
   uninitialized. Flush makes host writes available to the device.

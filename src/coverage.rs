@@ -403,6 +403,10 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
             (kind, backend),
             (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
         ) && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -512,6 +516,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (`vm::Vouch`, T2): built on Linux, where the pool
         // maps, planned elsewhere; granules poisoned at the map-count
         // limit where the reservation cannot be named (Q7: T1, P10), built.
+        (K::MemMap | K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one

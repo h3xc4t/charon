@@ -208,12 +208,10 @@ enum Work {
     VmDecommit {
         range: sys::RawRange,
     },
-    /// `mmap(2)` of a regular file or block device, then `mremap(2)`
-    /// onto the granules: mapping reads no page (no `MAP_POPULATE`), so it
-    /// ends as a read of the same file would, and the granules are
-    /// changing, so nothing else refers to them. The file is held for
-    /// the job.
-    #[cfg(target_os = "linux")]
+    /// Map a held file into the reserved granules. Linux stages the
+    /// mapping before moving it. The kqueue route uses fixed replacement
+    /// of a regular file. The granules stay inaccessible during the job.
+    #[cfg(any(target_os = "linux", kqueue))]
     MemMap {
         descriptor: HeldDescriptor,
         offset: u64,
@@ -222,7 +220,7 @@ enum Work {
     },
     /// `mmap(2)` with `MAP_FIXED` of anonymous memory with no access over
     /// the granules: bounded as a decommit.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue))]
     MemUnmap {
         range: sys::RawRange,
     },
@@ -313,7 +311,7 @@ impl Work {
 
     /// Runs the work and records whether a failure can leave changes.
     fn report(&self, local: &sys::os::Local) -> (Result<u32, Error>, Moved) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", kqueue))]
         if let Self::MemMap { ref descriptor, offset, range, view } = *self {
             return map(descriptor, offset, range, view);
         }
@@ -408,11 +406,11 @@ impl Work {
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::VmDecommit { range } => decommit_granules(range).0,
             // `report` keeps what a failure left; this drops it.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemMap { ref descriptor, offset, range, view } => {
                 map(descriptor, offset, range, view).0
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemUnmap { range } => {
                 // SAFETY: as for `VmCommit`; the granules map the file a
                 // `MemMap` mapped.
@@ -519,7 +517,7 @@ impl Work {
             Self::Statx { .. } | Self::MemAdvise { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::CopyFileRange { .. } => return Err(invalid()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", kqueue))]
             Self::MemMap { .. } | Self::MemUnmap { .. } => return Err(invalid()),
             #[cfg(windows)]
             Self::Prefetch { .. } => return Err(invalid()),
@@ -551,12 +549,15 @@ fn persist(dir: Option<Target<'_>>) -> Result<Option<HeldDescriptor>, Error> {
 }
 
 /// The work for a map: storage only, as for a read (mapping a socket or
-/// a device may wait on its driver), so `None` for anything else, and
-/// everywhere but Linux.
-#[cfg(target_os = "linux")]
+/// a device may wait on its driver). Fixed replacement uses regular files.
+#[cfg(any(target_os = "linux", kqueue))]
 fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let Request::MemMap { target, offset, range, view } = *request else { return None };
-    match sys::os::is_disk(target.descriptor) {
+    let eligible = core::cfg_select! {
+        target_os = "linux" => sys::os::is_disk(target.descriptor),
+        _ => sys::os::fixed_file_mapping(target.descriptor),
+    };
+    match eligible {
         Ok(true) => Some(target.persist().map(|descriptor| Work::MemMap {
             descriptor,
             offset,
@@ -568,8 +569,8 @@ fn map_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     }
 }
 
-/// See the Linux version: nothing is mapped here (planned).
-#[cfg(not(target_os = "linux"))]
+/// There is no file mapping work on other targets.
+#[cfg(not(any(target_os = "linux", kqueue)))]
 const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
     None
 }
@@ -577,7 +578,7 @@ const fn map_work(_request: &Request<'_>) -> Option<Result<Work, Error>> {
 /// Maps the file a [`Work::MemMap`] holds: a failure that left the
 /// granules reserved moved nothing, one that left them unknown is
 /// reported as such.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 fn map(
     descriptor: &HeldDescriptor,
     offset: u64,
@@ -991,11 +992,13 @@ impl Pool {
             Change::Decommit => self.decommits().then_some(Ok(Work::VmDecommit { range })),
             #[cfg(target_os = "linux")]
             Change::Unmap => Some(Ok(Work::MemUnmap { range })),
+            #[cfg(kqueue)]
+            Change::Unmap => self.maps().then_some(Ok(Work::MemUnmap { range })),
             #[cfg(not(any(unix, windows)))]
             Change::Commit => None,
             #[cfg(not(any(target_os = "linux", kqueue, windows)))]
             Change::Decommit => None,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", kqueue)))]
             Change::Unmap => None,
             // A map names its file: `Request::MemMap`.
             Change::Map => None,
@@ -1148,6 +1151,9 @@ impl Driver for Pool {
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())
             || (kind == SyscallOpKind::VmDecommit && self.decommits())
+            || (cfg!(kqueue)
+                && matches!(kind, SyscallOpKind::MemMap | SyscallOpKind::MemUnmap)
+                && self.maps())
             || (kind == SyscallOpKind::RawFcntl && cfg!(unix))
             || (kind == SyscallOpKind::RawIoctl && self.raw_may_block())
     }

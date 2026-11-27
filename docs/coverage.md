@@ -104,8 +104,8 @@ allows, clamped) are in `docs/quirks.md` only.
 | `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T2? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
 | `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | P T2? | – | P T2? |
-| `MemUnmap` | – | – | – | – | – | N | – | – | P | P | – | P |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T1 | R T1 | – | P T2? |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P |
 | `MsgRing` | – | – | P | P | – | – | P | P | – | – | P | – |
 | `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
@@ -158,8 +158,9 @@ descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
 `VmDecommit`, `MemMap` and `MemUnmap` have no opcode and run on the pool
 (`copy_file_range(2)`, the resolver, only with `Quirks::DNS_MAY_BLOCK`,
 Q5; `mprotect(2)` with `madvise(2)`, a commit on the kqueue systems only
-with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
-`mmap(2)` with `MAP_FIXED`, on Linux only so far); `MemCopy`, a copy
+with `Quirks::LAZY_COMMIT`, Q6. Mapping uses `mmap(2)` then `mremap(2)`
+on Linux. Fixed replacement on kqueue systems uses `mmap(2)` with
+`MAP_FIXED`, under Q7 for file mappings or Q15 for decommit); `MemCopy`, a copy
 between two buffers, is the CPU's, run `Inline` up to 4 KiB and above
 it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.

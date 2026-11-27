@@ -196,6 +196,8 @@ whether the original reservation survived or reserve again without replacing
 another mapping. Poison granules whose ownership remains uncertain and
 exclude them from reuse or release. On kqueue systems, fixed replacement
 for decommit requires the [Q15 opt-in](quirks.md#q15-fixed-decommit-may-lose-its-granules).
+Mapping and unmapping regular files in `KernelOnly` reservations on kqueue
+systems use fixed replacement under [Q7](quirks.md#q7-file-map-or-unmap-may-lose-granules).
 
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records

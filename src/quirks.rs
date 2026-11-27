@@ -126,10 +126,9 @@ bitflags! {
         /// system handles it (on Linux, the OOM killer may end the
         /// process), not the commit (P10). No effect on Windows.
         const LAZY_COMMIT = 1 << 5;
-        /// Q7: a map refused at the limit of mappings may lose its
-        /// granules (`docs/quirks.md`).
+        /// Q7: file map or unmap may lose granules (`docs/quirks.md`).
         ///
-        /// A [`MemMap`](crate::op::SyscallOp::MemMap) that meets the
+        /// On Linux, a [`MemMap`](crate::op::SyscallOp::MemMap) that meets the
         /// system's limit of mappings (`vm.max_map_count`) fails with
         /// [`ErrorKind::LimitReached`](crate::error::ErrorKind::LimitReached)
         /// and leaves its granules reserved. Telling that apart from a
@@ -142,7 +141,13 @@ bitflags! {
         /// With this flag such a kernel maps anyway, and a failure there
         /// that may have unmapped the granules loses them for good:
         /// [`Uncertain`](crate::op::FailureEffect::Uncertain), never
-        /// mapped again (P10). No effect where the mapping can be named.
+        /// mapped again (P10). On Linux the flag has no effect when the
+        /// mapping can be named.
+        ///
+        /// On macOS, FreeBSD and DragonFly BSD, this flag enables fixed
+        /// replacement for `MemMap` and `MemUnmap` of regular files in
+        /// `KernelOnly` reservations. An error during replacement is
+        /// `Uncertain` and poisons the affected granules.
         const MAP_MAY_LOSE_GRANULES = 1 << 6;
 
         /// Q9: FreeBSD may create or truncate a file before `openat(2)`

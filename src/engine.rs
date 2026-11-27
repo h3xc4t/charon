@@ -9317,6 +9317,10 @@ fn map_request<'a>(
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
+    #[cfg(kqueue)]
+    if !matches!(granules.backs(), Backs::AnyFile) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     // `off_t`, as for `Fallocate`.
     let end = u64::try_from(len)
         .ok()

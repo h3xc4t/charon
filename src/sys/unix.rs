@@ -309,6 +309,19 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
 /// changing. No references into the old mapping exist.
 #[cfg(kqueue)]
 pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
+    // SAFETY: the caller owns the changing range exclusively.
+    unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
+}
+
+/// As for `decommit`, for a range mapped from a file.
+#[cfg(kqueue)]
+pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
+    // SAFETY: the caller owns the changing range exclusively.
+    unsafe { replace_with_reservation(range) }
+}
+
+#[cfg(kqueue)]
+unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
     use rustix::mm::{MapFlags, ProtFlags};
 
     // SAFETY: the caller owns the aligned range exclusively while it changes.
@@ -321,12 +334,12 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
         )
     }
     .map(|_| 0)
-    .map_err(|errno| (errno.into(), Moved::Unknown))
+    .map_err(Error::from)
 }
 
 /// What a failed [`map_file`] or [`unmap_file`] left where the granules
 /// are.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Left {
     /// Reserved again, as [`reserve`] left it: no access, nothing else
@@ -420,6 +433,53 @@ pub(crate) unsafe fn map_file(
     }
     // SAFETY: the caller's contract.
     Err((errno.into(), unsafe { reserve_again(range) }))
+}
+
+/// Checks the predictable refusals for a fixed shared file mapping.
+#[cfg(kqueue)]
+pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    use rustix::fs::OFlags;
+    if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
+        return Ok(false);
+    }
+    let access = rustix::fs::fcntl_getfl(fd)? & OFlags::RWMODE;
+    if access != OFlags::RDWR {
+        return Err(Errno::ACCESS.into());
+    }
+    Ok(true)
+}
+
+/// Maps a regular file into a kernel-only range by fixed replacement.
+///
+/// # Safety
+///
+/// The caller owns the aligned reservation span while it changes. No
+/// references into the range exist. The checked offset and held
+/// descriptor remain valid throughout the call.
+#[cfg(kqueue)]
+pub(crate) unsafe fn map_file(
+    range: RawRange,
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    view: crate::vm::View,
+) -> Result<u32, (Error, Left)> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    if !matches!(view, crate::vm::View::Kernel) {
+        return Err((Error::new(ErrorKind::Unsupported), Left::Reserved));
+    }
+    // SAFETY: the caller owns the entire span and no view into it is live.
+    unsafe {
+        rustix::mm::mmap(
+            range.ptr.as_ptr().cast(),
+            range.len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::FIXED | MapFlags::SHARED,
+            fd,
+            offset,
+        )
+    }
+    .map(|_| 0)
+    .map_err(|errno| (errno.into(), Left::Unknown))
 }
 
 /// The error of a change of mappings that changed nothing: `ENOMEM` as

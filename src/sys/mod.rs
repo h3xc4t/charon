@@ -966,13 +966,25 @@ pub(crate) enum Request<'a> {
     /// `memfd` checked sealed and long enough, or a regular file checked
     /// long enough on the caller's word; populated for user code).
     MemMap {
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no file mapping route here")
+        )]
         target: Target<'a>,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no file mapping route here")
+        )]
         offset: u64,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no file mapping route here")
+        )]
         range: RawRange,
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux maps"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue)),
+            expect(dead_code, reason = "no file mapping route here")
+        )]
         view: crate::vm::View,
     },
     Timeout {

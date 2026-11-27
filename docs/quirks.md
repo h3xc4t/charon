@@ -39,7 +39,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
 | `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
-| `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit (Q7) | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | `Quirks::MAP_MAY_LOSE_GRANULES`; built; both sides tested on Linux 7.3 without names (`maps_need_names_or_q7`); the named path untested here |
+| File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 | `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
@@ -343,46 +343,19 @@ bytes).
 
 ### Files mapped into a reservation
 
-`MemMap` maps only regular files and block devices: mapping a socket or
-a character device calls its driver, which may wait, so the pool
-declines them and no backend takes the operation (`Unsupported`). It
-maps only into a `KernelOnly` reservation, whose slices the CPU never
-loads from: another mapping may write a file's pages and a truncation
-may take them away (`SIGBUS` on a load, `EFAULT` for the kernel). A
-read-only CPU view of a memfd sealed against writing and shrinking is
-Native: a `ReadOnly` reservation maps it `PROT_READ` after checking the
-seals and size at submit (pinned by
-`sealed_memfds_refuse_writes_and_shrinking`, refusals by
-`read_only_views_refuse_unsealed_files`). A CPU view of any other file
-is planned behind T2; a `ReadWrite` reservation refuses a file with
-`InvalidInput`.
+Linux maps regular files and block devices through the pool. A
+`KernelOnly` reservation exposes the mapping to kernel transfers.
+On Linux, a read-only mapping of a memfd sealed against writing and
+shrinking can also expose populated pages to the CPU. Other CPU-visible
+mappings require the caller's unsafe `Vouch` and a file large enough for
+the whole range. Truncation can cause `SIGBUS` on CPU access or `EFAULT`
+on a kernel transfer.
 
-A failed `mmap(2)` with `MAP_FIXED` can leave a hole where the old
-mapping was (seen for a socket on Linux 7.3), and a hole in a
-reservation could be filled by any other mapping of the process. So
-`MemMap` maps where the kernel chooses first and moves the mapping onto
-the granules; if the move fails, or `MemUnmap`'s `MAP_FIXED` fails, the
-range is reserved again with `MAP_FIXED_NOREPLACE`, which replaces
-nothing. When even that fails, something charon does not own may lie
-there: the granules are poisoned, never changed again, and left mapped
-when the reservation is dropped. Today it fails also when the move was
-refused before touching the granules (the map-count limit,
-`vm.max_map_count`, is checked before the destination is unmapped): the
-reservation's own mapping is still there, and from outside it looks
-like anyone's. So the reservation's mapping carries a unique name, checked on `ENOMEM`: a refusal at the limit fails with
-`LimitReached` and `NoEffect` and the granules stay reserved. Without
-names `MemMap` is `Unsupported` unless the caller sets Q7 and accepts
-the poisoning. A residual: a mapping remade over granules
-(`MemUnmap`) is named again, and if that naming fails, those granules
-are poisoned by a later refusal at the limit, as without names. The cost is their address space, until
-the process ends; no opt-in trades it back, since replacing what lies
-there could unmap another owner's memory. Pinned by
-`refused_files_leave_granules_reserved` (a read-only file is refused
-before anything moves), `reserving_again_replaces_nothing` (a hole is
-reserved again; a range with anything mapped in it, the reservation's
-own mapping included, is refused and left as it was) and
-`poisoned_granules_stay_behind`. **Not pinned:** a failed
-move itself, which no test can provoke.
+Linux stages the file mapping at a temporary address before moving it.
+If the move or unmap fails, Charon checks ownership or attempts to
+reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems, Q7
+enables fixed replacement of regular files in `KernelOnly` reservations.
+See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
 
 ### Link timeouts on worker-only operations
 
@@ -660,35 +633,32 @@ Tested on Windows Server 2025 over IPv4 and IPv6 loopback
 `a_socket_registers_again_after_unregister`,
 `a_detached_socket_moves_between_engines`).
 
-## Q7: a map refused at the limit may lose its granules
+## Q7: file map or unmap may lose granules
 
-**Behaviour.** `mremap(2)` refuses a move at the limit of mappings
-(`vm.max_map_count`) before it unmaps the destination, but its `ENOMEM`
-also stands for a failure after. Charon tells the two apart by the name
-it gives each reservation's mapping (`PR_SET_VMA_ANON_NAME`, Linux 5.17),
-read back from `/proc/self/maps`. A kernel built without
-`CONFIG_ANON_VMA_NAME` (as the 7.3.4 kernel this was built on) names
-nothing.
+Linux `mremap(2)` can return `ENOMEM` before or after unmapping the
+destination. With `CONFIG_ANON_VMA_NAME`, Charon uses each reservation's
+`PR_SET_VMA_ANON_NAME` name in `/proc/self/maps` to recognize an intact
+reservation and return `LimitReached` with `NoEffect`. Without names,
+file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 
-**Threatened promise.** P10 requires a refusal without damage at a limit. Without names, a move refused at the limit leaves the
-reservation's own mapping in place, indistinguishable from someone
-else's, so the granules would be poisoned (`Uncertain`, lost).
+On macOS, FreeBSD and DragonFly BSD, both `MemMap` and `MemUnmap` require
+the flag. The pool checks that the target is a regular file open for
+reading and writing before mapping it into a `KernelOnly` reservation.
+It restores anonymous, inaccessible pages on unmap. Fixed replacement can
+remove the old mapping before returning an error. See the
+[XNU VM implementation](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_map.c)
+and [FreeBSD VM implementation](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/vm/vm_map.c).
 
-**Options.** Refuse `MemMap` where the kernel cannot name (default:
-`Unsupported`, at submit, the operation handed back); or map anyway and
-accept the loss at the limit (`Quirks::MAP_MAY_LOSE_GRANULES`). No effect
-where names work.
+P10 requires refusal without damage at a limit. Where Q7 is required,
+the default is `Unsupported` at submit with ownership returned. On an
+ambiguous failure after admission, the result is `Uncertain`. Charon
+poisons the range and leaves its address space alone on teardown.
 
-**Default and why.** Refused: the default keeps every promise, and a
-lost granule is damage the caller cannot undo.
-
-**Pinned by** `maps_need_names_or_q7` (both sides, each primary;
-branches on the probe), `reservations_are_named_where_the_kernel_can`,
-`tests/process/portable/limits.rs` (`LimitReached` at the address-space limit, the
-limit of descriptors and the data limit on each primary, and the
-locked-memory limit on io_uring; the map-count test skips where names or a reachable
-`vm.max_map_count` are missing, as on this host) and the proof
-`intact_means_every_address_is_ours`.
+Linux tests exercise the name probe, safe recovery and poisoning.
+`kqueue_file_mapping_round_trip` covers the default, opt-in and use of a
+live slice. `kqueue_file_mapping_poisoned_on_freebsd_address_limit`
+exercises native map and unmap failures. Other native coverage is
+tracked in the [kernel checklist](native-kernel-verification.md).
 
 ## Q8: a socket's blocking mode is shared by its duplicates
 

@@ -3788,29 +3788,45 @@ fn kqueue_decommit_replaces_one_granule_and_preserves_its_neighbour() {
     }
 }
 
+#[cfg(target_os = "freebsd")]
+fn freebsd_vm_limit_child(name: &str) -> bool {
+    const CHILD: &str = "CHARON_VM_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .arg("--exact")
+        .arg(format!("engine::unix_tests::{name}"))
+        .env(CHILD, "1")
+        .output()
+        .expect("isolated limit test");
+    assert!(
+        child.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
+#[cfg(target_os = "freebsd")]
+fn with_low_freebsd_address_limit(run: impl FnOnce() -> TerminalOutcome) -> TerminalOutcome {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let old = getrlimit(Resource::As);
+    setrlimit(Resource::As, Rlimit { current: Some(1), maximum: old.maximum })
+        .expect("lower child limit");
+    let outcome = run();
+    setrlimit(Resource::As, old).expect("restore child limit");
+    outcome
+}
+
 /// A valid fixed replacement can fail under the native address-space
 /// limit. Isolate the limit and the poisoned reservation in a test child.
 #[cfg(target_os = "freebsd")]
 #[test]
 fn kqueue_decommit_poisoned_on_freebsd_address_limit() {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-
-    const CHILD: &str = "CHARON_Q15_LIMIT_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "engine::unix_tests::kqueue_decommit_poisoned_on_freebsd_address_limit",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("isolated limit test");
-        assert!(
-            child.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+    if !freebsd_vm_limit_child("kqueue_decommit_poisoned_on_freebsd_address_limit") {
         return;
     }
 
@@ -3822,11 +3838,8 @@ fn kqueue_decommit_poisoned_on_freebsd_address_limit() {
             let id = engine.register_reservation(&reservation).expect("register");
             let range = granules(id, 0, 1);
             assert_eq!(change(engine, range, Change::Commit), TerminalOutcome::Completed(0));
-            let old = getrlimit(Resource::As);
-            setrlimit(Resource::As, Rlimit { current: Some(1), maximum: old.maximum })
-                .expect("lower child limit");
-            let outcome = change(engine, range, Change::Decommit);
-            setrlimit(Resource::As, old).expect("restore child limit");
+            let outcome =
+                with_low_freebsd_address_limit(|| change(engine, range, Change::Decommit));
             core::assert_matches!(
                 outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
                 if error.os_code() == rustix::io::Errno::NOMEM.raw_os_error()
@@ -3837,6 +3850,160 @@ fn kqueue_decommit_poisoned_on_freebsd_address_limit() {
         })
         .expect("engine");
     }
+}
+
+/// A regular file maps into the kernel-only reservation after the
+/// caller opts in. Refused inputs preserve the reservation.
+#[cfg(kqueue)]
+#[test]
+fn kqueue_file_mapping_round_trip() {
+    use crate::state::KernelOnly;
+
+    const GRANULE: u64 = 1 << 16;
+    for backends in ALL {
+        let order = crate::slab::GranuleOrder::new(16).expect("order");
+        let reservation = Reservation::<KernelOnly>::with_access(order, 2).expect("reserve");
+        let file = std::fs::File::from(scratch_file());
+        file.set_len(2 * GRANULE).expect("length");
+        assert_eq!(rustix::io::pwrite(&file, b"old", GRANULE).expect("seed"), 3);
+        let sink = scratch_file();
+
+        Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register_reservation(&reservation).expect("register");
+            assert!(!engine.supports(SyscallOpKind::MemMap));
+            assert!(!engine.supports(SyscallOpKind::MemUnmap));
+            let range = granules(id, 0, 1);
+            let op = SyscallOp::MemMap {
+                target: file.as_fd().into(),
+                offset: GRANULE,
+                range,
+                vouch: None,
+            };
+            let refused = engine.submit(op).expect_err("requires opt-in");
+            assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        })
+        .expect("default engine");
+
+        let cfg = config(backends).with_quirks(Quirks::MAP_MAY_LOSE_GRANULES);
+        Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &cfg, |engine| {
+            assert!(engine.supports(SyscallOpKind::MemMap));
+            assert!(engine.supports(SyscallOpKind::MemUnmap));
+            let id = engine.register_reservation(&reservation).expect("register");
+            let range = granules(id, 0, 1);
+            let readonly = scratch_read_only();
+            let socket = stream_socket();
+            for (target, offset, expected) in [
+                (readonly.as_fd(), 0, ErrorKind::PermissionDenied),
+                (file.as_fd(), 1, ErrorKind::InvalidInput),
+                (socket.as_fd(), 0, ErrorKind::Unsupported),
+            ] {
+                let op = SyscallOp::MemMap { target: target.into(), offset, range, vouch: None };
+                assert_eq!(engine.submit(op).expect_err("unchecked input").error.kind(), expected);
+                assert!(reservation.take(0).is_none());
+            }
+
+            let op = SyscallOp::MemMap {
+                target: file.as_fd().into(),
+                offset: GRANULE,
+                range,
+                vouch: None,
+            };
+            let _ticket = engine.submit(op).expect("map");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            let mut buf = IoBuf::new(reservation.take(0).expect("mapped"));
+            buf.set_len(3);
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: sink.as_fd().into(), buf, offset: Some(0) })
+                .expect("write mapped bytes to sink");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            let Done::Write(buf) = done.done else {
+                panic!("write buffer");
+            };
+            let mut bytes = [0; 3];
+            assert_eq!(rustix::io::pread(&sink, &mut bytes, 0).expect("read sink"), 3);
+            assert_eq!(&bytes, b"old");
+            let unmap = engine.submit(SyscallOp::MemUnmap { range }).expect_err("live slice");
+            assert_eq!(unmap.error.kind(), ErrorKind::Busy);
+
+            assert_eq!(rustix::io::pwrite(&sink, b"new", 0).expect("change sink"), 3);
+            let _ticket = engine
+                .submit(SyscallOp::Read {
+                    target: sink.as_fd().into(),
+                    buf: buf.reset(),
+                    offset: Some(0),
+                })
+                .expect("write through mapping");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
+            assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
+            assert_eq!(&bytes, b"new");
+
+            let _ticket = engine.submit(unmap.op).expect("unmap");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(reservation.take(0).is_none());
+            assert!(reservation.take(1).is_none());
+        })
+        .expect("opted-in engine");
+    }
+}
+
+#[cfg(kqueue)]
+#[test]
+fn kqueue_file_mapping_refuses_cpu_visible_reservations() {
+    use crate::state::ReadOnly;
+
+    let order = crate::slab::GranuleOrder::new(16).expect("order");
+    let reservation = Reservation::<ReadOnly>::with_access(order, 1).expect("reserve");
+    let file = scratch_file();
+    let cfg = config(POOL).with_quirks(Quirks::MAP_MAY_LOSE_GRANULES);
+    Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &cfg, |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let op = SyscallOp::MemMap {
+            target: file.as_fd().into(),
+            offset: 0,
+            range: granules(id, 0, 1),
+            vouch: None,
+        };
+        assert_eq!(engine.submit(op).expect_err("CPU view").error.kind(), ErrorKind::Unsupported);
+        assert!(reservation.take(0).is_none());
+    })
+    .expect("engine");
+}
+
+/// Both replacement directions poison the range on a native failure.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn kqueue_file_mapping_poisoned_on_freebsd_address_limit() {
+    use crate::state::KernelOnly;
+
+    if !freebsd_vm_limit_child("kqueue_file_mapping_poisoned_on_freebsd_address_limit") {
+        return;
+    }
+    let order = crate::slab::GranuleOrder::new(16).expect("order");
+    let reservation = Reservation::<KernelOnly>::with_access(order, 2).expect("reserve");
+    let file = std::fs::File::from(scratch_file());
+    file.set_len(1 << 16).expect("size");
+    let cfg = config(POOL).with_quirks(Quirks::MAP_MAY_LOSE_GRANULES | Quirks::LAZY_COMMIT);
+    Engine::<VmSlice<'_, KernelOnly>>::scope(&PCB, &cfg, |engine| {
+        let id = engine.register_reservation(&reservation).expect("register");
+        let failed_map = granules(id, 0, 1);
+        let failed_unmap = granules(id, 1, 1);
+        let map = |range| SyscallOp::MemMap {
+            target: file.as_fd().into(), offset: 0, range, vouch: None,
+        };
+        let _ticket = engine.submit(map(failed_unmap)).expect("map before limit");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        for (range, op) in [(failed_map, map(failed_map)), (failed_unmap, SyscallOp::MemUnmap { range: failed_unmap })] {
+            let outcome = with_low_freebsd_address_limit(|| {
+                let _ticket = engine.submit(op).expect("accepted replacement");
+                only(engine).outcome
+            });
+            core::assert_matches!(outcome, TerminalOutcome::Failed { error, effect: FailureEffect::Uncertain }
+                if error.os_code() == rustix::io::Errno::NOMEM.raw_os_error());
+            let refused = engine.submit(SyscallOp::VmCommit { range }).expect_err("poisoned");
+            assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+        }
+    }).expect("engine");
 }
 
 // FreeBSD's pool copies file to file with copy_file_range, and kqueue alone
