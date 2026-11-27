@@ -69,3 +69,45 @@ fn sparse_ranges_reject_overlap_and_stale_completions_intact() -> Result<(), Err
     );
     Ok(())
 }
+
+#[test]
+fn sparse_ranges_check_table_edges_and_spans_intact() -> Result<(), ErrorKind> {
+    let two = NonZeroU32::MIN.saturating_add(1);
+    let mut table = [Granule::Stable(Stable::Unbound); 3];
+    let token =
+        Transaction::begin(&mut table, 2, NonZeroU32::MIN, Operation::Bind, true, cookie(1))?;
+    let pending = table;
+    for (first, count) in [(2, two), (3, NonZeroU32::MIN), (u32::MAX, NonZeroU32::MAX)] {
+        assert_eq!(
+            Transaction::begin(&mut table, first, count, Operation::Bind, true, cookie(2)).err(),
+            Some(ErrorKind::InvalidInput),
+        );
+        assert_eq!(table, pending);
+    }
+    // A matching cookie over a span the operation does not own commits nothing.
+    let wider = Transaction { first: 1, count: two, cookie: cookie(1) };
+    assert_eq!(wider.finish(&mut table, cookie(1), Ended::Done), Err(ErrorKind::BadDescriptor));
+    assert_eq!(table, pending);
+    token.finish(&mut table, cookie(1), Ended::Done)?;
+    assert_eq!(table[2], Granule::Stable(Stable::Uninitialized));
+    Ok(())
+}
+
+/// Cancellation commits, restores or poisons the span according to the
+/// effect the backend reports.
+#[test]
+fn sparse_cancellation_follows_the_reported_effect() -> Result<(), ErrorKind> {
+    use crate::op::{CancelEffect, TerminalOutcome};
+    for (effect, expected) in [
+        (CancelEffect::NoEffect, Granule::Stable(Stable::Unbound)),
+        (CancelEffect::Committed, Granule::Stable(Stable::Uninitialized)),
+        (CancelEffect::Uncertain, Granule::Poisoned),
+    ] {
+        let mut table = [Granule::Stable(Stable::Unbound)];
+        let token =
+            Transaction::begin(&mut table, 0, NonZeroU32::MIN, Operation::Bind, true, cookie(1))?;
+        token.finish(&mut table, cookie(1), Ended::from(TerminalOutcome::Canceled(effect)))?;
+        assert_eq!(table, [expected]);
+    }
+    Ok(())
+}

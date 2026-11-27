@@ -55,3 +55,13 @@ fn sparse_range_admission_and_completion_are_atomic() {
         }
     );
 }
+
+#[kani::proof]
+fn sparse_pending_and_poisoned_granules_refuse_every_operation() {
+    let op: Operation = kani::any();
+    let host_visible = kani::any();
+    let cookie = CompletionCookie::new_with_raw_value(kani::any());
+    let pending = Granule::Pending { before: kani::any(), after: kani::any(), cookie };
+    assert_eq!(pending.admit(op, host_visible), Err(ErrorKind::Busy));
+    assert_eq!(Granule::Poisoned.admit(op, host_visible), Err(ErrorKind::InvalidInput));
+}
