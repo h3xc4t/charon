@@ -228,6 +228,19 @@ insertion, then uses the ordinary descriptor on both Linux primaries.
 Unregister returns the still-enrolled socket. Close its last descriptor
 to release the shard. Keep the map alive while it is in use.
 
+`Steering::Ebpf` attaches the program when the socket is created, which
+gives that socket its own reuseport group. Linux then refuses its
+`listen` with `EADDRINUSE` while another socket is bound to the port and
+not yet listening. Listen on the steering socket before binding the
+other shards.
+
+`reuseport_selector_picks_the_published_shard` loads a selector,
+publishes two listeners on one port and accepts on the selected shard.
+An empty shard refuses the connection without falling back to the other
+listener, and a listener republished in that shard receives the next
+one. It passed as root on Linux 6.1 x86_64 with epoll and io_uring; a
+selector naming the other shard fails it.
+
 Advisory load-counter publication is planned. It needs a defined owner
 for each slot and a connection lifetime the engine can observe.
 Without a steering program, `SharedPort` uses the kernel hash.

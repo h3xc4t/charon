@@ -230,13 +230,13 @@ fn applies_connect_and_accept_setups_over_loopback() {
     assert_eq!(sockopt::tcp_cork(&accepted), Ok(false));
 }
 
-fn reuseport_test_map(value_size: u32) -> rustix::fd::OwnedFd {
+fn reuseport_test_map(value_size: u32, entries: u32) -> rustix::fd::OwnedFd {
     use std::os::fd::FromRawFd as _;
 
     const BPF_MAP_CREATE: libc::c_long = 0;
     const BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: u32 = 20;
     // The BPF_MAP_CREATE prefix ends at map_flags.
-    let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, 1, 0];
+    let attr = [BPF_MAP_TYPE_REUSEPORT_SOCKARRAY, 4, value_size, entries, 0];
     // SAFETY: the kernel reads this five-u32 prefix and treats
     // the absent tail as zero.
     let raw =
@@ -251,7 +251,7 @@ fn reuseport_test_map(value_size: u32) -> rustix::fd::OwnedFd {
 #[ignore = "requires permission to create a Linux BPF reuseport map"]
 fn reuseport_listener_slot_is_exclusive_until_close() {
     for value_size in [4, 8] {
-        let map = reuseport_test_map(value_size);
+        let map = reuseport_test_map(value_size, 1);
         let info = bpf_map_info(map.as_fd()).expect("read map metadata");
         assert_eq!(info.value_size, value_size);
         assert_ne!(info.id, 0);
@@ -301,7 +301,7 @@ fn exercise_reuseport_registration(engine: &mut crate::engine::Engine<'_, crate:
 
     use crate::op::{Done, SyscallOp, TerminalOutcome};
 
-    let map = reuseport_test_map(8);
+    let map = reuseport_test_map(8, 1);
     let first = tcp_v4();
     let second = tcp_v4();
     sockopt::set_socket_reuseport(&first, true).expect("first reuseport");
@@ -349,6 +349,176 @@ fn exercise_reuseport_registration(engine: &mut crate::engine::Engine<'_, crate:
         .register_reuseport_listener(second, map.as_fd(), 0)
         .expect("retry the same returned socket");
     drop(engine.unregister(second).expect("unregister second"));
+}
+
+/// Loads a `BPF_PROG_TYPE_SK_REUSEPORT` program that selects `key` in
+/// `map` with `bpf_sk_select_reuseport` and drops the connection when that
+/// shard is empty.
+fn reuseport_selector(map: std::os::fd::BorrowedFd<'_>, key: u32) -> rustix::fd::OwnedFd {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    /// The `BPF_PROG_LOAD` prefix of `union bpf_attr`, through `prog_flags`.
+    #[repr(C)]
+    struct ProgLoad {
+        prog_type: u32,
+        insn_cnt: u32,
+        insns: u64,
+        license: u64,
+        log_level: u32,
+        log_size: u32,
+        log_buf: u64,
+        kern_version: u32,
+        prog_flags: u32,
+    }
+    const BPF_PROG_LOAD: libc::c_long = 5;
+    const BPF_PROG_TYPE_SK_REUSEPORT: u32 = 21;
+    const BPF_FUNC_SK_SELECT_REUSEPORT: i32 = 82;
+
+    /// One `struct bpf_insn`: opcode, destination and source registers,
+    /// offset and immediate.
+    fn insn(code: u8, regs: u8, off: i16, imm: i32) -> [u8; 8] {
+        let [o0, o1] = off.to_le_bytes();
+        let [i0, i1, i2, i3] = imm.to_le_bytes();
+        [code, regs, o0, o1, i0, i1, i2, i3]
+    }
+    let prog = [
+        insn(0xbf, 0x16, 0, 0),                  // r6 = r1 (context)
+        insn(0x62, 0x0a, -4, key.cast_signed()), // *(u32 *)(r10 - 4) = key
+        insn(0xbf, 0x61, 0, 0),                  // r1 = r6
+        insn(0x18, 0x12, 0, map.as_raw_fd()),    // r2 = map (BPF_PSEUDO_MAP_FD)
+        insn(0, 0, 0, 0),                        //   upper half of the map load
+        insn(0xbf, 0xa3, 0, 0),                  // r3 = r10
+        insn(0x07, 0x03, 0, -4),                 // r3 += -4 (&key)
+        insn(0xb7, 0x04, 0, 0),                  // r4 = 0 (flags)
+        insn(0x85, 0, 0, BPF_FUNC_SK_SELECT_REUSEPORT),
+        insn(0x55, 0x00, 2, 0), // if r0 != 0 goto drop
+        insn(0xb7, 0x00, 0, 1), // r0 = SK_PASS
+        insn(0x95, 0, 0, 0),    // exit
+        insn(0xb7, 0x00, 0, 0), // drop: r0 = SK_DROP
+        insn(0x95, 0, 0, 0),    // exit
+    ];
+    let mut log = vec![0_u8; 1 << 16];
+    let attr = ProgLoad {
+        prog_type: BPF_PROG_TYPE_SK_REUSEPORT,
+        insn_cnt: u32::try_from(prog.len()).expect("instruction count"),
+        insns: u64::try_from(prog.as_ptr().addr()).expect("address"),
+        license: u64::try_from(c"GPL".as_ptr().addr()).expect("address"),
+        log_level: 1,
+        log_size: u32::try_from(log.len()).expect("log size"),
+        log_buf: u64::try_from(log.as_mut_ptr().addr()).expect("address"),
+        kern_version: 0,
+        prog_flags: 0,
+    };
+    // SAFETY: `attr` describes live instruction, license and log buffers
+    // for the duration of the call; the kernel treats the tail as zero.
+    let raw = unsafe {
+        libc::syscall(libc::SYS_bpf, BPF_PROG_LOAD, &raw const attr, size_of::<ProgLoad>())
+    };
+    let error = std::io::Error::last_os_error();
+    let verifier =
+        core::ffi::CStr::from_bytes_until_nul(&log).map(core::ffi::CStr::to_string_lossy);
+    assert!(raw >= 0, "BPF_PROG_LOAD: {error}; verifier: {verifier:?}");
+    let raw = i32::try_from(raw).expect("program fd");
+    // SAFETY: the successful BPF_PROG_LOAD returns a new fd.
+    unsafe { rustix::fd::OwnedFd::from_raw_fd(raw) }
+}
+
+/// A selector attached through `Steering::Ebpf` picks the listener
+/// published in its shard, drops connections while that shard is empty,
+/// and picks a listener republished there, on each Linux primary.
+#[test]
+#[ignore = "requires permission to load a Linux SK_REUSEPORT program"]
+fn reuseport_selector_picks_the_published_shard() {
+    use crate::backend::BackendMask;
+    use crate::buf::Heap;
+    use crate::engine::{Config, Engine};
+    use crate::process::ProcessControlBlock;
+
+    let pcb = ProcessControlBlock::new();
+    for primary in [BackendMask::LINUX_EPOLL, BackendMask::LINUX_IO_URING] {
+        let config = Config::default()
+            .with_registered_files(3)
+            .with_backends(primary.union(BackendMask::BLOCKING_POOL));
+        Engine::<Heap>::scope(&pcb, &config, exercise_reuseport_selector).expect("engine");
+    }
+}
+
+/// Accepts one waiting connection on `target` through the engine.
+fn accept_waiting<'e>(
+    engine: &mut crate::engine::Engine<'e, crate::buf::Heap>,
+    target: crate::op::TargetDescriptor<'e, 'static>,
+) {
+    use crate::op::{Done, SyscallOp, TerminalOutcome};
+
+    let ticket = engine.submit(SyscallOp::Accept { target, setup: None }).expect("submit accept");
+    let completion = engine.wait().expect("wait for accept").expect("completion");
+    assert_eq!(completion.cookie, ticket.cookie());
+    assert_eq!(completion.outcome, TerminalOutcome::Completed(0));
+    core::assert_matches!(completion.done, Done::Accept(Some(_)));
+}
+
+fn exercise_reuseport_selector(engine: &mut crate::engine::Engine<'_, crate::buf::Heap>) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let readable = |fd: &rustix::fd::OwnedFd, seconds| {
+        let mut ready = [PollFd::new(fd, PollFlags::IN)];
+        poll(&mut ready, Some(&Timespec { tv_sec: seconds, tv_nsec: 0 })) == Ok(1)
+    };
+    let map = reuseport_test_map(8, 2);
+    let selector = reuseport_selector(map.as_fd(), 1);
+    let [first, second, third] = [tcp_v4(), tcp_v4(), tcp_v4()];
+    let mut setup = SocketSetup::default();
+    setup.common.reuse = Some(ReuseMode::SharedPort);
+    setup.linux.steering = Some(linux::Steering::Ebpf(linux::EbpfSteering {
+        prog: selector.as_fd(),
+        sockarray: None,
+        load_map: None,
+        shard_index: 0,
+    }));
+    apply_socket(first.as_fd(), &setup).expect("attach the selector");
+    for socket in [&second, &third] {
+        sockopt::set_socket_reuseport(socket, true).expect("SO_REUSEPORT");
+    }
+    rustix::net::bind(&first, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind first");
+    let endpoint = rustix::net::getsockname(&first).expect("assigned endpoint");
+    let address: SocketAddr = SocketAddrV4::try_from(endpoint.clone()).expect("IPv4").into();
+    // The attached socket owns a reuseport group, so Linux reports any
+    // other socket bound to the port and not yet listening as a conflict.
+    rustix::net::listen(&first, 4).expect("first listen");
+    for socket in [&second, &third] {
+        rustix::net::bind(socket, &endpoint).expect("bind the same port");
+    }
+    rustix::net::listen(&second, 4).expect("second listen");
+    let first_alias = first.try_clone().expect("first alias");
+    let second_alias = second.try_clone().expect("second alias");
+    let first = engine.register_reuseport_listener(first, map.as_fd(), 0).expect("shard 0");
+    let second = engine.register_reuseport_listener(second, map.as_fd(), 1).expect("shard 1");
+
+    let client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .expect("connect through the selector");
+    assert!(readable(&second_alias, 2), "the selected shard receives the connection");
+    assert!(!readable(&first_alias, 0), "the other shard stays idle");
+    accept_waiting(engine, second.into());
+    drop(client);
+
+    drop(engine.unregister(second).expect("unregister shard 1"));
+    drop(second_alias);
+    let refused = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .expect_err("an empty shard drops the connection");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
+    assert!(!readable(&first_alias, 0), "no fallback to the other shard");
+
+    rustix::net::listen(&third, 4).expect("third listen");
+    let third_alias = third.try_clone().expect("third alias");
+    let third = engine.register_reuseport_listener(third, map.as_fd(), 1).expect("reinsert");
+    let client = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .expect("connect to the republished shard");
+    assert!(readable(&third_alias, 2), "the republished shard receives the connection");
+    assert!(!readable(&first_alias, 0), "the other shard stays idle");
+    accept_waiting(engine, third.into());
+    drop(client);
+    drop(engine.unregister(third).expect("unregister third"));
+    drop(engine.unregister(first).expect("unregister first"));
 }
 
 #[test]

@@ -44,9 +44,10 @@ Complete typed setup for resources the engine owns. See the current
 - [x] Publish a shard through `Engine::register_reuseport_listener`.
   Check capacity before publishing. On refusal return the listener.
   Keep membership tied to the kernel socket through unregister and close.
-- [ ] Load an `SK_REUSEPORT` selector in an isolated Linux fixture.
-  Register two listeners on one port and verify the program selects the
-  published shard, then verify teardown and reuse. Run on epoll and io_uring.
+- [x] Load an `SK_REUSEPORT` selector in an isolated Linux fixture.
+  It selects the published shard, refuses connections while the shard is
+  empty and selects a republished listener, on epoll and io_uring.
+  Passed as root on Linux 6.1 x86_64; a flipped index fails it.
 - [ ] Define one writer per load-counter slot and the lifetime it counts.
   Accepted descriptors can leave the engine as owned values. Account for
   that ownership before publishing active counts, and verify cancellation
