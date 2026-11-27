@@ -41,6 +41,7 @@ fn sockets_send_and_receive() {
                 | Done::Connect
                 | Done::Bind
                 | Done::Listen
+                | Done::SetOption
                 | Done::Shutdown
                 | Done::WatchVnode(_)
                 | Done::OpenAt { .. }

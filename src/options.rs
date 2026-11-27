@@ -512,6 +512,14 @@ impl ConnectSetup {
     }
 }
 
+/// A reversible option for a registered TCP socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SocketOption {
+    /// Enable or disable `TCP_NODELAY`.
+    TcpNoDelay(bool),
+}
+
 /// Validates and copies a short ASCII/UTF-8 option name into a fixed NUL-padded
 /// array of capacity `CAP`.
 #[cfg(unix)]
@@ -853,7 +861,7 @@ pub mod linux {
 
     use bitflags::bitflags;
 
-    use super::{BpfMapInfo, SockArrayValueKind, copy_fixed_name, map_sockopt_errno, read_fdinfo};
+    use super::{BpfMapInfo, SockArrayValueKind, bpf_map_info, copy_fixed_name, map_sockopt_errno};
     use crate::error::{Error, ErrorKind};
     use crate::num::usize_from;
     use crate::op::BorrowedDescriptor;
@@ -968,12 +976,15 @@ pub mod linux {
         pub prog: BorrowedDescriptor<'a>,
         /// Optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` map descriptor, into
         /// whose `shard_index` charon is to insert the listening socket
-        /// after `listen`. Not built yet: a `Socket` setup naming it is
-        /// refused with [`ErrorKind::Unsupported`].
+        /// after `listen`. A `Socket` setup naming it is refused with
+        /// [`ErrorKind::Unsupported`]. To enroll a listening socket, use
+        /// [`Engine::register_reuseport_listener`](crate::engine::Engine::register_reuseport_listener).
         pub sockarray: Option<BorrowedDescriptor<'a>>,
         /// Optional `BPF_MAP_TYPE_ARRAY` (`BPF_F_MMAPABLE`, 4-byte `u32`
         /// values) map descriptor for publishing active-connection counts.
-        /// Not built yet: refused as `sockarray` is.
+        /// A `Socket` setup naming it is refused as one naming `sockarray`
+        /// is. To publish counts, pass it to
+        /// [`Engine::register_reuseport_listener`](crate::engine::Engine::register_reuseport_listener).
         pub load_map: Option<BorrowedDescriptor<'a>>,
         /// Index in `sockarray` and `load_map` belonging to this shard.
         pub shard_index: u32,
@@ -1195,14 +1206,13 @@ pub mod linux {
     /// `BPF_MAP_UPDATE_ELEM` command number from `enum bpf_cmd`
     /// (`include/uapi/linux/bpf.h`).
     const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
-    /// `BPF_ANY` flag for `BPF_MAP_UPDATE_ELEM` (`include/uapi/linux/bpf.h`).
-    const BPF_ANY: u64 = 0;
+    /// Refuse an occupied key (`BPF_NOEXIST`, `include/uapi/linux/bpf.h`).
+    const BPF_NOEXIST: u64 = 1;
 
     /// Map-element arm of `union bpf_attr` (`include/uapi/linux/bpf.h`), used by
     /// `BPF_MAP_UPDATE_ELEM`.
     #[repr(C, align(8))]
-    #[derive(Debug, Clone, Copy, Default)]
-    pub(super) struct BpfMapElemAttr {
+    struct BpfMapElemAttr {
         map_fd: u32,
         _pad: u32,
         key: u64,
@@ -1222,16 +1232,15 @@ pub mod linux {
     /// Inserts a listening socket `listener` into `sockarray[shard_index]` via
     /// `bpf(BPF_MAP_UPDATE_ELEM)`.
     ///
-    /// Validates `sockarray` metadata via `/proc/self/fdinfo/<fd>` first so
+    /// Validates metadata on the map descriptor first so
     /// wrong map types, sizes, or out-of-range shard indices fail with
-    /// [`ErrorKind::InvalidInput`].
-    #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
+    /// [`ErrorKind::InvalidInput`]. An occupied shard keeps its listener.
     pub(crate) fn insert_reuseport_listener(
         sockarray: BorrowedFd<'_>,
         shard_index: u32,
         listener: BorrowedFd<'_>,
     ) -> Result<(), Error> {
-        let info = read_fdinfo(sockarray)?;
+        let info = bpf_map_info(sockarray)?;
         let kind = info.validate_sockarray(shard_index)?;
         let map_fd = u32::try_from(sockarray.as_raw_fd())
             .map_err(|_| Error::new(ErrorKind::BadDescriptor))?;
@@ -1241,27 +1250,24 @@ pub mod linux {
         let val32 = listener_fd;
         let val64 = u64::from(listener_fd);
         let value_addr = match kind {
-            SockArrayValueKind::Fd32 => (&raw const val32).addr(),
-            SockArrayValueKind::Fd64 => (&raw const val64).addr(),
+            SockArrayValueKind::Fd32 => (&raw const val32).expose_provenance(),
+            SockArrayValueKind::Fd64 => (&raw const val64).expose_provenance(),
         };
         let attr = BpfMapElemAttr {
             map_fd,
             _pad: 0,
-            key: u64::try_from((&raw const key).addr())
+            key: u64::try_from((&raw const key).expose_provenance())
                 .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
             value: u64::try_from(value_addr).map_err(|_| Error::new(ErrorKind::InvalidInput))?,
-            flags: BPF_ANY,
+            flags: BPF_NOEXIST,
         };
-        bpf_map_update_elem(&attr)
-    }
-
-    pub(super) fn bpf_map_update_elem(attr: &BpfMapElemAttr) -> Result<(), Error> {
         let cmd = libc::c_long::from(BPF_MAP_UPDATE_ELEM);
         let sysno = libc::c_long::from(libc::SYS_bpf);
-        // SAFETY: `attr` is a valid `BpfMapElemAttr` whose `key` and `value`
-        // pointers remain valid and immutable for the duration of `SYS_bpf`.
+        // SAFETY: the kernel validates that sockarray is a map. Its immutable
+        // metadata supplies the 4-byte key and 4- or 8-byte value widths.
+        // The matching stack objects and both borrowed fds live through the call.
         let ret =
-            unsafe { libc::syscall(sysno, cmd, ptr::from_ref(attr), size_of::<BpfMapElemAttr>()) };
+            unsafe { libc::syscall(sysno, cmd, &raw const attr, size_of::<BpfMapElemAttr>()) };
         if ret == 0 {
             return Ok(());
         }
@@ -1271,26 +1277,17 @@ pub mod linux {
     /// Mapped atomic `u32` counter slot inside a `BPF_F_MMAPABLE`
     /// `BPF_MAP_TYPE_ARRAY` for publishing a shard's active connection count.
     #[derive(Debug)]
-    #[cfg_attr(
-        any(not(test), miri),
-        expect(dead_code, reason = "unwired until Listen/AcceptMultishot lands")
-    )]
     pub(crate) struct CounterSlot {
         base: NonNull<core::ffi::c_void>,
         len: usize,
-        #[cfg_attr(
-            not(kani),
-            expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")
-        )]
         offset: usize,
     }
 
     impl CounterSlot {
-        /// Validates `map_fd` via `/proc/self/fdinfo/<fd>` and maps the page(s)
+        /// Validates `map_fd` and maps the page(s)
         /// covering `shard_index`.
-        #[cfg_attr(any(not(test), miri), expect(dead_code, reason = "unwired until Listen lands"))]
         pub(crate) fn map(map_fd: BorrowedFd<'_>, shard_index: u32) -> Result<Self, Error> {
-            let info = read_fdinfo(map_fd)?;
+            let info = bpf_map_info(map_fd)?;
             let offset = info.validate_load_map(shard_index)?;
             let slot_end = offset
                 .checked_add(size_of::<AtomicU32>())
@@ -1317,7 +1314,6 @@ pub mod linux {
             Ok(Self { base, len: mapped_len, offset })
         }
 
-        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         fn counter(&self) -> &AtomicU32 {
             let ptr = self.base.as_ptr().wrapping_byte_add(self.offset).cast::<AtomicU32>();
             // SAFETY: `self.base..self.base + self.len` is an active
@@ -1331,15 +1327,8 @@ pub mod linux {
         ///
         /// Uses `Ordering::Relaxed`: the counter is an advisory hint read by the
         /// eBPF reuseport program without cross-thread synchronization.
-        #[expect(dead_code, reason = "unwired until AcceptMultishot/Close lands")]
         pub(crate) fn store(&self, active_connections: u32) {
             self.counter().store(active_connections, Ordering::Relaxed);
-        }
-
-        /// Reads the shard's published connection count (`Ordering::Relaxed`).
-        #[expect(dead_code, reason = "unwired until Listen lands")]
-        pub(crate) fn load(&self) -> u32 {
-            self.counter().load(Ordering::Relaxed)
         }
     }
 
@@ -1354,7 +1343,7 @@ pub mod linux {
     }
 
     impl BpfMapInfo {
-        /// Checks that this `fdinfo` describes a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`
+        /// Checks that this metadata describes a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`
         /// containing `shard_index` and returns whether values are 32- or 64-bit
         /// descriptors.
         pub(super) const fn validate_sockarray(
@@ -1376,7 +1365,7 @@ pub mod linux {
             }
         }
 
-        /// Checks that this `fdinfo` describes an mmap-able `BPF_MAP_TYPE_ARRAY`
+        /// Checks that this metadata describes an mmap-able `BPF_MAP_TYPE_ARRAY`
         /// of `u32` values containing `shard_index` and returns its byte offset.
         pub(super) fn validate_load_map(self, shard_index: u32) -> Result<usize, Error> {
             /// `BPF_MAP_TYPE_ARRAY` (`include/uapi/linux/bpf.h`).
@@ -1639,11 +1628,13 @@ pub mod apple {
     }
 }
 
-/// Metadata parsed from `/proc/self/fdinfo/<fd>` for a BPF map descriptor.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Prefix of `struct bpf_map_info` in `include/uapi/linux/bpf.h`.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+#[derive(Debug, Default, Clone, Copy)]
 struct BpfMapInfo {
     map_type: u32,
+    id: u32,
     key_size: u32,
     value_size: u32,
     max_entries: u32,
@@ -1657,137 +1648,54 @@ enum SockArrayValueKind {
     Fd64,
 }
 
-#[cfg(any(target_os = "linux", test))]
-impl BpfMapInfo {
-    /// Parses untrusted `/proc/self/fdinfo/<fd>` bytes into BPF map metadata.
-    ///
-    /// Unknown lines (such as `pos:`, `flags:`, `memlock:`) are ignored; missing,
-    /// malformed, or duplicated required fields yield `None`.
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut map_type = None;
-        let mut key_size = None;
-        let mut value_size = None;
-        let mut max_entries = None;
-        let mut map_flags = None;
-
-        for raw_line in bytes.split(|&b| b == b'\n') {
-            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line).trim_ascii();
-            if line.is_empty() {
-                continue;
-            }
-            let (key, val) = split_once_byte(line, b':')?;
-            let key = key.trim_ascii();
-            let val = val.trim_ascii();
-            match key {
-                b"map_type" => set_once(&mut map_type, parse_dec_u32(val)?)?,
-                b"key_size" => set_once(&mut key_size, parse_dec_u32(val)?)?,
-                b"value_size" => set_once(&mut value_size, parse_dec_u32(val)?)?,
-                b"max_entries" => set_once(&mut max_entries, parse_dec_u32(val)?)?,
-                b"map_flags" => set_once(&mut map_flags, parse_flags_u32(val)?)?,
-                _ => {}
-            }
-        }
-
-        Some(Self {
-            map_type: map_type?,
-            key_size: key_size?,
-            value_size: value_size?,
-            max_entries: max_entries?,
-            map_flags: map_flags?,
-        })
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-const fn set_once(slot: &mut Option<u32>, value: u32) -> Option<()> {
-    if slot.is_some() {
-        return None;
-    }
-    *slot = Some(value);
-    Some(())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn split_once_byte(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
-    let pos = bytes.iter().position(|&b| b == at)?;
-    let (head, tail) = bytes.split_at(pos);
-    Some((head, tail.get(1..)?))
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_dec_u32(digits: &[u8]) -> Option<u32> {
-    if digits.is_empty() {
-        return None;
-    }
-    digits.iter().try_fold(0_u32, |acc, &b| {
-        let digit = b.checked_sub(b'0').filter(|&d| d < 10)?;
-        acc.checked_mul(10)?.checked_add(u32::from(digit))
-    })
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_flags_u32(digits: &[u8]) -> Option<u32> {
-    let Some(hex) = digits.strip_prefix(b"0x").or_else(|| digits.strip_prefix(b"0X")) else {
-        return parse_dec_u32(digits);
-    };
-    if hex.is_empty() {
-        return None;
-    }
-    hex.iter().try_fold(0_u32, |acc, &b| {
-        let nibble = match b {
-            b'0'..=b'9' => b.checked_sub(b'0')?,
-            b'a'..=b'f' => b.checked_sub(b'a')?.checked_add(10)?,
-            b'A'..=b'F' => b.checked_sub(b'A')?.checked_add(10)?,
-            _ => return None,
-        };
-        acc.checked_mul(16)?.checked_add(u32::from(nibble))
-    })
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn format_fdinfo_path(raw_fd: u32, buf: &mut [u8; 48]) -> Option<&core::ffi::CStr> {
-    const PREFIX: &[u8] = b"/proc/self/fdinfo/";
-    let mut number = core::fmt::NumBuffer::new();
-    let digit_slice = raw_fd.format_into(&mut number).as_bytes();
-    let (prefix_dst, rest) = buf.split_at_mut_checked(PREFIX.len())?;
-    prefix_dst.copy_from_slice(PREFIX);
-    let (digits_dst, tail) = rest.split_at_mut_checked(digit_slice.len())?;
-    digits_dst.copy_from_slice(digit_slice);
-    *tail.first_mut()? = 0;
-    core::ffi::CStr::from_bytes_until_nul(buf).ok()
+/// Info arm of `union bpf_attr` in `include/uapi/linux/bpf.h`.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+struct BpfInfoAttr {
+    fd: u32,
+    len: u32,
+    info: u64,
 }
 
 #[cfg(target_os = "linux")]
-fn read_fdinfo(fd: std::os::fd::BorrowedFd<'_>) -> Result<BpfMapInfo, Error> {
+const _: () = {
+    assert!(size_of::<BpfMapInfo>() == 24);
+    assert!(core::mem::offset_of!(BpfMapInfo, key_size) == 8);
+    assert!(core::mem::offset_of!(BpfMapInfo, map_flags) == 20);
+    assert!(size_of::<BpfInfoAttr>() == 16);
+    assert!(core::mem::offset_of!(BpfInfoAttr, info) == 8);
+};
+
+/// Read BPF metadata from the same descriptor that will be used for the
+/// operation. A non-map object cannot be used by the map update syscall.
+#[cfg(target_os = "linux")]
+fn bpf_map_info(fd: std::os::fd::BorrowedFd<'_>) -> Result<BpfMapInfo, Error> {
     use std::os::fd::AsRawFd as _;
 
-    use rustix::fs::{Mode, OFlags};
-    use rustix::io::Errno;
-
-    let raw_fd = u32::try_from(fd.as_raw_fd()).map_err(|_| Error::new(ErrorKind::BadDescriptor))?;
-    let mut path_buf = [0_u8; 48];
-    let path =
-        format_fdinfo_path(raw_fd, &mut path_buf).ok_or_else(|| Error::new(ErrorKind::Other))?;
-    let info_fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-
-    let mut buf = [0_u8; 4096];
-    let mut filled = 0_usize;
-    loop {
-        let Some(free) = buf.get_mut(filled..).filter(|free| !free.is_empty()) else {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        };
-        match rustix::io::read(&info_fd, free) {
-            Ok(0) => break,
-            Ok(n) => {
-                filled =
-                    filled.checked_add(n).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-            }
-            Err(Errno::INTR) => {}
-            Err(err) => return Err(err.into()),
-        }
+    const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+    const INFO_LEN: u32 = 24;
+    let mut info = BpfMapInfo::default();
+    let mut attr = BpfInfoAttr {
+        fd: u32::try_from(fd.as_raw_fd()).map_err(|_| Error::new(ErrorKind::BadDescriptor))?,
+        len: INFO_LEN,
+        info: u64::try_from((&raw mut info).expose_provenance())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+    };
+    // SAFETY: the kernel gets a zeroed 24-byte info buffer and a writable
+    // attr with the buffer length. Both are live through the call.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_OBJ_GET_INFO_BY_FD,
+            &raw mut attr,
+            size_of::<BpfInfoAttr>(),
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    let data = buf.get(..filled).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-    BpfMapInfo::parse(data).ok_or_else(|| Error::new(ErrorKind::InvalidInput))
+    (attr.len == INFO_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    Ok(info)
 }
 
 /// Converts a `Duration` to whole seconds, rounding any fractional second up,
@@ -1933,17 +1841,15 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 
 /// Checks which connect options the backend can apply after connection.
 pub(crate) fn validate_connect(
-    #[cfg(target_os = "linux")] target: crate::sys::Target<'_>,
-    #[cfg(not(target_os = "linux"))] _target: crate::sys::Target<'_>,
+    #[cfg(any(target_os = "linux", kqueue, windows))] target: crate::sys::Target<'_>,
+    #[cfg(not(any(target_os = "linux", kqueue, windows)))] _target: crate::sys::Target<'_>,
     setup: &ConnectSetup,
 ) -> Result<(), Error> {
     if *setup == ConnectSetup::new() {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     {
-        use rustix::net::{AddressFamily, SocketType, ipproto, sockopt};
-
         let supported = ConnectSetup {
             common: CommonConnectSetup {
                 flags: setup.common.flags & (ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE),
@@ -1955,19 +1861,66 @@ pub(crate) fn validate_connect(
         if *setup != supported {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        target.registered.is_some().ok_or(Error::new(ErrorKind::InvalidInput))?;
-        let domain = sockopt::socket_domain(target.descriptor).map_err(Error::from)?;
-        let protocol = sockopt::socket_protocol(target.descriptor).map_err(Error::from)?;
-        let socket_type = sockopt::socket_type(target.descriptor).map_err(Error::from)?;
-        (matches!(domain, AddressFamily::INET | AddressFamily::INET6)
-            && protocol == Some(ipproto::TCP)
-            && socket_type == SocketType::STREAM)
-            .ok_or(Error::new(ErrorKind::InvalidInput))
+        validate_registered_tcp(target)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", kqueue, windows)))]
     {
         Err(Error::new(ErrorKind::Unsupported))
     }
+}
+
+/// Targets with a verified, read-only TCP admission probe.
+pub(crate) const TYPED_TCP_SETUP: bool = cfg!(any(target_os = "linux", kqueue, windows));
+
+/// Verify socket identity before mutating it.
+#[cfg(any(target_os = "linux", kqueue, windows))]
+pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<(), Error> {
+    let invalid = Error::new(ErrorKind::InvalidInput);
+    target.registered.is_some().ok_or(invalid)?;
+    let fd = target.descriptor;
+    #[cfg(windows)]
+    {
+        // `SO_PROTOCOL_INFOW` reads the provider's family, type and protocol.
+        crate::sys::windows::ip_tcp_stream(fd).ok_or(invalid)
+    }
+    #[cfg(unix)]
+    {
+        use rustix::net::{AddressFamily, SocketType, sockopt};
+        (sockopt::socket_type(fd)? == SocketType::STREAM).ok_or(invalid)?;
+        let domain = core::cfg_select! {
+            any(target_os = "dragonfly", target_vendor = "apple") => {
+                rustix::net::getsockname(fd)?.address_family()
+            }
+            _ => sockopt::socket_domain(fd)?,
+        };
+        matches!(domain, AddressFamily::INET | AddressFamily::INET6).ok_or(invalid)?;
+        core::cfg_select! {
+            // Without SO_PROTOCOL, XNU and DragonFly answer a read-only TCP
+            // option query on unconnected TCP streams and refuse it otherwise.
+            any(target_os = "dragonfly", target_vendor = "apple") => {
+                sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from)
+            }
+            _ => (sockopt::socket_protocol(fd)? == Some(rustix::net::ipproto::TCP)).ok_or(invalid),
+        }
+    }
+}
+
+/// Applies one admitted option to a socket that passed
+/// [`validate_registered_tcp`].
+///
+/// # Errors
+///
+/// The normalized `setsockopt` error.
+#[cfg(any(target_os = "linux", kqueue, windows))]
+pub(crate) fn set_option(fd: BorrowedDescriptor<'_>, option: SocketOption) -> Result<(), Error> {
+    match option {
+        SocketOption::TcpNoDelay(enable) => os::set_tcp_nodelay(fd, enable),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
+pub(crate) const fn validate_registered_tcp(_target: crate::sys::Target<'_>) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 /// Applies three-tier `ConnectSetup` to a socket descriptor for `Connect`.
@@ -2402,6 +2355,11 @@ mod os {
         )
     }
 
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) fn set_tcp_nodelay(fd: BorrowedFd<'_>, enable: bool) -> Result<(), Error> {
+        Ok(sockopt::set_tcp_nodelay(fd, enable)?)
+    }
+
     pub(super) fn apply_common_connect(
         fd: BorrowedFd<'_>,
         common: &CommonConnectSetup,
@@ -2793,11 +2751,11 @@ mod os {
             }
             Steering::Ebpf(ebpf) => {
                 if let Some(sockarray) = ebpf.sockarray {
-                    let info = super::read_fdinfo(sockarray)?;
+                    let info = super::bpf_map_info(sockarray)?;
                     info.validate_sockarray(ebpf.shard_index)?;
                 }
                 if let Some(load_map) = ebpf.load_map {
-                    let info = super::read_fdinfo(load_map)?;
+                    let info = super::bpf_map_info(load_map)?;
                     info.validate_load_map(ebpf.shard_index)?;
                 }
                 let prog_fd = ebpf.prog.as_raw_fd();
@@ -3274,6 +3232,10 @@ mod os {
                 traffic_class: common.traffic_class,
             },
         )
+    }
+
+    pub(super) fn set_tcp_nodelay(fd: BorrowedHandle<'_>, enable: bool) -> Result<(), Error> {
+        setsockopt_val(socket_of(fd), W::IPPROTO_TCP, W::TCP_NODELAY, &i32::from(enable))
     }
 
     pub(super) fn apply_common_connect(

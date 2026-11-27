@@ -175,6 +175,8 @@ impl Contents {
             attachment,
             mode,
             flights: 0,
+            #[cfg(target_os = "linux")]
+            load: crate::sys::Load::None,
         }
     }
 }

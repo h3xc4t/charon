@@ -1154,7 +1154,8 @@ impl<'env> Driver<'env> {
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
             | Request::Bind { .. }
-            | Request::Listen { .. } => {
+            | Request::Listen { .. }
+            | Request::SetOption { .. } => {
                 return Err(Start::Declined);
             }
             Request::Timeout { duration } => {
@@ -1984,6 +1985,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::MemCopy { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::LinkTimeout { .. }
         // Never linked: `submit_chain` refuses it, since `terminal` may
         // submit it again, or because a multishot stream stays armed.
@@ -2055,7 +2057,8 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         | K::Transfer
         // Planned (`IORING_OP_BIND`, `IORING_OP_LISTEN`); `Inline` runs them.
         | K::Bind
-        | K::Listen => None,
+        | K::Listen
+        | K::SetOption => None,
     }
 }
 
@@ -2143,6 +2146,7 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
@@ -2225,6 +2229,7 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }

@@ -680,6 +680,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         // `Inline` runs them.
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
@@ -1248,6 +1249,7 @@ impl Driver for Pool {
             Request::Socket { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -1354,6 +1356,7 @@ impl Driver for Pool {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }

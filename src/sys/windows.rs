@@ -646,6 +646,7 @@ pub(crate) fn perform_blocking(
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -760,6 +761,13 @@ pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
 /// [`ip_stream`].
 pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
     ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
+}
+
+/// Whether `handle` is an IPv4 or IPv6 TCP stream, read from
+/// `SO_PROTOCOL_INFOW` without changing the socket.
+pub(crate) fn ip_tcp_stream(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, SOCK_STREAM};
+    ip_socket_domain(handle, SOCK_STREAM, Some(IPPROTO_TCP)).is_some()
 }
 
 fn ip_socket_domain(

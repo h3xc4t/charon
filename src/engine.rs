@@ -407,6 +407,7 @@ enum Held<S: KernelSource, P: Phase> {
     Connect(Option<ConnectSetup>),
     Bind,
     Listen,
+    SetOption,
     Shutdown,
     WatchVnode,
     OpenAt {
@@ -531,6 +532,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
+            SyscallOp::SetOption { .. } => Self::SetOption,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
@@ -620,6 +622,7 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
@@ -684,6 +687,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Connect(setup) => Held::Connect(setup),
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
+            Self::SetOption => Held::SetOption,
             Self::Shutdown => Held::Shutdown,
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
@@ -760,6 +764,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -820,6 +825,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
+            Self::SetOption => SyscallOpKind::SetOption,
             Self::Shutdown => SyscallOpKind::Shutdown,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -881,6 +887,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Close(_)
@@ -960,6 +967,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Statx { .. }
@@ -1044,6 +1052,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -1164,6 +1173,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
+            Self::SetOption => Done::SetOption,
             Self::Shutdown => Done::Shutdown,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
@@ -1498,6 +1508,7 @@ impl Expect {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::Shutdown { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
@@ -1919,6 +1930,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Connect { .. } | SyscallOp::ConnectWithSetup { .. } => Done::Connect,
         SyscallOp::Bind { .. } => Done::Bind,
         SyscallOp::Listen { .. } => Done::Listen,
+        SyscallOp::SetOption { .. } => Done::SetOption,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
@@ -2742,7 +2754,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None).map(|(id, kind)| Resource::new(id, kind))
+        self.register_owned(descriptor.into(), None, Primary::register)
+            .map(|(id, kind)| Resource::new(id, kind))
     }
 
     /// Like [`register`](Self::register), for a descriptor the caller
@@ -2757,7 +2770,125 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), Some(K::KIND)).map(|(id, _)| Registered::new(id))
+        self.register_owned(descriptor.into(), Some(K::KIND), Primary::register)
+            .map(|(id, _)| Registered::new(id))
+    }
+
+    /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
+    /// reuseport socket-array shard. The listener must already use
+    /// `SO_REUSEPORT`. Configure the group's steering program separately.
+    ///
+    /// The engine uses the listener's ordinary descriptor on every
+    /// primary. Socket-array membership follows the kernel listener:
+    /// unregistering returns the enrolled socket, and closing its final
+    /// descriptor releases the shard. Keep the program or map alive to
+    /// retain the routing configuration.
+    ///
+    /// With `load_map`, a `BPF_F_MMAPABLE` `BPF_MAP_TYPE_ARRAY` of `u32`
+    /// values, the engine publishes 0 at `shard_index` and then the number
+    /// of connections registered through
+    /// [`register_connection`](Self::register_connection) that name this
+    /// listener. Unregistering or detaching the listener, or the end of the
+    /// scope, publishes 0 again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the listener on refusal. In addition to registration
+    /// errors, the kernel can refuse an occupied shard, an incompatible
+    /// socket or map, or insufficient BPF permissions. A refused
+    /// registration leaves both maps unchanged.
+    #[cfg(target_os = "linux")]
+    pub fn register_reuseport_listener(
+        &mut self,
+        listener: impl Into<OwnedDescriptor>,
+        sockarray: BorrowedDescriptor<'_>,
+        load_map: Option<BorrowedDescriptor<'_>>,
+        shard_index: u32,
+    ) -> Result<Registered<'env, crate::resource::Listener>, (Error, OwnedDescriptor)> {
+        use std::os::fd::AsFd as _;
+
+        let mut mapped = None;
+        let (id, _) =
+            self.register_owned(listener.into(), Some(ResourceKind::Listener), |_, _, socket| {
+                let fd = socket.as_fd();
+                let protocol = rustix::net::sockopt::socket_protocol(fd)?;
+                (protocol == Some(rustix::net::ipproto::TCP))
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                mapped = load_map
+                    .map(|map| crate::options::linux::CounterSlot::map(map, shard_index))
+                    .transpose()?;
+                // Publishing is the last fallible step. An ordinary descriptor
+                // needs no ring update, so collision leaves no kernel attachment.
+                crate::options::linux::insert_reuseport_listener(sockarray, shard_index, fd)?;
+                Ok(Attachment::Plain)
+            })?;
+        if let Some(slot) = mapped
+            && let Some(file) = self.files.get_mut(id.index, id.generation)
+        {
+            file.load = crate::sys::Load::Listener(crate::sys::PublishedLoad::new(slot));
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Register a connected stream socket, typically one accepted from
+    /// `listener`, and count it in the load `listener` publishes (see
+    /// [`register_reuseport_listener`](Self::register_reuseport_listener)).
+    /// Unregistering or detaching the connection uncounts it. A connection
+    /// still registered when its listener leaves the engine is no longer
+    /// counted anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection, with nothing counted, on any registration
+    /// error, and with [`ErrorKind::BadDescriptor`] if `listener` is not
+    /// registered (any more) or [`ErrorKind::InvalidInput`] if it publishes
+    /// no load.
+    #[cfg(target_os = "linux")]
+    pub fn register_connection(
+        &mut self,
+        connection: impl Into<OwnedDescriptor>,
+        listener: Registered<'env, crate::resource::Listener>,
+    ) -> Result<Registered<'env, crate::resource::Sequential>, (Error, OwnedDescriptor)> {
+        use crate::sys::Load;
+
+        let connection = connection.into();
+        let listener = listener.id();
+        let count = match self.files.get(listener.index, listener.generation) {
+            Some(RegisteredFile { load: Load::Listener(published), .. }) => published.count,
+            Some(_) => return Err((Error::new(ErrorKind::InvalidInput), connection)),
+            None => return Err((Error::new(ErrorKind::BadDescriptor), connection)),
+        };
+        let Some(count) = count.checked_add(1) else {
+            return Err((Error::new(ErrorKind::Busy), connection));
+        };
+        let (id, _) =
+            self.register_owned(connection, Some(ResourceKind::Sequential), Primary::register)?;
+        if let Some(file) = self.files.get_mut(id.index, id.generation) {
+            file.load = Load::Connection { index: listener.index, generation: listener.generation };
+        }
+        if let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+            self.files.get_mut(listener.index, listener.generation)
+        {
+            published.publish(count);
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Uncounts a connection leaving the engine from the listener that
+    /// counts it, if that listener is still registered.
+    /// `unregister` and `take_detached_contents` are the only paths that
+    /// remove a registration before the engine drops.
+    #[cfg(target_os = "linux")]
+    fn uncount(&mut self, load: &crate::sys::Load) {
+        use crate::sys::Load;
+
+        if let Load::Connection { index, generation } = *load
+            && let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+                self.files.get_mut(index, generation)
+            && let Some(count) = published.count.checked_sub(1)
+        {
+            published.publish(count);
+        }
     }
 
     /// Classifies `descriptor`, checks it is `expected` if one is given,
@@ -2766,6 +2897,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
+        attach: impl FnOnce(&mut Primary<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
@@ -2803,7 +2935,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
+        let attachment = match attach(&mut self.primary, vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the
@@ -2821,6 +2953,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             attachment,
             mode,
             flights: 0,
+            #[cfg(target_os = "linux")]
+            load: crate::sys::Load::None,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -2876,10 +3010,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        self.files
-            .remove(id.index, id.generation)
-            .and_then(|registered| Arc::into_inner(registered.descriptor))
-            .ok_or(Error::new(ErrorKind::Busy))
+        let registered =
+            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
+        #[cfg(target_os = "linux")]
+        self.uncount(&registered.load);
+        Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))
     }
 
     /// Takes a registered descriptor out of this engine as a
@@ -3198,6 +3333,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        #[cfg(target_os = "linux")]
+        self.uncount(&file.load);
         let Some(descriptor) = Arc::into_inner(file.descriptor) else {
             parcel_commit_lost();
         };
@@ -6749,6 +6886,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::Connect
             | Done::Bind
             | Done::Listen
+            | Done::SetOption
             | Done::Shutdown
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
@@ -7360,6 +7498,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
+        | Request::SetOption { target, .. }
         | Request::Shutdown { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
@@ -7535,6 +7674,11 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Listen { target, backlog } => {
             Request::Listen { target: resolve(files, target)?, backlog }
+        }
+        SyscallOp::SetOption { target, option } => {
+            let target = resolve(files, target)?;
+            crate::options::validate_registered_tcp(target)?;
+            Request::SetOption { target, option }
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
@@ -8626,6 +8770,7 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }

@@ -79,15 +79,20 @@ results before notifying, and the engine resets the notifier before draining.
 
 `OP_BACKEND_TABLE` intersects the operation's candidate mask with the enabled,
 implemented, successfully probed backends. Visit bits in priority order.
-Inline handles bounded work during submission. It binds and listens on IP and
+Inline handles bounded work during submission. On Linux, Windows, FreeBSD,
+DragonFly and Apple systems, it can update `TCP_NODELAY` on a registered TCP
+stream. A graph applies that update when its node starts after its
+dependencies succeed. An independent submission does not serialize with other
+in-flight operations on the socket. Inline also binds and listens on IP and
 Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
-on the pool; the primary connects to a path only with Q12, since the lookup runs
-on the engine thread ([sockets](sockets.md)). One primary owns the wait
+on the pool; the primary connects to a path only with Q12, since the lookup
+runs on the engine thread ([sockets](sockets.md)). One primary owns the wait
 (io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). Optional
 Rayon handles large memory copies ahead of the blocking pool. A failed
-environmental probe permits the next route. Reject an impossible configuration.
-`active_backends` and `supports` expose the result. The [coverage matrix](coverage.md)
-records native, planned, refused and absent routes and their opt-in tiers.
+environmental probe permits the next route. Reject an impossible
+configuration. `active_backends` and `supports` expose the result. The
+[coverage matrix](coverage.md) records native, planned, refused and absent
+routes and their opt-in tiers.
 
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the
@@ -274,8 +279,23 @@ partial allocation. See [FreeBSD reservation limits](quirks.md#file-size).
 
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
-Close it on setup failure. Descriptor configuration outside engine ownership
-belongs to the caller. See [setup options](options.md) and [sockets](sockets.md).
+Close it on setup failure. On Linux, Windows, FreeBSD, DragonFly and Apple
+systems, configured TCP connect checks the registered socket before connecting
+and applies options before completion. If setup fails, the socket stays
+connected and the result is uncertain. Descriptor configuration outside engine
+ownership belongs to the caller. See [setup options](options.md) and
+[sockets](sockets.md).
+
+On Linux, `Engine::register_reuseport_listener` publishes a caller-chosen
+shard as the last fallible registration step. Socket-array membership is part
+of the socket's routing configuration and follows the socket through
+unregister and transfer until its final close. The driver uses the ordinary
+descriptor to avoid a fallible fixed-file update after publication. With a
+load map, the listener's registration owns the shard's mapped counter slot.
+`Engine::register_connection` links a connection's registration to the
+listener's slot and generation, and the count follows those registrations
+(`RegisteredFile::load`). Dropping the listener's record publishes 0 before
+the slot is unmapped.
 
 ## Signals and name lookups
 

@@ -1,14 +1,16 @@
 # Resource setup by system
 
 Charon applies typed setup to resources it creates. Callers configure
-their own descriptors directly. On Unix, `Inline` applies `SocketSetup`
-during socket creation and closes the new socket if setup fails.
-`AcceptSetup` applies before accepted sockets reach the caller.
+their own descriptors directly. `Inline` applies `SocketSetup` during
+socket creation on Unix and for IPv4 and IPv6 TCP sockets on Windows.
+It closes the new socket if setup fails. `AcceptSetup` applies before
+accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned work includes connect setup, post-creation options, non-IP family
-options, and wiring the eBPF map helpers into the listener lifecycle.
+Planned work includes additional connect fields, post-creation options,
+non-IP family options, and wiring the eBPF map helpers into the listener
+lifecycle.
 A setup naming either steering map currently returns `Unsupported`.
 
 ## Tiers
@@ -65,29 +67,36 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
   side; the peer saw a connection open and close).
-- **`ConnectSetup`.** On Linux, `SyscallOp::ConnectWithSetup` accepts
-  `TCP_NODELAY`, `SO_KEEPALIVE` and TCP keepalive timing on registered IPv4
-  and IPv6 TCP stream sockets. Admission checks the socket family, protocol
-  and type, and rejects raw TCP sockets and unsupported fields before
-  connecting. The engine applies options after connect and before reporting
-  success. If an option
-  fails, the socket stays connected and earlier options may remain applied,
-  reported as `FailureEffect::Uncertain`. Empty setup uses the plain connect
-  route. Use an operation graph for dependencies that wait for setup.
+- **`ConnectSetup`.** On Linux, Windows, FreeBSD, DragonFly and Apple systems,
+  `SyscallOp::ConnectWithSetup` accepts `TCP_NODELAY`, `SO_KEEPALIVE` and
+  TCP keepalive parameters on registered IPv4 and IPv6 TCP streams. It
+  checks the socket type, address family and TCP support before connect.
+  Apple systems and DragonFly, which lack `SO_PROTOCOL`, use the socket
+  name for the family and a read-only `TCP_NODELAY` query on the
+  unconnected stream. Windows reads `SO_PROTOCOL_INFOW`.
+  Options apply after connect and before success. If an option fails,
+  the socket stays connected and earlier options may remain applied.
+  The result is `FailureEffect::Uncertain`. Empty setup uses the plain
+  connect route on every platform. Other platforms refuse nonempty setup.
+  Use an operation graph for dependencies that wait for setup.
 - **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
   on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
-- **`SetOption` (planned).** A `SyscallOpKind` on a registered socket or file,
-  for options that change later (pacing, low-water marks, keepalive).
-  As a kind it gets its row in `OP_BACKEND_TABLE`, its cells in
-  `src/coverage.rs` and `docs/coverage.md`; most backends run it
-  `Inline` (a `setsockopt` does not block), io_uring may use
-  `SOCKET_URING_OP_SETSOCKOPT` where its probe reports it. Engine-set
-  options stay out of its type, as out of every tier.
-- **Accepted sockets.** Which options an accepted socket inherits from
-  its listener differs per system (research, under "Open questions");
-  `AcceptSetup` sets what the caller names regardless.
+- **`SetOption`.** `SyscallOp::SetOption` applies one
+  `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
+  Windows, FreeBSD, DragonFly and Apple systems admit registered IPv4 and IPv6 TCP streams after
+  checking the socket type, address family and TCP support. A stale
+  registration returns `BadDescriptor`. Borrowed sockets and incompatible
+  descriptors are refused before mutation. A failed option call returns
+  its normalized OS error as a completion. Canceling after Inline ran
+  leaves the original result. The operation does not wait for unrelated
+  work on the socket. Use a graph edge to order it before or after
+  another operation. Engine-managed options are outside its scope.
+- **Accepted sockets.** `AcceptSetup` sets only the options the caller
+  names. The Unix accept fixture checks that a child inherits
+  `SO_KEEPALIVE` and receives its requested `TCP_NODELAY` without changing
+  the listener. Other inherited options depend on the kernel.
 
 **Source** says how the option's existence was checked here: `libc`
 0.2.191, `rustix` 1.1.6, `socket2` 0.6.5 or `windows-sys` 0.61.2 (its
@@ -206,13 +215,52 @@ The caller loads an `SK_REUSEPORT` program, a
 of per-shard counters. The program chooses a least-loaded shard with
 `bpf_sk_select_reuseport`. Closing-listener migration is program policy.
 
-The planned listener lifecycle validates map types, dimensions, flags and
-shard bounds at setup, inserts the listening descriptor using
-`BPF_MAP_UPDATE_ELEM` before the first accept, and maps the shard counter.
-Accept and close publish the active count with a relaxed atomic store. A
-stale count affects balancing only. A failed privileged insert closes the
-listener and reports the kernel error. Without a program, `SharedPort` uses
-the kernel hash.
+The Linux map helpers query descriptor metadata with
+`BPF_OBJ_GET_INFO_BY_FD`. Insertion uses `BPF_NOEXIST` to reserve an
+empty shard. An occupied shard keeps its listener. The kernel releases
+its entry when the listener's final descriptor closes, including any
+duplicates. [Linux reuseport array implementation](https://github.com/torvalds/linux/blob/v6.8/kernel/bpf/reuseport_array.c)
+
+Use `Engine::register_reuseport_listener` after `listen` and before
+accepting connections. It consumes an already listening TCP socket and
+returns it on refusal. The engine reserves registration space before
+insertion, then uses the ordinary descriptor on both Linux primaries.
+Unregister returns the still-enrolled socket. Close its last descriptor
+to release the shard. Keep the map alive while it is in use.
+
+`Steering::Ebpf` attaches the program when the socket is created, which
+gives that socket its own reuseport group. Linux then refuses its
+`listen` with `EADDRINUSE` while another socket is bound to the port and
+not yet listening. Listen on the steering socket before binding the
+other shards.
+
+`reuseport_selector_picks_the_published_shard` loads a selector,
+publishes two listeners on one port and accepts on the selected shard.
+An empty shard refuses the connection without falling back to the other
+listener, and a listener republished in that shard receives the next
+one. It passed as root on Linux 6.1 x86_64 with epoll and io_uring; a
+selector naming the other shard fails it.
+
+Pass the load map to `Engine::register_reuseport_listener` to publish
+the shard's advisory connection count. The engine is the only writer of
+that slot while the listener is registered. It counts only connections
+the caller registers through `Engine::register_connection`, which names
+the listener: an accepted socket leaves the engine as an owned value, so
+the engine cannot see its lifetime otherwise. Registration publishes 0.
+Each counted connection adds one while registered and uncounts when
+unregistered or detached. Unregistering or detaching the listener, or the
+end of the engine's scope, publishes 0. A connection still registered
+then stays uncounted. The engine stores the count with a relaxed store
+into the mmapped slot, not a read-modify-write, so a second writer is
+overwritten. A refused registration leaves both maps unchanged.
+
+`reuseport_listener_publishes_registered_connections` checks those values
+through `BPF_MAP_LOOKUP_ELEM`, a refused occupied shard, a cancelled
+accept, a full registration table, a detached connection, a listener
+without a load map and a stale listener. It passed as
+root on Linux 6.1 x86_64 with epoll and io_uring; without the final store
+of 0 it fails.
+Without a steering program, `SharedPort` uses the kernel hash.
 
 ## Other areas
 
@@ -352,9 +400,6 @@ does not promise it, so it is a copy route, not a clone.
 
 ## Open questions
 
-- **Accepted sockets.** Which options a socket accepted from a listener
-  inherits differs per system; to be researched per option before
-  `AcceptSetup` documents what it adds to the inherited set.
 - **Verification.** Every *unverified* entry is checked against the
   system's headers or documentation before it becomes a field; existence
   says nothing of behaviour, which each field's tests pin.

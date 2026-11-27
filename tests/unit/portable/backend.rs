@@ -64,7 +64,7 @@ fn nothing_active_selects_nothing() {
 
 /// With `io_uring` active, it serves everything except DNS, file-range
 /// copies, `fcntl(2)` and changing a reservation's protection, which it has no
-/// opcode for, and copies between buffers, which the CPU makes.
+/// opcode for, memory copies and typed socket options.
 #[test]
 fn io_uring_only() {
     use SyscallOpKind as K;
@@ -80,6 +80,7 @@ fn io_uring_only() {
                 | K::MemUnmap
                 | K::RawFcntl
                 | K::RawIoctl
+                | K::SetOption
         );
         let expected = (!other_backends).then_some(Backend::LinuxIoUring);
         assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -146,7 +147,7 @@ fn unroutable_operations_are_known() {
     // Without it, nothing sets up a socket on a readiness primary.
     assert_eq!(
         unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-        [K::Listen, K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+        [K::Listen, K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd, K::SetOption]
     );
     // The pool alone: data transfer, metadata and DNS, but nothing that
     // needs a poller or a kernel timer.
@@ -171,6 +172,7 @@ fn unroutable_operations_are_known() {
             K::LinkTimeout,
             K::SignalWait,
             K::RawUringCmd,
+            K::SetOption,
         ]
     );
     assert_eq!(
@@ -178,7 +180,7 @@ fn unroutable_operations_are_known() {
         [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
     );
     // `Inline` gives the pool zero-length timeouts and `bind` and
-    // `listen`, nothing else new.
+    // `listen` and typed socket options.
     assert_eq!(
         unroutable(B::INLINE | B::BLOCKING_POOL),
         [

@@ -357,6 +357,56 @@ pub(crate) struct RegisteredFile {
     /// `Engine::detach` refuses while any does, on every primary.
     /// Bounded by the slot table, two per slot.
     pub(crate) flights: u32,
+    /// Its part in a reuseport shard's published connection count.
+    #[cfg(target_os = "linux")]
+    pub(crate) load: Load,
+}
+
+/// A registration's part in a reuseport shard's published connection
+/// count.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) enum Load {
+    /// Not counted.
+    None,
+    /// A listener publishing how many registered connections name it.
+    Listener(PublishedLoad),
+    /// A connection counted by the listener registered at this index and
+    /// generation.
+    Connection { index: u32, generation: u16 },
+}
+
+/// A listener's connection count and the mapped slot it is published in.
+/// Dropping it publishes 0 before the slot is unmapped.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct PublishedLoad {
+    slot: crate::options::linux::CounterSlot,
+    /// Registered connections naming the listener, bounded by the
+    /// registration table.
+    pub(crate) count: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl PublishedLoad {
+    /// Publishes 0 in `slot`.
+    pub(crate) fn new(slot: crate::options::linux::CounterSlot) -> Self {
+        slot.store(0);
+        Self { slot, count: 0 }
+    }
+
+    /// Records and publishes `count`.
+    pub(crate) fn publish(&mut self, count: u32) {
+        self.count = count;
+        self.slot.store(count);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PublishedLoad {
+    fn drop(&mut self) {
+        self.slot.store(0);
+    }
 }
 
 /// What carries a registered descriptor's bytes, as far as the route of a
@@ -715,6 +765,14 @@ pub(crate) enum Request<'a> {
     Listen {
         target: Target<'a>,
         backlog: u32,
+    },
+    SetOption {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(dead_code, reason = "SetOption is refused on this target")
+        )]
+        option: crate::options::SocketOption,
     },
     Shutdown {
         target: Target<'a>,
@@ -1094,6 +1152,7 @@ impl<'a> Request<'a> {
             | Self::WritevDirect { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
+            | Self::SetOption { .. }
             | Self::Shutdown { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
@@ -1154,6 +1213,7 @@ impl<'a> Request<'a> {
             Self::Connect { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
+            Self::SetOption { .. } => SyscallOpKind::SetOption,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
