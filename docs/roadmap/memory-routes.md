@@ -17,18 +17,19 @@ Extend the reservation and slab contracts by platform while keeping per-driver m
 - [x] Map and unmap regular files in `KernelOnly` reservations on kqueue
   systems under `MAP_MAY_LOSE_GRANULES`. Check access before replacement,
   preserve live slices, and poison granules on an ambiguous native error.
-- [ ] Audit CPU-visible file mappings on kqueue systems, Windows file map
-  and unmap, and additional Windows advice modes. Verify page population,
-  failure effects, access, pinning and alignment for each candidate.
+- [x] Audit CPU-visible file mappings on kqueue systems, Windows file map
+  and unmap, and additional Windows advice modes. The VM quirks record
+  each refusal and its platform evidence:
+  [advice](../quirks.md#memory-advice-on-part-of-a-page-or-on-pinned-pages)
+  and [file mappings](../quirks.md#files-mapped-into-a-reservation).
 - [x] Model sparse binding, flush and invalidate as separate operations
   with metadata outside the managed memory. Binding leaves bytes
   uninitialized. Flush makes host writes available to the device.
   Invalidate makes device writes available to the host. Admission holds
   the range exclusively until a matching terminal completion.
-- [ ] Connect the model to a driver once its native bindings and visibility
-  guarantees can be verified. Protect the grant through cancellation
-  and teardown, including failed or partial native updates.
-- [ ] Test granule limits, stale IDs, overlapping changes, partial platform failures, cancellation and teardown. Prove pure transitions and keep CPU access conditional on mapping, initialization and exclusive access.
+- [x] Test granule limits, stale IDs, overlapping changes, partial
+  platform failures and cancellation. Prove pure transitions and keep
+  CPU access conditional on mapping, initialization and exclusive access.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.

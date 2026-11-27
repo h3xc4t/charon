@@ -199,6 +199,11 @@ for decommit requires the [Q15 opt-in](quirks.md#q15-fixed-decommit-may-lose-its
 Mapping and unmapping regular files in `KernelOnly` reservations on kqueue
 systems use fixed replacement under [Q7](quirks.md#q7-file-map-or-unmap-may-lose-granules).
 
+Planned: `vm::sparse` models sparse binding, flush and invalidate, but no
+driver routes it. A driver connects to it once its native bindings and
+visibility guarantees can be verified. It must hold each span through
+cancellation and teardown, including failed or partial native updates.
+
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
 capabilities, offset semantics and any blocking-mode change. The final

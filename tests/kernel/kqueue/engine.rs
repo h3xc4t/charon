@@ -326,6 +326,16 @@ fn kqueue_file_mapping_refuses_cpu_visible_reservations() {
             vouch: None,
         };
         assert_eq!(engine.submit(op).expect_err("CPU view").error.kind(), ErrorKind::Unsupported);
+        // SAFETY: the map is refused at submit, so the file is never mapped.
+        let vouch = Some(unsafe { crate::vm::Vouch::new() });
+        let op = SyscallOp::MemMap {
+            target: file.as_fd().into(),
+            offset: 0,
+            range: granules(id, 0, 1),
+            vouch,
+        };
+        let refused = engine.submit(op).expect_err("vouched CPU view");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
         assert!(reservation.take(0).is_none());
     })
     .expect("engine");

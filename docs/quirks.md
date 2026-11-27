@@ -341,6 +341,19 @@ its bytes and the test fails), and
 check the slab is pinned, and a fixed write was seen to send the old
 bytes).
 
+Windows routes only `WillNeed`, to
+[`PrefetchVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory).
+It is a hint that can fail in whole or in part, and access never depends
+on it. Other advice is refused with `Unsupported`:
+
+| Advice | Windows candidate | Why it is not routed |
+|---|---|---|
+| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages |
+| `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`); planned |
+| `Cold` | — | No call |
+| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage |
+| `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range |
+
 ### Files mapped into a reservation
 
 Linux maps regular files and block devices through the pool. A
@@ -356,6 +369,22 @@ If the move or unmap fails, Charon checks ownership or attempts to
 reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems, Q7
 enables fixed replacement of regular files in `KernelOnly` reservations.
 See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
+
+kqueue systems refuse CPU-visible file mappings with `Unsupported`. A CPU
+view needs every page mapped while the map can still fail. macOS and
+DragonFly have no call that does this. FreeBSD's `MAP_PREFAULT_READ` maps
+only resident pages for reading and reports nothing
+([`mmap(2)`](https://man.freebsd.org/cgi/man.cgi?query=mmap&sektion=2)).
+A shortage would then surface at a later load or store instead of at the map.
+
+Windows has no file route yet (planned). Reservations come from
+`VirtualAlloc` without placeholders. [`MapViewOfFile3`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3)
+with `MEM_REPLACE_PLACEHOLDER` (Windows 10 1803) replaces only a
+placeholder whose address and size match the view exactly.
+[`UnmapViewOfFile2`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile2)
+with `MEM_PRESERVE_PLACEHOLDER` restores the placeholder. A route needs
+placeholder reservations split to granules, and native tests of failed
+replacement.
 
 ### Link timeouts on worker-only operations
 

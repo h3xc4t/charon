@@ -1732,13 +1732,24 @@ fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
             core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"x");
 
             let page = crate::sys::os::page_size();
+            for advice in [
+                Advice::DontNeed,
+                Advice::Cold,
+                Advice::PageOut,
+                Advice::PopulateRead,
+                Advice::PopulateWrite,
+                Advice::HugePage,
+                Advice::NoHugePage,
+            ] {
+                let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+                buf.fill_from(b"keep");
+                let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice })
+                    .expect_err("only prefetch advice is routed");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"keep");
+            }
             let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
             buf.fill_from(b"keep");
-            let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::DontNeed })
-                .expect_err("destructive advice is unavailable");
-            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-            let SyscallOp::MemAdvise { buf, .. } = rejected.op else { panic!("advice") };
-            assert_eq!(buf.as_slice(), b"keep");
             assert!(engine.reap().is_none());
 
             let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
