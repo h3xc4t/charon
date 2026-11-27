@@ -450,3 +450,150 @@ fn ring_links_descriptor_messages_with_separate_slot_storage() {
         assert_eq!(byte, *b"l");
     });
 }
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn receive_refuses_a_non_unix_transport_before_reading() {
+    each(&ROUTES, |engine| {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
+        socket.connect(socket.local_addr().expect("address")).expect("connect to self");
+        socket.send(b"d").expect("queue a datagram");
+        let refused = engine
+            .submit(SyscallOp::RecvHandles {
+                target: socket.as_fd().into(),
+                buf: crate::net::HandleBuf::new(),
+            })
+            .expect_err("this is an IP socket");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(refused.op, SyscallOp::RecvHandles { .. });
+        assert!(engine.reap().is_none());
+        socket.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0_u8];
+        assert_eq!(socket.recv(&mut byte).expect("queued datagram remains"), 1);
+        assert_eq!(byte, *b"d");
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn a_canceled_receive_takes_no_message() {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    use std::io::IoSlice;
+
+    each(&ROUTES, |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let ticket = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: crate::net::HandleBuf::new(),
+            })
+            .expect("receive");
+        let canceled = engine.cancel(ticket);
+        let completion = only(engine);
+        assert_eq!(completion.cookie, canceled.cookie());
+        core::assert_matches!(completion.outcome, TerminalOutcome::Canceled(_));
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        assert!(buf.take().is_none());
+        assert!(engine.reap().is_none());
+
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let rights = [reader.as_fd()];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        rustix::net::sendmsg(&sender, &[IoSlice::new(b"m")], &mut control, SendFlags::DONTWAIT)
+            .expect("send after cancel");
+        let (marker, handles) = receive_rights(&receiver);
+        assert_eq!((marker, handles.len()), (b'm', 1));
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn a_receive_racing_cancel_adopts_or_leaves_the_message() {
+    use crate::net::{HandleBuf, HandleReceipt};
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    use std::io::IoSlice;
+
+    each(&ROUTES, |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let (exported, mut witness) = UnixStream::pair().expect("observable descriptor");
+        let rights = [exported.as_fd()];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        rustix::net::sendmsg(&sender, &[IoSlice::new(b"r")], &mut control, SendFlags::DONTWAIT)
+            .expect("queue a descriptor message");
+        drop(exported);
+
+        let ticket = engine
+            .submit(SyscallOp::RecvHandles {
+                target: receiver.as_fd().into(),
+                buf: HandleBuf::new(),
+            })
+            .expect("receive");
+        let canceled = engine.cancel(ticket);
+        let completion = only(engine);
+        assert_eq!(completion.cookie, canceled.cookie());
+        let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+        match completion.outcome {
+            TerminalOutcome::Completed(1) => core::assert_matches!(
+                buf.take(),
+                Some(HandleReceipt::Message { marker: b'r', handles }) if handles.len() == 1
+            ),
+            TerminalOutcome::Canceled(_) => {
+                assert!(buf.take().is_none());
+                let (marker, handles) = receive_rights(&receiver);
+                assert_eq!((marker, handles.len()), (b'r', 1));
+            }
+            other @ (TerminalOutcome::Completed(_) | TerminalOutcome::Failed { .. }) => {
+                panic!("unexpected outcome {other:?}")
+            }
+        }
+        assert!(engine.reap().is_none());
+        // Every copy is closed by now; a leaked one would keep this open.
+        witness.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(witness.read(&mut [0]).expect("every copy closed"), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn registered_transports_carry_rights_and_go_stale() {
+    use crate::net::{HandleBuf, HandleReceipt};
+
+    each(&ROUTES, |engine| {
+        let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+        let sender = engine.register(OwnedFd::from(sender)).expect("register sender");
+        let receiver = engine.register(OwnedFd::from(receiver)).expect("register receiver");
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let _recv = engine
+            .submit(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .expect("receive");
+        let _send = engine
+            .submit(SyscallOp::SendHandles {
+                target: sender.into(),
+                marker: b's',
+                handles: [OwnedFd::from(reader)].into_iter().collect(),
+            })
+            .expect("send");
+        for _ in 0..2 {
+            let completion = only(engine);
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            if let Done::RecvHandles(mut buf) = completion.done {
+                core::assert_matches!(
+                    buf.take(),
+                    Some(HandleReceipt::Message { marker: b's', handles }) if handles.len() == 1
+                );
+            }
+        }
+
+        drop(engine.unregister(receiver).expect("unregister"));
+        let stale = engine
+            .submit(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
+            .expect_err("stale registration");
+        assert_eq!(stale.error.kind(), ErrorKind::BadDescriptor);
+        core::assert_matches!(stale.op, SyscallOp::RecvHandles { .. });
+        assert!(engine.reap().is_none());
+    });
+}

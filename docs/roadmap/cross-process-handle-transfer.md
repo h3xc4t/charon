@@ -23,7 +23,14 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
   pinned. Test opt-in delivery and the accepted fork/exec window.
 - [ ] For Windows sockets, use `WSADuplicateSocketW` and create a fresh socket with `WSASocketW` and `WSA_FLAG_NO_HANDLE_INHERIT`.
 - [ ] Gate Windows raw-handle adoption after `DuplicateHandle` behind a T2 unsafe API. The caller vouches that the peer freshly duplicated a valid handle into the receiver and transferred exclusive ownership of that handle value. Verify that peer identity and target PID checks accompany this obligation. Specify transport and rollback for both Windows routes. Test that the safe API refuses raw-handle adoption and that the T2 path closes the received duplicate exactly once.
-- [ ] Use typed HandleSource for peer-visible ranges. Keep peer-writable bytes outside safe CPU views. Test two-process round trips, multiple handles, peer exit, truncation, cancellation, stale registration and no descriptor leaks.
+- [x] Keep peer-writable bytes outside safe CPU views, and test two-process
+  round trips, multiple handles, peer exit, truncation, cancellation,
+  stale registration, a full descriptor table and no descriptor leaks on
+  Linux io_uring and epoll. A peer's sealed memfd maps into a `ReadOnly`
+  view; an unsealed one is refused intact
+  (`a_peer_memfd_maps_read_only_only_when_sealed`).
+- [ ] Take a typed `HandleSource` for peer-visible ranges, sending its
+  descriptor with caller-framed `(offset, len)`.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.

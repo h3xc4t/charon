@@ -11789,6 +11789,85 @@ mod tests {
         }
     }
 
+    /// A peer process sends a sealed memfd and an unsealed one. The
+    /// sealed one maps into a read-only view whose bytes user code reads;
+    /// the unsealed one, which the peer could still write, never becomes
+    /// a safe CPU view and comes back intact.
+    #[test]
+    fn a_peer_memfd_maps_read_only_only_when_sealed() {
+        use crate::net::{HandleBuf, HandleReceipt};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        const NAME: &str = "engine::tests::a_peer_memfd_maps_read_only_only_when_sealed";
+        const CHILD: &str = "CHARON_TEST_PEER_MEMFD_CHILD";
+        let routes = [URING, EPOLL];
+        if std::env::var_os(CHILD).is_some() {
+            let transport = std::io::stdin();
+            for _ in routes {
+                Engine::<Heap>::scope(&PCB, &config(URING), |engine| {
+                    let handles = [OwnedFd::from(sealed(SEALED)), OwnedFd::from(mappable())];
+                    let send = SyscallOp::SendHandles {
+                        target: transport.as_fd().into(),
+                        marker: b'm',
+                        handles: handles.into_iter().collect(),
+                    };
+                    let _ticket = engine.submit(send).expect("send to parent");
+                    assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1));
+                })
+                .expect("engine");
+            }
+            return;
+        }
+
+        let (transport, child_transport) = UnixStream::pair().expect("stream pair");
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .stdin(Stdio::from(OwnedFd::from(child_transport)))
+            .status()
+            .expect("sender process");
+        assert!(status.success());
+        for backends in routes {
+            let reservation = read_only();
+            Engine::<VmSlice<'_, ReadOnly>>::scope(&PCB, &mapping(backends), |engine| {
+                let recv = SyscallOp::RecvHandles {
+                    target: transport.as_fd().into(),
+                    buf: HandleBuf::new(),
+                };
+                let _ticket = engine.submit(recv).expect("receive");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+                let Done::RecvHandles(mut buf) = done.done else { panic!("receive buffer") };
+                let Some(HandleReceipt::Message { marker: b'm', handles }) = buf.take() else {
+                    panic!("two memfds");
+                };
+                let [sealed_file, open_file] = handles.into_array().expect("two handles");
+
+                let id = engine.register_reservation(&reservation).expect("register");
+                let range = granules(id, 0, 2);
+                let op = SyscallOp::MemMap {
+                    target: open_file.as_fd().into(),
+                    offset: 0,
+                    range,
+                    vouch: None,
+                };
+                let refused = engine.submit(op).expect_err("the peer could still write it");
+                assert_eq!(refused.error.kind(), ErrorKind::InvalidInput);
+                core::assert_matches!(refused.op, SyscallOp::MemMap { .. });
+
+                assert_eq!(map(engine, &sealed_file, 0, range), TerminalOutcome::Completed(0));
+                let mut view = IoBuf::new(reservation.take(0).expect("mapped"));
+                view.set_len(GRANULE);
+                assert!(view.as_slice().iter().all(|&byte| byte == 0x5a), "the peer's bytes");
+                drop(view);
+                let _ticket = engine.submit(SyscallOp::MemUnmap { range }).expect("unmap");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            })
+            .expect("engine");
+        }
+    }
+
     /// Maps `file` from `offset` into `range` on the caller's word and
     /// returns the outcome.
     fn map_vouched<'e, A: crate::state::Access>(
