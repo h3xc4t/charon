@@ -808,6 +808,5 @@ covers linked submissions. `EMFILE` and `ENFILE` report an unknown
 effect, as on FreeBSD. Other systems receive atomically and ignore the
 flag; the Linux and FreeBSD receive tests run with it set.
 `receive_without_q13_refuses_before_reading` and the receive tests under
-`each_q13` cover both sides on macOS kqueue; they are cross-checked for
-macOS and await a native run. The inheritance window is a race and has no
-deterministic test.
+`each_q13` cover both sides on macOS arm64 kqueue in debug and release.
+The inheritance window is a race and has no deterministic test.

@@ -1014,14 +1014,26 @@ impl<'env> Driver<'env> {
                 ];
             }
             Request::SendHandles { target, ref rights } => {
-                dirs = [Some(self.prepare_rights(
-                    &mut sqe, cookie, target, rights_linux::Operation::Send(rights)
-                )?), None];
+                dirs = [
+                    Some(self.prepare_rights(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        rights_linux::Operation::Send(rights),
+                    )?),
+                    None,
+                ];
             }
             Request::RecvHandles { target, buf } => {
-                dirs = [Some(self.prepare_rights(
-                    &mut sqe, cookie, target, rights_linux::Operation::Receive(buf)
-                )?), None];
+                dirs = [
+                    Some(self.prepare_rights(
+                        &mut sqe,
+                        cookie,
+                        target,
+                        rights_linux::Operation::Receive(buf),
+                    )?),
+                    None,
+                ];
             }
             // `Inline` creates a socket with a setup, before anything sees it.
             Request::Socket { setup: Some(_), .. } => return Err(Start::Declined),
@@ -1142,9 +1154,7 @@ impl<'env> Driver<'env> {
             | Request::MemMap { .. }
             | Request::MemCopy { .. }
             | Request::Bind { .. }
-            | Request::Listen { .. }
-            // `Inline` creates a socket with a setup.
-            | Request::Socket { setup: Some(_), .. } => {
+            | Request::Listen { .. } => {
                 return Err(Start::Declined);
             }
             Request::Timeout { duration } => {
@@ -2010,12 +2020,10 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::RawUringCmd => Some(IoringOp::UringCmd),
         K::Recv | K::RecvMultishot => Some(IoringOp::Recv),
         K::Send => Some(IoringOp::Send),
-        K::SendMsg => Some(IoringOp::Sendmsg),
-        K::RecvMsg => Some(IoringOp::Recvmsg),
+        K::SendMsg | K::SendHandles => Some(IoringOp::Sendmsg),
+        K::RecvMsg | K::RecvHandles => Some(IoringOp::Recvmsg),
         K::SendZeroCopy => Some(IoringOp::SendZc),
         K::SendMsgZeroCopy => Some(IoringOp::SendmsgZc),
-        K::SendHandles => Some(IoringOp::Sendmsg),
-        K::RecvHandles => Some(IoringOp::Recvmsg),
         K::Socket => Some(IoringOp::Socket),
         K::Accept | K::AcceptMultishot => Some(IoringOp::Accept),
         K::Connect => Some(IoringOp::Connect),
