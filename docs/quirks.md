@@ -84,7 +84,7 @@ blocking the engine. Assign one waiter per signal when opting in.
 | `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active it caps the time spent in `kevent` at 10 ms to check for thread-directed signals. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
 
 Native macOS tests cover rejection, process-directed delivery without sender
-information (`tests/sigterm.rs`), and thread-directed wakeups
+information (`tests/process/unix/sigterm.rs`), and thread-directed wakeups
 (`a_thread_directed_signal_completes_a_blocking_wait`).
 
 ## Q3: console close, log-off and shutdown on Windows
@@ -178,7 +178,7 @@ system's (`fs.file-max`, `ENFILE` on Linux), an operation that creates one
 fails with `LimitReached` and `NoEffect` by default. An operation whose
 backend keeps a duplicate of its target
 (the pool, readiness pollers, io_uring for a directory) meets the limit
-at `submit` and comes back rejected with `LimitReached`, intact. Pinned by `tests/limits.rs` on each primary.
+at `submit` and comes back rejected with `LimitReached`, intact. Pinned by `tests/process/portable/limits.rs` on each primary.
 
 **Q9 (FreeBSD).** `openat` allocates the file structure, looks up or
 creates the file, and truncates it if requested before installing the
@@ -187,7 +187,7 @@ By default `OpenAt` refuses dispositions that create or truncate, with
 `Unsupported` and the operation intact. With
 `Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`, the pool accepts those dispositions
 and reports `LimitReached` with `Uncertain` on `EMFILE` (P10).
-`OpenExisting` remains available. `tests/limits.rs` checks default refusal
+`OpenExisting` remains available. `tests/process/portable/limits.rs` checks default refusal
 and an opted-in creation that survives `EMFILE` on FreeBSD. [FreeBSD `openatfp`](https://cgit.freebsd.org/src/tree/sys/kern/vfs_syscalls.c?h=releng/15.1#n1163)
 
 ### Commits
@@ -195,7 +195,7 @@ and an opted-in creation that survives `EMFILE` on FreeBSD. [FreeBSD `openatfp`]
 A `VmCommit` past the data limit (`RLIMIT_DATA`) or the limit of
 mappings, and a `VmDecommit` at the limit of mappings, fail with
 `LimitReached` and `NoEffect`: `mprotect` may stop part-way through a
-range, and the worker sets the whole range back before reporting. No opt-in: nothing is lost. Pinned by `tests/limits.rs`
+range, and the worker sets the whole range back before reporting. No opt-in: nothing is lost. Pinned by `tests/process/portable/limits.rs`
 on each primary (the data limit; the limit of mappings is not
 reachable here).
 
@@ -205,7 +205,7 @@ A `SendZeroCopy` past the locked-memory limit (`RLIMIT_MEMLOCK`, unless
 the process has `CAP_IPC_LOCK`) fails with `LimitReached` and
 `NoEffect`, nothing sent; `Engine::register_slab` returns
 `LimitReached` with nothing pinned. No opt-in: nothing is
-lost. Pinned by `tests/limits.rs` on io_uring.
+lost. Pinned by `tests/process/portable/limits.rs` on io_uring.
 
 Linux 6.8 can complete `SendMsgZeroCopy` at a zero locked-memory limit.
 It does not charge `SENDMSG_ZC` in the same path as `SEND_ZC`. Kernels
@@ -252,7 +252,7 @@ and its default action ends the process.
   cover `CopyFileRange`, which on 15.1 completes short at the limit on UFS
   and is refused whole on ZFS.
   Windows' `ERROR_FILE_TOO_LARGE` as `NoEffect`: unverified.
-- **Pinned** by `tests/limits.rs` on each Linux primary: a forked child
+- **Pinned** by `tests/process/portable/limits.rs` on each Linux primary: a forked child
   per transfer without the call (killed or refused as above) and with it
   (refused, file length and pipe unchanged); in the main process, after
   the call, `Fallocate`, `Write`, `CopyFileRange` and `Splice` (io_uring)
@@ -271,7 +271,7 @@ On FreeBSD 15.1, the tested UFS volume backed the requested range and
 preserved the existing bytes. The tested ZFS dataset failed with
 `EOPNOTSUPP`, reported as `Unsupported` with its raw code. Older kernels
 can report `EINVAL` for filesystem refusal, which stays `InvalidInput`.
-The engine test covers both filesystems. On UFS, `tests/limits.rs` pins
+The engine test covers both filesystems. On UFS, `tests/process/portable/limits.rs` pins
 default signal termination, failure after allocating blocks in an
 existing sparse file, and failure without growth or block allocation
 when extending an empty file. Both tests exercise kqueue plus pool and
@@ -437,9 +437,9 @@ before consuming pending bits and removes it before close. Repeated
 signals coalesce. Sender information is absent. Console attachment,
 service status and handlers registered later can prevent delivery.
 
-`tests/sigterm.rs` exercises process-directed delivery on Linux, macOS
+`tests/process/unix/sigterm.rs` exercises process-directed delivery on Linux, macOS
 and FreeBSD. Linux checks standard coalescing, real-time values, and
-submitting-thread masks. On FreeBSD 15.1, `unix_tests/signals.rs` checks
+submitting-thread masks. On FreeBSD 15.1, `tests/kernel/freebsd/engine/signals.rs` checks
 thread-directed delivery to the engine thread and to another thread,
 real-time values and order, and cancellation with a pending signal.
 Kani proves signal-number round trips.
@@ -683,7 +683,7 @@ lost granule is damage the caller cannot undo.
 
 **Pinned by** `maps_need_names_or_q7` (both sides, each primary;
 branches on the probe), `reservations_are_named_where_the_kernel_can`,
-`tests/limits.rs` (`LimitReached` at the address-space limit, the
+`tests/process/portable/limits.rs` (`LimitReached` at the address-space limit, the
 limit of descriptors and the data limit on each primary, and the
 locked-memory limit on io_uring; the map-count test skips where names or a reachable
 `vm.max_map_count` are missing, as on this host) and the proof

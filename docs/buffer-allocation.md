@@ -22,7 +22,7 @@ A consumer sees only what its producer wrote:
   read cancels the rest of its link chain.
 
 `a_reused_handoff_buffer_never_shows_an_earlier_lease` in
-[`handoffs.rs`](../src/engine/unix_tests/handoffs.rs) pins this on every
+[`handoffs.rs`](../tests/kernel/unix/engine/handoffs.rs) pins this on every
 Linux primary with a one-buffer pool. It runs a full read, a short read
 (consumers skipped, destinations empty) and, where sequential receives
 exist, a 2-byte receive that writes only its 2 bytes. Sizing consumers by

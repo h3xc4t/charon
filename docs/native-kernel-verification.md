@@ -56,7 +56,7 @@ summary checklist in the PR body to record sign-off.
   epoll and pool-only. Verify the selected backend, cancellation, teardown
   and resource limits. Run limit tests as an unprivileged user. On a
   disposable kernel, have root lower `fs.file-max` just above
-  `fs.file-nr`, then run `tests/limits.rs` unprivileged with
+  `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
 - [ ] On PR #19, verify TCP setup success, rejection before side effects,
   graph ordering and raw TCP rejection with `CAP_NET_RAW`. Run io_uring

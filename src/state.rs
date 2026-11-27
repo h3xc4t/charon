@@ -14,26 +14,11 @@
 //! `private_interfaces`), yet unnameable from outside, so the set of states
 //! a generic `impl` accepts is closed.
 //!
-//! ```compile_fail,E0277
-//! enum Mine {}
-//! impl charon::state::BufState for Mine {} // `Sealed` is not implemented
-//! ```
-//!
-//! ```compile_fail,E0603
-//! enum Mine {}
-//! impl charon::state::sealed::Sealed for Mine {} // module is private
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/state/overview.md")]
 //!
 //! The bounds themselves stay nameable downstream:
 //!
-//! ```
-//! use charon::buf::{CpuAccessible, IoBuf};
-//! use charon::state::UserOwned;
-//!
-//! fn bytes<S: CpuAccessible, St: UserOwned>(buf: &IoBuf<S, St>) -> &[u8] {
-//!     buf.as_slice()
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/examples/portable/state/overview.md")]
 //!
 //! Every marker derives the full trait set, so containers generic over a
 //! state never pick up a bound a state cannot meet.
@@ -91,43 +76,25 @@ pub trait Phase: sealed::Sealed {}
 ///
 /// A granule that may map a file is not loaded from:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::CpuAccessible;
-/// use charon::state::KernelOnly;
-/// use charon::vm::VmSlice;
-///
-/// fn load<S: CpuAccessible>(_: &S) {}
-/// fn run(slice: &VmSlice<'_, KernelOnly>) {
-///     load(slice);
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/state/access.md")]
 ///
 /// and the set of accesses is closed:
 ///
-/// ```compile_fail,E0277
-/// enum Mine {}
-/// impl charon::state::Access for Mine {} // `Sealed` is not implemented
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/state/access_2.md")]
 pub trait Access: sealed::Sealed + sealed::AccessRule {}
 
 /// An [`Access`] under which user code may load the memory.
 ///
 /// Only the crate's accesses are readable:
 ///
-/// ```compile_fail,E0277
-/// enum Mine {}
-/// impl charon::state::Readable for Mine {} // `Access` is not implemented
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/state/readable.md")]
 pub trait Readable: Access {}
 
 /// An [`Access`] under which user code may also store to the memory.
 ///
 /// Only the crate's accesses are writable:
 ///
-/// ```compile_fail,E0277
-/// enum Mine {}
-/// impl charon::state::Writable for Mine {} // `Readable` is not implemented
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/state/writable.md")]
 pub trait Writable: Readable {}
 
 /// Only the kernel reaches the memory, through its address: granules may
@@ -150,15 +117,7 @@ pub enum ReadWrite {}
 ///
 /// It is not writable:
 ///
-/// ```compile_fail,E0599
-/// use charon::buf::IoBuf;
-/// use charon::state::{ReadOnly, Unsubmitted};
-/// use charon::vm::VmSlice;
-///
-/// fn fill(buf: &mut IoBuf<VmSlice<'_, ReadOnly>, Unsubmitted>) {
-///     buf.as_mut_slice(); // the pages are mapped read-only
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/state/read_only.md")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadOnly {}
 

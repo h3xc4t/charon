@@ -21,20 +21,7 @@
 //!
 //! External crates cannot implement [`StreamPhase`] or [`ActiveStream`]:
 //!
-//! ```compile_fail,E0277
-//! enum CustomPhase {}
-//! impl charon::stream::StreamPhase for CustomPhase {}
-//! ```
-//!
-//! ```compile_fail,E0277
-//! enum CustomPhase {}
-//! impl charon::stream::ActiveStream for CustomPhase {}
-//! ```
-//!
-//! ```compile_fail,E0603
-//! enum CustomPhase {}
-//! impl charon::stream::sealed::Sealed for CustomPhase {}
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/stream/overview.md")]
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -57,12 +44,7 @@ pub trait StreamPhase: sealed::Sealed {}
 /// Only [`StreamRunning`] implements `ActiveStream`; once cancelled into
 /// [`StreamCanceling`], the stream cannot be cancelled a second time:
 ///
-/// ```compile_fail,E0277
-/// use charon::stream::{ActiveStream, StreamCanceling};
-///
-/// fn requires_active<P: ActiveStream>() {}
-/// requires_active::<StreamCanceling>();
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/stream/active_stream.md")]
 pub trait ActiveStream: StreamPhase {}
 
 /// The multishot stream is active and may emit further events.
@@ -134,30 +116,12 @@ impl StreamId {
 /// A ticket is linear (neither `Clone` nor `Copy`), so cancellation or phase
 /// transitions consume ownership and cannot run twice:
 ///
-/// ```compile_fail,E0277
-/// use charon::stream::{StreamRunning, StreamTicket};
-///
-/// fn assert_clone<T: Clone>() {}
-/// assert_clone::<StreamTicket<'_, StreamRunning>>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// use charon::stream::{StreamRunning, StreamTicket};
-///
-/// fn assert_copy<T: Copy>() {}
-/// assert_copy::<StreamTicket<'_, StreamRunning>>();
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/stream/stream_ticket.md")]
 ///
 /// Its engine lifetime brand `'e` is invariant, so a ticket from one engine
 /// scope cannot be coerced to another:
 ///
-/// ```compile_fail
-/// use charon::stream::{StreamRunning, StreamTicket};
-///
-/// fn rebrand<'a, 'b>(ticket: StreamTicket<'a, StreamRunning>) -> StreamTicket<'b, StreamRunning> {
-///     ticket
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/stream/stream_ticket_2.md")]
 #[derive(Debug)]
 #[must_use = "the stream ticket identifies the multishot stream and authorizes cancellation"]
 pub struct StreamTicket<'e, P: StreamPhase> {
@@ -212,30 +176,11 @@ impl<'e> StreamTicket<'e, StreamRunning> {
 ///
 /// A `StreamBuf` cannot outlive its pool/poll borrow `'b`:
 ///
-/// ```compile_fail,E0597
-/// use charon::stream::StreamBuf;
-///
-/// fn borrow<'b, 'e>(_guard: &'b str) -> StreamBuf<'b, 'e> {
-///     loop {}
-/// }
-///
-/// let mut escaped: Option<StreamBuf<'_, '_>> = None;
-/// {
-///     let local = String::from("pool");
-///     escaped = Some(borrow(&local));
-/// }
-/// drop(escaped);
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/stream/stream_buf.md")]
 ///
 /// Nor can its invariant engine brand `'e` be coerced to another scope:
 ///
-/// ```compile_fail
-/// use charon::stream::StreamBuf;
-///
-/// fn rebrand<'b, 'e1, 'e2>(buf: StreamBuf<'b, 'e1>) -> StreamBuf<'b, 'e2> {
-///     buf
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/stream/stream_buf_2.md")]
 pub struct StreamBuf<'b, 'e> {
     inner: LeasedBuf<'b>,
     brand: PhantomData<fn(&'e ()) -> &'e ()>,
@@ -674,320 +619,10 @@ pub const fn max_single_shot_with_reserve(cq_entries: u32, stream_cq_reserve: u3
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sys::pbuf::StreamBufPool;
-
-    #[test]
-    fn pbuf_book_validates_capacity() {
-        for bad in [0, 3, 5, 6, 7, 1000, 32_769, u16::MAX] {
-            assert_eq!(PbufBook::new(bad).unwrap_err(), PbufError::InvalidCapacity);
-        }
-        for good in [1, 2, 4, 8, 256, 32_768] {
-            let book = PbufBook::new(good).expect("power of two capacity");
-            assert_eq!(book.capacity(), good);
-            assert_eq!(book.mask(), good.saturating_sub(1));
-            assert_eq!(book.leased_count(), 0);
-            assert_eq!(book.available_count(), good);
-            assert_eq!(book.ring_tail(), good);
-        }
-    }
-
-    #[test]
-    fn pbuf_book_acquire_release_and_reject_double_ops() {
-        let mut book = PbufBook::new(4).expect("book");
-        assert_eq!(book.acquire(4).unwrap_err(), PbufError::OutOfRange);
-        assert_eq!(book.release(4).unwrap_err(), PbufError::OutOfRange);
-        assert!(!book.is_leased(4));
-        assert_eq!(book.release(0).unwrap_err(), PbufError::NotLeased);
-
-        // Out-of-order acquire keeps state consistent with `acquire_next`.
-        book.acquire(2).expect("acquire 2");
-        assert!(book.is_leased(2));
-        assert_eq!(book.leased_count(), 1);
-        assert_eq!(book.available_count(), 3);
-        assert_eq!(book.acquire(2).unwrap_err(), PbufError::AlreadyLeased);
-
-        let a = book.acquire_next().expect("a");
-        let b = book.acquire_next().expect("b");
-        let c = book.acquire_next().expect("c");
-        assert_ne!(a, 2);
-        assert_ne!(b, 2);
-        assert_ne!(c, 2);
-        assert_ne!(a, b);
-        assert_ne!(b, c);
-        assert_ne!(a, c);
-        assert_eq!(book.acquire_next(), None);
-        assert_eq!(book.leased_count(), 4);
-        assert_eq!(book.available_count(), 0);
-
-        // Release 2, ensure double-release fails without bumping `ring_tail`.
-        let tail_before = book.ring_tail();
-        assert_eq!(book.release(2).expect("release 2"), tail_before.wrapping_add(1));
-        assert!(!book.is_leased(2));
-        assert_eq!(book.release(2).unwrap_err(), PbufError::NotLeased);
-        assert_eq!(book.ring_tail(), tail_before.wrapping_add(1));
-
-        // Re-acquiring via `acquire_next` yields 2.
-        assert_eq!(book.acquire_next(), Some(2));
-        for id in [a, b, c, 2] {
-            book.release(id).expect("release");
-        }
-        assert_eq!(book.leased_count(), 0);
-        assert_eq!(book.available_count(), 4);
-    }
-
-    #[test]
-    fn pbuf_book_ring_tail_wraps_u16_max_to_zero() {
-        let mut book = PbufBook::new(4).expect("book");
-        // Initial ring_tail == 4; outside Miri run all 65_531 cycles to reach
-        // u16::MAX, and under Miri fast-forward the tail counter after cycling.
-        #[cfg(not(miri))]
-        for _ in 0..65_531 {
-            let id = book.acquire_next().expect("free");
-            book.release(id).expect("release");
-        }
-        #[cfg(miri)]
-        {
-            for _ in 0..8 {
-                let id = book.acquire_next().expect("free");
-                book.release(id).expect("release");
-            }
-            book.ring_tail = u16::MAX;
-        }
-        assert_eq!(book.ring_tail(), u16::MAX);
-
-        let id = book.acquire_next().expect("free at max");
-        let (slot, new_tail) = book.release_slot(id).expect("wrap release");
-        assert_eq!(slot, 3);
-        assert_eq!(new_tail, 0);
-        assert_eq!(book.ring_tail(), 0);
-
-        let id2 = book.acquire_next().expect("free after wrap");
-        let (slot2, new_tail2) = book.release_slot(id2).expect("post-wrap release");
-        assert_eq!(slot2, 0);
-        assert_eq!(new_tail2, 1);
-        assert_eq!(book.ring_tail(), 1);
-    }
-
-    #[test]
-    fn stream_ticket_and_event_semantics() {
-        let ticket = StreamTicket::<'_, StreamRunning>::new(7, 42, StreamKind::Recv);
-        assert_eq!(ticket.kind(), StreamKind::Recv);
-        assert_eq!(ticket.slot(), 7);
-        assert_eq!(ticket.generation(), 42);
-
-        let pool = StreamBufPool::new(2, 32).expect("pool");
-        let (bid, _raw) = pool.stage_recv().expect("stage");
-        let leased = pool.commit_test_bytes(bid, b"ping").expect("commit");
-        let sbuf = StreamBuf::from_leased(leased);
-        assert_eq!(sbuf.as_ref(), b"ping");
-
-        let mid = StreamEvent::next(ticket.id(), StreamItem::Recv(sbuf));
-        assert_eq!(mid.id, ticket.id());
-        assert!(mid.more);
-        assert!(!mid.is_terminal());
-        assert_eq!(mid.terminal, None);
-        // Dropping `mid` drops `StreamBuf`, recycling `bid` back into `pool`.
-        assert_eq!(pool.leased_count(), 1);
-        drop(mid);
-        assert_eq!(pool.leased_count(), 0);
-
-        let canceling = ticket.into_canceling();
-        let end: StreamEvent<'_, '_> =
-            StreamEvent::ended(canceling.id(), TerminalOutcome::Completed(0));
-        assert_eq!(end.id, canceling.id());
-        assert!(!end.more);
-        assert!(end.is_terminal());
-        assert_eq!(end.terminal, Some(TerminalOutcome::Completed(0)));
-        core::assert_matches!(end.item, StreamItem::Ended);
-
-        // Also cover `StreamEvent::finish` delivering a final buffer when `!more`.
-        let (bid2, _raw2) = pool.stage_recv().expect("stage 2");
-        let leased2 = pool.commit_test_bytes(bid2, b"last").expect("commit 2");
-        let final_event = StreamEvent::finish(
-            canceling.id(),
-            StreamItem::Recv(StreamBuf::from_leased(leased2)),
-            TerminalOutcome::Completed(4),
-        );
-        assert!(final_event.is_terminal());
-        assert_eq!(final_event.terminal, Some(TerminalOutcome::Completed(4)));
-        assert_eq!(pool.leased_count(), 1);
-        drop(final_event);
-        assert_eq!(pool.leased_count(), 0);
-    }
-
-    #[test]
-    fn stream_cq_headroom_edge_cases() {
-        assert_eq!(stream_cq_headroom(0, 0, 0), None);
-        assert_eq!(stream_cq_headroom(0, 0, 1), None);
-        assert_eq!(stream_cq_headroom(0, 0, 2), Some(0));
-        assert_eq!(stream_cq_headroom(1, 0, 4), None);
-        assert_eq!(stream_cq_headroom(1, 0, 5), Some(0));
-        assert_eq!(stream_cq_headroom(10, 16, 100), Some(52));
-        assert_eq!(stream_cq_headroom(10, 68, 100), Some(0));
-        assert_eq!(stream_cq_headroom(10, 69, 100), None);
-
-        // Overflow safety around `u32::MAX`.
-        assert_eq!(stream_cq_headroom(u32::MAX, 0, u32::MAX), None);
-        assert_eq!(stream_cq_headroom(u32::MAX / 3, u32::MAX, u32::MAX), None);
-        assert_eq!(stream_cq_headroom(0, u32::MAX, u32::MAX), None);
-        assert_eq!(stream_cq_headroom(0, u32::MAX - 2, u32::MAX), Some(0));
-
-        assert_eq!(max_single_shot_with_reserve(100, 16), 27);
-        assert!(stream_cq_headroom(27, 16, 100).is_some());
-        assert_eq!(stream_cq_headroom(28, 16, 100), None);
-    }
-}
+#[path = "../tests/unit/portable/stream.rs"]
+mod tests;
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
 #[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    const KANI_CAP: u16 = 4;
-    const KANI_STEPS: usize = 6;
-
-    fn check_book_invariants(
-        book: &PbufBook,
-        ghost_leased: &[bool; 4],
-        ghost_leased_count: u16,
-        ghost_tail: u16,
-    ) {
-        assert_eq!(book.capacity(), KANI_CAP);
-        assert_eq!(book.leased_count(), ghost_leased_count);
-        assert_eq!(book.available_count(), KANI_CAP - ghost_leased_count);
-        assert_eq!(book.ring_tail(), ghost_tail);
-        assert_eq!(book.free_len, KANI_CAP - ghost_leased_count);
-
-        for (i, &expected) in ghost_leased.iter().enumerate() {
-            let id = u16::try_from(i).unwrap_or(u16::MAX);
-            assert_eq!(book.is_leased(id), expected);
-            if expected {
-                assert_eq!(book.free_pos[i], PbufBook::NOT_IN_FREE);
-            } else {
-                let pos = book.free_pos[i];
-                assert!(pos < KANI_CAP);
-                assert_eq!(book.free_queue[usize::from(pos)], id);
-            }
-        }
-
-        // Every active slot in the circular free queue holds a distinct unleased ID.
-        let mut seen = [false; 4];
-        for offset in 0..usize::from(book.free_len) {
-            let q_idx = usize::from(
-                book.free_head.wrapping_add(u16::try_from(offset).unwrap_or(0)) & book.mask,
-            );
-            let id = book.free_queue[q_idx];
-            assert!(id < KANI_CAP);
-            let id_usize = usize::from(id);
-            assert!(!ghost_leased[id_usize]);
-            assert!(!seen[id_usize]);
-            seen[id_usize] = true;
-            assert_eq!(usize::from(book.free_pos[id_usize]), q_idx);
-        }
-    }
-
-    /// Any sequence of `acquire`, `acquire_next`, and `release` over a ring of
-    /// 4 buffers never double-leases a live buffer, never double-frees an
-    /// unleased buffer, keeps the software free queue consistent, and wraps
-    /// `ring_tail` / `ring_slot` cleanly across `u16::MAX -> 0`.
-    ///
-    /// Bounded to `KANI_CAP = 4` and `KANI_STEPS = 6` to keep CBMC unrolling
-    /// tractable while covering saturation, wraparound, and out-of-order
-    /// release.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn pbuf_book_never_double_leases_or_overwrites() {
-        let mut book = PbufBook::new(KANI_CAP).unwrap_or_else(|_| unreachable!());
-        // Seed any starting `u16` tail so wraparound (`u16::MAX -> 0`) is explored.
-        let mut ghost_tail: u16 = kani::any();
-        book.ring_tail = ghost_tail;
-
-        let mut ghost_leased = [false; 4];
-        let mut ghost_count: u16 = 0;
-
-        for _ in 0..KANI_STEPS {
-            let op: u8 = kani::any();
-            kani::assume(op < 3);
-
-            if op == 0 {
-                let id: u16 = kani::any();
-                // Includes `id == KANI_CAP` to prove out-of-range rejection.
-                kani::assume(id <= KANI_CAP);
-                let res = book.acquire(id);
-                if id >= KANI_CAP {
-                    assert_eq!(res, Err(PbufError::OutOfRange));
-                } else if ghost_leased[usize::from(id)] {
-                    assert_eq!(res, Err(PbufError::AlreadyLeased));
-                } else {
-                    assert_eq!(res, Ok(()));
-                    ghost_leased[usize::from(id)] = true;
-                    ghost_count += 1;
-                }
-            } else if op == 1 {
-                let res = book.acquire_next();
-                if ghost_count == KANI_CAP {
-                    assert_eq!(res, None);
-                } else {
-                    let Some(id) = res else {
-                        panic!("free buffer must exist");
-                    };
-                    assert!(id < KANI_CAP);
-                    assert!(!ghost_leased[usize::from(id)]);
-                    ghost_leased[usize::from(id)] = true;
-                    ghost_count += 1;
-                }
-            } else {
-                let id: u16 = kani::any();
-                kani::assume(id <= KANI_CAP);
-                let res = book.release_slot(id);
-                if id >= KANI_CAP {
-                    assert_eq!(res, Err(PbufError::OutOfRange));
-                } else if !ghost_leased[usize::from(id)] {
-                    assert_eq!(res, Err(PbufError::NotLeased));
-                } else {
-                    let expected_slot = ghost_tail & (KANI_CAP - 1);
-                    let expected_tail = ghost_tail.wrapping_add(1);
-                    assert_eq!(res, Ok((expected_slot, expected_tail)));
-                    ghost_tail = expected_tail;
-                    ghost_leased[usize::from(id)] = false;
-                    ghost_count -= 1;
-                }
-            }
-
-            check_book_invariants(&book, &ghost_leased, ghost_count, ghost_tail);
-        }
-    }
-
-    /// For every `(single_shot, reserve, cq_entries)` triple in `u32`,
-    /// `stream_cq_headroom` succeeds if and only if the exact `u64` sum
-    /// `single_shot * 3 + reserve + 2` fits within `cq_entries`, preserving
-    /// the 3-CQE-per-op `SendZeroCopy` budget plus 2 wakeup entries.
-    #[kani::proof]
-    fn stream_cq_headroom_preserves_single_shot_budget() {
-        let single_shot: u32 = kani::any();
-        let reserve: u32 = kani::any();
-        let cq_entries: u32 = kani::any();
-
-        let exact_needed = u64::from(single_shot) * 3 + u64::from(reserve) + 2;
-        match stream_cq_headroom(single_shot, reserve, cq_entries) {
-            Some(rem) => {
-                assert!(exact_needed <= u64::from(cq_entries));
-                assert_eq!(exact_needed + u64::from(rem), u64::from(cq_entries));
-                assert!(u64::from(single_shot) * 3 + 2 <= u64::from(cq_entries));
-            }
-            None => {
-                assert!(exact_needed > u64::from(cq_entries));
-            }
-        }
-
-        if cq_entries >= CQ_WAKEUP_HEADROOM && reserve <= cq_entries - CQ_WAKEUP_HEADROOM {
-            let cap = max_single_shot_with_reserve(cq_entries, reserve);
-            assert!(stream_cq_headroom(cap, reserve, cq_entries).is_some());
-            if let Some(next) = cap.checked_add(1) {
-                assert!(stream_cq_headroom(next, reserve, cq_entries).is_none());
-            }
-        }
-    }
-}
+#[path = "../tests/kani/portable/stream.rs"]
+mod proofs;

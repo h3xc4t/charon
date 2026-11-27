@@ -82,19 +82,25 @@ loom = { version = "0.7.2", default-features = false }
 # so this test runs as its own process, without the harness's threads.
 [[test]]
 name = "sigterm"
+path = "tests/process/unix/sigterm.rs"
 harness = false
 
 # Restores the process-default SIGPIPE disposition to test sends.
 [[test]]
 name = "sigpipe"
+path = "tests/process/unix/sigpipe.rs"
 harness = false
 
 # Lowers the process's address-space limit and fills its table of
 # mappings, which would fail tests running beside it.
 [[test]]
 name = "limits"
+path = "tests/process/portable/limits.rs"
 harness = false
 
+[[test]]
+name = "windows_device_control"
+path = "tests/integration/windows/windows_device_control.rs"
 # Baseline from docs/rust-guidelines.md §2.1; departures are listed in
 # AGENTS.md §0.
 [lints.rust]

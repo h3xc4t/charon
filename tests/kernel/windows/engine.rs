@@ -1,0 +1,1720 @@
+//! Engine contracts exercised against each applicable Windows primary:
+//! the completion port and the pool, with registered files and pipes.
+#![expect(clippy::expect_used, reason = "test helpers fail by panicking")]
+
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+use std::path::PathBuf;
+
+use portable_atomic::{AtomicU32, Ordering};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+
+use super::shared_tests::*;
+use super::*;
+use crate::buf::Heap;
+
+/// The NTFS directory for scratch files: `CHARON_TEST_NTFS_DIR`, else the
+/// temporary directory.
+fn ntfs() -> PathBuf {
+    std::env::var_os("CHARON_TEST_NTFS_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// A new overlapped scratch file, deleted when its last handle closes.
+fn scratch_file(name: &str, flags: u32) -> File {
+    scratch_file_with_flags(name, FILE_FLAG_OVERLAPPED | flags)
+}
+
+fn scratch_file_with_flags(name: &str, flags: u32) -> File {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = ntfs().join(format!("charon-{name}-{}-{unique}", std::process::id()));
+    OpenOptions::new()
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | flags)
+        .open(path)
+        .expect("scratch file")
+}
+
+/// An overlapped named pipe server with its connected synchronous client.
+fn pipe() -> (OwnedHandle, File) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = format!(r"\\.\pipe\charon-engine-{}-{unique}", std::process::id());
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: the name is terminated and default security is requested.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            core::ptr::null(),
+        )
+    };
+    assert_ne!(raw, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+    // SAFETY: CreateNamedPipeW returned a new handle that nothing else owns.
+    let server = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // Opening the client connects the single instance without ConnectNamedPipe.
+    let client = OpenOptions::new().read(true).write(true).open(path).expect("pipe client");
+    (server, client)
+}
+
+fn write_at<'e>(
+    target: TargetDescriptor<'e, 'static>,
+    bytes: &[u8],
+    offset: u64,
+) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::Write { target, buf: filled(bytes), offset: Some(offset) }
+}
+
+#[test]
+fn registered_file_round_trip_at_offsets() {
+    each(&ALL, |engine| {
+        let id = engine.register(scratch_file("rw", 0)).expect("register").id();
+        let _ticket = engine.submit(write_at(id.into(), b"obol", 4)).expect("submit write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        let _ticket = engine
+            .submit(SyscallOp::Read {
+                target: id.into(),
+                buf: IoBuf::new(Heap::new(16)),
+                offset: Some(0),
+            })
+            .expect("submit read");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(8));
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"\0\0\0\0obol");
+        // Reading at the end of the file completes with no bytes.
+        let _ticket = engine
+            .submit(SyscallOp::Read {
+                target: id.into(),
+                buf: IoBuf::new(Heap::new(4)),
+                offset: Some(8),
+            })
+            .expect("submit read at end");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+    });
+}
+
+/// A disk file has no position the port can use: a transfer needs an
+/// offset, and one without comes back intact before any I/O.
+#[test]
+fn a_disk_transfer_without_an_offset_is_refused() {
+    each(&POLLERS, |engine| {
+        let id = engine.register(scratch_file("no-offset", 0)).expect("register").id();
+        let rejected = engine.submit(read_op(id.into(), 8)).expect_err("needs an offset");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        let SyscallOp::Read { buf, offset: None, .. } = rejected.op else {
+            panic!("returned intact")
+        };
+        assert_eq!(buf.capacity(), 8);
+        assert!(engine.reap().is_none(), "nothing in flight");
+    });
+}
+
+#[test]
+fn pipe_round_trip() {
+    each(&POLLERS, |engine| {
+        let (server, mut client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        std::io::Write::write_all(&mut client, b"obol").expect("client write");
+        let _ticket = engine.submit(read_op(id.into(), 16)).expect("submit read");
+        let done = only(engine);
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: id.into(), buf: filled(b"styx"), offset: None })
+            .expect("submit write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        let mut back = [0; 4];
+        std::io::Read::read_exact(&mut client, &mut back).expect("client read");
+        assert_eq!(&back, b"styx");
+    });
+}
+
+/// A pool read of a pipe may wait without bound (P8): the pool refuses
+/// it, intact, until its planned opt-in exists.
+#[test]
+fn the_pool_refuses_a_pipe_read() {
+    each(&[POOL], |engine| {
+        let (server, _client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        let rejected = engine.submit(read_op(id.into(), 8)).expect_err("may block");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::Read { buf, .. } = rejected.op else { panic!("returned intact") };
+        assert_eq!(buf.capacity(), 8);
+    });
+}
+
+#[test]
+fn cancelled_pipe_read_returns_its_buffer() {
+    each(&POLLERS, |engine| {
+        let (server, _client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        let ticket = engine.submit(read_op(id.into(), 32)).expect("submit");
+        assert!(engine.reap().is_none(), "nothing was written to the pipe");
+        assert_eq!((engine.in_flight(), engine.in_limbo()), (1, 0));
+
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::Read(buf) = done.done else { panic!("not a read") };
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 32);
+        assert_eq!((engine.in_flight(), engine.in_limbo()), (0, 0));
+    });
+}
+
+/// A handle stays registered while an operation holds it, and its id is
+/// stale once it is unregistered.
+#[test]
+fn unregister_waits_for_operations_holding_the_handle() {
+    each(&POLLERS, |engine| {
+        let (server, _client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        let ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
+        assert_eq!(engine.unregister(id).expect_err("in flight").kind(), ErrorKind::Busy);
+        let _canceling = engine.cancel(ticket);
+        assert_eq!(only(engine).outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        drop(engine.unregister(id).expect("unregister"));
+
+        let rejected = engine.submit(read_op(id.into(), 8)).expect_err("stale id");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+        core::assert_matches!(rejected.op, SyscallOp::Read { .. });
+    });
+}
+
+/// The scope ends with a read still pending: teardown cancels it and
+/// drains the port before the handle closes.
+#[test]
+fn teardown_drains_a_pending_pipe_read() {
+    for &backends in &POLLERS {
+        let (server, _client) = pipe();
+        Engine::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register(server).expect("register").id();
+            let _ticket = engine.submit(read_op(id.into(), 8)).expect("submit");
+            assert_eq!(engine.in_flight(), 1);
+        })
+        .expect("teardown drains");
+    }
+}
+
+#[test]
+fn direct_io_round_trip_on_all_primaries() {
+    each(&ALL, |engine| {
+        let id = engine
+            .register_as::<Seekable>(scratch_file("direct", FILE_FLAG_NO_BUFFERING))
+            .expect("register Seekable")
+            .id();
+        let align = engine
+            .direct_align(id)
+            .expect("direct_align lookup")
+            .expect("FILE_FLAG_NO_BUFFERING reports DirectAlign");
+        let chunk = align.len_align().get().max(align.offset_align().get());
+        let offset = u64::try_from(align.offset_align().get()).expect("usize fits u64");
+        let pattern: Vec<u8> =
+            (0..chunk).map(|i| u8::try_from(i % 251).expect("mod fits u8")).collect();
+        let mut wbuf =
+            IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        wbuf.fill_from(&pattern);
+        let expected = TerminalOutcome::Completed(u32::try_from(chunk).expect("chunk fits u32"));
+
+        let _ticket = engine
+            .submit(SyscallOp::WriteDirect { target: id.into(), buf: wbuf, offset })
+            .expect("submit WriteDirect");
+        assert_eq!(only(engine).outcome, expected);
+        let rbuf = IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let _ticket = engine
+            .submit(SyscallOp::ReadDirect { target: id.into(), buf: rbuf, offset })
+            .expect("submit ReadDirect");
+        let done = only(engine);
+        assert_eq!(done.outcome, expected);
+        let Done::ReadDirect(rbuf) = done.done else { panic!("expected Done::ReadDirect") };
+        assert_eq!(rbuf.as_slice(), pattern);
+
+        // A misaligned offset comes back intact before any I/O.
+        let rbuf = IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned heap"));
+        let rejected = engine
+            .submit(SyscallOp::ReadDirect { target: id.into(), buf: rbuf, offset: 1 })
+            .expect_err("misaligned offset");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(rejected.op, SyscallOp::ReadDirect { offset: 1, .. });
+    });
+}
+
+/// A lookup no server answers fails in the system resolver before the
+/// provider's 30-second wait expires: Windows Server 2025 (26100) gives
+/// up after about 12 seconds with `WSAHOST_NOT_FOUND`. Point the system
+/// resolver at an address that drops queries and name an uncached host
+/// in `CHARON_TEST_UNANSWERED_HOST`.
+#[test]
+#[ignore = "needs a resolver that never answers"]
+fn an_unanswered_lookup_fails_before_the_provider_wait() {
+    use windows_sys::Win32::Networking::WinSock::WSAHOST_NOT_FOUND;
+
+    let host = std::env::var("CHARON_TEST_UNANSWERED_HOST").expect("an uncached host name");
+    each(&POLLERS, |engine| {
+        let host = KernelPath::from(alloc::ffi::CString::new(host.as_str()).expect("no NUL"));
+        let started = Instant::now();
+        let _ticket = engine
+            .submit(SyscallOp::ResolveDns { host, port: 80, family: None, buf: AddrBuf::new() })
+            .expect("submit");
+        let done = only(engine);
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        let error = done.outcome.to_result().expect_err("no answer");
+        assert_eq!((error.kind(), error.os_code()), (ErrorKind::NotFound, WSAHOST_NOT_FOUND));
+        core::assert_matches!(done.done, Done::ResolveDns { ref buf, .. } if buf.addresses().is_empty());
+    });
+}
+
+/// A buffer and a registered file trade bytes at the file's offset, as
+/// `Write` and `Read`; `len` and the buffer bound the count.
+#[test]
+fn transfer_between_a_buffer_and_a_file() {
+    each(&ALL, |engine| {
+        let id = engine.register_as::<Seekable>(scratch_file("transfer", 0)).expect("register");
+        let to = Endpoint::Seekable { file: id, offset: 2 };
+        let done = transfer(engine, Endpoint::Buffer(filled(b"charon")), to, 4);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(4), "len bounds it");
+        assert_eq!(transferred_bytes(done.done), b"charon", "the source unchanged");
+
+        let from = Endpoint::Seekable { file: id, offset: 0 };
+        let done = transfer(engine, from, Endpoint::Buffer(IoBuf::new(Heap::new(16))), 64);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(6), "end of file bounds it");
+        assert_eq!(transferred_bytes(done.done), b"\0\0char");
+    });
+}
+
+/// Between two buffers the pool copies: every byte, both buffers back.
+#[test]
+fn transfer_copies_between_buffers() {
+    each(&ALL, |engine| {
+        for len in [0_usize, 5, 1 << 16] {
+            let pattern: Vec<u8> =
+                (0..len).map(|i| u8::try_from(i % 251).expect("below 251")).collect();
+            let from = Endpoint::Buffer(filled(&pattern));
+            let to = Endpoint::Buffer(IoBuf::new(Heap::new(len.saturating_add(8))));
+            let len_u32 = u32::try_from(len).expect("small");
+            let _ticket =
+                engine.submit(SyscallOp::Transfer { from, to, len: len_u32 }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(len_u32));
+            core::assert_matches!(
+                done.done,
+                Done::TransferBuffers { ref from, ref to }
+                    if from.as_slice() == pattern && to.as_slice() == pattern
+            );
+        }
+    });
+}
+
+/// The port's scatter and gather take whole, page-aligned pages; there a
+/// sector-sized segment comes back intact before any I/O.
+#[test]
+fn vectored_direct_round_trip_on_all_primaries() {
+    each(&ALL, |engine| {
+        let id = engine
+            .register_as::<Seekable>(scratch_file("direct-v", FILE_FLAG_NO_BUFFERING))
+            .expect("register Seekable")
+            .id();
+        let align = engine.direct_align(id).expect("lookup").expect("direct");
+        let sector = align.len_align().get().max(align.offset_align().get());
+        let small = vectored_vec([IoBuf::new(
+            Heap::aligned(sector, align.mem_align().get()).expect("aligned heap"),
+        )]);
+        if engine.active_backends().contains(BackendMask::WIN_IOCP)
+            && sector < crate::sys::os::page_size()
+        {
+            let rejected = engine
+                .submit(SyscallOp::ReadvDirect { target: id.into(), bufs: small, offset: 0 })
+                .expect_err("not a whole page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            core::assert_matches!(rejected.op, SyscallOp::ReadvDirect { ref bufs, .. } if bufs.len() == 1);
+        }
+        let chunk = crate::sys::os::page_size().max(sector);
+        let aligned = |byte: u8| {
+            let mut buf = IoBuf::new(Heap::aligned(chunk, chunk).expect("aligned heap"));
+            buf.fill_from(&vec![byte; chunk]);
+            buf
+        };
+        let total = TerminalOutcome::Completed(u32::try_from(2 * chunk).expect("fits u32"));
+        let bufs = vectored_vec([aligned(1), aligned(2)]);
+        let _ticket = engine
+            .submit(SyscallOp::WritevDirect { target: id.into(), bufs, offset: 0 })
+            .expect("submit WritevDirect");
+        assert_eq!(only(engine).outcome, total);
+
+        let empty = || IoBuf::new(Heap::aligned(chunk, chunk).expect("aligned"));
+        let bufs = vectored_vec([empty(), empty()]);
+        let _ticket = engine
+            .submit(SyscallOp::ReadvDirect { target: id.into(), bufs, offset: 0 })
+            .expect("submit ReadvDirect");
+        let done = only(engine);
+        assert_eq!(done.outcome, total);
+        let Done::ReadvDirect(bufs) = done.done else { panic!("expected Done::ReadvDirect") };
+        let bytes: Vec<u8> = bufs.iter().flat_map(|buf| buf.as_slice().iter().copied()).collect();
+        assert_eq!(bytes, [vec![1; chunk], vec![2; chunk]].concat());
+    });
+}
+
+#[test]
+fn fs_sync_flushes_a_registered_file() {
+    each(&ALL, |engine| {
+        let id = engine.register(scratch_file("sync", 0)).expect("register").id();
+        let _ticket = engine.submit(write_at(id.into(), b"obol", 0)).expect("submit write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        for data_only in [false, true] {
+            let _ticket =
+                engine.submit(SyscallOp::FsSync { target: id.into(), data_only }).expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0), "data_only {data_only}");
+            core::assert_matches!(done.done, Done::FsSync);
+        }
+    });
+}
+
+/// Windows charges a commit up front, so it needs no opt-in: committed
+/// granules carry transfers, and a decommit frees them.
+#[test]
+fn committed_granules_carry_transfers_and_decommit() {
+    let pattern: Vec<u8> = (0..1_u32 << 16).map(|i| (i % 251).to_le_bytes()[0]).collect();
+    for &backends in &ALL {
+        let reservation = Reservation::new(crate::slab::GranuleOrder::new(16).expect("order"), 4)
+            .expect("reserve");
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let region = engine.register_reservation(&reservation).expect("register");
+            let range =
+                VmRange { region, first: 0, count: core::num::NonZeroU32::new(2).expect("two") };
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("commit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(reservation.is_committed(0) && reservation.is_committed(1));
+
+            let file = engine.register(scratch_file("granules", 0)).expect("register").id();
+            let mut source = IoBuf::new(reservation.take(0).expect("committed"));
+            source.fill_from(&pattern);
+            let _ticket = engine
+                .submit(SyscallOp::Write { target: file.into(), buf: source, offset: Some(0) })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(1 << 16));
+            let sink = IoBuf::new(reservation.take(1).expect("committed"));
+            let _ticket = engine
+                .submit(SyscallOp::Read { target: file.into(), buf: sink, offset: Some(0) })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(1 << 16));
+            let Done::Read(sink) = done.done else { panic!("not a read") };
+            assert!(sink.as_slice() == pattern.as_slice(), "{backends:?}");
+            drop(sink);
+
+            let _ticket = engine.submit(SyscallOp::VmDecommit { range }).expect("decommit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(!reservation.is_committed(0) && !reservation.is_committed(1));
+        })
+        .expect("engine");
+    }
+}
+
+/// A real Ctrl-Break ends a `SignalWait` on the port, which takes it in
+/// place of ending the process. The test runs itself again in a new
+/// process group, so the event reaches that child alone.
+#[test]
+fn a_console_break_ends_a_signal_wait() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    use crate::op::{AnySignal, Signal, SignalSet};
+
+    const CHILD: &str = "CHARON_TEST_CONSOLE_BREAK_CHILD";
+    const NAME: &str = "engine::windows_tests::a_console_break_ends_a_signal_wait";
+    let quit = SignalSet::of(Signal::Quit);
+    if std::env::var_os(CHILD).is_some() {
+        PCB.block_signals(quit).expect("block Ctrl-Break");
+        each(&POLLERS, |engine| {
+            let buf = SignalBuf::new(quit).expect("buffer");
+            let _ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("submit");
+            let mut out = std::io::stdout();
+            out.write_all(b"ready\n").and_then(|()| out.flush()).expect("report ready");
+            let done = only(engine);
+            done.outcome.to_result().expect("a signal");
+            let Done::SignalWait { info, .. } = done.done else { panic!("a signal wait") };
+            assert_eq!(info.map(|info| info.signal), Some(AnySignal::Standard(Signal::Quit)));
+        });
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([NAME, "--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    let stdout = child.stdout.take().expect("piped");
+    let mut lines = std::io::BufReader::new(stdout).lines().map_while(Result::ok);
+    assert!(lines.any(|line| line == "ready"), "the child reported its wait");
+    // SAFETY: plain call; the child leads its own process group.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+    assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+    // Keep reading, so the child can report and exit.
+    let rest: Vec<String> = lines.collect();
+    assert!(child.wait().expect("wait for child").success(), "{rest:?}");
+}
+
+/// A connected loopback TCP pair: the side to register and its peer.
+fn tcp_pair(ip: core::net::IpAddr) -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+    let peer =
+        std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    (accepted, peer)
+}
+
+const LOOPBACKS: [core::net::IpAddr; 2] = [
+    core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+    core::net::IpAddr::V6(core::net::Ipv6Addr::LOCALHOST),
+];
+
+#[test]
+fn registered_sockets_are_typed() {
+    each(&ALL, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        engine.register_as::<crate::resource::Sequential>(stream).expect("stream is Sequential");
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        engine.register_as::<crate::resource::Listener>(listener).expect("listener is Listener");
+    });
+}
+
+#[test]
+fn socket_send_recv_round_trip() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            std::io::Write::write_all(&mut peer, b"obol").expect("peer write");
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(16)) })
+                .expect("submit recv");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"obol");
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: id.into(), buf: filled(b"styx") })
+                .expect("submit send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let mut back = [0; 4];
+            std::io::Read::read_exact(&mut peer, &mut back).expect("peer read");
+            assert_eq!(&back, b"styx");
+            // The peer's orderly close reads as zero bytes.
+            drop(peer);
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(4)) })
+                .expect("submit recv at end");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            // Unregistering hands the socket back as a socket.
+            core::assert_matches!(engine.unregister(id), Ok(OwnedDescriptor::Socket(_)));
+        });
+    }
+}
+
+#[test]
+fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let receiver = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
+            let peer = receiver.local_addr().expect("address");
+            let explicit = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            let local = explicit.local_addr().expect("source address");
+            let raw = engine.register(explicit).expect("register").id();
+
+            let connected = std::net::UdpSocket::bind((ip, 0)).expect("connected sender");
+            connected.connect(peer).expect("connect");
+            let paired_local = connected.local_addr().expect("source address");
+            let paired = engine.register(connected).expect("register").id();
+
+            let info = crate::net::SendPacketInfo { source: ip, interface: None };
+            for (target, destination, expected_source) in
+                [(raw, Some(peer), local), (paired, None, paired_local)]
+            {
+                let _ticket = engine
+                    .submit(SyscallOp::SendMsg {
+                        target: target.into(),
+                        bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
+                        destination,
+                        packet_info: Some(info),
+                    })
+                    .expect("submit");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(4));
+                core::assert_matches!(done.done, Done::SendMsg(bufs)
+                    if bufs.first().expect("first buffer").as_slice() == b"st"
+                        && bufs.last().expect("last buffer").as_slice() == b"yx");
+                let mut bytes = [0_u8; 8];
+                let (len, source) = receiver.recv_from(&mut bytes).expect("datagram");
+                assert_eq!(&bytes[..len], b"styx");
+                assert_eq!(source, expected_source);
+            }
+
+            let _ticket = engine
+                .submit(SyscallOp::SendMsg {
+                    target: paired.into(),
+                    bufs: heapless::Vec::new(),
+                    destination: None,
+                    packet_info: None,
+                })
+                .expect("submit empty");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::SendMsg(bufs) if bufs.is_empty());
+            assert_eq!(receiver.recv(&mut [0; 8]).expect("empty datagram"), 0);
+            assert!(engine.reap().is_none());
+        });
+    }
+}
+
+#[test]
+fn iocp_refuses_wrong_udp_message_targets_intact() {
+    each(&POLLERS, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let wrong_socket = engine.register(stream).expect("register").id();
+        let udp = std::net::UdpSocket::bind((LOOPBACKS[0], 0)).expect("sender");
+        let source = udp.local_addr().expect("source address");
+        let udp_id = engine.register(udp).expect("register").id();
+        let wrong_family = SocketAddr::new(LOOPBACKS[1], 9);
+        for (id, peer, error) in [
+            (wrong_socket, source, ErrorKind::Unsupported),
+            (udp_id, wrong_family, ErrorKind::InvalidInput),
+        ] {
+            let refused = engine
+                .submit(SyscallOp::SendMsg {
+                    target: id.into(),
+                    bufs: [filled(b"intact")].into_iter().collect(),
+                    destination: Some(peer),
+                    packet_info: None,
+                })
+                .expect_err("wrong datagram target");
+            assert_eq!(refused.error.kind(), error);
+            core::assert_matches!(refused.op, SyscallOp::SendMsg { bufs, destination: Some(address), .. }
+                if address == peer && bufs.first().expect("buffer").as_slice() == b"intact");
+        }
+        assert!(engine.reap().is_none());
+    });
+}
+
+#[expect(unsafe_code, reason = "enable an integer Winsock option for a live test socket")]
+fn set_udp_receive_option(socket: &std::net::UdpSocket, level: i32, option: i32) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::setsockopt;
+
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Winsock socket value");
+    let value = 1_i32;
+    let len = i32::try_from(size_of::<i32>()).expect("option length");
+    // SAFETY: socket is open and value contains len readable bytes.
+    let result = unsafe { setsockopt(raw, level, option, (&raw const value).cast(), len) };
+    assert_eq!(result, 0, "setsockopt {option}");
+}
+
+#[test]
+fn iocp_receives_udp_packet_info_and_truncated_payload() {
+    use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo};
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO,
+    };
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            let (level, option) =
+                if ip.is_ipv4() { (IPPROTO_IP, IP_PKTINFO) } else { (IPPROTO_IPV6, IPV6_PKTINFO) };
+            set_udp_receive_option(&socket, level, option);
+            let target = socket.local_addr().expect("receiver address");
+            let id = engine.register(socket).expect("register").id();
+            let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::new(Heap::new(1)), IoBuf::new(Heap::new(2))]
+                        .into_iter()
+                        .collect(),
+                    control: ReceiveControl::PacketInfo,
+                })
+                .expect("submit");
+            assert!(engine.reap().is_none());
+            assert_eq!(sender.send_to(b"styx", target).expect("send"), 4);
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(3));
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("first").as_slice(), b"s");
+            assert_eq!(bufs.last().expect("last").as_slice(), b"ty");
+            assert_eq!(message.source, Some(sender.local_addr().expect("source")));
+            assert!(message.payload_truncated);
+            core::assert_matches!(
+                message.control,
+                ReceivedControl::Complete(Some(ReceivedPacketInfo { destination, interface }))
+                    if destination == ip && interface.is_some()
+            );
+            assert!(engine.reap().is_none());
+        });
+    }
+}
+
+#[test]
+fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
+    use crate::net::{ReceiveControl, ReceivedControl};
+    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTTL, IPPROTO_IP};
+    each(&POLLERS, |engine| {
+        let ip = LOOPBACKS[0];
+        let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+        set_udp_receive_option(&socket, IPPROTO_IP, IP_PKTINFO);
+        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTTL);
+        let target = socket.local_addr().expect("receiver address");
+        let id = engine.register(socket).expect("register").id();
+        let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+        for (mode, payload) in
+            [(ReceiveControl::PacketInfo, b"x".as_slice()), (ReceiveControl::Ignore, b"")]
+        {
+            assert_eq!(sender.send_to(payload, target).expect("send"), payload.len());
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: id.into(),
+                    bufs: [IoBuf::new(Heap::new(4))].into_iter().collect(),
+                    control: mode,
+                })
+                .expect("submit");
+            let done = only(engine);
+            assert_eq!(
+                done.outcome,
+                TerminalOutcome::Completed(u32::try_from(payload.len()).expect("short payload"))
+            );
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert_eq!(bufs.first().expect("buffer").as_slice(), payload);
+            assert!(!message.payload_truncated);
+            match mode {
+                ReceiveControl::PacketInfo => {
+                    core::assert_matches!(message.control, ReceivedControl::Truncated(_));
+                }
+                ReceiveControl::Ignore => {
+                    assert_eq!(message.control, ReceivedControl::NotRequested);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn iocp_cancels_only_the_selected_pending_udp_receive() {
+    use crate::net::ReceiveControl;
+    each(&POLLERS, |engine| {
+        let ip = LOOPBACKS[0];
+        let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+        let target = socket.local_addr().expect("receiver address");
+        let id = engine.register(socket).expect("register").id();
+        let receive = || SyscallOp::RecvMsg {
+            target: id.into(),
+            bufs: [IoBuf::new(Heap::new(8))].into_iter().collect(),
+            control: ReceiveControl::Ignore,
+        };
+        let canceled = engine.submit(receive()).expect("first receiver");
+        let retained = engine.submit(receive()).expect("second receiver");
+        assert!(engine.reap().is_none());
+        assert_eq!(engine.unregister(id).expect_err("in flight").kind(), ErrorKind::Busy);
+        let canceled = engine.cancel(canceled);
+        let done = only(engine);
+        assert_eq!(done.cookie, canceled.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(done.done, Done::RecvMsg { bufs, message: None }
+            if bufs.first().expect("buffer").is_empty());
+        let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+        assert_eq!(sender.send_to(b"still pending", target).expect("send"), 13);
+        let done = only(engine);
+        assert_eq!(done.cookie, retained.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(8));
+        core::assert_matches!(done.done, Done::RecvMsg { bufs, message: Some(message) }
+            if bufs.first().expect("buffer").as_slice() == b"still pe" && message.payload_truncated);
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// A pool receive may wait without bound (P8): the pool refuses it intact.
+#[test]
+fn the_pool_refuses_a_socket_recv() {
+    each(&[POOL], |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("may block");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::Recv { buf, .. } = rejected.op else { panic!("returned intact") };
+        assert_eq!(buf.capacity(), 8);
+    });
+}
+
+#[test]
+fn cancelled_socket_recv_returns_its_buffer() {
+    each(&POLLERS, |engine| {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let ticket = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(32)) })
+            .expect("submit");
+        assert!(engine.reap().is_none(), "the peer sent nothing");
+        assert_eq!(engine.unregister(id).expect_err("in flight").kind(), ErrorKind::Busy);
+
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::Recv(buf) = done.done else { panic!("not a receive") };
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 32);
+        drop(engine.unregister(id).expect("unregister"));
+        let rejected = engine
+            .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+            .expect_err("stale id");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+/// The scope ends with a receive pending: teardown cancels it and drains
+/// the port before `closesocket`.
+#[test]
+fn teardown_drains_a_pending_socket_recv() {
+    for &backends in &POLLERS {
+        let (stream, _peer) = tcp_pair(LOOPBACKS[1]);
+        Engine::scope(&PCB, &config(backends), |engine| {
+            let id = engine.register(stream).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(8)) })
+                .expect("submit");
+            assert_eq!(engine.in_flight(), 1);
+        })
+        .expect("teardown drains");
+    }
+}
+
+fn with_inline() -> [BackendMask; ALL.len()] {
+    ALL.map(|primary| primary | BackendMask::INLINE)
+}
+
+const fn socket_op<'e>(
+    domain: crate::op::SocketDomain,
+    setup: Option<&'static crate::options::SocketSetup<'static>>,
+) -> SyscallOp<'e, 'static, Heap> {
+    SyscallOp::Socket { domain, kind: crate::op::SocketType::Stream, setup }
+}
+
+/// The socket a `Socket` completion carries.
+#[expect(clippy::panic, reason = "test helper: another completion fails the test")]
+fn created(completion: Completion<Heap>) -> OwnedDescriptor {
+    assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no socket value as a count");
+    let Done::Socket(Some(socket)) = completion.done else {
+        panic!("no socket: {:?}", completion.done)
+    };
+    socket
+}
+
+fn bind(
+    engine: &mut Engine<'_, Heap>,
+    socket: &OwnedDescriptor,
+    address: SocketAddr,
+) -> TerminalOutcome {
+    let _ticket = engine
+        .submit(SyscallOp::Bind { target: socket.as_handle().into(), address: address.into() })
+        .expect("bind");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Bind);
+    done.outcome
+}
+
+use core::net::SocketAddr;
+
+/// `Socket`, `Bind` and `Listen` build an IPv4 or IPv6 listener inside
+/// the engine, which registers as one and takes a connection.
+#[test]
+fn a_listener_is_built_inside_the_engine() {
+    use crate::op::SocketDomain;
+    static SETUP: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::RestartSafe);
+        setup
+    };
+    for (domain, ip, setup) in
+        [(SocketDomain::Ipv4, LOOPBACKS[0], None), (SocketDomain::Ipv6, LOOPBACKS[1], Some(&SETUP))]
+    {
+        each(&with_inline(), |engine| {
+            let _ticket = engine.submit(socket_op(domain, setup)).expect("socket");
+            let socket = created(only(engine));
+            assert_eq!(
+                bind(engine, &socket, SocketAddr::new(ip, 0)),
+                TerminalOutcome::Completed(0)
+            );
+            let _ticket = engine
+                .submit(SyscallOp::Listen { target: socket.as_handle().into(), backlog: 16 })
+                .expect("listen");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Listen);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let OwnedDescriptor::Socket(socket) = socket else { panic!("a socket") };
+            let listener = std::net::TcpListener::from(socket);
+            let address = listener.local_addr().expect("address");
+            assert_ne!(address.port(), 0, "the system picked a port");
+            engine.register_as::<crate::resource::Listener>(listener).expect("a listener");
+            drop(std::net::TcpStream::connect(address).expect("connect"));
+        });
+    }
+}
+
+/// An address another socket holds fails the bind and leaves the socket
+/// unbound.
+#[test]
+fn a_taken_address_fails_the_bind() {
+    each(&with_inline(), |engine| {
+        let holder = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("holder");
+        let taken = holder.local_addr().expect("address");
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let outcome = bind(engine, &socket, taken);
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::AddressInUse,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            bind(engine, &socket, SocketAddr::new(LOOPBACKS[0], 0)),
+            TerminalOutcome::Completed(0)
+        );
+    });
+}
+
+/// What no Windows backend creates or runs comes back intact before any
+/// socket exists: a datagram socket, a setup that fails, and `Listen` on a
+/// registered socket, whose kind would change.
+#[test]
+fn socket_setup_refusals_come_back_intact() {
+    static SHARED: crate::options::SocketSetup<'static> = {
+        let mut setup = crate::options::SocketSetup::new();
+        setup.common.reuse = Some(crate::options::ReuseMode::SharedPort);
+        setup
+    };
+    each(&with_inline(), |engine| {
+        let rejected = engine
+            .submit(SyscallOp::Socket {
+                domain: crate::op::SocketDomain::Ipv4,
+                kind: crate::op::SocketType::Datagram,
+                setup: None,
+            })
+            .expect_err("no datagram route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::Socket { kind: crate::op::SocketType::Datagram, .. }
+        );
+
+        let rejected = engine
+            .submit(socket_op(crate::op::SocketDomain::Ipv4, Some(&SHARED)))
+            .expect_err("no shared port on Windows");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Socket { setup: Some(_), .. });
+
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::Listen { target: id.into(), backlog: 1 })
+            .expect_err("a registered socket keeps its kind");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Listen { backlog: 1, .. });
+        assert!(engine.reap().is_none(), "nothing in flight");
+    });
+}
+
+#[test]
+fn udp_registers_as_a_datagram_socket() {
+    for ip in LOOPBACKS {
+        each(&ALL, |engine| {
+            let udp = std::net::UdpSocket::bind((ip, 0)).expect("bind");
+            engine.register_as::<crate::resource::Datagram>(udp).expect("UDP is Datagram");
+        });
+    }
+}
+
+/// A socket named by its handle without registering is never duplicated
+/// as a handle, whose close would bypass its provider.
+#[test]
+fn an_unregistered_socket_is_not_duplicated() {
+    let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+    PCB.winsock().start().expect("winsock");
+    let socket = OwnedDescriptor::from(stream);
+    let target = Target { descriptor: socket.as_handle(), registered: None };
+    let error = target.duplicate().expect_err("a socket");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+/// The receive a re-registered socket runs, for the retry tests.
+fn recv_round_trip<'e>(
+    engine: &mut Engine<'e, Heap>,
+    id: ResourceId<'e>,
+    peer: &mut std::net::TcpStream,
+) {
+    std::io::Write::write_all(peer, b"lethe").expect("peer write");
+    let _ticket = engine
+        .submit(SyscallOp::Recv { target: id.into(), buf: IoBuf::new(Heap::new(16)) })
+        .expect("submit recv");
+    let done = only(engine);
+    core::assert_matches!(done.done, Done::Recv(ref buf) if buf.as_slice() == b"lethe");
+}
+
+/// An unregistered socket registers again with the same engine, whose
+/// port it stays associated with.
+#[test]
+fn a_socket_registers_again_after_unregister() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let socket = engine.unregister(id).expect("unregister");
+            let id = engine.register(socket).expect("register again").id();
+            recv_round_trip(engine, id, &mut peer);
+        });
+    }
+}
+
+/// A socket the caller associated with a port of its own is refused,
+/// handed back intact, and registers once that port lets go of it.
+#[test]
+fn a_socket_on_a_foreign_port_is_refused() {
+    use std::os::windows::io::{AsRawHandle as _, AsSocket as _, FromRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+    each(&POLLERS, |engine| {
+        let (stream, mut peer) = tcp_pair(LOOPBACKS[0]);
+        // SAFETY: creates a new port; the arguments are plain values.
+        let port =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, core::ptr::null_mut(), 0, 1) };
+        assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: CreateIoCompletionPort returned a new handle that nothing else owns.
+        let port = unsafe { OwnedHandle::from_raw_handle(port) };
+        // SAFETY: both handles are valid; associating transfers nothing.
+        let associated = unsafe {
+            CreateIoCompletionPort(
+                crate::sys::os::socket_as_handle(stream.as_socket()).as_raw_handle(),
+                port.as_raw_handle(),
+                0,
+                0,
+            )
+        };
+        assert!(!associated.is_null(), "{}", std::io::Error::last_os_error());
+        let (error, socket) = engine.register(stream).expect_err("bound to another port");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+        crate::sys::os::dissociate(socket.as_handle()).expect("dissociate");
+        let id = engine.register(socket).expect("register").id();
+        recv_round_trip(engine, id, &mut peer);
+    });
+}
+
+/// Adopts `parcel` into an engine of `backends` on another thread, which
+/// receives on it where it can.
+fn adopt_elsewhere(
+    backends: BackendMask,
+    parcel: parcel::Descriptor<'static, crate::resource::Sequential>,
+    mut peer: std::net::TcpStream,
+) {
+    thread::spawn(move || {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let id = engine.adopt(parcel).expect("adopt");
+            if backends == POLLERS[0] {
+                recv_round_trip(engine, id.into(), &mut peer);
+            }
+        })
+        .expect("engine");
+    })
+    .join()
+    .expect("thread");
+}
+
+/// A registered socket leaves one engine as a parcel and serves the
+/// engine on another thread that adopts it.
+#[test]
+fn a_detached_socket_moves_between_engines() {
+    for (from, to) in ALL.into_iter().flat_map(|from| ALL.map(|to| (from, to))) {
+        let (stream, peer) = tcp_pair(LOOPBACKS[0]);
+        let parcel = Engine::<Heap>::scope(&PCB, &config(from), |engine| {
+            let id = engine.register_as::<crate::resource::Sequential>(stream).expect("register");
+            engine.detach(&PCB, id).expect("detach")
+        })
+        .expect("engine");
+        adopt_elsewhere(to, parcel, peer);
+    }
+}
+
+/// `Shutdown` of the sending side reads as the end at the peer, on IPv4
+/// and IPv6; an unconnected socket fails, and a borrowed one comes back
+/// intact.
+#[test]
+fn shutdown_ends_the_stream_at_the_peer() {
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let (stream, mut peer) = tcp_pair(ip);
+            let id = engine.register(stream).expect("register").id();
+            let how = std::net::Shutdown::Write;
+            let _ticket =
+                engine.submit(SyscallOp::Shutdown { target: id.into(), how }).expect("submit");
+            let done = only(engine);
+            core::assert_matches!(done.done, Done::Shutdown);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut peer, &mut rest).expect("peer read");
+            assert_eq!(rest.len(), 0, "the peer read only the end");
+        });
+    }
+    each(&with_inline(), |engine| {
+        let _ticket =
+            engine.submit(socket_op(crate::op::SocketDomain::Ipv4, None)).expect("socket");
+        let socket = created(only(engine));
+        let rejected = engine
+            .submit(SyscallOp::Shutdown {
+                target: socket.as_handle().into(),
+                how: std::net::Shutdown::Both,
+            })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        let id = engine.register(socket).expect("register").id();
+        if engine.supports(SyscallOpKind::Shutdown) {
+            let _ticket = engine
+                .submit(SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both })
+                .expect("submit");
+            let outcome = only(engine).outcome;
+            core::assert_matches!(
+                outcome,
+                TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::NotConnected,
+                "{outcome:?}"
+            );
+        }
+    });
+}
+
+/// The completion port with `Inline`, which creates sockets.
+const IOCP_INLINE: [BackendMask; 1] = [BackendMask::WIN_IOCP.union(BackendMask::INLINE)];
+
+/// A new, unbound socket of `ip`'s family, registered.
+fn unbound<'e>(engine: &mut Engine<'e, Heap>, ip: core::net::IpAddr) -> ResourceId<'e> {
+    let domain =
+        if ip.is_ipv4() { crate::op::SocketDomain::Ipv4 } else { crate::op::SocketDomain::Ipv6 };
+    let _ticket = engine.submit(socket_op(domain, None)).expect("socket");
+    let socket = created(only(engine));
+    engine.register(socket).expect("register").id()
+}
+
+/// The two completions of an accept and a connect, in submission order.
+fn both(engine: &mut Engine<'_, Heap>) -> [Completion<Heap>; 2] {
+    let first = only(engine);
+    let second = only(engine);
+    if matches!(first.done, Done::Connect) { [second, first] } else { [first, second] }
+}
+
+/// `Connect` from a socket never bound, and `Accept` on a registered
+/// listener, meet over IPv4 and IPv6; both sockets then carry data and
+/// shut down, which needs the context each update gives them.
+#[test]
+fn accept_meets_connect() {
+    for ip in LOOPBACKS {
+        each(&IOCP_INLINE, |engine| {
+            let listener = std::net::TcpListener::bind((ip, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let listener =
+                engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+            let client = unbound(engine, ip);
+            let _accept = engine
+                .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+                .expect("accept");
+            let _connect = engine
+                .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+                .expect("connect");
+            let [accepted, connected] = both(engine);
+            assert_eq!(connected.outcome, TerminalOutcome::Completed(0), "{connected:?}");
+            assert_eq!(accepted.outcome, TerminalOutcome::Completed(0), "{accepted:?}");
+            let Done::Accept(Some(server)) = accepted.done else { panic!("no socket") };
+            let OwnedDescriptor::Socket(ref raw) = server else { panic!("a socket") };
+            let peer = std::net::TcpStream::from(raw.try_clone().expect("clone"));
+            assert_eq!(peer.peer_addr().expect("peer").ip(), ip, "the accept context is set");
+            drop(peer);
+            let server = engine.register(server).expect("register accepted").id();
+            let _ticket = engine
+                .submit(SyscallOp::Send { target: client.into(), buf: filled(b"obol") })
+                .expect("send");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+            let _ticket = engine
+                .submit(SyscallOp::Recv { target: server.into(), buf: IoBuf::new(Heap::new(8)) })
+                .expect("recv");
+            core::assert_matches!(only(engine).done, Done::Recv(ref buf) if buf.as_slice() == b"obol");
+            for id in [client, server] {
+                let _ticket = engine
+                    .submit(SyscallOp::Shutdown {
+                        target: id.into(),
+                        how: std::net::Shutdown::Write,
+                    })
+                    .expect("shutdown");
+                assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            }
+        });
+    }
+}
+
+/// A connect to a port nothing listens on fails as refused.
+#[test]
+fn a_refused_connect_fails() {
+    each(&IOCP_INLINE, |engine| {
+        let address = std::net::TcpListener::bind((LOOPBACKS[0], 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let client = unbound(engine, LOOPBACKS[0]);
+        let _ticket = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        let outcome = only(engine).outcome;
+        core::assert_matches!(
+            outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::ConnectionRefused,
+            "{outcome:?}"
+        );
+    });
+}
+
+/// A pending accept is cancelled, closing the socket made for it; the
+/// listener then accepts again, and a scope ending with one pending
+/// drains it.
+#[test]
+fn a_pending_accept_cancels_and_drains() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        assert!(engine.reap().is_none(), "nobody connected");
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_), "{:?}", done.outcome);
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        let _client = std::net::TcpStream::connect(address).expect("connect");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        let _pending = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        assert_eq!(engine.in_flight(), 1);
+    });
+}
+
+/// Accept and connect need a registered IP stream socket: a borrowed one
+/// comes back intact.
+#[test]
+fn accept_and_connect_refuse_a_borrowed_socket() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = OwnedDescriptor::from(listener);
+        let rejected = engine
+            .submit(SyscallOp::Accept { target: listener.as_handle().into(), setup: None })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Accept { .. });
+        let rejected = engine
+            .submit(SyscallOp::Connect {
+                target: listener.as_handle().into(),
+                address: address.into(),
+            })
+            .expect_err("borrowed");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::Connect { .. });
+    });
+}
+
+/// An accept's setup reaches the accepted socket; a connect setup has no
+/// Windows route yet and comes back intact.
+#[test]
+fn accept_setup_applies_and_connect_setup_is_refused() {
+    use crate::options::{AcceptFlags, AcceptSetup, ConnectFlags, ConnectSetup};
+    static NODELAY: ConnectSetup = {
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        setup
+    };
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let mut setup = AcceptSetup::new();
+        setup.common.flags = AcceptFlags::NODELAY;
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: Some(&setup) })
+            .expect("accept");
+        let _client = std::net::TcpStream::connect(address).expect("connect");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{done:?}");
+        let Done::Accept(Some(OwnedDescriptor::Socket(socket))) = done.done else {
+            panic!("no socket")
+        };
+        assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
+
+        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
+        let id = engine.register(stream).expect("register").id();
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &NODELAY,
+            })
+            .expect_err("no connect setup route");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        core::assert_matches!(rejected.op, SyscallOp::ConnectWithSetup { .. });
+    });
+}
+
+/// An accept submitted after the client connected takes the connection
+/// already waiting in the backlog.
+#[test]
+fn an_accept_takes_a_waiting_connection() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let _ticket = engine
+            .submit(SyscallOp::Accept { target: listener.into(), setup: None })
+            .expect("accept");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0), "{done:?}");
+        let Done::Accept(Some(OwnedDescriptor::Socket(socket))) = done.done else {
+            panic!("no socket")
+        };
+        let server = std::net::TcpStream::from(socket);
+        assert_eq!(server.peer_addr().expect("peer"), client.local_addr().expect("local"));
+    });
+}
+
+/// A connect still waiting on a refused loopback port, which Windows
+/// retries for about two seconds, is cancelled; a scope ending with one
+/// pending drains it.
+#[test]
+fn a_pending_connect_cancels_and_drains() {
+    each(&IOCP_INLINE, |engine| {
+        let address = std::net::TcpListener::bind((LOOPBACKS[0], 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let client = unbound(engine, LOOPBACKS[0]);
+        let ticket = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        assert!(engine.reap().is_none(), "the refusal takes seconds");
+        let ticket = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        core::assert_matches!(done.outcome, TerminalOutcome::Canceled(_), "{:?}", done.outcome);
+        let client = unbound(engine, LOOPBACKS[0]);
+        let _pending = engine
+            .submit(SyscallOp::Connect { target: client.into(), address: address.into() })
+            .expect("connect");
+        assert_eq!(engine.in_flight(), 1);
+    });
+}
+
+/// The accept stream re-arms single-shot accepts on the completion port,
+/// applies its setup to each socket and ends on cancel; the pool has no
+/// accept.
+#[test]
+fn an_accept_stream_runs_on_the_completion_port() {
+    use crate::options::AcceptFlags;
+    let mut setup = AcceptSetup::new();
+    setup.common.flags = AcceptFlags::NODELAY;
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let borrowed =
+            OwnedDescriptor::from(std::net::TcpListener::bind((LOOPBACKS[1], 0)).expect("bind"));
+        let error =
+            engine.submit_accept_stream(borrowed.as_handle().into(), None).expect_err("borrowed");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let id = engine.register_as::<crate::resource::Listener>(listener).expect("listener").id();
+        let ticket = engine.submit_accept_stream(id.into(), Some(setup)).expect("accept stream");
+        assert_eq!(ticket.kind(), StreamKind::Accept);
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(std::net::TcpStream::connect(address).expect("connect"));
+            let event = engine.wait_stream_event().expect("wait").expect("event");
+            assert_eq!(event.id, ticket.id());
+            assert!(event.more && !event.is_terminal());
+            let StreamItem::Accept(OwnedDescriptor::Socket(socket)) = event.item else {
+                panic!("an accepted socket")
+            };
+            assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
+        }
+        let _canceling = engine.cancel_stream(ticket);
+        {
+            let end = engine.wait_stream_event().expect("wait").expect("terminal");
+            assert!(end.is_terminal() && !end.more);
+            core::assert_matches!(end.terminal, Some(TerminalOutcome::Canceled(_)));
+        }
+        drop(engine.unregister(id).expect("unregister after the stream ended"));
+    });
+    each(&[POOL], |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let id = engine.register_as::<crate::resource::Listener>(listener).expect("listener").id();
+        let error = engine.submit_accept_stream(id.into(), None).expect_err("no pool accept");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    });
+}
+
+/// Pending accepts fill the engine; the next comes back `Busy` and intact,
+/// and the scope drains every socket made for them.
+#[test]
+fn a_full_engine_refuses_an_accept() {
+    each(&POLLERS, |engine| {
+        let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
+        let listener = engine.register_as::<crate::resource::Listener>(listener).expect("listener");
+        let accept = || SyscallOp::Accept { target: listener.into(), setup: None };
+        let tickets: Vec<_> = (0..8).map(|_| engine.submit(accept()).expect("room")).collect();
+        let rejected = engine.submit(accept()).expect_err("full");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        core::assert_matches!(rejected.op, SyscallOp::Accept { .. });
+        assert_eq!(engine.in_flight(), tickets.len());
+    });
+}
+
+#[test]
+fn typed_offsets_on_the_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    each(&POLLERS, |engine| {
+        let file =
+            engine.register_as::<Seekable>(scratch_file("typed-offset", 0)).expect("register file");
+        let rejected = engine
+            .queue(SyscallOp::Write {
+                target: file.into(),
+                buf: filled(b"wrong"),
+                offset: Some(u64::MAX),
+            })
+            .expect_err("out-of-range offset");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(rejected.op, SyscallOp::Write { buf, .. } if buf.as_slice() == b"wrong");
+        assert!(engine.reap().is_none());
+        let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+        let _ticket = engine.queue(SyscallOp::write(position, filled(b"ok"))).expect("write");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        let _ticket =
+            engine.submit(SyscallOp::read(position, IoBuf::new(Heap::new(2)))).expect("read back");
+        core::assert_matches!(only(engine).done, Done::Read(buf) if buf.as_slice() == b"ok");
+    });
+}
+
+/// A registered file moves to another engine, with a fresh completion-port
+/// association and an operation that names that registration.
+#[test]
+fn descriptor_bundle_moves_to_another_completion_port() {
+    use crate::op::{FileOffset, IoPosition};
+    use crate::resource::Seekable;
+
+    for backends in POLLERS {
+        let bundle = Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let file = engine
+                .register_as::<Seekable>(scratch_file("descriptor-bundle", 0))
+                .expect("register file");
+            let position = IoPosition::At { file, offset: FileOffset::new(0).expect("offset") };
+            let _ticket = engine.submit(SyscallOp::write(position, filled(b"ok"))).expect("write");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            let op = SyscallOp::read(position, IoBuf::new(Heap::new(2)));
+            engine.detach_bundle(&PCB, file, op).expect("detach")
+        })
+        .expect("source engine");
+        thread::spawn(move || {
+            Engine::<Heap>::scope(&PCB, &config(backends).with_registered_files(1), |engine| {
+                let filler = engine
+                    .register(scratch_file("descriptor-bundle-filler", 0))
+                    .expect("register filler");
+                let (error, bundle) = engine.adopt_bundle(bundle).expect_err("full table");
+                assert_eq!(error.kind(), ErrorKind::Busy);
+                drop(engine.unregister(filler).expect("unregister filler"));
+
+                let adopted = engine.adopt_bundle(bundle).expect("adopt");
+                let id = adopted.descriptor.id();
+                assert_ne!(id, filler.id());
+                assert_eq!(adopted.op.registrations(), [Some(id), None]);
+                let _ticket = engine.submit(adopted.op).expect("read");
+                let done = only(engine);
+                assert_eq!(done.outcome, TerminalOutcome::Completed(2));
+                core::assert_matches!(done.done, Done::Read(buf) if buf.as_slice() == b"ok");
+            })
+            .expect("destination engine");
+        })
+        .join()
+        .expect("destination thread");
+    }
+}
+
+/// Two overlapped handles both associate with an IOCP destination and both
+/// dissociate on detach, so a pool engine can adopt them afterwards.
+#[test]
+fn descriptor_pair_moves_two_overlapped_handles_between_ports() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-from", 0))
+            .expect("source registration");
+        let to = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-to", 0))
+            .expect("target registration");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach two associations")
+    })
+    .expect("source engine");
+    let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let adopted = engine.adopt_pair(pair).expect("two associations");
+        for id in [adopted.first.id(), adopted.second.id()] {
+            let file = engine.files.get(id.index, id.generation).expect("registration");
+            assert_eq!(file.attachment, Attachment::Associated);
+        }
+        let write = engine.submit(write_at(adopted.second.into(), b"ok", 0)).expect("write");
+        let cookie = write.cookie();
+        let backend =
+            engine.slots.get(cookie.slot().value(), cookie.generation()).and_then(|f| f.backend);
+        assert_eq!(backend, Some(Backend::WinIocp));
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+        engine
+            .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+            .expect("two dissociations")
+    })
+    .expect("destination engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let adopted = engine.adopt_pair(pair).expect("both handles dissociated");
+        drop(engine.unregister(adopted.first).expect("source remains owned"));
+        drop(engine.unregister(adopted.second).expect("target remains owned"));
+    })
+    .expect("third engine");
+}
+
+/// One overlapped handle can move alongside a synchronous handle. Each
+/// operand order associates only the overlapped handle.
+#[test]
+fn descriptor_pair_moves_one_overlapped_handle_between_ports() {
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    for overlapped_first in [false, true] {
+        let pair = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            let a = scratch_file_with_flags(
+                "descriptor-pair-a",
+                if overlapped_first { FILE_FLAG_OVERLAPPED } else { 0 },
+            );
+            let b = scratch_file_with_flags(
+                "descriptor-pair-b",
+                if overlapped_first { 0 } else { FILE_FLAG_OVERLAPPED },
+            );
+            let from = engine.register_as::<Seekable>(a).expect("source");
+            let to = engine.register_as::<Seekable>(b).expect("target");
+            let op = SyscallOp::Transfer {
+                from: Endpoint::Seekable { file: from, offset: 0 },
+                to: Endpoint::Seekable { file: to, offset: 0 },
+                len: 1,
+            };
+            engine.detach_pair(&PCB, from, to, op).expect("detach pair")
+        })
+        .expect("source engine");
+        Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+            assert_eq!(engine.active_backends(), IOCP);
+            let adopted = engine.adopt_pair(pair).expect("adopt pair");
+            let (overlapped, synchronous) = if overlapped_first {
+                (adopted.first, adopted.second)
+            } else {
+                (adopted.second, adopted.first)
+            };
+            let attachment = |id: ResourceId<'_>| {
+                engine.files.get(id.index, id.generation).expect("registration").attachment
+            };
+            assert_eq!(attachment(overlapped.id()), Attachment::Associated);
+            assert_eq!(attachment(synchronous.id()), Attachment::Plain);
+            let write = engine.submit(write_at(overlapped.into(), b"ok", 0)).expect("write");
+            let cookie = write.cookie();
+            let backend = engine
+                .slots
+                .get(cookie.slot().value(), cookie.generation())
+                .and_then(|flight| flight.backend);
+            assert_eq!(backend, Some(Backend::WinIocp));
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(2));
+            drop(
+                engine
+                    .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                    .expect("detach pair from destination"),
+            );
+        })
+        .expect("destination engine");
+    }
+}
+
+/// A refused native association leaves both operands available for retry
+/// after the overlapped handle is detached from its foreign port.
+#[test]
+fn descriptor_pair_returns_both_handles_after_association_failure() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let a = scratch_file("descriptor-pair-foreign", 0);
+    let observer = a.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(a.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine.register_as::<Seekable>(a).expect("overlapped source");
+        let to = engine
+            .register_as::<Seekable>(scratch_file_with_flags("descriptor-pair-plain", 0))
+            .expect("synchronous target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("associated with a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("retry pair");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
+}
+
+/// If the second of two associations fails, the first is dissociated: the
+/// retry can associate both once the foreign port lets go.
+#[test]
+fn descriptor_pair_undoes_first_association_when_second_fails() {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use windows_sys::Win32::System::IO::CreateIoCompletionPort;
+
+    use crate::op::Endpoint;
+    use crate::resource::Seekable;
+
+    let b = scratch_file("descriptor-pair-second-foreign", 0);
+    let observer = b.try_clone().expect("duplicate handle");
+    // SAFETY: the file handle is live; a null port creates a new port.
+    let port = unsafe { CreateIoCompletionPort(b.as_raw_handle(), core::ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "{}", std::io::Error::last_os_error());
+    // SAFETY: the kernel returned a new owned port handle.
+    let _foreign = unsafe { OwnedHandle::from_raw_handle(port) };
+    let pair = Engine::<Heap>::scope(&PCB, &config(POOL), |engine| {
+        let from = engine
+            .register_as::<Seekable>(scratch_file("descriptor-pair-first", 0))
+            .expect("overlapped source");
+        let to = engine.register_as::<Seekable>(b).expect("overlapped target");
+        let op = SyscallOp::Transfer {
+            from: Endpoint::Seekable { file: from, offset: 0 },
+            to: Endpoint::Seekable { file: to, offset: 0 },
+            len: 1,
+        };
+        engine.detach_pair(&PCB, from, to, op).expect("detach pair from pool")
+    })
+    .expect("pool engine");
+    Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        assert_eq!(engine.active_backends(), IOCP);
+        let rejected = engine.adopt_pair(pair).expect_err("second has a foreign port");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert!(engine.files.is_empty());
+        crate::sys::os::dissociate(observer.as_handle()).expect("release foreign association");
+        let adopted = engine.adopt_pair(rejected.pair).expect("first was dissociated");
+        drop(
+            engine
+                .detach_pair(&PCB, adopted.first, adopted.second, adopted.op)
+                .expect("intact pair"),
+        );
+    })
+    .expect("IOCP engine");
+}
+
+/// `OpenAt` is planned on Windows, so the graph's open fails without effect
+/// and the dependent read returns its untouched buffer.
+#[test]
+fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
+    use crate::op::FileOffset;
+
+    struct ScratchPath(PathBuf);
+    impl Drop for ScratchPath {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let scratch = ScratchPath(ntfs().join(format!("charon-graph-open-{}", std::process::id())));
+    std::fs::write(&scratch.0, b"graph").expect("seed source");
+    each(&ALL, |engine| {
+        let path = KernelPath::from(
+            alloc::ffi::CString::new(scratch.0.to_str().expect("UTF-8 path")).expect("no NUL"),
+        );
+        let graph = OpGraph::build(|build| {
+            let file = build.open_seekable(None, path, &[]).expect("open node");
+            build
+                .read_opened(
+                    file,
+                    FileOffset::new(1).expect("offset"),
+                    IoBuf::new(Heap::new(4)),
+                    &[],
+                )
+                .expect("read node");
+            Ok::<_, Error>(())
+        })
+        .expect("graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let opened = only(engine);
+        assert_eq!(opened.cookie, tickets[0].cookie());
+        assert_eq!(
+            opened.outcome,
+            TerminalOutcome::Failed {
+                error: Error::new(ErrorKind::Unsupported),
+                effect: FailureEffect::NoEffect,
+            }
+        );
+        let read = only(engine);
+        assert_eq!(read.cookie, tickets[1].cookie());
+        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        assert!(engine.graphs.is_empty());
+    });
+}
+
+#[path = "engine/handle_messages.rs"]
+mod handle_messages;

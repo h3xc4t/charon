@@ -1,0 +1,269 @@
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use core::num::{NonZeroU16, NonZeroU32};
+use core::time::Duration;
+use std::os::fd::AsFd as _;
+
+use rustix::net::{AddressFamily, SocketFlags as NetFlags, SocketType, sockopt};
+
+use super::*;
+
+fn tcp_v4() -> rustix::fd::OwnedFd {
+    rustix::net::socket_with(
+        AddressFamily::INET,
+        SocketType::STREAM,
+        NetFlags::NONBLOCK | NetFlags::CLOEXEC,
+        None,
+    )
+    .expect("tcp v4 socket")
+}
+
+fn tcp_v6() -> rustix::fd::OwnedFd {
+    rustix::net::socket_with(
+        AddressFamily::INET6,
+        SocketType::STREAM,
+        NetFlags::NONBLOCK | NetFlags::CLOEXEC,
+        None,
+    )
+    .expect("tcp v6 socket")
+}
+
+fn udp_v4() -> rustix::fd::OwnedFd {
+    rustix::net::socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        NetFlags::NONBLOCK | NetFlags::CLOEXEC,
+        None,
+    )
+    .expect("udp v4 socket")
+}
+
+#[test]
+fn restart_safe_and_shared_port_bind() {
+    let s1 = tcp_v4();
+    let mut setup = SocketSetup::default();
+    setup.common.reuse = Some(ReuseMode::RestartSafe);
+    apply_socket(s1.as_fd(), &setup).expect("restart safe");
+    assert_eq!(sockopt::socket_reuseaddr(&s1), Ok(true));
+    assert_eq!(sockopt::socket_reuseport(&s1), Ok(false));
+
+    let l1 = tcp_v4();
+    let l2 = tcp_v4();
+    let mut shared = SocketSetup::default();
+    shared.common.reuse = Some(ReuseMode::SharedPort);
+    apply_socket(l1.as_fd(), &shared).expect("shared port 1");
+    apply_socket(l2.as_fd(), &shared).expect("shared port 2");
+    assert_eq!(sockopt::socket_reuseport(&l1), Ok(true));
+    assert_eq!(sockopt::socket_reuseport(&l2), Ok(true));
+
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    rustix::net::bind(&l1, &addr).expect("bind l1");
+    let bound = rustix::net::getsockname(&l1).expect("getsockname");
+    rustix::net::bind(&l2, &bound).expect("second SharedPort bind to same port");
+}
+
+#[test]
+fn applies_common_socket_options() {
+    let fd = tcp_v4();
+    let mut setup = SocketSetup::default();
+    setup.common.flags = SocketFlags::NODELAY | SocketFlags::KEEPALIVE;
+    setup.common.recv_buffer = NonZeroU32::new(65_536);
+    setup.common.send_buffer = NonZeroU32::new(65_536);
+    setup.common.linger = Some(Linger::Timeout(Duration::from_secs(2)));
+    setup.common.keepalive = Some(KeepAlive {
+        idle: Some(Duration::from_secs(15)),
+        interval: Some(Duration::from_secs(5)),
+        count: NonZeroU32::new(4),
+    });
+    setup.common.ttl = Some(42);
+    setup.common.tos = Some(0x10);
+
+    apply_socket(fd.as_fd(), &setup).expect("apply common socket");
+
+    assert_eq!(sockopt::tcp_nodelay(&fd), Ok(true));
+    assert_eq!(sockopt::socket_keepalive(&fd), Ok(true));
+    assert_eq!(sockopt::tcp_keepidle(&fd), Ok(Duration::from_secs(15)));
+    assert_eq!(sockopt::tcp_keepintvl(&fd), Ok(Duration::from_secs(5)));
+    assert_eq!(sockopt::tcp_keepcnt(&fd), Ok(4));
+    assert_eq!(sockopt::socket_linger(&fd), Ok(Some(Duration::from_secs(2))));
+    assert!(sockopt::socket_recv_buffer_size(&fd).expect("rcvbuf") >= 65_536);
+    assert!(sockopt::socket_send_buffer_size(&fd).expect("sndbuf") >= 65_536);
+    assert_eq!(sockopt::ip_ttl(&fd), Ok(42));
+    assert_eq!(sockopt::ip_tos(&fd), Ok(0x10));
+}
+
+#[test]
+fn applies_ipv6_options() {
+    let s1 = tcp_v6();
+    let mut setup1 = SocketSetup::default();
+    setup1.common.ipv6_v6only = Some(true);
+    setup1.common.hop_limit = Some(33);
+    setup1.common.traffic_class = Some(0x28);
+    apply_socket(s1.as_fd(), &setup1).expect("v6only true");
+    assert_eq!(sockopt::ipv6_v6only(&s1), Ok(true));
+    assert_eq!(sockopt::ipv6_unicast_hops(&s1), Ok(33));
+    assert_eq!(sockopt::ipv6_tclass(&s1), Ok(0x28));
+
+    let s2 = tcp_v6();
+    let mut setup2 = SocketSetup::default();
+    setup2.common.ipv6_v6only = Some(false);
+    apply_socket(s2.as_fd(), &setup2).expect("v6only false");
+    assert_eq!(sockopt::ipv6_v6only(&s2), Ok(false));
+}
+
+#[test]
+fn applies_udp_options_and_rejects_tcp_nodelay_on_udp() {
+    let udp = udp_v4();
+    let mut bad = SocketSetup::default();
+    bad.common.flags = SocketFlags::NODELAY;
+    let err = apply_socket(udp.as_fd(), &bad).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+    let mut setup = SocketSetup::default();
+    setup.common.flags = SocketFlags::BROADCAST | SocketFlags::UDP_GRO;
+    setup.common.udp_gso_size = NonZeroU16::new(1200);
+    setup.common.multicast_loop_v4 = Some(false);
+    setup.common.multicast_ttl_v4 = Some(3);
+    apply_socket(udp.as_fd(), &setup).expect("udp setup");
+    assert_eq!(sockopt::socket_broadcast(&udp), Ok(true));
+    assert_eq!(sockopt::ip_multicast_loop(&udp), Ok(false));
+    assert_eq!(sockopt::ip_multicast_ttl(&udp), Ok(3));
+
+    let udp6 = rustix::net::socket_with(
+        AddressFamily::INET6,
+        SocketType::DGRAM,
+        NetFlags::NONBLOCK | NetFlags::CLOEXEC,
+        None,
+    )
+    .expect("udp v6");
+    let mut v6_setup = SocketSetup::default();
+    v6_setup.common.multicast_loop_v6 = Some(false);
+    v6_setup.common.multicast_hops_v6 = Some(4);
+    v6_setup.common.multicast_join = Some(MulticastMembership::V6 {
+        group: "ff02::1".parse::<Ipv6Addr>().expect("multicast addr"),
+        interface_index: 0,
+    });
+    // Joining ff02::1 may fail with ENODEV in unconfigured netns, so
+    // check loop + hops separately first.
+    let mut loop_setup = SocketSetup::default();
+    loop_setup.common.multicast_loop_v6 = Some(false);
+    loop_setup.common.multicast_hops_v6 = Some(4);
+    apply_socket(udp6.as_fd(), &loop_setup).expect("udp6 loop/hops");
+    assert_eq!(sockopt::ipv6_multicast_loop(&udp6), Ok(false));
+    assert_eq!(sockopt::ipv6_multicast_hops(&udp6), Ok(4));
+    let _ = v6_setup.common.multicast_join;
+}
+
+#[test]
+fn applies_unix_and_linux_tier_options() {
+    let fd = tcp_v4();
+    let mut setup = SocketSetup::default();
+    setup.unix.flags = unix::UnixFlags::PKTINFO;
+    setup.unix.defer_accept = Some(Duration::from_secs(3));
+    setup.unix.congestion = Some(unix::CongestionAlgorithm::new("cubic").expect("cubic"));
+    setup.unix.notsent_lowat = Some(16_384);
+    setup.unix.rcvlowat = NonZeroU32::new(64);
+    setup.unix.maxseg = NonZeroU32::new(1400);
+
+    setup.linux.flags = linux::LinuxFlags::THIN_LINEAR_TIMEOUTS;
+    setup.linux.priority = Some(1);
+    setup.linux.quickack = Some(true);
+    setup.linux.user_timeout = Some(Duration::from_millis(5000));
+    setup.linux.cork = Some(true);
+
+    apply_socket(fd.as_fd(), &setup).expect("unix+linux options");
+    assert_eq!(sockopt::tcp_user_timeout(&fd), Ok(5000));
+    assert_eq!(sockopt::tcp_thin_linear_timeouts(&fd), Ok(true));
+    assert_eq!(sockopt::tcp_cork(&fd), Ok(true));
+    assert_eq!(sockopt::tcp_quickack(&fd), Ok(true));
+}
+
+#[test]
+fn applies_classic_reuseport_bpf_and_incoming_cpu() {
+    let l1 = tcp_v4();
+    let mut cpu_setup = SocketSetup::default();
+    cpu_setup.common.reuse = Some(ReuseMode::SharedPort);
+    cpu_setup.linux.steering = Some(linux::Steering::IncomingCpu(0));
+    apply_socket(l1.as_fd(), &cpu_setup).expect("incoming cpu");
+    assert_eq!(sockopt::socket_incoming_cpu(&l1), Ok(0));
+
+    // Minimal classic BPF filter: `BPF_RET | BPF_K` (0x06) returning 0.
+    let prog = [linux::SockFilter { code: 0x06, jt: 0, jf: 0, k: 0 }];
+    let l2 = tcp_v4();
+    let mut cbpf_setup = SocketSetup::default();
+    cbpf_setup.common.reuse = Some(ReuseMode::SharedPort);
+    cbpf_setup.linux.steering = Some(linux::Steering::Classic(&prog));
+    apply_socket(l2.as_fd(), &cbpf_setup).expect("classic reuseport bpf");
+}
+
+#[test]
+fn applies_connect_and_accept_setups_over_loopback() {
+    let listener = tcp_v4();
+    let mut l_setup = SocketSetup::default();
+    l_setup.common.reuse = Some(ReuseMode::RestartSafe);
+    apply_socket(listener.as_fd(), &l_setup).expect("listener setup");
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    rustix::net::bind(&listener, &addr).expect("bind");
+    rustix::net::listen(&listener, 4).expect("listen");
+    let bound = rustix::net::getsockname(&listener).expect("getsockname");
+
+    let client = tcp_v4();
+    let mut c_setup = ConnectSetup::default();
+    c_setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
+    c_setup.linux.user_timeout = Some(Duration::from_millis(2500));
+    apply_connect(client.as_fd(), &c_setup).expect("connect setup");
+    core::assert_matches!(
+        rustix::net::connect(&client, &bound),
+        Ok(()) | Err(rustix::io::Errno::INPROGRESS)
+    );
+
+    let accepted = rustix::net::accept_with(&listener, NetFlags::NONBLOCK | NetFlags::CLOEXEC)
+        .expect("accept");
+    let mut a_setup = AcceptSetup::default();
+    a_setup.common.flags = AcceptFlags::NODELAY;
+    a_setup.linux.cork = Some(false);
+    a_setup.unix.notsent_lowat = Some(4096);
+    apply_accept(accepted.as_fd(), &a_setup).expect("accept setup");
+
+    assert_eq!(sockopt::tcp_nodelay(&client), Ok(true));
+    assert_eq!(sockopt::tcp_user_timeout(&client), Ok(2500));
+    assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+    assert_eq!(sockopt::tcp_cork(&accepted), Ok(false));
+}
+
+#[test]
+fn ebpf_steering_rejects_non_bpf_or_unprivileged() {
+    let (r_fd, _w_fd) = rustix::pipe::pipe().expect("pipe");
+    let listener = tcp_v4();
+
+    // `fdinfo` validation rejects non-BPF descriptors cleanly.
+    let insert_err =
+        linux::insert_reuseport_listener(r_fd.as_fd(), 0, listener.as_fd()).unwrap_err();
+    assert_eq!(insert_err.kind(), ErrorKind::InvalidInput);
+
+    let map_err = linux::CounterSlot::map(r_fd.as_fd(), 0).unwrap_err();
+    assert_eq!(map_err.kind(), ErrorKind::InvalidInput);
+
+    // `apply_socket` with a non-BPF `prog` descriptor fails cleanly.
+    let mut bad_ebpf = SocketSetup::default();
+    bad_ebpf.common.reuse = Some(ReuseMode::SharedPort);
+    bad_ebpf.linux.steering = Some(linux::Steering::Ebpf(linux::EbpfSteering {
+        prog: r_fd.as_fd(),
+        sockarray: None,
+        load_map: None,
+        shard_index: 0,
+    }));
+    let attach_err = apply_socket(listener.as_fd(), &bad_ebpf).unwrap_err();
+    core::assert_matches!(
+        attach_err.kind(),
+        ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    );
+
+    // Raw `bpf(BPF_MAP_UPDATE_ELEM)` on an unprivileged process (or bad map
+    // fd) fails cleanly with `PermissionDenied` or `BadDescriptor` /
+    // `InvalidInput`.
+    let raw_err = linux::bpf_map_update_elem(&linux::BpfMapElemAttr::default()).unwrap_err();
+    core::assert_matches!(
+        raw_err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::BadDescriptor | ErrorKind::InvalidInput
+    );
+}
