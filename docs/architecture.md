@@ -398,9 +398,11 @@ terminal completion.
 
 `Driver::readiness` attaches one registration across all clones of a driver.
 The owner first drains completions and registers the executor's waker, then
-arms one native wait. At the next poll it takes the wait result before
-draining again. A new submission or cancellation interrupts an armed wait
-so the owner can collect immediate events and recalculate deadlines. During
+arms one native wait. Before arming, io_uring submits any replacement wake
+request staged while draining. At the next poll the owner takes the wait
+result before draining again. A new submission or cancellation interrupts
+an armed wait so the owner can collect immediate events and recalculate
+deadlines. During
 registration, use `Readiness::poll_turn` for reactor integration or
 `Readiness::run` to drive a local future. Both poll without waiting for the
 kernel. `Driver::turn` and `Driver::block_on` return `Busy` while the

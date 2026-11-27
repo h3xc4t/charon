@@ -177,3 +177,27 @@ fn async_io_drives_a_timer_and_local_engine_work() {
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uring_submits_the_replacement_wake_before_parking() {
+    each(&[super::shared_tests::URING], |engine| {
+        let remote = engine.remote();
+        let driver = Driver::new(engine);
+        // The watchdog still releases the native wait if the replacement
+        // wake is missing, so the test can fail without hanging in teardown.
+        let watchdog = driver
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
+            .expect("watchdog");
+        let mut first = driver.readiness().expect("first registration");
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(first.poll_turn(&mut context).is_pending());
+        drop(first); // leaves a completed wake request in the ring
+
+        let mut second = driver.readiness().expect("second registration");
+        assert!(second.poll_turn(&mut context).is_pending());
+        remote.wake();
+        assert_eq!(local(poll_fn(|cx| second.poll_turn(cx))).expect("remote wake"), 0);
+        drop(watchdog);
+    });
+}
