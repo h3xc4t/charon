@@ -1,0 +1,295 @@
+//! End-to-end coexistence tests for optional secondary backends alongside real
+//! Linux/Unix primaries (`io_uring`, `epoll`, `kqueue`, `BlockingPool`).
+//!
+//! Covers every acceptance case in `docs/roadmap/backend-completion-integration.md`:
+//! - failed probe leaves active backends and primary/pool routing intact;
+//! - cross-thread secondary completion wakes a real blocking primary (`Notifier`)
+//!   with zero lost wakeups;
+//! - duplicate, stale-generation, and foreign-backend completions are filtered
+//!   at the secondary boundary without panicking or corrupting live slots;
+//! - bounded secondary queue saturation returns `Busy` intact without spilling
+//!   to lower-priority backends;
+//! - per-descriptor capability loss degrades only the declining secondary while
+//!   preserving primary/pool fallback, and secondary-held descriptors refuse
+//!   `unregister` with `Busy` until terminal completion;
+//! - cross-driver cancellation routes strictly to the owning driver;
+//! - scope teardown cancels and drains both primary and secondary cleanly.
+
+use core::time::Duration;
+use std::os::fd::AsRawFd as _;
+
+use super::*;
+use crate::coverage::KindSet;
+use crate::op::VnodeEvents;
+use crate::resource::{Seekable, Sequential};
+use crate::sys::secondary::prototype::Spec;
+
+#[test]
+fn secondary_failed_probe_preserves_primary_and_pool_routing() {
+    each(&ALL, |engine| {
+        let before = engine.active_backends();
+        let ctrl = engine.install_prototype_secondary(Spec {
+            backend: Backend::SolarisEventPorts,
+            kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+            capacity: 4,
+            probe_ok: false,
+            auto_cancel: true,
+            decline_fd: None,
+        });
+        assert!(ctrl.is_none(), "failed probe must not activate secondary");
+        assert_eq!(engine.active_backends(), before);
+        assert!(!engine.active_backends().contains(BackendMask::SOLARIS_EVENT_PORTS));
+    });
+}
+
+#[test]
+fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drivers() {
+    each(&ALL, |engine| {
+        let ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: Backend::SolarisEventPorts,
+                kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+                capacity: 2,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: None,
+            })
+            .expect("prototype secondary");
+        assert!(engine.active_backends().contains(BackendMask::SOLARIS_EVENT_PORTS));
+        assert!(engine.supports(SyscallOpKind::WatchVnode));
+
+        let file = scratch_file();
+        let file_reg = engine.register_as::<Seekable>(file).expect("register file");
+
+        // 1. Cross-thread wakeup through the real primary Notifier (io_uring
+        //    eventfd / epoll eventfd / kqueue EVFILT_USER / pool wake channel).
+        let ticket = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect("submit watch to secondary");
+        let cookie = ticket.cookie();
+
+        // While secondary holds the descriptor, unregister must report Busy.
+        assert_eq!(
+            engine.unregister(file_reg).expect_err("held by secondary").kind(),
+            ErrorKind::Busy
+        );
+
+        // Post completion from another thread while the engine blocks in wait().
+        let poster = ctrl.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+            // Immediately inject a duplicate completion for the same cookie.
+            poster.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+        });
+
+        let done = engine.wait().expect("wait").expect("completion");
+        handle.join().expect("poster join");
+        assert_eq!(done.cookie, cookie);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(VnodeEvents::WRITE.bits()));
+        core::assert_matches!(done.done, Done::WatchVnode(Some(ev)) if ev == VnodeEvents::WRITE);
+        assert!(engine.reap().is_none(), "duplicate completion must be filtered");
+
+        // 2. Slot reuse + stale-generation completion injection + queue pressure (Busy).
+        let t1 = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect("submit t1");
+        let t2 = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect("submit t2");
+        assert_ne!(t1.cookie(), cookie, "slot generation bumped on reuse");
+
+        // Queue capacity is 2: third submit must fail with Busy intact.
+        let busy = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect_err("secondary full");
+        assert_eq!(busy.error.kind(), ErrorKind::Busy);
+
+        // Inject stale cookie from first generation — must be ignored cleanly.
+        ctrl.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+        assert!(engine.reap().is_none(), "stale generation completion must be filtered");
+
+        // 3. Cross-driver cancellation: primary pipe read + secondary watch.
+        if engine
+            .active_backends()
+            .intersects(BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL)
+        {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let pipe_reg = engine.register_as::<Sequential>(reader).expect("reg pipe");
+            let primary_ticket = engine
+                .submit(SyscallOp::Read {
+                    target: pipe_reg.into(),
+                    buf: IoBuf::new(Heap::new(16)),
+                    offset: None,
+                })
+                .expect("submit primary pipe read");
+
+            // Inject a foreign-backend cookie (owned by Primary) through Secondary: ignored.
+            ctrl.post(Event::new(primary_ticket.cookie(), Ok(0)));
+            assert!(engine.reap().is_none(), "foreign-backend cookie must be rejected");
+
+            // Cancel t1 on Secondary: Primary pipe read stays running.
+            let t1_cookie = t1.cookie();
+            let _t1_c = engine.cancel(t1);
+            let c1 = engine.wait().expect("wait c1").expect("c1 done");
+            assert_eq!(c1.cookie, t1_cookie);
+            assert_eq!(ctrl.canceled(), vec![t1_cookie]);
+            assert_eq!(engine.in_flight(), 2, "t2 + primary read remain in flight");
+
+            // Cancel primary read: Secondary does not see a cancel for primary_ticket.
+            let p_cookie = primary_ticket.cookie();
+            let _p_c = engine.cancel(primary_ticket);
+            let cp = engine.wait().expect("wait primary cancel").expect("cp done");
+            assert_eq!(cp.cookie, p_cookie);
+            assert!(!ctrl.canceled().contains(&p_cookie));
+
+            drop(engine.unregister(pipe_reg).expect("unreg pipe"));
+        } else {
+            let _t1_c = engine.cancel(t1);
+            let _ = engine.wait().expect("wait c1").expect("c1 done");
+        }
+
+        // Complete t2 and verify descriptor can now be unregistered cleanly.
+        ctrl.post(Event::new(t2.cookie(), Ok(VnodeEvents::WRITE.bits())));
+        let c2 = engine.wait().expect("wait c2").expect("c2 done");
+        assert_eq!(c2.cookie, t2.cookie());
+        assert_eq!(engine.in_flight(), 0);
+        drop(engine.unregister(file_reg).expect("unregister succeeds once secondary finishes"));
+    });
+}
+
+#[test]
+fn secondary_capability_loss_falls_back_while_queue_full_never_spills() {
+    // On EPOLL and POOL, LinuxLibaio has higher priority than BlockingPool for
+    // ReadDirect, allowing us to test both capability-loss fallback and
+    // no-spill Busy under saturation.
+    let primaries = [READINESS, POOL];
+    each(&primaries, |engine| {
+        let scratch = DirectScratch::new("secondary");
+        let open_direct = |engine: &mut Engine<'_, _>, name: &str| {
+            let _t = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path(name),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("submit OpenAt(Direct)");
+            created(only(engine))
+        };
+
+        let declined_file = open_direct(engine, "declined");
+        let declined_raw = declined_file.as_raw_fd();
+        let accepted_file = open_direct(engine, "accepted");
+
+        let ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: Backend::LinuxLibaio,
+                kinds: KindSet::of(&[SyscallOpKind::ReadDirect]),
+                capacity: 1,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: Some(declined_raw),
+            })
+            .expect("install libaio prototype");
+
+        let declined_reg = engine.register_as::<Seekable>(declined_file).expect("reg declined");
+        let accepted_reg = engine.register_as::<Seekable>(accepted_file).expect("reg accepted");
+
+        let align = engine.direct_align(declined_reg).expect("align").expect("direct align");
+        let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+        let expected_u32 = u32::try_from(chunk).expect("chunk fits u32");
+        let aligned =
+            || IoBuf::new(Heap::aligned(chunk, align.mem_align().get()).expect("aligned"));
+
+        // Seed the declined file via WriteDirect so ReadDirect reads a full chunk.
+        let mut seed = aligned();
+        seed.fill_from(&vec![0x5A_u8; chunk]);
+        let _wt = engine
+            .submit(SyscallOp::WriteDirect { target: declined_reg.into(), buf: seed, offset: 0 })
+            .expect("seed declined file");
+        let wdone = only(engine);
+        assert_eq!(wdone.outcome, TerminalOutcome::Completed(expected_u32));
+
+        // 1. Declined file falls through capability loss to BlockingPool and reads real data.
+        let t_pool = engine
+            .submit(SyscallOp::ReadDirect {
+                target: declined_reg.into(),
+                buf: aligned(),
+                offset: 0,
+            })
+            .expect("declined fd falls through to pool");
+        let done_pool = engine.wait().expect("wait pool").expect("pool completion");
+        assert_eq!(done_pool.cookie, t_pool.cookie());
+        assert_eq!(done_pool.outcome, TerminalOutcome::Completed(expected_u32));
+        assert_eq!(engine.secondary.in_flight(), 0);
+
+        // 2. Accepted file routes to secondary (capacity = 1).
+        let t_sec = engine
+            .submit(SyscallOp::ReadDirect {
+                target: accepted_reg.into(),
+                buf: aligned(),
+                offset: 0,
+            })
+            .expect("accepted fd routes to secondary");
+        assert_eq!(engine.secondary.in_flight(), 1);
+
+        // 3. Second ReadDirect on accepted file hits queue-full Busy and MUST NOT
+        //    spill to BlockingPool (AGENTS.md §7).
+        let busy = engine
+            .submit(SyscallOp::ReadDirect {
+                target: accepted_reg.into(),
+                buf: aligned(),
+                offset: 0,
+            })
+            .expect_err("saturated secondary must return Busy without spilling");
+        assert_eq!(busy.error.kind(), ErrorKind::Busy);
+
+        // Complete secondary op cleanly.
+        ctrl.post(Event::new(t_sec.cookie(), Ok(0)));
+        let done_sec = engine.wait().expect("wait sec").expect("sec completion");
+        assert_eq!(done_sec.cookie, t_sec.cookie());
+        assert_eq!(engine.secondary.in_flight(), 0);
+    });
+}
+
+#[test]
+fn secondary_scope_teardown_cancels_and_drains_both_drivers() {
+    each(&ALL, |engine| {
+        let _ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: Backend::SolarisEventPorts,
+                kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+                capacity: 4,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: None,
+            })
+            .expect("prototype secondary");
+        let file = scratch_file();
+        let file_reg = engine.register_as::<Seekable>(file).expect("register file");
+        let _w1 = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect("submit watch 1");
+        let _w2 = engine
+            .submit(SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE })
+            .expect("submit watch 2");
+        if engine
+            .active_backends()
+            .intersects(BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL)
+        {
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let pipe_reg = engine.register_as::<Sequential>(reader).expect("reg pipe");
+            let _r = engine
+                .submit(SyscallOp::Read {
+                    target: pipe_reg.into(),
+                    buf: IoBuf::new(Heap::new(16)),
+                    offset: None,
+                })
+                .expect("submit pipe read");
+        }
+        // Returning from `each` runs Engine::drop -> drain(), which must cancel
+        // and drain both Primary and Secondary to quiescence without hanging.
+    });
+}

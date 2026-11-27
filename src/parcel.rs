@@ -176,6 +176,7 @@ impl Contents {
             medium: self.medium,
             direct: self.direct,
             tls,
+            secondary: crate::sys::secondary::RegistrationNamespace::empty(),
             descriptor: Arc::new(self.descriptor),
             attachment,
             mode,

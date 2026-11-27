@@ -99,6 +99,7 @@ use crate::stream::{
 };
 use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
+use crate::sys::secondary::{RegistrationNamespace, Secondary};
 use crate::sys::{
     Attachment, Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary,
     RawBuf, RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead,
@@ -2551,6 +2552,8 @@ pub struct Engine<'env, S: KernelSource> {
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
     primary: Primary<'env>,
+    /// Optional coexisting secondary backend (zero-sized when `Secondary::None`).
+    secondary: Secondary,
     pool: Option<Pool>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool>,
@@ -2836,6 +2839,7 @@ impl<'env> Parts<'env> {
             active,
             inline,
             primary,
+            secondary: Secondary::None,
             pool,
             cpu,
             incoming: VecDeque::with_capacity(cap_usize),
@@ -2878,6 +2882,26 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
+    }
+
+    /// Installs a prototype secondary driver for coexistence tests (`PR #31`),
+    /// returning its controller if the simulated probe succeeds.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), expect(dead_code, reason = "the coexistence kernel tests are unix-only"))]
+    pub(crate) fn install_prototype_secondary(
+        &mut self,
+        spec: crate::sys::secondary::prototype::Spec,
+    ) -> Option<crate::sys::secondary::prototype::Controller> {
+        let notifier = self.remote.notifier.try_clone().ok()?;
+        let (driver, controller) = crate::sys::secondary::prototype::Driver::open(
+            spec,
+            notifier,
+            self.remote.pool.clone(),
+        )?;
+        let backend = driver.backend();
+        self.secondary = Secondary::Prototype(driver);
+        self.active |= backend.mask();
+        Some(controller)
     }
 
     /// The CPU instruction sets and kernel offloads of this process,
@@ -2924,9 +2948,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 && self.primary.pbuf_bgid().is_some())
                 || (self.stream_pool.is_some() && self.primary.supports(SyscallOpKind::Recv));
         }
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
+        let secondary_backend = self.secondary.backend();
+        candidates(kind, self.active).any(|backend| match Lane::of(backend, secondary_backend) {
             Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
             Lane::Primary => self.primary.supports(kind),
+            Lane::Secondary => self.secondary.supports(kind),
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
             Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
         })
@@ -3216,11 +3242,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let inline = RegisteredFile::classify(&descriptor);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
+        let mut secondary = RegistrationNamespace::empty();
+        self.secondary.register_file(&descriptor, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
             direct,
             tls,
+            secondary,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
@@ -3339,6 +3368,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
+        self.secondary.unregister_file(&registered.descriptor, &mut registered.secondary);
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
         #[cfg(target_os = "linux")]
@@ -3384,6 +3414,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
+        self.secondary.unregister_file(&registered.descriptor, &mut registered.secondary);
         Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
@@ -5144,7 +5175,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
         let kind = end_op_kind(medium(target), seekable, flow);
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
+        let secondary_backend = self.secondary.backend();
+        candidates(kind, self.active).any(|backend| match Lane::of(backend, secondary_backend) {
             Lane::Inline => {
                 self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
                     && !seekable
@@ -5160,6 +5192,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 } else {
                     true
                 }
+            }
+            Lane::Secondary => {
+                self.secondary.supports(kind)
+                    && !target.registered.is_some_and(|r| r.secondary.is_declined(backend))
             }
             Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
             // A bounce's ends read or write a descriptor; rayon takes none.
@@ -5211,14 +5247,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
+            secondary: &mut self.secondary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
-                // Setup runs on the engine after the backend finishes connecting.
-                let hold = [has_connect_setup(&op).then(|| registration(&request)).flatten(), None];
+                // Setup runs on the engine after the backend finishes connecting;
+                // secondary backends hold the descriptor until terminal completion.
+                let hold = [
+                    (has_connect_setup(&op) || self.secondary.backend() == Some(backend))
+                        .then(|| registration(&request))
+                        .flatten(),
+                    None,
+                ];
                 begin_change(&self.reservations, &op);
                 let on = count_flights(&mut self.files, &op);
                 let phase = FlightPhase::Running(Held::submit(op));
@@ -5264,6 +5307,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
+            secondary: &mut self.secondary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5358,10 +5402,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return;
             }
         };
-        match Lane::of(backend) {
+        match Lane::of(backend, self.secondary.backend()) {
             // An inline operation has finished already.
             Lane::Inline => {}
             Lane::Primary => self.primary.cancel(cookie),
+            Lane::Secondary => self.secondary.cancel(cookie),
             Lane::Pool => {
                 if let Some(pool) = &mut self.pool {
                     pool.cancel(cookie);
@@ -5703,6 +5748,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
+            secondary: &mut self.secondary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5763,6 +5809,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
+            secondary: &mut self.secondary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5938,6 +5985,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             inline.poll(&mut self.incoming, Wait::No).ok();
         }
         self.primary.poll(&mut self.incoming, Wait::No).ok();
+        self.secondary.poll(&mut self.incoming);
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
         }
@@ -6007,7 +6055,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         } else {
             match (&mut self.pool, &mut self.cpu) {
                 (Some(pool), None) => pool.wait(&mut self.incoming, &self.wake)?,
-                (None, None) => return Ok(false),
+                (None, None) if self.secondary.backend().is_none() => return Ok(false),
+                (None, None) => self.wake.recv().map_err(|_| Error::new(ErrorKind::Other))?,
                 (pool, Some(cpu)) => {
                     let never = crossbeam_channel::never();
                     let results = pool.as_ref().map_or(&never, |pool| pool.results());
@@ -7508,6 +7557,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
             primary: &mut self.primary,
+            secondary: &mut self.secondary,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -7746,6 +7796,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
     primary: &'a mut Primary<'env>,
+    secondary: &'a mut Secondary,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
     quirks: Quirks,
@@ -7760,7 +7811,7 @@ impl Lanes<'_, '_> {
         request: &Request<'_>,
         entry: Entry,
     ) -> Start {
-        match Lane::of(backend) {
+        match Lane::of(backend, self.secondary.backend()) {
             Lane::Inline => self
                 .inline
                 .as_deref_mut()
@@ -7770,6 +7821,9 @@ impl Lanes<'_, '_> {
                 Entry::Now => self.primary.start(cookie, request),
                 Entry::Staged => self.primary.stage(cookie, request),
             },
+            Lane::Secondary => {
+                self.secondary.start(cookie, request, secondary_registration(request))
+            }
             Lane::Pool => {
                 self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
             }
@@ -7841,12 +7895,16 @@ enum Entry {
 enum Lane {
     Inline,
     Primary,
+    Secondary,
     Pool,
     Cpu,
 }
 
 impl Lane {
-    const fn of(backend: Backend) -> Self {
+    fn of(backend: Backend, secondary: Option<Backend>) -> Self {
+        if secondary == Some(backend) {
+            return Self::Secondary;
+        }
         let bit = backend.mask();
         if bit.contains(BackendMask::INLINE) {
             Self::Inline
@@ -7987,20 +8045,27 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
 }
 
 /// The registration a request's target belongs to, if any.
+const fn secondary_registration(request: &Request<'_>) -> RegistrationNamespace {
+    match registered_file(request) {
+        Some(r) => r.secondary,
+        None => RegistrationNamespace::empty(),
+    }
+}
+
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
+    registered_file(request).map(|registered| Arc::clone(&registered.descriptor))
+}
+
+const fn registered_file<'a>(request: &'a Request<'a>) -> Option<&'a RegisteredFile> {
     match *request {
         #[cfg(any(unix, windows))]
         Request::SendHandles { target, .. } | Request::RecvHandles { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+            target.registered
         }
         #[cfg(all(windows, charon_hazmat))]
-        Request::DeviceIoControl { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        Request::DeviceIoControl { target, .. } => target.registered,
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => target.registered,
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => None,
         Request::Read { target, .. }
@@ -8035,9 +8100,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Splice { to: target, .. }
         | Request::Tee { to: target, .. }
         // The pool holds its own references to both files.
-        | Request::CopyFileRange { to: target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        | Request::CopyFileRange { to: target, .. } => target.registered,
         // io_uring and the pool hold their own references to directories.
         Request::Socket { .. }
         | Request::OpenAt { .. }

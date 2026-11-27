@@ -4598,9 +4598,12 @@ fn vectored_validation_returns_rejected_buffers() {
 #[cfg(feature = "crypto")]
 #[path = "engine/crypto_tls.rs"]
 mod crypto_tls;
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[path = "engine/datagram_messages.rs"]
 mod datagram_messages;
+#[path = "engine/secondary.rs"]
+mod secondary;
 #[path = "engine/typed_offsets.rs"]
 mod typed_offsets;
 

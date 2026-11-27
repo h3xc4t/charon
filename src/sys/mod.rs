@@ -57,6 +57,7 @@ pub(crate) mod modes;
 pub(crate) mod pbuf;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
+pub(crate) mod secondary;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
 #[cfg(unix)]
@@ -370,6 +371,8 @@ pub(crate) struct RegisteredFile {
     /// Direction-specific kernel TLS state probed on Linux/FreeBSD at
     /// registration and updated by `Engine::enable_ktls`.
     pub(crate) tls: crate::graph::KernelTls,
+    /// Per-descriptor secondary backend registration and capability-loss mask.
+    pub(crate) secondary: secondary::RegistrationNamespace,
     /// Its part in a reuseport shard's published connection count.
     #[cfg(target_os = "linux")]
     pub(crate) load: Load,
