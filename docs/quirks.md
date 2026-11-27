@@ -807,6 +807,9 @@ effect, as on FreeBSD. Other systems receive atomically and ignore the
 flag; the Linux and FreeBSD receive tests run with it set.
 `receive_without_q13_refuses_before_reading` and the receive tests under
 `each_q13` cover both sides on macOS arm64 kqueue in debug and release.
+`q13_truncation_closes_every_reported_descriptor` compares the engine's
+descriptor count with direct `recvmsg` in an isolated child. Excess
+copies that XNU omits from the buffer stay bounded to that child.
 The inheritance window is a race and has no deterministic test.
 
 ## Q14: Winsock socket transfer can leave an inheritable or open copy
