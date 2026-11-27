@@ -19,8 +19,8 @@ T1 opt-ins open `DontNeed` and `Populate*` where they break a promise.
 prefetch and every refusal.
 `windows_reservation_access_tracks_commit_decommit_and_live_slice`
 commits, refuses decommit under a live slice, decommits and recommits.
-Both pass cross-target checks only; native runs are tracked in
-[PR #42](https://github.com/h3xc4t/charon/pull/42).
+Both pass natively in debug and release on Windows Server 2025 x64.
+[PR #42](https://github.com/h3xc4t/charon/pull/42) tracks Windows ARM64.
 
 ## kqueue systems
 
