@@ -261,17 +261,13 @@ impl Driver for Inline {
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", kqueue, windows))]
             Request::SetOption { target, option } => {
-                let result = match option {
-                    options::SocketOption::TcpNoDelay(enable) => {
-                        rustix::net::sockopt::set_tcp_nodelay(target.descriptor, enable)
-                    }
-                };
-                self.ready.push_back(Event::new(cookie, result.map(|()| 0).map_err(Into::into)));
+                let result = options::set_option(target.descriptor, option).map(|()| 0);
+                self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
             Request::SetOption { .. } => return Start::Declined,
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);

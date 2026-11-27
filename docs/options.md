@@ -67,11 +67,13 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
   side; the peer saw a connection open and close).
-- **`ConnectSetup`.** On Linux, macOS and FreeBSD,
+- **`ConnectSetup`.** On Linux, Windows, FreeBSD, DragonFly and Apple systems,
   `SyscallOp::ConnectWithSetup` accepts `TCP_NODELAY`, `SO_KEEPALIVE` and
   TCP keepalive parameters on registered IPv4 and IPv6 TCP streams. It
   checks the socket type, address family and TCP support before connect.
-  macOS uses a read-only `TCP_NODELAY` query on the unconnected stream.
+  Apple systems and DragonFly, which lack `SO_PROTOCOL`, use the socket
+  name for the family and a read-only `TCP_NODELAY` query on the
+  unconnected stream. Windows reads `SO_PROTOCOL_INFOW`.
   Options apply after connect and before success. If an option fails,
   the socket stays connected and earlier options may remain applied.
   The result is `FailureEffect::Uncertain`. Empty setup uses the plain
@@ -83,7 +85,7 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** `SyscallOp::SetOption` applies one
   `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
-  macOS and FreeBSD admit registered IPv4 and IPv6 TCP streams after
+  Windows, FreeBSD, DragonFly and Apple systems admit registered IPv4 and IPv6 TCP streams after
   checking the socket type, address family and TCP support. A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible
   descriptors are refused before mutation. A failed option call returns

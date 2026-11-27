@@ -1856,16 +1856,14 @@ pub(crate) fn apply_accept(fd: BorrowedDescriptor<'_>, setup: &AcceptSetup) -> R
 
 /// Checks which connect options the backend can apply after connection.
 pub(crate) fn validate_connect(
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
-    target: crate::sys::Target<'_>,
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
-    _target: crate::sys::Target<'_>,
+    #[cfg(any(target_os = "linux", kqueue, windows))] target: crate::sys::Target<'_>,
+    #[cfg(not(any(target_os = "linux", kqueue, windows)))] _target: crate::sys::Target<'_>,
     setup: &ConnectSetup,
 ) -> Result<(), Error> {
     if *setup == ConnectSetup::new() {
         return Ok(());
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", kqueue, windows))]
     {
         let supported = ConnectSetup {
             common: CommonConnectSetup {
@@ -1880,37 +1878,62 @@ pub(crate) fn validate_connect(
         }
         validate_registered_tcp(target)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", kqueue, windows)))]
     {
         Err(Error::new(ErrorKind::Unsupported))
     }
 }
 
 /// Targets with a verified, read-only TCP admission probe.
-pub(crate) const TYPED_TCP_SETUP: bool =
-    cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "macos"));
+pub(crate) const TYPED_TCP_SETUP: bool = cfg!(any(target_os = "linux", kqueue, windows));
 
 /// Verify socket identity before mutating it.
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<(), Error> {
-    use rustix::net::{AddressFamily, SocketType, sockopt};
     let invalid = Error::new(ErrorKind::InvalidInput);
     target.registered.is_some().ok_or(invalid)?;
     let fd = target.descriptor;
-    (sockopt::socket_type(fd)? == SocketType::STREAM).ok_or(invalid)?;
-    let domain = core::cfg_select! {
-        target_os = "macos" => rustix::net::getsockname(fd)?.address_family(),
-        _ => sockopt::socket_domain(fd)?,
-    };
-    matches!(domain, AddressFamily::INET | AddressFamily::INET6).ok_or(invalid)?;
-    core::cfg_select! {
-        // XNU exposes a read-only TCP option query on unconnected streams.
-        target_os = "macos" => sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from),
-        _ => (sockopt::socket_protocol(fd)? == Some(rustix::net::ipproto::TCP)).ok_or(invalid),
+    #[cfg(windows)]
+    {
+        // `SO_PROTOCOL_INFOW` reads the provider's family, type and protocol.
+        crate::sys::windows::ip_tcp_stream(fd).ok_or(invalid)
+    }
+    #[cfg(unix)]
+    {
+        use rustix::net::{AddressFamily, SocketType, sockopt};
+        (sockopt::socket_type(fd)? == SocketType::STREAM).ok_or(invalid)?;
+        let domain = core::cfg_select! {
+            any(target_os = "dragonfly", target_vendor = "apple") => {
+                rustix::net::getsockname(fd)?.address_family()
+            }
+            _ => sockopt::socket_domain(fd)?,
+        };
+        matches!(domain, AddressFamily::INET | AddressFamily::INET6).ok_or(invalid)?;
+        core::cfg_select! {
+            // Without SO_PROTOCOL, XNU and DragonFly answer a read-only TCP
+            // option query on unconnected TCP streams and refuse it otherwise.
+            any(target_os = "dragonfly", target_vendor = "apple") => {
+                sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from)
+            }
+            _ => (sockopt::socket_protocol(fd)? == Some(rustix::net::ipproto::TCP)).ok_or(invalid),
+        }
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+/// Applies one admitted option to a socket that passed
+/// [`validate_registered_tcp`].
+///
+/// # Errors
+///
+/// The normalized `setsockopt` error.
+#[cfg(any(target_os = "linux", kqueue, windows))]
+pub(crate) fn set_option(fd: BorrowedDescriptor<'_>, option: SocketOption) -> Result<(), Error> {
+    match option {
+        SocketOption::TcpNoDelay(enable) => os::set_tcp_nodelay(fd, enable),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 pub(crate) const fn validate_registered_tcp(_target: crate::sys::Target<'_>) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
@@ -2345,6 +2368,11 @@ mod os {
                 traffic_class: common.traffic_class,
             },
         )
+    }
+
+    #[cfg(any(target_os = "linux", kqueue))]
+    pub(super) fn set_tcp_nodelay(fd: BorrowedFd<'_>, enable: bool) -> Result<(), Error> {
+        Ok(sockopt::set_tcp_nodelay(fd, enable)?)
     }
 
     pub(super) fn apply_common_connect(
@@ -3219,6 +3247,10 @@ mod os {
                 traffic_class: common.traffic_class,
             },
         )
+    }
+
+    pub(super) fn set_tcp_nodelay(fd: BorrowedHandle<'_>, enable: bool) -> Result<(), Error> {
+        setsockopt_val(socket_of(fd), W::IPPROTO_TCP, W::TCP_NODELAY, &i32::from(enable))
     }
 
     pub(super) fn apply_common_connect(

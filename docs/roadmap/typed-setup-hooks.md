@@ -9,8 +9,8 @@ Complete typed setup for resources the engine owns. See the current
 |---|---|---|
 | `SocketSetup` at creation | Unix `Inline` and Windows IPv4/IPv6 TCP `Inline` apply common and platform fields before exposing the socket. | Linux `Steering::Ebpf` refuses a socket array or load map. Windows creation is limited to IP TCP streams. Non-IP family options belong to the socket-family work. |
 | `AcceptSetup` after accepting | Single-shot and streaming apply the requested fields to the new descriptor before reporting it. A failed setup closes that descriptor. | Check kernel inheritance per option when exposing a guarantee. DragonFly declares an empty system tier. |
-| `ConnectSetup` before connecting | Linux, macOS and FreeBSD preflight a registered IPv4 or IPv6 TCP stream for `NODELAY`, `KEEPALIVE` and `KeepAlive` parameters. | These routes refuse every other field, including all family and system fields. Other Apple targets, DragonFly and NT refuse every nonempty setup. Audit phase-sensitive fields individually. |
-| `ConnectSetup` after connecting | Linux, macOS and FreeBSD apply the admitted subset before reporting success. | A native setup failure retains the connection and reports an uncertain effect. Any new field needs rejection-before-connect and failure-after-connect fixtures. |
+| `ConnectSetup` before connecting | Linux, Windows, FreeBSD, DragonFly and Apple systems preflight a registered IPv4 or IPv6 TCP stream for `NODELAY`, `KEEPALIVE` and `KeepAlive` parameters. | These routes refuse every other field, including all family and system fields. Audit phase-sensitive fields individually. |
+| `ConnectSetup` after connecting | The same systems apply the admitted subset before reporting success. | A native setup failure retains the connection and reports an uncertain effect. Any new field needs rejection-before-connect and failure-after-connect fixtures. |
 
 ## Implementation and acceptance
 
@@ -25,16 +25,19 @@ Complete typed setup for resources the engine owns. See the current
 - [x] Verify Unix accepted-socket inheritance for `SO_KEEPALIVE`, an
   explicit `TCP_NODELAY` override, and descriptor closure on setup
   failure. Track pending native runs in [PR #42](https://github.com/h3xc4t/charon/pull/42).
-- [ ] For other Apple targets, DragonFly and NT, verify a side-effect-free check for
-  registered IPv4 and IPv6 TCP stream sockets, then enable and test each
-  supported route. Keep unsupported fields refused before connecting.
+- [x] Extend registered TCP connect setup to Windows, DragonFly and
+  Apple's other systems. Windows reads `SO_PROTOCOL_INFOW`; DragonFly and
+  XNU take the family from `getsockname` and probe `TCP_NODELAY`
+  read-only. Windows Server 2025 x64 ran success over IPv4 and IPv6,
+  preflight refusal, cancellation, post-connect failure and graph
+  dependencies; DragonFly and iOS passed cross-target Clippy.
 - [x] Run the reversible `TCP_NODELAY` update inline on registered TCP
   streams on Linux, macOS and FreeBSD. Cover both values, stale and
   incompatible targets, native error reporting, cancellation and graph
   ordering.
-- [ ] Verify and add `SetOption` on NT, DragonFly and other Apple targets
-  when their registered TCP admission checks are available. Audit later
-  socket and file options individually before adding them.
+- [x] Run `SetOption` inline on Windows, DragonFly and Apple's other
+  systems with the same admission. Windows Server 2025 x64 ran both
+  values, borrowed, datagram and stale targets, and graph ordering.
 - [x] Validate reuseport map metadata through the descriptor. Insert only
   into empty shards. Exercise both kernel value widths, collision refusal,
   and slot release on final close with two listeners on one port.

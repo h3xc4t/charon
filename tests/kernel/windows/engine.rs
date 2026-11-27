@@ -1246,16 +1246,10 @@ fn accept_and_connect_refuse_a_borrowed_socket() {
     });
 }
 
-/// An accept's setup reaches the accepted socket; a connect setup has no
-/// Windows route yet and comes back intact.
+/// An accept's setup reaches the accepted socket before completion.
 #[test]
-fn accept_setup_applies_and_connect_setup_is_refused() {
-    use crate::options::{AcceptFlags, AcceptSetup, ConnectFlags, ConnectSetup};
-    static NODELAY: ConnectSetup = {
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY;
-        setup
-    };
+fn accept_setup_applies_before_completion() {
+    use crate::options::{AcceptFlags, AcceptSetup};
     each(&POLLERS, |engine| {
         let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
         let address = listener.local_addr().expect("address");
@@ -1272,18 +1266,6 @@ fn accept_setup_applies_and_connect_setup_is_refused() {
             panic!("no socket")
         };
         assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
-
-        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
-        let id = engine.register(stream).expect("register").id();
-        let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &NODELAY,
-            })
-            .expect_err("no connect setup route");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(rejected.op, SyscallOp::ConnectWithSetup { .. });
     });
 }
 
@@ -1718,6 +1700,8 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
 
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
+#[path = "engine/tcp_setup.rs"]
+mod tcp_setup;
 
 /// Prefetch preserves bytes and checks the complete pages before submission.
 #[test]

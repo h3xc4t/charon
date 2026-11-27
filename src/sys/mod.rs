@@ -719,7 +719,7 @@ pub(crate) enum Request<'a> {
     SetOption {
         target: Target<'a>,
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+            not(any(target_os = "linux", kqueue, windows)),
             expect(dead_code, reason = "SetOption is refused on this target")
         )]
         option: crate::options::SocketOption,

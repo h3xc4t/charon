@@ -1258,9 +1258,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Connect as in [`Self::Connect`] and apply setup before reporting success.
     ///
-    /// On Linux, macOS and FreeBSD, nonempty setup requires a registered TCP
-    /// stream socket and supports `TCP_NODELAY` and keepalive. Other options are
-    /// rejected before connect.
+    /// On Linux, Windows, FreeBSD, DragonFly and Apple systems, nonempty setup
+    /// requires a registered TCP stream socket and supports `TCP_NODELAY` and
+    /// keepalive. Other options are rejected before connect.
     /// If applying setup fails, the socket is connected and some options may
     /// have changed. The outcome is [`FailureEffect::Uncertain`].
     /// Nonempty setup cannot run in a directly submitted kernel chain.
@@ -1308,7 +1308,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         backlog: u32,
     },
     /// Change one typed option on a registered IPv4 or IPv6 TCP stream.
-    /// Runs inline on Linux, macOS and FreeBSD. It does not wait for
+    /// Runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. It
+    /// does not wait for
     /// unrelated in-flight operations. Use graph dependencies to order it.
     SetOption {
         /// The registered socket. Borrowed targets are rejected.

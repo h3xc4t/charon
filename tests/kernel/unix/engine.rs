@@ -1399,7 +1399,7 @@ fn staged_connects_on_registered_sockets() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 fn accept_connected(listener: &std::net::TcpListener) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -1410,7 +1410,7 @@ fn accept_connected(listener: &std::net::TcpListener) {
     drop(listener.accept().expect("peer connected"));
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn registered_connect_applies_setup_before_completion() {
     use crate::options::{ConnectFlags, KeepAlive};
@@ -1453,7 +1453,7 @@ fn registered_connect_applies_setup_before_completion() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
     use crate::options::SocketOption;
@@ -1506,7 +1506,7 @@ fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_checks_udp_before_running_any_graph_node() {
     use crate::options::SocketOption;
@@ -1533,7 +1533,7 @@ fn set_option_checks_udp_before_running_any_graph_node() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_reports_a_native_failure_once() {
     use crate::options::SocketOption;
@@ -1559,7 +1559,7 @@ fn set_option_reports_a_native_failure_once() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn set_option_graph_orders_option_changes() {
     use crate::options::SocketOption;
@@ -1595,7 +1595,7 @@ fn set_option_graph_orders_option_changes() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn connect_setup_refuses_unsupported_options_before_connect() {
     use crate::options::ConnectFlags;
@@ -1633,7 +1633,7 @@ fn connect_setup_refuses_unsupported_options_before_connect() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn connect_setup_refuses_datagram_before_connect() {
     use crate::options::ConnectFlags;
@@ -1659,7 +1659,7 @@ fn connect_setup_refuses_datagram_before_connect() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn connect_setup_refuses_local_stream_socket() {
     use crate::options::ConnectFlags;
@@ -1720,22 +1720,22 @@ fn connect_setup_refuses_raw_tcp_before_connect() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAlive {
-    // FreeBSD bounds the tick count. macOS rejects the signed negative value.
-    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    // FreeBSD bounds the tick count. XNU rejects the signed negative value.
+    #[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
     idle: Some(Duration::from_secs(1 << 31)),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     idle: None,
     interval: None,
-    // Linux rejects more than 127 probes after enabling keepalive.
-    #[cfg(target_os = "linux")]
+    // Linux and DragonFly reject more than 127 probes.
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     count: core::num::NonZeroU32::new(128),
-    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
     count: None,
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn connect_setup_failure_reports_the_live_connection() {
     each(&POLLERS, |engine| {
@@ -1761,7 +1761,7 @@ fn connect_setup_failure_reports_the_live_connection() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn canceled_connect_setup_only_applies_on_success() {
     use crate::options::ConnectFlags;
@@ -1796,7 +1796,7 @@ fn canceled_connect_setup_only_applies_on_success() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", kqueue))]
 #[test]
 fn graph_waits_for_connect_setup_before_starting_dependents() {
     use crate::options::CommonConnectSetup;

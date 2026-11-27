@@ -117,7 +117,7 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
-| `SetOption` | N | P | – | – | – | – | – | – | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
@@ -137,7 +137,7 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
-`SetOption` runs inline on Linux, macOS and FreeBSD. The
+`SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
 and option values.
 
@@ -256,6 +256,10 @@ whose signature takes an `OVERLAPPED` (found with
 `grep -E 'fn [A-Za-z0-9]+\([^)]*OVERLAPPED'` over its `src/Windows/Win32`).
 Not checked by a test: no Windows test runs here.
 
+Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
+`SO_UPDATE_CONNECT_CONTEXT`, then applies its
+[supported options](options.md#after-creation) before success.
+
 **IoRing** (`WinIoRing`, no driver yet), 7 operations:
 
 | Operation | Kind |
@@ -322,10 +326,10 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 ### kqueue
 
-On macOS and FreeBSD, registered TCP `ConnectWithSetup` uses the kqueue
+On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
 `Connect` route and applies its [supported options](options.md#after-creation)
-before success. DragonFly and other Apple targets accept empty setup
-through their usual `Connect` routes.
+before success. Native runs cover macOS and FreeBSD; DragonFly and Apple's
+other systems follow their kernel sources and pass cross-target Clippy.
 
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
