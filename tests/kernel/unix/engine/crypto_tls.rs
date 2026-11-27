@@ -740,6 +740,161 @@ fn ktls_independent_directional_fallback_and_offload() {
     });
 }
 
+/// Live-kernel kTLS test covering all three TLS 1.3 ciphers (`Aes128Gcm`,
+/// `Aes256Gcm`, `ChaCha20Poly1305`), `KernelTls::TxRx` bidirectional offload,
+/// wire interoperability between Charon software records and Linux/FreeBSD
+/// kTLS, and kernel RX `EBADMSG` authentication failure wiping caller output.
+///
+/// Skips automatically when `HardwareCaps::KTLS` is absent on the host.
+#[test]
+fn ktls_all_ciphers_interop_and_rx_auth_failure() {
+    use crate::resource::Sequential;
+
+    each(&POLLERS, |engine| {
+        if !engine.hardware_caps().contains(HardwareCaps::KTLS) {
+            return;
+        }
+        // 1. All 3 ciphers with bidirectional TxRx kTLS and sw<->ktls interop.
+        for (idx, alg) in
+            [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305]
+                .into_iter()
+                .enumerate()
+        {
+            let key_byte = 0x70_u8.wrapping_add(u8::try_from(idx).expect("u8"));
+            let (c_sock, s_sock) = tcp_pair();
+            let client = engine.register_as::<Sequential>(c_sock).expect("reg client");
+            let server = engine.register_as::<Sequential>(s_sock).expect("reg server");
+
+            // Client uses kTLS TX+RX; server uses kTLS RX + software TX, testing
+            // both ktls->ktls (c->s) and software->ktls (s->c) wire interop.
+            let c2s_key = test_traffic_key(alg, key_byte, None);
+            let s2c_key = test_traffic_key(alg, key_byte.wrapping_add(0x10), None);
+            assert_eq!(
+                engine.enable_ktls(client, TlsDirection::Tx, &c2s_key).expect("c tx"),
+                KernelTls::Tx
+            );
+            assert_eq!(
+                engine.enable_ktls(client, TlsDirection::Rx, &s2c_key).expect("c rx"),
+                KernelTls::TxRx
+            );
+            assert_eq!(
+                engine.enable_ktls(server, TlsDirection::Rx, &c2s_key).expect("s rx"),
+                KernelTls::Rx
+            );
+
+            // kTLS TX (client) -> kTLS RX (server)
+            let dummy = Arc::new(TlsRecordCipher::new(test_traffic_key(alg, 0xFF, None)));
+            let msg = b"cipher-check-ktls-to-ktls";
+            let msg_len = u32::try_from(msg.len()).expect("u32");
+            let graph = OpGraph::<Heap>::build(|g| {
+                let enc = g
+                    .tls_encrypt_buf(
+                        filled(msg),
+                        Arc::clone(&dummy),
+                        TlsContentType::ApplicationData,
+                        &[],
+                    )
+                    .map_err(|(e, _)| e)?;
+                let send = g.send_sequential(client, enc, &[])?;
+                let recv = g.recv_sequential(server, msg_len + 64, &[send])?;
+                let _dec = g
+                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::new(Heap::new(128)), &[])
+                    .map_err(|(e, _)| e)?;
+                Ok::<_, Error>(())
+            })
+            .expect("ktls->ktls graph");
+            let tickets = engine.submit_graph(graph).expect("submit ktls->ktls");
+            let done = graph_done(engine, &tickets);
+            core::assert_matches!(
+                &done[3].done,
+                Done::TlsRecord { buf, content_type: Some(TlsContentType::ApplicationData) }
+                    if buf.as_slice() == msg
+            );
+
+            // Software TX (server) -> kTLS RX (client) wire interoperability
+            let sw_tx = Arc::new(TlsRecordCipher::new(s2c_key));
+            let sw_msg = b"software-record-decrypted-by-kernel-ktls";
+            let sw_len = u32::try_from(sw_msg.len()).expect("u32");
+            let interop_graph = OpGraph::<Heap>::build(|g| {
+                let enc = g
+                    .tls_encrypt_buf(
+                        filled(sw_msg),
+                        Arc::clone(&sw_tx),
+                        TlsContentType::Handshake,
+                        &[],
+                    )
+                    .map_err(|(e, _)| e)?;
+                let send = g.send_sequential(server, enc, &[])?;
+                let recv = g.recv_sequential(client, sw_len + 64, &[send])?;
+                let _dec = g
+                    .tls_decrypt(recv, Arc::clone(&dummy), IoBuf::new(Heap::new(128)), &[])
+                    .map_err(|(e, _)| e)?;
+                Ok::<_, Error>(())
+            })
+            .expect("sw->ktls graph");
+            let tickets = engine.submit_graph(interop_graph).expect("submit sw->ktls");
+            let done = graph_done(engine, &tickets);
+            core::assert_matches!(
+                &done[3].done,
+                Done::TlsRecord { buf, content_type: Some(TlsContentType::Handshake) }
+                    if buf.as_slice() == sw_msg
+            );
+            assert_eq!(sw_tx.next_sequence(), 1);
+
+            engine.unregister(server).expect("unreg server");
+            engine.unregister(client).expect("unreg client");
+        }
+
+        // 2. Kernel RX authentication failure (EBADMSG -> InvalidData, wiped output).
+        let (c_sock, s_sock) = tcp_pair();
+        let client = engine.register_as::<Sequential>(c_sock).expect("reg client");
+        let server = engine.register_as::<Sequential>(s_sock).expect("reg server");
+        let key = test_traffic_key(AeadAlgorithm::Aes128Gcm, 0x91, None);
+        assert_eq!(
+            engine.enable_ktls(server, TlsDirection::Rx, &key).expect("s rx"),
+            KernelTls::Rx
+        );
+
+        let sw_tx = TlsRecordCipher::new(key);
+        let mut bad_wire = vec![0_u8; 64];
+        let wire_len = sw_tx
+            .seal_record(TlsContentType::ApplicationData, b"tampered-by-peer", &mut bad_wire)
+            .expect("seal");
+        bad_wire.truncate(wire_len);
+        // Flip last byte of the AEAD authentication tag.
+        *bad_wire.last_mut().expect("non-empty") ^= 0x01;
+
+        let dummy_rx =
+            Arc::new(TlsRecordCipher::new(test_traffic_key(AeadAlgorithm::Aes128Gcm, 0xEE, None)));
+        let mut prefilled = IoBuf::new(Heap::new(64));
+        prefilled.fill_from(&[0xA5_u8; 64]);
+        let bad_graph = OpGraph::<Heap>::build(|g| {
+            let send = g
+                .add(SyscallOp::Send { target: client.into(), buf: filled(&bad_wire) }, &[])
+                .map_err(|r| r.error)?;
+            let recv = g.recv_sequential(server, 64, &[send])?;
+            let _dec =
+                g.tls_decrypt(recv, Arc::clone(&dummy_rx), prefilled, &[]).map_err(|(e, _)| e)?;
+            Ok::<_, Error>(())
+        })
+        .expect("bad ktls rx graph");
+        let tickets = engine.submit_graph(bad_graph).expect("submit bad ktls rx");
+        let done = graph_done(engine, &tickets);
+        core::assert_matches!(
+            done[2].outcome,
+            TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+                if error.kind() == ErrorKind::InvalidData
+        );
+        core::assert_matches!(
+            &done[2].done,
+            Done::TlsRecord { buf, content_type: None } if buf.is_empty()
+        );
+
+        engine.unregister(server).expect("unreg server");
+        engine.unregister(client).expect("unreg client");
+    });
+}
+
 /// Representative release-mode workload measurement comparing single-threaded
 /// inline execution against `CpuBound` (`rayon` dispatch) and `BlockingPool`
 /// across payload sizes for AEAD seal and SHA-256. Run with:

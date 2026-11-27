@@ -860,7 +860,7 @@ direction to the software TLS 1.3 AEAD route.
 | Aspect | Linux | FreeBSD |
 |---|---|---|
 | Host availability probe (`HardwareCaps::KTLS`) | Attaching `TCP_ULP` `"tls"` on a probe TCP socket (requires `tls` kernel module loaded) | `sysctl kern.ipc.tls.enable != 0` |
-| Per-descriptor TX/RX probe (`Engine::descriptor_tls`) | `getsockopt(SOL_TLS, TLS_TX / TLS_RX)` (stack scratch wiped with volatile zeroing) | `getsockopt(IPPROTO_TCP, TCP_TXTLS_MODE / TCP_RXTLS_MODE) != TCP_TLS_MODE_NONE` |
+| Per-descriptor TX/RX probe (`Engine::descriptor_tls`) | `getsockopt(SOL_TLS, TLS_TX / TLS_RX)` with 4-byte `struct tls_crypto_info` header (never copies key bytes out of the kernel) | `getsockopt(IPPROTO_TCP, TCP_TXTLS_MODE / TCP_RXTLS_MODE) != TCP_TLS_MODE_NONE` |
 | Enabling a direction (`Engine::enable_ktls`) | `TCP_ULP "tls"` then `SOL_TLS` `TLS_TX` / `TLS_RX` (AES-GCM splits the 12-byte RFC 8446 IV into 4-byte `salt` + 8-byte `iv`; ChaCha20-Poly1305 puts all 12 bytes in `iv`) | `IPPROTO_TCP` `TCP_TXTLS_ENABLE` / `TCP_RXTLS_ENABLE` with `struct tls_enable` |
 | TX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` |
 | RX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_GET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_GET_RECORD`, 6-byte `struct tls_get_record` (`tls_type` at byte 0, big-endian `tls_length` at bytes 4..6) |

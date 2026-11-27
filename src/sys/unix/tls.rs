@@ -296,37 +296,30 @@ pub(crate) fn decode_rx_control(mut bytes: &[u8], truncated: bool) -> DecodedTls
     found.map_or(DecodedTlsControl::Absent, DecodedTlsControl::RecordType)
 }
 
-/// Volatile zeroisation of a byte slice so probed kernel key buffers leave no
-/// secret copy on the stack even when `feature = "crypto"` is disabled.
-#[cfg(target_os = "linux")]
-fn wipe_bytes(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8`.
-        unsafe { core::ptr::write_volatile(byte, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
 /// Probes independent TX and RX kTLS state on a single descriptor without side
 /// effects. Non-TCP descriptors or sockets without kTLS return
 /// [`KernelTls::Off`].
+///
+/// Linux `do_tls_getsockopt_conf` accepts `optlen == sizeof(struct tls_crypto_info)`
+/// (4 bytes) for any configured cipher and returns only `{ version, cipher_type }`,
+/// never copying key material out of the kernel.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_descriptor_tls(fd: BorrowedFd<'_>) -> KernelTls {
     fn has_dir(fd: BorrowedFd<'_>, optname: libc::c_int) -> bool {
-        let mut buf = [0_u8; 64];
-        let mut len = u32::try_from(buf.len()).unwrap_or(64);
-        // SAFETY: `fd` is open; `buf` is writable for `len` bytes.
+        let mut header = [0_u8; 4];
+        let mut len = 4_u32;
+        // SAFETY: `fd` is open; `header` is writable for `len` (4) bytes matching
+        // `sizeof(struct tls_crypto_info)`.
         let rc = unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),
                 abi::CMSG_LEVEL,
                 optname,
-                buf.as_mut_ptr().cast(),
+                header.as_mut_ptr().cast(),
                 &raw mut len,
             )
         };
-        wipe_bytes(&mut buf);
-        rc == 0
+        rc == 0 && len == 4
     }
     KernelTls::from_directions(has_dir(fd, abi::TLS_TX), has_dir(fd, abi::TLS_RX))
 }

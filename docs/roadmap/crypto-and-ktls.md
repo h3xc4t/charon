@@ -74,12 +74,18 @@ Executed natively on Linux 7.3.5 x86_64 (`io_uring`, `epoll`, `BlockingPool`,
   dependents; close/cancel ordering and record-limit exhaustion; `enable_ktls`
   `Busy` refusal while in flight; and software fallback when `HardwareCaps::KTLS`
   is absent.
-- **Host kTLS module note:** The native Linux test host has `tls.ko` installed
-  but not loaded in `/proc/sys/net/ipv4/tcp_available_ulp` (`HardwareCaps::KTLS`
-  is false without root `modprobe tls`), so the kernel-offloaded TX/RX branch of
-  `ktls_independent_directional_fallback_and_offload` was not exercised against
-  a live kernel `tls` ULP on this host; it runs automatically on any Linux host
-  with `tls` loaded or FreeBSD host with `kern.ipc.tls.enable=1`.
+- **Live Linux kTLS execution:** Executed natively on Linux 7.3.5 x86_64 with
+  the `tls` kernel ULP loaded (`HardwareCaps::KTLS == true`) on both `io_uring`
+  and `epoll` (`ktls_independent_directional_fallback_and_offload` and
+  `ktls_all_ciphers_interop_and_rx_auth_failure`): independent TX-only, RX-only
+  and `TxRx` installation via `Engine::enable_ktls` and `Engine::descriptor_tls`
+  (4-byte `struct tls_crypto_info` probe), all three TLS 1.3 ciphers
+  (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`), `ApplicationData` and
+  `Handshake` record-type cmsgs (`TLS_SET_RECORD_TYPE` / `TLS_GET_RECORD_TYPE`),
+  wire interoperability between software `TlsRecordCipher` and kernel kTLS,
+  same-socket reverse-direction software fallback, and kernel RX `EBADMSG`
+  authentication failure normalized to `ErrorKind::InvalidData` with wiped
+  output.
 - **Kani proofs (`cargo kani --lib --features crypto`):** `crypto.rs` sequence,
   nonce injectivity, header round-trip and inner plaintext stripping proofs;
   `sys/unix/tls.rs` RX control decoder bounds/discriminant proof; and
