@@ -17,24 +17,25 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] Verify cleanup under `RLIMIT_NOFILE` on Linux and FreeBSD. Preserve
   the truncation receipt on Linux and the kernel error and uncertain
   effect on FreeBSD.
-- [x] Verify the system-wide descriptor limit on a disposable kernel
-  (`rights_at_system_file_limit`, Linux 6.1). `SO_PASSPIDFD` at that
-  limit needs Linux 6.5 or later and remains unverified.
+- [x] Verify `rights_at_system_file_limit` on Linux 6.8 ARM64 with
+  io_uring and epoll. At `ENFILE`, ordinary rights reuse open files.
+  `SO_PASSPIDFD` needs a new file and truncates the receipt. Both
+  profiles verify descriptor counts and recovery.
 - [x] On macOS, receive with late `FD_CLOEXEC` under the T1 opt-in
   `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13). The native arm64 handle
   suite passed in debug and release, including both Q13 settings.
 - [x] Send and adopt ordinary Windows handles on IOCP using the T2
   receive API. Verify the parent-child transfer, wrong-peer refusal,
   cancellation and partial-frame effects.
-- [ ] Add Winsock socket transfer with an inheritance and rollback
-  contract. See [Windows transport](#windows-transport).
+- [x] Transfer Winsock sockets behind Q14 and the T2 provider vouch.
+  Windows ARM64 verifies intact default refusal and mixed delivery.
 - [x] Keep peer-writable bytes outside safe CPU views, and test two-process
   round trips, multiple handles, peer exit, truncation, cancellation,
   stale registration, a full descriptor table and no descriptor leaks on
   Linux io_uring and epoll. A peer's sealed memfd maps into a `ReadOnly`
   view; an unsealed one is refused intact
   (`a_peer_memfd_maps_read_only_only_when_sealed`).
-- [x] Send a Unix descriptor from a typed `HandleSource` and return
+- [x] Send a descriptor from a typed `HandleSource` and return
   checked `(offset, len)` for caller framing.
 
 Update the affected architecture, coverage and quirks alongside the route.
@@ -81,8 +82,10 @@ Consequences:
   sender's included. The engine refuses a registered descriptor as a
   source; `Engine::detach` first removes the association.
 - The caller supplies an open target process handle with
-  `PROCESS_DUP_HANDLE` and permission for `GetProcessId`. Compare its
-  PID with `SIO_AF_UNIX_GETPEERPID` before duplicating. The two-process
+  `PROCESS_DUP_HANDLE` and permission for `GetProcessId`. Retain the
+  handle to the intended process while establishing the connection,
+  so that its PID cannot be recycled during transfer. Compare that PID
+  with `SIO_AF_UNIX_GETPEERPID` before duplicating. The two-process
   Windows 11 ARM64 probe (build 26200) returned the peer's nonzero PID
   on both ends and reported zero bytes returned. Initialize the
   `ULONG` output to zero and require it to equal the target PID.
@@ -92,17 +95,18 @@ Consequences:
   inheritable socket in the child after `WSADuplicateSocketW` and
   `WSASocketW(..., WSA_FLAG_NO_HANDLE_INHERIT)`.
 
-Ordinary handle messages use a marker, count and sixteen little-endian
-64-bit slots, with zero padding after the last handle. IOCP continues
-until the complete record arrives. The sender uses `DuplicateHandle`
-with `bInheritHandle = FALSE` and closes undisclosed copies with
-`DUPLICATE_CLOSE_SOURCE`. A partial transfer reports an uncertain
-effect. `WinHandleReceive::new` authorizes adoption for one record on
-its target and requires a trusted, exclusively framed peer.
+The stream frame carries a marker, handle count and socket bitmap.
+Ordinary entries carry a little-endian 64-bit handle value. Socket
+entries carry a Winsock provider record. IOCP accumulates one complete
+frame and rejects invalid sizes or duplicate ordinary values before
+adoption.
 
-Socket transfer remains planned. Microsoft directs sockets through
-`WSADuplicateSocketW`. Both tested Windows builds produce inheritable
-copies, and the observed raw rollback relies on `dwProviderReserved`
-outside its documented contract. The socket route needs an explicit
-inheritance gate (P10) and cleanup contract for transfer failure.
+Ordinary transfers use non-inheritable `DuplicateHandle` copies.
+`WinHandleReceive::new` vouches for the selected transport and exclusive
+ownership. Winsock transfers use `WSADuplicateSocketW` with Q14 and
+`WinHandleReceive::with_sockets`. The receiver clears inheritance after
+adopting the provider record. If a send fails before transferring any
+bytes, the engine closes undisclosed ordinary copies. It reports
+`Uncertain` when provider copies could remain in the peer or framing
+was partial.
 [Microsoft duplication contract](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)

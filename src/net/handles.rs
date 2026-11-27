@@ -22,7 +22,8 @@ pub enum HandleReceipt {
         marker: u8,
         /// Owned descriptors. Unix copies close on exec (on macOS, marked
         /// after receipt under `Quirks::RECV_HANDLES_LATE_CLOEXEC`).
-        /// Windows ordinary copies are non-inheritable.
+        /// Windows ordinary copies are non-inheritable. Sockets have
+        /// inheritance cleared during adoption under Q14.
         handles: HandleList,
     },
     /// The payload or control data was truncated. All delivered handles
@@ -87,6 +88,7 @@ impl Drop for HandleBuf {
 pub struct WinHandleReceive<'e, 'fd> {
     pub(crate) target: crate::op::TargetDescriptor<'e, 'fd>,
     pub(crate) buf: HandleBuf,
+    pub(crate) accept_sockets: bool,
 }
 
 #[cfg(windows)]
@@ -101,7 +103,24 @@ impl<'e, 'fd> WinHandleReceive<'e, 'fd> {
     /// threads must neither close nor use those handles after transfer.
     #[must_use]
     pub const unsafe fn new(target: crate::op::TargetDescriptor<'e, 'fd>, buf: HandleBuf) -> Self {
-        Self { target, buf }
+        Self { target, buf, accept_sockets: false }
+    }
+
+    /// Authorize a framed Windows receive of ordinary handles and sockets.
+    /// The engine also requires `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
+    ///
+    /// # Safety
+    ///
+    /// The peer must transfer fresh receiver-owned handles exclusively on
+    /// the framed connection, as for [`Self::new`]. Each socket record must
+    /// be the peer's unmodified Winsock provider output for that socket
+    /// and receiver. A socket can be inherited before adoption.
+    #[must_use]
+    pub const unsafe fn with_sockets(
+        target: crate::op::TargetDescriptor<'e, 'fd>,
+        buf: HandleBuf,
+    ) -> Self {
+        Self { target, buf, accept_sockets: true }
     }
 }
 

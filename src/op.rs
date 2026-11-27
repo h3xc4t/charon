@@ -1130,7 +1130,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
-    /// Windows requires a registered stream and accepts ordinary handles.
+    /// Windows requires a registered stream. Socket sources need
+    /// `Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK`.
     /// Returns the originals unchanged.
     SendHandles {
         /// Connected transport socket.
@@ -2084,12 +2085,44 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
         marker: u8,
         source: &(impl crate::buf::HandleSource + ?Sized),
     ) -> Result<(Self, (u64, u64)), Error> {
+        let range = Self::checked_handle_range(source)?;
+        let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
+        Ok((Self::SendHandles { target, marker, handles }, range))
+    }
+
+    /// Prepare a Windows handle message for a descriptor-backed range.
+    ///
+    /// The operation owns an ordinary handle copy and returns it on
+    /// completion. The source keeps ownership of its handle. Send the
+    /// returned `(offset, len)` through the caller's framing protocol.
+    /// The process handle requires duplication and query access.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` for an overflowing extent or the OS error
+    /// from duplicating the source handle.
+    #[cfg(windows)]
+    pub fn send_handle_range_to_process(
+        target: TargetDescriptor<'e, 'fd>,
+        process: BorrowedDescriptor<'fd>,
+        marker: u8,
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(Self, (u64, u64)), Error> {
+        let range = Self::checked_handle_range(source)?;
+        let handle = OwnedDescriptor::Handle(source.descriptor().try_clone_to_owned()?);
+        let handles = Box::new(core::iter::once(handle).collect());
+        Ok((Self::SendHandles { target, marker, handles, process }, range))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn checked_handle_range(
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(u64, u64), Error> {
         let offset = source.offset();
         let invalid_extent = Error::new(ErrorKind::InvalidInput);
         let len = u64::try_from(source.capacity()).map_err(|_| invalid_extent)?;
         offset.checked_add(len).ok_or(invalid_extent)?;
-        let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
-        Ok((Self::SendHandles { target, marker, handles }, (offset, len)))
+        Ok((offset, len))
     }
 
     /// The same operation under the brand `'b`, if it names nothing of
@@ -2223,7 +2256,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     return Err(Self::RecvHandles { receive });
                 };
                 SyscallOp::RecvHandles {
-                    receive: crate::net::WinHandleReceive { target, buf: receive.buf },
+                    receive: crate::net::WinHandleReceive {
+                        target,
+                        buf: receive.buf,
+                        accept_sockets: receive.accept_sockets,
+                    },
                 }
             }
             Self::SendZeroCopy { target, buf } => {

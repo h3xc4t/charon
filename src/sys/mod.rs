@@ -671,6 +671,8 @@ pub(crate) enum Request<'a> {
             expect(dead_code, reason = "this target has no rights receive route")
         )]
         buf: crate::net::RawHandleBuf,
+        #[cfg(windows)]
+        accept_sockets: bool,
     },
     SendZeroCopy {
         target: Target<'a>,

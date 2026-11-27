@@ -465,6 +465,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         | (K::Connect, B::LinuxIoUring | B::LinuxEpoll | B::DarwinKqueue | B::BsdKqueue) => {
             Some(built(OptInTier::T1))
         }
+        // Q14: Winsock transfer can temporarily create an inheritable
+        // socket and strand it after an interrupted transfer (P10).
+        (K::SendHandles, B::WinIocp) => Some(built(OptInTier::T1)),
         // A peer-supplied Windows handle value needs an ownership vouch.
         (K::RecvHandles, B::WinIocp) => Some(built(OptInTier::T2)),
         // Q6: a commit that only allows access, its pages coming on first

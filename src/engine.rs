@@ -7580,9 +7580,11 @@ fn describe<'a, S: KernelSource>(
             Request::RecvHandles { target: resolve(files, target)?, buf: buf.raw() }
         }
         #[cfg(windows)]
-        SyscallOp::RecvHandles { ref receive } => {
-            Request::RecvHandles { target: resolve(files, receive.target)?, buf: receive.buf.raw() }
-        }
+        SyscallOp::RecvHandles { ref receive } => Request::RecvHandles {
+            target: resolve(files, receive.target)?,
+            buf: receive.buf.raw(),
+            accept_sockets: receive.accept_sockets,
+        },
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }

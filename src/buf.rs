@@ -137,7 +137,7 @@ use crate::state::{
 /// another process's memory is reached through a handle, not an address;
 /// its owner is still a buffer that a [buffer set](Cons) can carry and
 /// whose length an [`IoBuf`] tracks. Address-based operations require a
-/// [`KernelSource`]. Unix descriptor messages can share a [`HandleSource`]
+/// [`KernelSource`]. Descriptor messages can share a [`HandleSource`]
 /// range by descriptor.
 ///
 /// ```
@@ -417,7 +417,7 @@ pub unsafe trait CpuWritable: CpuAccessible {}
 ///
 /// The value owns the descriptor and lends access to it. The
 /// [`offset`](Self::offset) and [`capacity`](OpaqueSource::capacity)
-/// describe the range. Unix handle-range sends duplicate the descriptor
+/// describe the range. Handle-range sends duplicate the descriptor
 /// and return the checked extent for caller framing. Another process
 /// may still reach the object, for example by mapping the same `memfd`.
 /// Code that adds capacity to offset checks the sum.

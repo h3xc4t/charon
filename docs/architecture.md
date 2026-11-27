@@ -128,11 +128,14 @@ the transport until the terminal CQE and matches the generation before
 publishing the output.
 
 Windows IOCP uses a registered, connected `AF_UNIX` stream. The sender
-checks the peer PID against the retained process and duplicates ordinary
-handles as non-inheritable. Each slot has a stable frame and continues
-after short reads or writes. A failed send rolls back undisclosed copies.
-A partial frame reports an uncertain effect. The target-bound
-`WinHandleReceive` vouches for fresh receiver-owned handles (T2).
+checks the peer PID against the retained process. Ordinary handles are
+duplicated as non-inheritable. Winsock provider records require Q14,
+which accepts an inheritance window and the risk of stranded copies.
+Each slot owns a stable bounded frame across short reads and writes.
+A failed send rolls back undisclosed ordinary copies. Partial frames
+and outstanding provider copies report an uncertain effect. The
+target-bound `WinHandleReceive` vouches for fresh receiver-owned handles
+and, with sockets, authentic provider records (T2).
 
 A completion cookie encodes slot and generation. Decode kernel ABI data
 through integer layouts and reject unknown discriminants before constructing

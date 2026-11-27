@@ -27,8 +27,7 @@
 //! ends one by calling a routine on a thread of its own, which posts a
 //! packet here (`Lookup`, `resolved`).
 //!
-//! Type-checked for Windows; not executed by the test suite, which runs on
-//! Linux.
+//! Native Windows tests exercise the completion port and its resource lifetimes.
 #![allow(
     unsafe_code,
     reason = "completion-port system calls, the OVERLAPPED array and name lookups' records"
@@ -317,7 +316,7 @@ enum SocketCall {
     Connect,
 }
 
-#[repr(transparent)]
+#[repr(C, align(4))]
 struct HandleRoom(handles::Wire);
 
 impl Default for HandleRoom {
@@ -329,7 +328,7 @@ impl Default for HandleRoom {
 #[derive(Clone, Copy)]
 enum HandleInput<'a> {
     Send(handles::SendInput<'a>),
-    Receive(crate::net::RawHandleBuf),
+    Receive(crate::net::RawHandleBuf, bool),
 }
 
 enum HandleFlow {
@@ -340,17 +339,34 @@ enum HandleFlow {
 struct HandleFlight {
     flow: HandleFlow,
     bytes: usize,
+    shape: Option<handles::Shape>,
+    accept_sockets: bool,
     canceling: Cell<bool>,
 }
 
 impl HandleFlight {
+    fn limit(&self) -> usize {
+        self.shape.map_or(handles::HEADER, handles::Shape::len)
+    }
+
     /// The kernel is quiescent for this slot.
     fn failure(self, cookie: CompletionCookie, error: Error, wire: &handles::Wire) -> Event {
         let moved = match self.flow {
             HandleFlow::Send(process) if self.bytes == 0 => {
                 // SAFETY: no frame bytes reached the peer. It cannot observe
                 // or adopt the retained duplicate values.
-                unsafe { handles::rollback(process.as_handle(), wire) }
+                self.shape.map_or(Moved::Unknown, |shape| {
+                    // SAFETY: the peer has received no bytes and the
+                    // process and full staged frame remain live.
+                    unsafe {
+                        handles::rollback(
+                            process.as_handle(),
+                            shape,
+                            wire,
+                            usize::from(shape.count()),
+                        )
+                    }
+                })
             }
             HandleFlow::Receive(_) if self.bytes == 0 => Moved::Nothing,
             HandleFlow::Send(_) | HandleFlow::Receive(_) => Moved::Unknown,
@@ -364,7 +380,15 @@ impl HandleFlight {
         };
         // SAFETY: submitting this receive requires the caller's T2 vouch
         // for the selected transport and ownership of the encoded values.
-        match unsafe { handles::adopt(wire) } {
+        let Some(shape) = self.shape else {
+            return Event {
+                moved: Moved::Unknown,
+                ..Event::new(cookie, Err(Error::new(ErrorKind::Other)))
+            };
+        };
+        // SAFETY: the frame is complete and the operation contains the T2
+        // vouch for this exact transport.
+        match unsafe { handles::adopt(shape, wire) } {
             Ok(receipt) => {
                 // SAFETY: the engine holds the output until this event.
                 unsafe { buf.publish(receipt) };
@@ -847,13 +871,21 @@ impl<'env> Driver<'env> {
         else {
             return Start::Declined;
         };
-        let peer = match input {
-            HandleInput::Send(send) => send.check_peer(target.descriptor),
-            HandleInput::Receive(_) => handles::peer_pid(target.descriptor).map(|_| ()),
+        let socket_route = match input {
+            HandleInput::Send(send) => send.shape().contains_sockets(),
+            HandleInput::Receive(_, sockets) => sockets,
         };
-        if let Err(error) = peer {
-            return Start::Rejected(error);
+        if socket_route && !self.quirks.contains(Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK) {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
         }
+        let pid = match input {
+            HandleInput::Send(send) => send.check_peer(target.descriptor),
+            HandleInput::Receive(..) => handles::peer_pid(target.descriptor),
+        };
+        let pid = match pid {
+            Ok(pid) => pid,
+            Err(error) => return Start::Rejected(error),
+        };
         let index = usize_from(cookie.slot().value());
         let Some(room) = self.handle_rooms.get(index) else {
             return Start::Rejected(Error::new(ErrorKind::Busy));
@@ -864,20 +896,29 @@ impl<'env> Driver<'env> {
         {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
-        let (flow, wire) = match input {
-            // SAFETY: request preparation still borrows the owning operation.
-            HandleInput::Send(send) => match unsafe { send.stage() } {
-                Ok((process, wire)) => (HandleFlow::Send(process), wire),
-                Err((error, moved)) => {
-                    self.ready.push_back(Event { moved, ..Event::new(cookie, Err(error)) });
-                    return Start::Accepted;
+        let (flow, shape) = match input {
+            HandleInput::Send(send) => {
+                // SAFETY: this idle room is live and exclusively reserved.
+                let wire = unsafe { &mut (*room).0 };
+                // SAFETY: the caller retains the sources, the PID was
+                // checked, and this idle room is four-byte aligned.
+                match unsafe { send.stage(pid, wire) } {
+                    Ok(process) => (HandleFlow::Send(process), Some(send.shape())),
+                    Err((error, moved)) => {
+                        self.ready.push_back(Event { moved, ..Event::new(cookie, Err(error)) });
+                        return Start::Accepted;
+                    }
                 }
-            },
-            HandleInput::Receive(buf) => (HandleFlow::Receive(buf), [0; handles::WIRE_BYTES]),
+            }
+            HandleInput::Receive(buf, _) => (HandleFlow::Receive(buf), None),
         };
-        // SAFETY: this slot is free and the backing allocation is live.
-        unsafe { room.write(HandleRoom(wire)) };
-        let flight = HandleFlight { flow, bytes: 0, canceling: Cell::new(false) };
+        let flight = HandleFlight {
+            flow,
+            bytes: 0,
+            shape,
+            accept_sockets: socket_route,
+            canceling: Cell::new(false),
+        };
         if let Some(event) =
             self.issue_handle_frame(cookie, Arc::clone(&registered.descriptor), flight, room)
         {
@@ -897,6 +938,7 @@ impl<'env> Driver<'env> {
     ) -> Option<Event> {
         let index = usize_from(cookie.slot().value());
         let position = flight.bytes;
+        let remaining = flight.limit().saturating_sub(position);
         let read = matches!(flight.flow, HandleFlow::Receive(_));
         let busy = Error::new(ErrorKind::Busy);
         // SAFETY: the caller reserved the room and the previous kernel access
@@ -917,7 +959,7 @@ impl<'env> Driver<'env> {
         // SAFETY: the reserved overlap has no kernel writer from a prior issue.
         unsafe { entry.write(OVERLAPPED::default()) };
         let data = room.cast::<u8>().wrapping_add(position);
-        let len = u32::try_from(handles::WIRE_BYTES.saturating_sub(position)).unwrap_or(u32::MAX);
+        let len = u32::try_from(remaining).unwrap_or(u32::MAX);
         let ok = if read {
             // SAFETY: the slot owns the buffer and entry and retains the
             // transport handle through this packet.
@@ -952,7 +994,7 @@ impl<'env> Driver<'env> {
         // SAFETY: this packet ends all kernel access for the current step.
         let wire = unsafe { &(*room).0 };
         let Some(bytes) =
-            flight.bytes.checked_add(usize_from(transferred)).filter(|n| *n <= handles::WIRE_BYTES)
+            flight.bytes.checked_add(usize_from(transferred)).filter(|n| *n <= flight.limit())
         else {
             return Some(Event {
                 moved: Moved::Unknown,
@@ -969,7 +1011,16 @@ impl<'env> Driver<'env> {
                 flight.failure(cookie, Error::from_win32(code), wire)
             });
         }
-        if bytes == handles::WIRE_BYTES {
+        if flight.shape.is_none() && bytes == handles::HEADER {
+            let Some(shape) = handles::Shape::parse(wire) else {
+                return Some(flight.failure(cookie, Error::new(ErrorKind::InvalidInput), wire));
+            };
+            if shape.contains_sockets() && !flight.accept_sockets {
+                return Some(flight.failure(cookie, Error::new(ErrorKind::Unsupported), wire));
+            }
+            flight.shape = Some(shape);
+        }
+        if bytes == flight.limit() {
             return Some(flight.finish(cookie, wire));
         }
         if transferred == 0 {
@@ -1384,8 +1435,8 @@ impl DriverTrait for Driver<'_> {
             Request::SendHandles { target, message } => {
                 self.start_handles(cookie, target, HandleInput::Send(message))
             }
-            Request::RecvHandles { target, buf } => {
-                self.start_handles(cookie, target, HandleInput::Receive(buf))
+            Request::RecvHandles { target, buf, accept_sockets } => {
+                self.start_handles(cookie, target, HandleInput::Receive(buf, accept_sockets))
             }
             Request::Read { target, buf, offset } => {
                 self.start_transfer(cookie, target, TransferKind::Single(buf), offset, true)

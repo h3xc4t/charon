@@ -86,7 +86,8 @@ mod linux {
         // limit does not apply with `CAP_SYS_ADMIN`.
         if std::env::var_os("CHARON_TEST_SYSTEM_FILE_LIMIT").is_some() {
             for (name, backends) in PRIMARIES.into_iter().take(2) {
-                super::unix::rights_at_system_file_limit(name, backends);
+                super::unix::rights_at_system_file_limit(name, backends, false);
+                super::unix::rights_at_system_file_limit(name, backends, true);
             }
             return;
         }
@@ -1162,31 +1163,59 @@ mod unix {
     }
 
     /// With the system's file table full (`ENFILE`) and descriptor numbers
-    /// to spare, a receipt still installs every right: it adds descriptors
-    /// to files that already exist and allocates no new file.
+    /// to spare, ordinary rights reuse the open files. With
+    /// `SO_PASSPIDFD`, the additional process descriptor needs a new file
+    /// and failure truncates the whole receipt. Both paths recover.
     #[cfg(target_os = "linux")]
-    pub(super) fn rights_at_system_file_limit(name: &str, backends: BackendMask) {
+    pub(super) fn rights_at_system_file_limit(name: &str, backends: BackendMask, pass_pidfd: bool) {
         use charon::net::{HandleBuf, HandleReceipt};
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
         use std::io::IoSlice;
+        use std::os::fd::AsRawFd as _;
         use std::os::unix::net::UnixDatagram;
 
-        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
-            let receiver = engine.register(receiver).expect("register receiver").id();
+        fn queue_two(sender: &UnixDatagram) {
             let (first, second) = UnixDatagram::pair().expect("passed sockets");
             let rights = [first.as_fd(), second.as_fd()];
             let mut control = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
             let mut control = SendAncillaryBuffer::new(&mut control);
             assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
             let sent = rustix::net::sendmsg(
-                &sender,
+                sender,
                 &[IoSlice::new(b"s")],
                 &mut control,
                 SendFlags::DONTWAIT,
             );
             assert_eq!(sent.expect("queue two rights"), 1);
-            drop((first, second));
+        }
+
+        let descriptor_count =
+            || std::fs::read_dir("/proc/self/fd").expect("descriptor list").count();
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let (sender, receiver) = UnixDatagram::pair().expect("datagrams");
+            if pass_pidfd {
+                let enabled = 1_i32;
+                // SAFETY: receiver and the option value stay live for the call.
+                let result = unsafe {
+                    libc::setsockopt(
+                        receiver.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PASSPIDFD,
+                        (&raw const enabled).cast(),
+                        u32::try_from(size_of::<i32>()).expect("socket option size"),
+                    )
+                };
+                if result != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT)
+                {
+                    println!("limits: SO_PASSPIDFD is unavailable on {name}");
+                    return;
+                }
+                assert_eq!(result, 0, "enable SO_PASSPIDFD");
+            }
+            let receiver = engine.register(receiver).expect("register receiver").id();
+            let before = descriptor_count();
+            queue_two(&sender);
             let packet = engine
                 .queue(SyscallOp::RecvHandles { target: receiver.into(), buf: HandleBuf::new() })
                 .expect("arm the receive before filling the file table");
@@ -1209,11 +1238,29 @@ mod unix {
             assert_eq!(completion.cookie, packet.cookie());
             assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
             let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
+            if pass_pidfd {
+                core::assert_matches!(buf.take(), Some(HandleReceipt::Truncated { marker: Some(b's') }));
+            } else {
+                core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b's', handles })
+                    if handles.len() == 2);
+            }
+            assert_eq!(descriptor_count(), before, "descriptor count after the file limit");
+
+            queue_two(&sender);
+            let packet = engine.submit(SyscallOp::RecvHandles { target: receiver.into(), buf })
+                .expect("receive once the file table has room");
+            let completion = engine.wait().expect("wait").expect("terminal receive");
+            assert_eq!(completion.cookie, packet.cookie());
+            assert_eq!(completion.outcome, TerminalOutcome::Completed(1));
+            let Done::RecvHandles(mut buf) = completion.done else { panic!("receive buffer") };
             core::assert_matches!(buf.take(), Some(HandleReceipt::Message { marker: b's', handles })
                 if handles.len() == 2);
+            assert_eq!(descriptor_count(), before, "descriptor count after recovery");
         })
         .expect("engine");
-        println!("limits: rights at the system file limit on {name} ... ok");
+        println!(
+            "limits: rights at the system file limit on {name} (SO_PASSPIDFD={pass_pidfd}) ... ok"
+        );
     }
 
     fn path(text: &str) -> KernelPath {

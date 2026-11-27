@@ -1,5 +1,6 @@
 #![expect(clippy::unreachable, reason = "unexpected fixture completion fails the test")]
 
+use std::os::windows::fs::FileExt as _;
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, AsRawSocket as _, FromRawSocket as _, OwnedSocket,
 };
@@ -104,6 +105,26 @@ fn event() -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(raw) }
 }
 
+struct FileRange(File);
+
+// SAFETY: the fixture writes all bytes in the fixed range before sharing it.
+unsafe impl OpaqueSource for FileRange {
+    fn capacity(&self) -> usize {
+        4
+    }
+}
+
+// SAFETY: the owned file keeps the fixed range live across moves and threads.
+unsafe impl crate::buf::HandleSource for FileRange {
+    fn descriptor(&self) -> BorrowedDescriptor<'_> {
+        self.0.as_handle()
+    }
+
+    fn offset(&self) -> u64 {
+        2
+    }
+}
+
 fn receive_events(peer: OwnedSocket) {
     Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
         assert_eq!(engine.active_backends(), IOCP);
@@ -124,6 +145,22 @@ fn receive_events(peer: OwnedSocket) {
             // SAFETY: the parent transferred an event whose ownership is now here.
             assert_ne!(unsafe { SetEvent(handle.as_raw_handle()) }, 0);
         }
+
+        // SAFETY: the same trusted parent now sends one fresh file handle.
+        let receive = unsafe { WinHandleReceive::new(target.into(), buf) };
+        let _ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive range");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = done.done else { unreachable!("handle buffer") };
+        let Some(HandleReceipt::Message { marker: b'r', handles }) = buf.take() else {
+            unreachable!("parent's file range");
+        };
+        let [OwnedDescriptor::Handle(file)] = handles.into_array().expect("one file") else {
+            unreachable!("file handle");
+        };
+        let mut bytes = [0; 4];
+        assert_eq!(File::from(file).seek_read(&mut bytes, 2).expect("read range"), 4);
+        assert_eq!(&bytes, b"cdef");
     })
     .expect("child engine");
 }
@@ -185,6 +222,21 @@ fn iocp_handle_messages_transfer_to_a_separate_process() {
             let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), 8_000) };
             assert_eq!(wait, WAIT_OBJECT_0);
         }
+
+        let source = FileRange(scratch_file_with_flags("handle-range", 0));
+        assert_eq!(source.0.seek_write(b"abcdef", 0).expect("populate range"), 6);
+        let (op, range) = SyscallOp::send_handle_range_to_process(
+            target.into(),
+            child.as_handle(),
+            b'r',
+            &source,
+        )
+        .expect("build range transfer");
+        assert_eq!(range, (2, 4));
+        let _ticket = engine.submit(op).expect("send range");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        core::assert_matches!(done.done, Done::SendHandles(handles) if handles.len() == 1);
     })
     .expect("parent engine");
     assert!(child.wait().expect("child exit").success());
@@ -232,4 +284,132 @@ fn iocp_handle_receive_cancels_and_rejects_a_partial_frame() {
         assert!(engine.reap().is_none());
     })
     .expect("engine");
+}
+
+fn receive_socket(peer: OwnedSocket, destination: &str) {
+    use std::os::windows::io::AsSocket as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    let (peer, buf) = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let target = engine.register(peer).expect("register transport");
+        // SAFETY: the private, framed connection is to the trusted parent.
+        let receive = unsafe { WinHandleReceive::with_sockets(target.into(), HandleBuf::new()) };
+        let refused =
+            engine.submit(SyscallOp::RecvHandles { receive }).expect_err("Q14 defaults off");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::RecvHandles { receive } = refused.op else { unreachable!("receive vouch") };
+        let peer = engine.unregister(target).expect("untouched transport");
+        (peer, receive.buf)
+    })
+    .expect("default engine");
+
+    let config = config(IOCP).with_quirks(Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let target = engine.register(peer).expect("register transport");
+        // SAFETY: the parent sends fresh ordinary handles and unmodified
+        // provider records for this process on this framed connection.
+        let receive = unsafe { WinHandleReceive::with_sockets(target.into(), buf) };
+        let _ticket = engine.submit(SyscallOp::RecvHandles { receive }).expect("receive");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        let Done::RecvHandles(mut buf) = done.done else { unreachable!("receive buffer") };
+        let Some(HandleReceipt::Message { marker: b's', handles }) = buf.take() else {
+            unreachable!("parent's framed socket");
+        };
+        let [OwnedDescriptor::Socket(socket), OwnedDescriptor::Handle(event)] =
+            handles.into_array().expect("one socket and one event")
+        else {
+            unreachable!("mixed frame preserves source order");
+        };
+        let mut flags = 0;
+        let raw = crate::sys::windows::socket_as_handle(socket.as_socket()).as_raw_handle();
+        // SAFETY: the received socket and the output word are live.
+        let observed = unsafe { GetHandleInformation(raw, &raw mut flags) };
+        assert_ne!(observed, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        let socket = std::net::UdpSocket::from(socket);
+        assert_eq!(socket.send_to(b"provider", destination).expect("socket works"), 8);
+        // SAFETY: the parent sent this owned event.
+        let signaled = unsafe { SetEvent(event.as_raw_handle()) };
+        assert_ne!(signaled, 0);
+    })
+    .expect("opted-in engine");
+}
+
+#[test]
+fn iocp_socket_transfer_requires_q14_and_preserves_mixed_order() {
+    const CHILD: &str = "CHARON_TEST_WIN_SOCKET_CHILD";
+    const DESTINATION: &str = "CHARON_TEST_WIN_SOCKET_DESTINATION";
+    const NAME: &str = "engine::windows_tests::handle_messages::iocp_socket_transfer_requires_q14_and_preserves_mixed_order";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let destination = std::env::var(DESTINATION).expect("parent UDP destination");
+        receive_socket(connect_client(&unix_address(Path::new(&path))), &destination);
+        return;
+    }
+
+    let destination = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP destination");
+    destination.set_read_timeout(Some(Duration::from_secs(8))).expect("receive timeout");
+    let address = destination.local_addr().expect("UDP address");
+    let outgoing = std::net::UdpSocket::bind("127.0.0.1:0").expect("source socket");
+    let source_address = outgoing.local_addr().expect("source address");
+    let originals = [OwnedDescriptor::from(outgoing), OwnedDescriptor::Handle(event())]
+        .into_iter()
+        .collect::<HandleList>();
+    let path = SocketPath(ntfs().join(format!("charon-socket-{}.sock", std::process::id())));
+    let listener = bind_listener(&unix_address(&path.0));
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", NAME])
+        .env(CHILD, &path.0)
+        .env(DESTINATION, address.to_string())
+        .spawn()
+        .expect("start receiver");
+    let peer = accept_client(&listener);
+
+    let (peer, handles) = Engine::<Heap>::scope(&PCB, &config(IOCP), |engine| {
+        let target = engine.register(peer).expect("register transport");
+        let refused = engine
+            .submit(SyscallOp::SendHandles {
+                target: target.into(),
+                marker: b's',
+                handles: Box::new(originals),
+                process: child.as_handle(),
+            })
+            .expect_err("Q14 defaults off");
+        assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+        let SyscallOp::SendHandles { handles, .. } = refused.op else {
+            unreachable!("source list")
+        };
+        (engine.unregister(target).expect("untouched transport"), handles)
+    })
+    .expect("default engine");
+
+    let config = config(IOCP).with_quirks(Quirks::WINDOWS_SOCKET_TRANSFER_MAY_LEAK);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        let target = engine.register(peer).expect("register transport");
+        let _ticket = engine
+            .submit(SyscallOp::SendHandles {
+                target: target.into(),
+                marker: b's',
+                handles,
+                process: child.as_handle(),
+            })
+            .expect("send");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(1));
+        let Done::SendHandles(handles) = done.done else { unreachable!("originals") };
+        let [OwnedDescriptor::Socket(_), OwnedDescriptor::Handle(event)] =
+            handles.into_array().expect("original order")
+        else {
+            unreachable!("source order");
+        };
+        // SAFETY: the fixture owns its event for this bounded wait.
+        let observed = unsafe { WaitForSingleObject(event.as_raw_handle(), 8_000) };
+        assert_eq!(observed, WAIT_OBJECT_0);
+        let mut bytes = [0; 16];
+        let (count, from) = destination.recv_from(&mut bytes).expect("transferred socket sent");
+        assert_eq!(bytes.get(..count), Some(b"provider".as_slice()));
+        assert_eq!(from, source_address);
+    })
+    .expect("opted-in engine");
+    assert!(child.wait().expect("child exit").success());
 }

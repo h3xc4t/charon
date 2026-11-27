@@ -221,6 +221,12 @@ bitflags! {
         /// the receipt is truncated and every delivered descriptor closed.
         /// No effect on other systems, which receive atomically.
         const RECV_HANDLES_LATE_CLOEXEC = 1 << 11;
+
+        /// **Q14, Winsock socket transfer.** Winsock can create an
+        /// inheritable socket in the receiver before it adopts the copy.
+        /// A failed transfer can strand the copy until that process exits.
+        /// No effect on ordinary handles or other systems.
+        const WINDOWS_SOCKET_TRANSFER_MAY_LEAK = 1 << 12;
     }
 }
 
