@@ -2097,22 +2097,22 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 SyscallOp::Send { target: t, buf }
             }
             Self::RecvMsg { target, bufs, control } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::RecvMsg { target, bufs, control });
                 };
-                SyscallOp::RecvMsg { target, bufs, control }
+                SyscallOp::RecvMsg { target: t, bufs, control }
             }
             Self::SendMsg { target, bufs, destination, packet_info } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsg { target, bufs, destination, packet_info });
                 };
-                SyscallOp::SendMsg { target, bufs, destination, packet_info }
+                SyscallOp::SendMsg { target: t, bufs, destination, packet_info }
             }
             Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
-                let Some(target) = unbranded(target) else {
+                let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
                 };
-                SyscallOp::SendMsgZeroCopy { target, bufs, destination, packet_info }
+                SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
             }
             Self::SendZeroCopy { target, buf } => {
                 let Some(t) = mapped_target(target, &map) else {
