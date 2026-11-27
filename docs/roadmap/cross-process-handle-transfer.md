@@ -31,8 +31,8 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
   Linux io_uring and epoll. A peer's sealed memfd maps into a `ReadOnly`
   view; an unsealed one is refused intact
   (`a_peer_memfd_maps_read_only_only_when_sealed`).
-- [ ] Take a typed `HandleSource` for peer-visible ranges, sending its
-  descriptor with caller-framed `(offset, len)`.
+- [x] Send a Unix descriptor from a typed `HandleSource` and return
+  checked `(offset, len)` for caller framing.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.

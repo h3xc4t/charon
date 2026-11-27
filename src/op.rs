@@ -2054,6 +2054,31 @@ impl<'e, S: KernelSource> SyscallOp<'e, 'static, S> {
 }
 
 impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
+    /// Prepare a Unix descriptor message for a range named by `source`.
+    ///
+    /// The operation owns a copy of the descriptor and returns it on
+    /// completion. The source keeps ownership of its descriptor. Send the
+    /// returned `(offset, len)` through the caller's framing protocol.
+    /// This method checks that the extent fits in `u64`. It grants no CPU
+    /// access to the range and makes no promise about its contents.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if the extent overflows, or the OS error if
+    /// duplicating the descriptor fails.
+    #[cfg(unix)]
+    pub fn send_handle_range(
+        target: TargetDescriptor<'e, 'fd>,
+        marker: u8,
+        source: &(impl crate::buf::HandleSource + ?Sized),
+    ) -> Result<(Self, (u64, u64)), Error> {
+        let offset = source.offset();
+        let invalid_extent = Error::new(ErrorKind::InvalidInput);
+        let len = u64::try_from(source.capacity()).map_err(|_| invalid_extent)?;
+        offset.checked_add(len).ok_or(invalid_extent)?;
+        let handles = core::iter::once(source.descriptor().try_clone_to_owned()?).collect();
+        Ok((Self::SendHandles { target, marker, handles }, (offset, len)))
+    }
+
     /// The same operation under the brand `'b`, if it names nothing of
     /// its engine: no registered descriptor and no reservation's range.
     /// Otherwise hands it back unchanged.

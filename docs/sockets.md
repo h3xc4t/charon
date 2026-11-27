@@ -174,7 +174,7 @@ the receipt.
 `HandleBuf::take` returns the receipt. A truncated message reports the
 marker if present and closes all descriptors delivered with it. An
 empty datagram or end of stream returns `NoMarker` and keeps no
-descriptors. Other routes and `HandleSource`-backed buffers are planned.
+descriptors. Windows routes are planned.
 
 - **Why dedicated `SyscallOpKind`s (`SendHandles`, `RecvHandles`):**
   - Distinct from `Transfer` (intra-process byte movement),
@@ -203,9 +203,11 @@ descriptors. Other routes and `HandleSource`-backed buffers are planned.
 - **Buffer and ownership contract:**
   - Plain `Heap`, anonymous `SlabSlice` and `VmSlice<ReadWrite>` buffers
     have no OS object handle and travel only by copying bytes inside the
-    IPC payload. Zero-copy cross-process buffer sharing takes a
-    `HandleSource` alongside caller-framed `(offset, len)`
-    payload metadata.
+    IPC payload. On Unix, `SyscallOp::send_handle_range` prepares one
+    descriptor message from a borrowed `HandleSource`. It duplicates the
+    descriptor, leaves the source open and returns `(offset, len)` as two
+    `u64` values for caller framing. The peer must validate the extent
+    before mapping.
   - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
     preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
     heap allocation). To view a received memory handle's bytes, the

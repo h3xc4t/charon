@@ -92,6 +92,59 @@ fn sends_rights_over_unix_stream_and_datagram_socket_pairs() {
 }
 
 #[test]
+fn sends_a_typed_handle_range_with_caller_framing() {
+    use crate::buf::HandleSource;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt as _;
+
+    struct FileRange(File);
+
+    // SAFETY: the file contains the range in the fixture and the length
+    // of the range remains fixed for the lifetime of the source.
+    unsafe impl OpaqueSource for FileRange {
+        fn capacity(&self) -> usize {
+            4
+        }
+    }
+
+    // SAFETY: the source owns the file, which covers bytes 2 through 5.
+    // The descriptor and offset stay fixed across moves and threads.
+    unsafe impl HandleSource for FileRange {
+        fn descriptor(&self) -> BorrowedDescriptor<'_> {
+            self.0.as_fd()
+        }
+
+        fn offset(&self) -> u64 {
+            2
+        }
+    }
+
+    each(&ROUTES, |engine| {
+        let (tx, rx) = UnixDatagram::pair().expect("datagram pair");
+        let file = File::from(scratch_file());
+        file.write_all_at(b"abcdef", 0).expect("populate the range");
+        let source = FileRange(file);
+        let (op, (offset, len)) = SyscallOp::send_handle_range(tx.as_fd().into(), b'r', &source)
+            .expect("descriptor copy");
+        assert_eq!((offset, len), (2, 4));
+
+        let _ticket = engine.submit(op).expect("send range");
+        let sent = only(engine);
+        assert_eq!(sent.outcome, TerminalOutcome::Completed(1));
+        drop(sent);
+
+        let (marker, handles) = receive_rights(&rx);
+        assert_eq!(marker, b'r');
+        let [received] = handles.into_array().expect("one descriptor");
+        let mut bytes = [0; 4];
+        File::from(received).read_exact_at(&mut bytes, offset).expect("read range");
+        assert_eq!(&bytes, b"cdef");
+        source.0.read_exact_at(&mut bytes, 0).expect("source is still open");
+        assert_eq!(&bytes, b"abcd");
+    });
+}
+
+#[test]
 fn refuses_a_non_unix_transport_and_returns_the_handles() {
     each(&ROUTES, |engine| {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
