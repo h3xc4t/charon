@@ -328,8 +328,10 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
 `Connect` route and applies its [supported options](options.md#after-creation)
-before success. Native runs cover macOS and FreeBSD; DragonFly and Apple's
-other systems follow their kernel sources and pass cross-target Clippy.
+before success. Native runs cover macOS and FreeBSD. DragonFly and Apple's
+other systems follow their kernel sources; DragonFly and iOS pass
+cross-target Clippy with no new warnings, and tvOS, watchOS and visionOS
+are not compiled.
 
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
