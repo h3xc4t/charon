@@ -20,9 +20,9 @@ Define SendHandles and RecvHandles on the typed message and descriptor ownership
 - [x] Verify the system-wide descriptor limit on a disposable kernel
   (`rights_at_system_file_limit`, Linux 6.1). `SO_PASSPIDFD` at that
   limit needs Linux 6.5 or later and remains unverified.
-- [x] On macOS, add the T1 opt-in for setting `FD_CLOEXEC` after
-  receipt (`Quirks::RECV_HANDLES_LATE_CLOEXEC`, Q13). Cross-checked for
-  macOS; the native macOS run of both settings is pending.
+- [x] On macOS, receive with late `FD_CLOEXEC` under the T1 opt-in
+  `Quirks::RECV_HANDLES_LATE_CLOEXEC` (Q13). The native arm64 handle
+  suite passed in debug and release, including both Q13 settings.
 - [ ] Send and adopt Windows handles and sockets as specified in
   [Windows transport](#windows-transport-planned).
 - [x] Keep peer-writable bytes outside safe CPU views, and test two-process
