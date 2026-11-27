@@ -32,7 +32,8 @@ completion. FreeBSD IPv4 accepts an explicit source address only on a
 wildcard-bound socket and refuses an interface selection before sending.
 Windows requires a registered overlapped UDP socket.
 
-`RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux io_uring,
+`RecvMsg` receives one IPv4 or IPv6 UDP datagram, or one coalesced batch
+(below), through Linux io_uring,
 Linux epoll, FreeBSD kqueue, macOS kqueue or Windows IOCP. It returns
 the source address, the copied bytes across the supplied writable
 segments, and a payload-truncation flag. Select
@@ -42,9 +43,24 @@ The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD) for IPv4 or
 reports the destination only. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
-control buffer can hold one packet-info record. Other controls may fill
-it and cause truncation. The engine rejects Unix datagram sockets
-before reading, so it cannot install queued descriptor rights.
+control buffer holds one packet-info record and, on Linux and Windows,
+one segment-size record. Other controls may fill it and cause truncation.
+The engine rejects Unix datagram sockets before reading, so it cannot
+install queued descriptor rights.
+
+With receive coalescing enabled (`SocketFlags::UDP_GRO` or
+`ConnectFlags::UDP_GRO`: `UDP_GRO` on Linux, `UDP_RECV_MAX_COALESCED_SIZE`
+on Windows), one completion can carry several datagrams of one flow.
+`ReceivedMessage::segments` reports `Single`, `Coalesced(size)` from the
+`UDP_GRO` or `UDP_COALESCED_INFO` record, or `Unknown` when truncated or
+malformed control data may have dropped that record. Linux and Windows
+always supply the control buffer, whatever `ReceiveControl` says, so the
+size is not lost. `ReceivedMessage::datagrams` splits the received bytes
+into datagram ranges, including one empty range for an empty datagram.
+A coalesced receive larger than the buffers sets `payload_truncated`: the
+last range is cut short and later datagrams are discarded, as one
+terminal outcome. Size the buffers for the coalescing limit to avoid it.
+Other systems never coalesce and report `Single`.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can

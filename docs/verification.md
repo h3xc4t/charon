@@ -239,6 +239,13 @@ allocation).
 bytes and advances by its aligned length, even if the final record lacks
 padding.
 
+`datagrams_partition_the_received_bytes` covers `net::Datagrams`. For
+received lengths up to 8 bytes and every segment size, the ranges start
+at zero, are contiguous and end at the received length. Each coalesced
+range has the segment size, except a shorter, nonempty last one. A single
+datagram is exactly one range, including an empty one. Its negative
+control drops the clamp to the segment size.
+
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.
 `windows_handle_frame_bounds_and_unique_ownership` proves that each

@@ -1084,7 +1084,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Receive one IPv4 or IPv6 UDP datagram into the buffers in order.
+    /// Receive one IPv4 or IPv6 UDP datagram, or one coalesced batch when
+    /// UDP receive coalescing is enabled, into the buffers in order.
+    /// [`ReceivedMessage::datagrams`](crate::net::ReceivedMessage::datagrams)
+    /// splits a batch back into its datagrams.
     /// A successful result counts the bytes copied, including zero for
     /// an empty datagram, and reports payload and control truncation separately.
     ///

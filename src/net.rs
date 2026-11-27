@@ -69,7 +69,81 @@ pub struct ReceivedMessage {
     pub payload_truncated: bool,
     /// The control buffer's result, independently of payload truncation.
     pub control: ReceivedControl,
+    /// How the payload divides into datagrams.
+    pub segments: ReceivedSegments,
 }
+
+impl ReceivedMessage {
+    /// The byte range of each datagram in the first `bytes` received
+    /// bytes, in order: one range, possibly empty, for
+    /// [`Single`](ReceivedSegments::Single), and segment-size steps for
+    /// [`Coalesced`](ReceivedSegments::Coalesced), the last possibly
+    /// shorter. When [`payload_truncated`](Self::payload_truncated) is
+    /// set, the last range is a datagram cut short and any later ones were
+    /// discarded. `None` for [`Unknown`](ReceivedSegments::Unknown).
+    #[must_use]
+    pub fn datagrams(&self, bytes: u32) -> Option<Datagrams> {
+        let (size, empty) = match self.segments {
+            ReceivedSegments::Single => (bytes, bytes == 0),
+            ReceivedSegments::Coalesced(size) => (u32::from(size.get()), false),
+            ReceivedSegments::Unknown => return None,
+        };
+        Some(Datagrams { next: 0, end: bytes, size, empty })
+    }
+}
+
+/// How a received UDP payload divides into datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceivedSegments {
+    /// The payload is one datagram.
+    Single,
+    /// The kernel coalesced consecutive datagrams of one flow, each of
+    /// this size but the last, which may be shorter: `UDP_GRO` on Linux,
+    /// `UDP_COALESCED_INFO` on Windows, both enabled by
+    /// [`SocketFlags::UDP_GRO`](crate::options::SocketFlags::UDP_GRO) or
+    /// [`ConnectFlags::UDP_GRO`](crate::options::ConnectFlags::UDP_GRO).
+    Coalesced(core::num::NonZeroU16),
+    /// The kernel truncated or malformed the control data before a
+    /// segment record could be read, so the boundaries are lost. Only
+    /// Linux and Windows report it, when other control data enabled on
+    /// the socket overflows the engine's control buffer.
+    Unknown,
+}
+
+/// The datagram byte ranges of one receive, from
+/// [`ReceivedMessage::datagrams`].
+#[derive(Debug, Clone)]
+pub struct Datagrams {
+    next: u32,
+    end: u32,
+    size: u32,
+    /// One empty range is still owed: an empty datagram.
+    empty: bool,
+}
+
+impl Iterator for Datagrams {
+    type Item = core::ops::Range<u32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return core::mem::take(&mut self.empty).then_some(self.end..self.end);
+        }
+        let start = self.next;
+        let len = self.end.checked_sub(start)?.min(self.size);
+        self.next = start.checked_add(len)?;
+        Some(start..self.next)
+    }
+}
+
+impl core::iter::FusedIterator for Datagrams {}
+
+#[cfg(kani)]
+#[path = "../tests/kani/portable/net.rs"]
+mod proofs;
+
+#[cfg(test)]
+#[path = "../tests/unit/portable/net.rs"]
+mod portable_tests;
 
 /// Where a socket binds or connects to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -6,7 +6,7 @@ use std::net::UdpSocket;
 use super::*;
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 use crate::net::SendPacketInfo;
-use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo};
+use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo, ReceivedSegments};
 
 const BACKEND: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
@@ -236,6 +236,17 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
         let peer = UdpSocket::bind(local).expect("peer");
         set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO);
         set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL);
+        // Linux sizes its buffer for packet info and a segment size, which
+        // TTL alone would fit beside.
+        #[cfg(target_os = "linux")]
+        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS);
+        // Overflowing control data can hide a segment size where the
+        // kernel coalesces.
+        let segments = if cfg!(target_os = "linux") {
+            ReceivedSegments::Unknown
+        } else {
+            ReceivedSegments::Single
+        };
         for (mode, payload) in
             [(ReceiveControl::PacketInfo, b"x".as_slice()), (ReceiveControl::Ignore, b"")]
         {
@@ -261,6 +272,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
             assert_eq!(bufs.first().expect("buffer").as_slice(), payload);
             assert_eq!(message.source, Some(peer.local_addr().expect("peer address")));
             assert!(!message.payload_truncated);
+            assert_eq!(message.segments, segments);
             match mode {
                 ReceiveControl::PacketInfo => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));
@@ -270,6 +282,107 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
                 }
             }
         }
+    });
+}
+
+/// Coalescing is opportunistic, so this checks the rebuilt datagram
+/// sequence rather than that a segment size arrived.
+#[cfg(target_os = "linux")]
+#[test]
+fn coalesced_receive_splits_back_into_the_sent_datagrams() {
+    each(MESSAGE_BACKENDS, |engine| {
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let socket = UdpSocket::bind(local).expect("receive socket");
+        let payload = send_segmented(&socket, 350);
+
+        let mut datagrams = Vec::new();
+        while datagrams.iter().map(Vec::len).sum::<usize>() < payload.len() {
+            let _ticket = engine
+                .submit(SyscallOp::RecvMsg {
+                    target: socket.as_fd().into(),
+                    bufs: [IoBuf::new(Heap::new(4096))].into_iter().collect(),
+                    control: ReceiveControl::Ignore,
+                })
+                .expect("receive");
+            let done = only(engine);
+            let TerminalOutcome::Completed(bytes) = done.outcome else { panic!("receive outcome") };
+            let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+                panic!("receive completion");
+            };
+            assert!(!message.payload_truncated);
+            let data = bufs.first().expect("buffer").as_slice();
+            for range in message.datagrams(bytes).expect("known boundaries") {
+                let to_usize = |n| usize::try_from(n).expect("offset");
+                let range = to_usize(range.start)..to_usize(range.end);
+                datagrams.push(data.get(range).expect("in bounds").to_vec());
+            }
+        }
+        let expected: Vec<&[u8]> = payload.chunks(100).collect();
+        assert_eq!(datagrams, expected);
+        assert!(engine.reap().is_none());
+    });
+}
+
+/// Enables `UDP_GRO` on `socket` and sends it `len` bytes from a fresh
+/// peer as one `UDP_SEGMENT` send of 100-byte datagrams.
+#[cfg(target_os = "linux")]
+fn send_segmented(socket: &UdpSocket, len: u32) -> Vec<u8> {
+    use std::os::fd::AsRawFd as _;
+
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer");
+    set_control_option(socket, libc::SOL_UDP, libc::UDP_GRO);
+    let size = 100_i32;
+    let option_len = libc::socklen_t::try_from(size_of_val(&size)).expect("option length");
+    // SAFETY: the live UDP socket and integer option value are borrowed for this call.
+    let result = unsafe {
+        libc::setsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw const size).cast(),
+            option_len,
+        )
+    };
+    assert_eq!(result, 0);
+    let payload: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).expect("byte")).collect();
+    let target = socket.local_addr().expect("local address");
+    assert_eq!(peer.send_to(&payload, target).expect("segmented send"), payload.len());
+    payload
+}
+
+/// Loopback keeps a `UDP_SEGMENT` send whole for a `UDP_GRO` receiver, so
+/// a short buffer truncates the batch: the last range is cut short and the
+/// rest of the batch is gone with the same receive.
+#[cfg(target_os = "linux")]
+#[test]
+fn truncated_coalesced_receive_cuts_the_last_datagram_and_drops_the_rest() {
+    each(MESSAGE_BACKENDS, |engine| {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receive socket");
+        let payload = send_segmented(&socket, 350);
+
+        let _ticket = engine
+            .submit(SyscallOp::RecvMsg {
+                target: socket.as_fd().into(),
+                bufs: [IoBuf::new(Heap::new(150))].into_iter().collect(),
+                control: ReceiveControl::Ignore,
+            })
+            .expect("receive");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(150));
+        let Done::RecvMsg { bufs, message: Some(message) } = done.done else {
+            panic!("receive completion");
+        };
+        assert!(message.payload_truncated);
+        let size = core::num::NonZeroU16::new(100).expect("nonzero");
+        assert_eq!(message.segments, ReceivedSegments::Coalesced(size));
+        let ranges: Vec<_> = message.datagrams(150).expect("known boundaries").collect();
+        assert_eq!(ranges, [0..100, 100..150]);
+        assert_eq!(bufs.first().expect("buffer").as_slice(), payload.get(..150).expect("prefix"));
+
+        socket.set_nonblocking(true).expect("nonblocking");
+        let error = socket.recv(&mut [0; 512]).expect_err("batch consumed");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(engine.reap().is_none());
     });
 }
 

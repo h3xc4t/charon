@@ -670,13 +670,15 @@ fn iocp_receives_udp_packet_info_and_truncated_payload() {
 
 #[test]
 fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
-    use crate::net::{ReceiveControl, ReceivedControl};
-    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTTL, IPPROTO_IP};
+    use crate::net::{ReceiveControl, ReceivedControl, ReceivedSegments};
+    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTOS, IP_RECVTTL, IPPROTO_IP};
     each(&POLLERS, |engine| {
         let ip = LOOPBACKS[0];
         let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
         set_udp_receive_option(&socket, IPPROTO_IP, IP_PKTINFO);
         set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTTL);
+        // The buffer fits packet info and a segment size, so TTL alone fits beside.
+        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTOS);
         let target = socket.local_addr().expect("receiver address");
         let id = engine.register(socket).expect("register").id();
         let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
@@ -701,6 +703,7 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             };
             assert_eq!(bufs.first().expect("buffer").as_slice(), payload);
             assert!(!message.payload_truncated);
+            assert_eq!(message.segments, ReceivedSegments::Unknown);
             match mode {
                 ReceiveControl::PacketInfo => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));

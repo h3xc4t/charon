@@ -118,6 +118,9 @@ against the bytes reported by the kernel. It uses the ABI's control data
 offset and alignment for that platform. IOCP decodes the per-slot
 header after the terminal packet and bounds control data by the
 capacity supplied to Winsock.
+On Linux and Windows the control buffer is always supplied so a
+coalesced receive keeps its segment-size record; the decoder reports
+the batch layout in `ReceivedMessage::segments`.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.
