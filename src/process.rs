@@ -28,17 +28,7 @@ use crate::op::SignalSet;
 /// block a signal rejects waits for it, and a second block cannot install
 /// the console handler at all.
 ///
-/// ```
-/// use charon::buf::Heap;
-/// use charon::engine::{Config, Engine};
-/// use charon::process::ProcessControlBlock;
-///
-/// static PCB: ProcessControlBlock = ProcessControlBlock::new();
-///
-/// let capacity = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity())
-///     .expect("engine");
-/// assert!(capacity > 0);
-/// ```
+#[doc = include_str!("../tests/doctest/examples/portable/process/process_control_block.md")]
 #[derive(Debug)]
 pub struct ProcessControlBlock {
     /// The hardware probe, taken once for every engine (`caps`).
@@ -128,20 +118,7 @@ impl ProcessControlBlock {
     /// for as long as they run: start the first engine after
     /// [`block_signals`](Self::block_signals).
     ///
-    /// ```
-    /// use core::num::NonZeroUsize;
-    /// use charon::buf::Heap;
-    /// use charon::engine::{Config, Engine};
-    /// use charon::process::ProcessControlBlock;
-    ///
-    /// const FOUR: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-    /// const JOBS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-    /// static PCB: ProcessControlBlock = ProcessControlBlock::new().with_shared_pool(FOUR, JOBS);
-    ///
-    /// let one = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity());
-    /// let two = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| engine.capacity());
-    /// assert_eq!(one.expect("engine"), two.expect("engine"));
-    /// ```
+    #[doc = include_str!("../tests/doctest/examples/portable/process/with_shared_pool.md")]
     #[must_use]
     pub const fn with_shared_pool(
         mut self,

@@ -1846,84 +1846,9 @@ impl<'env> Primary<'env> {
 }
 
 #[cfg(test)]
-mod tests {
-    use core::ptr::NonNull;
-
-    use super::{MAX_SCATTER_PAGES, RawBuf, scatter_extend};
-
-    #[test]
-    fn scatter_extend_takes_whole_aligned_pages_up_to_the_limit() {
-        const PAGE: usize = 4096;
-        assert_eq!(scatter_extend(PAGE, 0, PAGE, 2 * PAGE), Some(2));
-        assert_eq!(scatter_extend(PAGE, 3, 0, PAGE), Some(4));
-        assert_eq!(
-            scatter_extend(PAGE, MAX_SCATTER_PAGES - 1, PAGE, PAGE),
-            Some(MAX_SCATTER_PAGES)
-        );
-        // Negative controls: a sector-aligned address, a partial page, the
-        // limit passed, a zero page size.
-        assert_eq!(scatter_extend(PAGE, 0, 512, PAGE), None);
-        assert_eq!(scatter_extend(PAGE, 0, PAGE, PAGE + 512), None);
-        assert_eq!(scatter_extend(PAGE, MAX_SCATTER_PAGES, PAGE, PAGE), None);
-        assert_eq!(scatter_extend(PAGE, usize::MAX, PAGE, PAGE), None);
-        assert_eq!(scatter_extend(0, 0, PAGE, PAGE), None);
-    }
-
-    #[test]
-    fn raw_buf_subrange_checks_bounds_and_offsets_pointer() {
-        let mut bytes = [10_u8, 20, 30, 40];
-        let Some(ptr) = NonNull::new(bytes.as_mut_ptr()) else {
-            panic!("non-null slice");
-        };
-        let raw = RawBuf::new(ptr, bytes.len());
-        let Some(mid) = raw.subrange(1, 2) else {
-            panic!("subrange in bounds");
-        };
-        assert_eq!(mid.len, 2);
-        // SAFETY: `mid` lies within `bytes` for 2 bytes.
-        let slice = unsafe {
-            core::slice::from_raw_parts(mid.ptr.as_ptr(), crate::num::usize_from(mid.len))
-        };
-        assert_eq!(slice, &[20, 30]);
-
-        let Some(empty_end) = raw.subrange(4, 0) else {
-            panic!("empty tail subrange in bounds");
-        };
-        assert_eq!(empty_end.len, 0);
-        assert!(raw.subrange(3, 2).is_none());
-        assert!(raw.subrange(u32::MAX, 1).is_none());
-    }
-}
+#[path = "../../tests/unit/portable/sys.rs"]
+mod tests;
 
 #[cfg(kani)]
-mod proofs {
-    use super::{MAX_SCATTER_PAGES, scatter_extend};
-
-    /// Whatever `scatter_extend` accepts is whole pages at a page boundary
-    /// and keeps the list within [`MAX_SCATTER_PAGES`]; it adds exactly the
-    /// member's pages; and it accepts every such member (no false refusal).
-    /// Any address, length and starting count; page sizes are the powers of
-    /// two up to 64 KiB (every page size the targets use), which keeps the
-    /// solver's division by a symbolic page tractable.
-    #[kani::proof]
-    fn scatter_extend_accepts_only_whole_pages_within_the_limit() {
-        let shift: u32 = kani::any();
-        kani::assume(shift <= 16);
-        let page = 1_usize << shift;
-        let mask = page - 1;
-        let so_far: usize = kani::any();
-        let addr: usize = kani::any();
-        let len: usize = kani::any();
-        let fits = addr & mask == 0
-            && len & mask == 0
-            && so_far <= MAX_SCATTER_PAGES
-            && (len >> shift) <= MAX_SCATTER_PAGES - so_far;
-        match scatter_extend(page, so_far, addr, len) {
-            Some(total) => {
-                assert!(fits);
-                assert!(total == so_far + (len >> shift));
-            }
-            None => assert!(!fits),
-        }
-    }
-}
+#[path = "../../tests/kani/portable/sys.rs"]
+mod proofs;

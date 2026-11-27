@@ -38,7 +38,7 @@ outside the repository.
    `git bundle create charon.bundle <branch>`; in the guest,
    `git clone -b <branch> charon.bundle charon`.
 7. Run the suite once per filesystem and profile. `TMPDIR` picks the
-   filesystem; `tests/limits.rs` detects UFS from it:
+   filesystem; `tests/process/portable/limits.rs` detects UFS from it:
 
    ```sh
    for fs in /ufs/tmp /zfs-tmp; do

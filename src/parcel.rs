@@ -18,45 +18,19 @@
 //! for less than `'static`, and whose buffer may leave its engine
 //! ([`Portable`]: a [`Heap`] buffer, not a slab's):
 //!
-//! ```compile_fail,E0277
-//! # use charon::{engine::Engine, op::SyscallOp, slab::SlabSlice};
-//! fn send<'s>(engine: &Engine<'_, SlabSlice<'s>>, op: SyscallOp<'_, 'static, SlabSlice<'s>>) {
-//!     engine.detach_op(op).ok();
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/parcel/overview.md")]
 //!
 //! The portable sources are sealed:
 //!
-//! ```compile_fail,E0277
-//! # use charon::buf::{Heap, KernelSource};
-//! struct Mine(Heap);
-//! impl charon::parcel::Portable for Mine {}
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/parcel/overview_2.md")]
 //!
 //! The parcels are a closed set, sealed:
 //!
-//! ```compile_fail,E0277
-//! struct Mine;
-//! impl charon::parcel::Parcel for Mine {}
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/parcel/overview_3.md")]
 //!
 //! A parcel is no engine's, so it carries no id:
 //!
-//! ```compile_fail,E0521
-//! # use charon::{buf::Heap, engine::{Config, Engine}, process::ProcessControlBlock};
-//! # use charon::resource::Seekable;
-//! static PCB: ProcessControlBlock = ProcessControlBlock::new();
-//! let config = Config::default();
-//! Engine::<Heap>::scope(&PCB, &config, |outer| {
-//!     let file = std::fs::File::open("/dev/null").unwrap();
-//!     let id = outer.register_as::<Seekable>(file).unwrap();
-//!     Engine::<Heap>::scope(&PCB, &config, |inner| {
-//!         inner.detach(&PCB, id).ok(); // `id` is branded with `outer`
-//!     })
-//!     .ok();
-//! })
-//! .ok();
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/parcel/overview_4.md")]
 
 use core::marker::PhantomData;
 

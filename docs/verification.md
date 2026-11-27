@@ -2,7 +2,30 @@
 
 Where charon uses formal verification, why the tool is Kani, and how to
 write and run proofs. The ladder it sits on is in `AGENTS.md` §1; the
-summary of all verification is in `docs/architecture.md`, "Verification".
+[architecture verification section](architecture.md#layers-and-verification) summarizes the checks.
+
+## Test layout
+
+The first directory under [`tests/`](../tests/) identifies how to run the code.
+The next identifies its platform. Use `portable` for shared cases, `unix` or
+`kqueue` for shared OS families, and the OS name for native-only cases.
+
+| Directory | Contents | Entry point |
+|---|---|---|
+| `unit/` | In-process checks of Rust data and logic | `cargo test --lib` |
+| `kernel/` | Tests that exercise real backend and OS behavior | `cargo test --lib` on the target OS |
+| `integration/` | Public API checks compiled as separate Cargo test targets | `cargo test --test <target>` |
+| `process/` | Executables that change process-wide state such as resource limits or signal dispositions | `cargo test --test <target>` |
+| `doctest/` | Rustdoc examples and compile-fail fixtures, grouped by outcome before platform | `cargo +nightly test --doc` |
+| `kani/` | Proof harnesses | `cargo kani --lib` |
+| `loom/` | Concurrency models | The loom command in [AGENTS.md](../AGENTS.md) |
+| `support/` | Fixtures used by test modules | Compiled with the tests that use them |
+
+Keep the gated module declaration with the code under test. A `#[path]`
+attribute points to the test file and gives it normal child-module access
+to private implementation details. Include doctest Markdown at its Rustdoc
+item with `#[doc = include_str!(...)]` so the example renders there and runs
+with the documented platform and error-code requirements.
 
 ## What charon needs from it
 
@@ -63,8 +86,8 @@ before relying on a detail.
 **Kani** is the only candidate that meets all five requirements. It checks
 the code that ships, including `unsafe` code; a failure prints the
 violated assertion and, with `--concrete-playback`, a unit test that
-reproduces it; harnesses sit in a `#[cfg(kani)]` module next to the code
-and add nothing to `Cargo.toml` beyond one `check-cfg` entry. It is
+reproduces it. Harnesses are gated by `#[cfg(kani)]` and use the existing
+`check-cfg` entry in `Cargo.toml`. It is
 developed at AWS and used in the effort to verify Rust's standard library.
 
 Its limits decide where proofs go:
@@ -103,17 +126,8 @@ unsafe modules, which are where proofs pay most.
 
 ## What is proven
 
-Run with `cargo kani --lib`: 77 harnesses on the development machine
-(x86-64 Linux): two in `bounce.rs`, six in `graph.rs` (`#[kani::unwind(8)]`
-covering the six rewrite rules and vectored outcome splits), six in `graph/steps.rs`, twelve in `graph/repeat.rs`,
-one in `direct.rs`, one in `cpu.rs`, two in `stream.rs`,
-and 47 across the remaining modules (`cookie`, `num`, `slots`, `path`, `caps`,
-`options`, `slab`, `vm`, `sys`, `sys::console`, `sys::fcntl`, `sys::maps`,
-`sys::modes`, `sys::signal`, `sys::uring`).
-
-On Apple Silicon, `cargo kani --lib` verified all 72 harnesses compiled
-on the branch rebased onto main at `95910fc`. The two eBPF map validation
-harnesses compile alongside their Linux-only implementation.
+The module column names the implementation under proof. Run
+`cargo kani list` on the target to list selected harnesses.
 
 | Module | Harness | Property |
 |---|---|---|
@@ -211,9 +225,8 @@ and provider provenance.
 
 ## Writing a proof
 
-- Put harnesses in a `#[cfg(kani)] mod proofs` at the end of the module, so
-  they can see private fields. Normal builds never compile them; clippy
-  does not lint them.
+- Put harnesses in `tests/kani/<platform>/` and declare them as a gated
+  `mod proofs` in the module under test. Normal builds and Clippy omit them.
 - Name a harness after the property, as a sentence (`granules_fit_the_mapping`),
   and write the property in its doc comment.
 - Constrain inputs with `kani::assume` to the states the code can reach,

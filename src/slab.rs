@@ -16,18 +16,7 @@
 //! The registration borrows the slab for as long as the engine's slices
 //! do, so a slab cannot be dropped while it is registered:
 //!
-//! ```compile_fail,E0597
-//! use charon::engine::{Config, Engine};
-//! use charon::process::ProcessControlBlock;
-//! use charon::slab::{GranuleOrder, PageSize, Slab, SlabSlice};
-//!
-//! let pcb = ProcessControlBlock::new();
-//! let order = GranuleOrder::new(12).unwrap();
-//! let _ = Engine::<SlabSlice<'_>>::scope(&pcb, &Config::default(), |engine| {
-//!     let slab = Slab::new(order, 4, PageSize::Base).unwrap();
-//!     let _ = engine.register_slab(&slab);
-//! }); // `slab` dropped inside the scope, while the engine may still use it
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/slab/overview.md")]
 #![allow(
     unsafe_code,
     reason = "MemorySource for slab slices, and unmapping the slab; every block carries a SAFETY comment"
@@ -323,145 +312,10 @@ unsafe impl CpuAccessible for SlabSlice<'_> {}
 unsafe impl CpuWritable for SlabSlice<'_> {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::buf::IoBuf;
-
-    fn slab(count: u32) -> Slab {
-        Slab::new(GranuleOrder::new(12).unwrap(), count, PageSize::Base).unwrap()
-    }
-
-    /// The CPU may load and store a slab's slices, so a copy may use one
-    /// at either end.
-    #[test]
-    fn slices_allow_cpu_loads_and_stores() {
-        assert_eq!(slab(1).take().unwrap().cpu_view(), CpuView::ReadWrite);
-    }
-
-    #[test]
-    fn slices_are_disjoint_granules() {
-        let slab = slab(3);
-        let (a, b, c) = (slab.take().unwrap(), slab.take().unwrap(), slab.take().unwrap());
-        assert!(slab.take().is_none(), "all three granules are out");
-        let mut addresses = [a.as_ptr(), b.as_ptr(), c.as_ptr()].map(|p| p.as_ptr().addr());
-        addresses.sort_unstable();
-        assert!(addresses.array_windows().all(|&[low, high]| high - low >= slab.granule()));
-
-        let mut buf = IoBuf::new(a);
-        buf.fill_from(&[7; 4096]);
-        assert!(IoBuf::new(b).capacity_mut().iter().all(|&byte| byte == 0), "untouched");
-        assert_eq!(buf.as_slice(), [7; 4096]);
-        assert_eq!(slab.available(), 1, "`b` was dropped with its buffer");
-        drop((buf, c));
-        assert_eq!(slab.available(), 3);
-    }
-
-    #[test]
-    fn stale_regions_miss() {
-        let slab = slab(1);
-        let first = slab.take().unwrap();
-        let old = first.region();
-        assert!(slab.is_live(old));
-        drop(first);
-        assert!(!slab.is_live(old));
-        let second = slab.take().unwrap();
-        assert_eq!(second.region().index(), old.index(), "the granule is reused");
-        assert_ne!(second.region(), old);
-        assert!(!slab.is_live(old));
-    }
-
-    #[test]
-    fn invalid_sizes_are_rejected() {
-        let order = GranuleOrder::new(12).unwrap();
-        assert_eq!(
-            Slab::new(order, 0, PageSize::Base).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-        // 2^62 bytes: fits a 64-bit `usize` (on 32 bits it overflows and is
-        // `InvalidInput`), but no system maps it; that is an error, not a
-        // panic.
-        // (Miri cannot attempt the mapping at all.)
-        #[cfg(not(miri))]
-        assert!(
-            Slab::new(GranuleOrder::new(GranuleOrder::MAX).unwrap(), u32::MAX, PageSize::Base)
-                .is_err()
-        );
-        assert_eq!(GranuleOrder::new(GranuleOrder::MAX + 1), None);
-    }
-
-    /// Without reserved huge pages, asking for them fails instead of
-    /// quietly mapping base pages.
-    #[test]
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn huge_pages_fail_rather_than_fall_back() {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
-        let reserved = meminfo
-            .lines()
-            .find_map(|line| line.strip_prefix("HugePages_Free:"))
-            .and_then(|count| count.trim().parse::<u64>().ok())
-            .unwrap();
-        let order = GranuleOrder::new(21).unwrap();
-        let slab = Slab::new(order, 1, PageSize::Huge);
-        if reserved == 0 {
-            assert!(slab.is_err(), "no huge page is free");
-        } else if let Ok(slab) = slab {
-            assert_eq!(slab.range().1 % (2 << 20), 0);
-        }
-    }
-
-    #[test]
-    fn a_leaked_slice_keeps_the_mapping() {
-        let slab = slab(1);
-        let (base, _) = slab.range();
-        let _leaked = core::mem::ManuallyDrop::new(slab.take().unwrap());
-        drop(slab);
-        // Still mapped: reading it does not fault (Miri checks the access).
-        // SAFETY: the mapping was deliberately not unmapped.
-        assert_eq!(unsafe { base.as_ptr().read() }, 0);
-    }
-}
+#[path = "../tests/unit/portable/slab.rs"]
+mod tests;
 
 /// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
 #[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    fn any_order() -> GranuleOrder {
-        let order: u8 = kani::any();
-        kani::assume(order <= GranuleOrder::MAX);
-        GranuleOrder(order)
-    }
-
-    fn any_pages() -> PageSize {
-        if kani::any() { PageSize::Base } else { PageSize::Huge }
-    }
-
-    /// Granules are whole powers of two, never zero.
-    #[kani::proof]
-    fn granules_are_powers_of_two() {
-        let bytes = any_order().bytes();
-        assert!(bytes.is_power_of_two());
-    }
-
-    /// Every granule `Slab::take` can hand out lies wholly inside the
-    /// mapping `Slab::new` made, and two granules never overlap.
-    #[kani::proof]
-    fn granules_fit_the_mapping() {
-        let (order, count, pages) = (any_order(), kani::any::<u32>(), any_pages());
-        let Some(mapped) = mapped_len(order, count, pages) else { return };
-        assert_eq!(mapped % pages.bytes(), 0, "the mapping is whole pages");
-        let (first, second): (u32, u32) = (kani::any(), kani::any());
-        kani::assume(first < second && second < count);
-        let start = granule_offset(order, first);
-        let next = granule_offset(order, second);
-        let (Some(start), Some(next)) = (start, next) else {
-            panic!("an in-range granule's offset overflowed");
-        };
-        let end = next.checked_add(order.bytes());
-        assert!(end.is_some_and(|end| end <= mapped), "a granule runs past the mapping");
-        assert!(
-            start.checked_add(order.bytes()).is_some_and(|end| end <= next),
-            "granules overlap"
-        );
-    }
-}
+#[path = "../tests/kani/portable/slab.rs"]
+mod proofs;

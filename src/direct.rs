@@ -17,30 +17,11 @@ use crate::num::u64_from_usize;
 /// `offset_align`, and `len_align`), plus `max_io_bytes` when reported by the
 /// kernel or device.
 ///
-/// ```
-/// use core::num::NonZeroUsize;
-/// use charon::direct::DirectAlign;
-///
-/// let align = DirectAlign::from_usize(4096, 512, 512).unwrap();
-/// assert_eq!(align.mem_align().get(), 4096);
-/// assert_eq!(align.offset_align().get(), 512);
-/// assert_eq!(align.len_align().get(), 512);
-/// ```
+#[doc = include_str!("../tests/doctest/examples/portable/direct/direct_align.md")]
 ///
 /// Private fields keep callers from bypassing the power-of-two check:
 ///
-/// ```compile_fail,E0451
-/// use core::num::NonZeroUsize;
-/// use charon::direct::DirectAlign;
-///
-/// let three = NonZeroUsize::new(3).unwrap();
-/// let _bad = DirectAlign {
-///     mem_align: three,
-///     offset_align: three,
-///     len_align: three,
-///     max_io_bytes: None,
-/// };
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/direct/direct_align.md")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DirectAlign {
     mem_align: NonZeroUsize,
@@ -173,131 +154,9 @@ impl DirectAlign {
 }
 
 #[cfg(test)]
-mod tests {
-    use core::num::NonZeroUsize;
-
-    use super::*;
-
-    fn align_4k_512() -> DirectAlign {
-        DirectAlign::from_usize(4096, 512, 512).expect("valid power-of-two alignments")
-    }
-
-    #[test]
-    fn rejects_zero_and_non_power_of_two_alignments() {
-        assert_eq!(DirectAlign::from_usize(0, 512, 512), Err(ErrorKind::InvalidInput));
-        assert_eq!(DirectAlign::from_usize(4096, 0, 512), Err(ErrorKind::InvalidInput));
-        assert_eq!(DirectAlign::from_usize(4096, 512, 0), Err(ErrorKind::InvalidInput));
-
-        assert_eq!(DirectAlign::from_usize(3, 512, 512), Err(ErrorKind::InvalidInput));
-        assert_eq!(DirectAlign::from_usize(4096, 513, 512), Err(ErrorKind::InvalidInput));
-        assert_eq!(DirectAlign::from_usize(4096, 512, 1000), Err(ErrorKind::InvalidInput));
-
-        let three = NonZeroUsize::new(3).expect("non-zero");
-        let four_k = NonZeroUsize::new(4096).expect("non-zero");
-        assert_eq!(DirectAlign::new(three, four_k, four_k), Err(ErrorKind::InvalidInput));
-    }
-
-    #[test]
-    fn accepts_exact_and_multiple_alignments() {
-        let align = align_4k_512();
-        let aligned_ptr = core::ptr::without_provenance::<u8>(8192);
-        assert_eq!(align.check_single(aligned_ptr, 1024, 1536), Ok(()));
-    }
-
-    #[test]
-    fn rejects_unaligned_ptr_offset_and_len() {
-        let align = align_4k_512();
-        let aligned_ptr = core::ptr::without_provenance::<u8>(4096);
-        let unaligned_ptr = core::ptr::without_provenance::<u8>(4096 + 8);
-
-        assert_eq!(align.check_single(unaligned_ptr, 512, 0), Err(ErrorKind::InvalidInput));
-        assert_eq!(align.check_single(aligned_ptr, 512, 1), Err(ErrorKind::InvalidInput));
-        assert_eq!(align.check_single(aligned_ptr, 511, 0), Err(ErrorKind::InvalidInput));
-    }
-
-    #[test]
-    fn zero_len_still_enforces_pointer_and_offset_alignment() {
-        let align = align_4k_512();
-        let aligned_ptr = core::ptr::without_provenance::<u8>(4096);
-        let dangling_one = core::ptr::without_provenance::<u8>(1);
-
-        assert_eq!(align.check_single(aligned_ptr, 0, 512), Ok(()));
-        assert_eq!(align.check_single(dangling_one, 0, 512), Err(ErrorKind::InvalidInput));
-        assert_eq!(align.check_single(aligned_ptr, 0, 511), Err(ErrorKind::InvalidInput));
-    }
-
-    #[test]
-    fn enforces_optional_max_io_bytes() {
-        let max = NonZeroUsize::new(4096).expect("non-zero");
-        let align = align_4k_512().with_max_io_bytes(Some(max));
-        let aligned_ptr = core::ptr::without_provenance::<u8>(4096);
-
-        assert_eq!(align.max_io_bytes(), Some(max));
-        assert_eq!(align.check_single(aligned_ptr, 0, 0), Ok(()));
-        assert_eq!(align.check_single(aligned_ptr, 4096, 0), Ok(()));
-        assert_eq!(align.check_single(aligned_ptr, 4096 + 512, 0), Err(ErrorKind::InvalidInput));
-    }
-}
+#[path = "../tests/unit/portable/direct.rs"]
+mod tests;
 
 #[cfg(kani)]
-mod proofs {
-    use core::num::NonZeroUsize;
-
-    use super::*;
-
-    #[kani::proof]
-    fn direct_alignment_enforces_mem_offset_and_len() {
-        let mem_shift: u32 = kani::any();
-        let offset_shift: u32 = kani::any();
-        let len_shift: u32 = kani::any();
-        kani::assume(mem_shift <= 16);
-        kani::assume(offset_shift <= 16);
-        kani::assume(len_shift <= 16);
-
-        let Some(mem_align) = NonZeroUsize::new(1_usize << mem_shift) else {
-            unreachable!();
-        };
-        let Some(offset_align) = NonZeroUsize::new(1_usize << offset_shift) else {
-            unreachable!();
-        };
-        let Some(len_align) = NonZeroUsize::new(1_usize << len_shift) else {
-            unreachable!();
-        };
-
-        let Ok(mut align) = DirectAlign::new(mem_align, offset_align, len_align) else {
-            unreachable!("every 1usize << shift is a power of two");
-        };
-
-        let has_max: bool = kani::any();
-        let max_raw: usize = kani::any();
-        kani::assume(max_raw > 0);
-        let max_io = if has_max { NonZeroUsize::new(max_raw) } else { None };
-        align = align.with_max_io_bytes(max_io);
-
-        let addr: usize = kani::any();
-        let len: usize = kani::any();
-        let offset: u64 = kani::any();
-
-        let ptr = core::ptr::without_provenance::<u8>(addr);
-        let res = align.check_single(ptr, len, offset);
-
-        let mem_ok = (addr % mem_align.get()) == 0;
-        let len_ok = (len % len_align.get()) == 0;
-        let max_ok = match max_io {
-            Some(max) => len <= max.get(),
-            None => true,
-        };
-        let off_ok = (offset % u64_from_usize(offset_align.get())) == 0;
-        let expected_ok = mem_ok && len_ok && max_ok && off_ok;
-
-        assert_eq!(res.is_ok(), expected_ok);
-        if let Err(kind) = res {
-            assert_eq!(kind, ErrorKind::InvalidInput);
-        }
-
-        // Non-power-of-two or zero alignments are rejected by construction.
-        let bad: usize = kani::any();
-        kani::assume(bad == 0 || !bad.is_power_of_two());
-        assert!(DirectAlign::from_usize(bad, offset_align.get(), len_align.get()).is_err());
-    }
-}
+#[path = "../tests/kani/portable/direct.rs"]
+mod proofs;

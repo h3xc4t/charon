@@ -15,51 +15,19 @@
 //!
 //! An id from another engine does not compile:
 //!
-//! ```compile_fail,E0521
-//! # use charon::{buf::Heap, engine::{Config, Engine}, process::ProcessControlBlock};
-//! static PCB: ProcessControlBlock = ProcessControlBlock::new();
-//! let config = Config::default();
-//! Engine::<Heap>::scope(&PCB, &config, |outer| {
-//!     let file = std::fs::File::open("/dev/null").unwrap();
-//!     let id = outer.register(file).unwrap();
-//!     Engine::<Heap>::scope(&PCB, &config, |inner| {
-//!         inner.unregister(id).ok(); // `id` is branded with `outer`
-//!     })
-//!     .ok();
-//! })
-//! .ok();
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/resource/overview.md")]
 //!
 //! Nor does one carried out of its scope:
 //!
-//! ```compile_fail
-//! # use charon::{buf::Heap, engine::{Config, Engine}, process::ProcessControlBlock};
-//! static PCB: ProcessControlBlock = ProcessControlBlock::new();
-//! let id = Engine::<Heap>::scope(&PCB, &Config::default(), |engine| {
-//!     let file = std::fs::File::open("/dev/null").unwrap();
-//!     engine.register(file).unwrap()
-//! });
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/resource/overview_2.md")]
 //!
 //! Only a [`Directory`] may be where a path operation starts:
 //!
-//! ```compile_fail,E0277
-//! use charon::op::DirectoryDescriptor;
-//! use charon::resource::{Registered, Seekable};
-//!
-//! fn start<'e>(file: Registered<'e, Seekable>) -> DirectoryDescriptor<'e, 'static> {
-//!     file.into()
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/resource/overview_3.md")]
 //!
 //! The kinds are sealed:
 //!
-//! ```compile_fail,E0277
-//! enum Mine {}
-//! impl charon::resource::Kind for Mine {
-//!     const KIND: charon::resource::ResourceKind = charon::resource::ResourceKind::Seekable;
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/resource/overview_4.md")]
 
 use core::marker::PhantomData;
 
@@ -234,24 +202,5 @@ impl<'e> From<Resource<'e>> for ResourceId<'e> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kinds_round_trip() {
-        let id = ResourceId::new(3, 7);
-        for kind in ResourceKind::ALL {
-            let resource = Resource::new(id, kind);
-            assert_eq!(resource.kind(), kind);
-            assert_eq!(resource.id(), id);
-        }
-    }
-
-    #[test]
-    fn typed_checks_the_kind() {
-        let resource = Resource::new(ResourceId::new(0, 1), ResourceKind::Directory);
-        assert!(resource.typed::<Directory>().is_some());
-        assert!(resource.typed::<Seekable>().is_none());
-        assert!(resource.typed::<Listener>().is_none());
-    }
-}
+#[path = "../tests/unit/portable/resource.rs"]
+mod tests;

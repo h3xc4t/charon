@@ -54,7 +54,7 @@ When behavior changes, replace superseded text in the same patch, including affe
 Cargo.toml and clippy.toml set policy. Keep warnings at zero. Prefer narrow expect with reason; allow only where generated code or a boundary requires it. Update policy alongside lint changes.
 
 ## 15. Verification
-Test success, refusal, stale IDs, exhaustion, cancellation and teardown on each applicable primary. Pin table changes and transactional failures. Prove pure all-input invariants with Kani and a negative control. Measure optimization claims. Report native execution separately from cross-target checks.
+Test success, refusal, stale IDs, exhaustion, cancellation and teardown on each applicable primary. Pin table changes and transactional failures. Prove pure all-input invariants with Kani and a negative control. Measure optimization claims. Report native execution separately from cross-target checks. Put suites and harnesses under `tests/<type>/<platform>/` per [proofs and test layout](docs/verification.md#test-layout). Keep gated module declarations with their implementation.
 
 ## 16. Git
 Major features branch from main as feature/<slug>. Commit, push, mark ready and merge when requested. Open PRs as drafts. Merge with a merge commit and delete the merged source branch locally and remotely.

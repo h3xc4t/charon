@@ -2232,19 +2232,8 @@ fn fsync(fd: BorrowedFd<'_>, data_only: bool) -> Result<(), Errno> {
 }
 
 #[cfg(all(test, target_os = "macos", not(miri)))]
-#[test]
-fn a_sync_refuses_when_the_drive_flush_is_unavailable() {
-    use rustix::fd::AsFd as _;
-
-    let file = std::fs::File::open("/dev/null").expect("open null device");
-    // devfs accepts a host sync but cannot flush a drive cache.
-    assert_eq!(rustix::fs::fsync(&file), Ok(()));
-    let full_sync = rustix::fs::fcntl_fullfsync(&file);
-    assert!(full_sync.is_err());
-    for data_only in [false, true] {
-        assert_eq!(fsync(file.as_fd(), data_only), full_sync);
-    }
-}
+#[path = "../../tests/kernel/macos/sys/unix/sync.rs"]
+mod sync_tests;
 
 /// Performs a read or write on a descriptor a readiness poller reported
 /// ready, transferring at most `limit` bytes so that the call cannot block.
@@ -2515,182 +2504,12 @@ fn writev_nowait(
     not(miri),
     any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "dragonfly")
 ))]
-mod socket_tests {
-    use super::*;
-    /// The key that counts a socket's registrations names its open file
-    /// description: duplicates share it, another socket, even of another
-    /// family, has its own.
-    #[test]
-    fn socket_keys_name_the_open_file_description() {
-        use rustix::net::{AddressFamily, SocketType};
-        let key = |fd: &std::os::fd::OwnedFd| {
-            socket_key(std::os::fd::AsFd::as_fd(fd), &rustix::fs::fstat(fd).expect("fstat"))
-                .expect("key")
-        };
-        let socket =
-            |family| rustix::net::socket(family, SocketType::STREAM, None).expect("socket");
-        let first = socket(AddressFamily::INET);
-        let duplicate = first.try_clone().expect("dup");
-        assert_eq!(key(&first), key(&duplicate));
-        for other in [socket(AddressFamily::INET), socket(AddressFamily::UNIX)] {
-            assert_ne!(key(&first), key(&other));
-        }
-    }
-}
+#[path = "../../tests/kernel/unix/sys/unix/socket_options.rs"]
+mod socket_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use rustix::fs::{Statx, StatxFlags};
-
-    use super::*;
-
-    /// A buffer holding `statx`, as if the kernel had written it.
-    fn written(statx: Statx) -> MetadataBuf {
-        let buf = MetadataBuf::new();
-        // SAFETY: the buffer is fresh and only this test touches it.
-        unsafe { buf.raw().write(statx) };
-        buf
-    }
-
-    const fn statx(mask: StatxFlags) -> Statx {
-        // SAFETY: `struct statx` is all integers (and integer bit sets), so
-        // all-zero bytes are a valid value.
-        let mut statx: Statx = unsafe { core::mem::zeroed() };
-        statx.stx_mask = mask.bits();
-        statx.stx_mode = 0o100_644;
-        statx.stx_size = 42;
-        statx.stx_mtime.tv_sec = -1;
-        statx.stx_mtime.tv_nsec = 5;
-        statx
-    }
-
-    /// Pins what `reserve_again` relies on (`MAP_FIXED_NOREPLACE`): a hole is reserved again, and a range with anything
-    /// mapped in it, whole or in part, is refused and left as it was.
-    /// A reservation is named after itself where the kernel names
-    /// mappings, and found intact until a granule is unmapped or someone
-    /// else maps there; where it cannot (`CONFIG_ANON_VMA_NAME` unset),
-    /// reserving still works and nothing is ever found intact.
-    #[test]
-    #[cfg(not(miri))]
-    fn reservations_are_named_where_the_kernel_can() {
-        let page = page_size();
-        let base = reserve(3 * page).expect("reserve");
-        let tag = super::super::Tag::of(base);
-        let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
-        let whole = RawRange { ptr: base, len: 3 * page, tag };
-        let middle = RawRange { ptr: at(1), len: page, tag };
-        if !names() {
-            assert!(!intact(whole), "unnamed, nothing is ours");
-            // SAFETY: the test's own reservation; nothing refers to it.
-            unsafe { unmap(base, 3 * page) }.expect("release");
-            return;
-        }
-        assert!(intact(whole) && intact(middle), "named at reserve");
-        let other = RawRange { ptr: base, len: 3 * page, tag: super::super::Tag::of(at(1)) };
-        assert!(!intact(other), "another reservation's name");
-        // SAFETY: as above.
-        unsafe { unmap(middle.ptr, page) }.expect("hole");
-        assert!(!intact(middle) && !intact(whole), "a hole");
-        // SAFETY: as above.
-        assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved);
-        assert!(intact(whole), "named again when reserved again");
-        // SAFETY: as above.
-        unsafe { unmap(base, 3 * page) }.expect("release");
-    }
-
-    #[test]
-    #[cfg(not(miri))]
-    fn reserving_again_replaces_nothing() {
-        use rustix::mm::{MapFlags, ProtFlags};
-        let page = page_size();
-        // Low in the address space: the kernel gives a mapping without
-        // an address the highest free gap that fits, so no other test's
-        // thread maps into a hole here while space above is free (and
-        // 128 GiB fits a 39-bit address space).
-        let low = core::ptr::without_provenance_mut::<core::ffi::c_void>(1 << 37);
-        let flags = MapFlags::PRIVATE | MapFlags::FIXED_NOREPLACE;
-        // SAFETY: `MAP_FIXED_NOREPLACE` replaces nothing.
-        let base = unsafe { rustix::mm::mmap_anonymous(low, 3 * page, ProtFlags::empty(), flags) }
-            .expect("reserve low");
-        let base = NonNull::new(base.cast::<u8>()).expect("mapped");
-        let at = |pages: usize| NonNull::new(base.as_ptr().wrapping_add(pages * page)).expect("in");
-        let tag = super::super::Tag::of(base);
-        let middle = RawRange { ptr: at(1), len: page, tag };
-        // SAFETY: the test's own reservation; nothing refers to it.
-        let intact = unsafe { reserve_again(middle) };
-        assert_eq!(intact, Left::Unknown, "untagged, the reservation's own mapping is anyone's");
-        // SAFETY: as above.
-        unsafe { unmap(middle.ptr, page) }.expect("hole");
-        // SAFETY: as above.
-        assert_eq!(unsafe { reserve_again(middle) }, Left::Reserved, "a hole");
-
-        let access = ProtFlags::READ | ProtFlags::WRITE;
-        let flags = MapFlags::PRIVATE | MapFlags::FIXED;
-        // SAFETY: as above; this stands for someone else's mapping.
-        let foreign =
-            unsafe { rustix::mm::mmap_anonymous(middle.ptr.as_ptr().cast(), page, access, flags) }
-                .expect("foreign");
-        // SAFETY: just mapped readable and writable, one page.
-        unsafe { foreign.cast::<u8>().write(0x77) };
-        // SAFETY: as above.
-        assert_eq!(unsafe { reserve_again(middle) }, Left::Unknown, "mapped");
-        // SAFETY: the first page, the test's own.
-        unsafe { unmap(base, page) }.expect("hole");
-        let both = RawRange { ptr: base, len: 2 * page, tag };
-        // SAFETY: as above.
-        assert_eq!(unsafe { reserve_again(both) }, Left::Unknown, "partly mapped");
-        // SAFETY: still mapped readable: nothing replaced it.
-        assert_eq!(unsafe { foreign.cast::<u8>().read() }, 0x77);
-        // SAFETY: the test's own pages; nothing refers to them now.
-        unsafe { unmap(base, 3 * page) }.expect("release");
-    }
-
-    #[test]
-    fn decodes_only_fields_the_kernel_marked_valid() {
-        let all = written(statx(StatxFlags::BASIC_STATS));
-        // SAFETY: written in full above.
-        let metadata = unsafe { decode_metadata(&all) }.expect("metadata");
-        assert_eq!(metadata.kind, Some(FileKind::File));
-        assert_eq!(metadata.permissions, Some(0o644));
-        assert_eq!(metadata.size, Some(42));
-        assert_eq!(metadata.modified, Some(Timestamp { seconds: -1, nanoseconds: 5 }));
-
-        let some = written(statx(StatxFlags::TYPE));
-        // SAFETY: as above.
-        let metadata = unsafe { decode_metadata(&some) }.expect("metadata");
-        assert_eq!(metadata.kind, Some(FileKind::File));
-        assert_eq!((metadata.permissions, metadata.size, metadata.modified), (None, None, None));
-    }
-
-    #[test]
-    fn rejects_impossible_nanoseconds() {
-        let mut bad = statx(StatxFlags::MTIME);
-        bad.stx_mtime.tv_nsec = 1_000_000_000;
-        let buf = written(bad);
-        // SAFETY: written in full above.
-        let metadata = unsafe { decode_metadata(&buf) }.expect("metadata");
-        assert_eq!(metadata.modified, None);
-    }
-
-    /// `populates` rests on Linux checking the advice before the range: a
-    /// call for zero bytes still refuses an advice it does not know
-    /// (control: an unknown advice), and accepts a known one.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not run madvise")]
-    fn zero_length_advice_is_still_checked() {
-        let address = core::ptr::without_provenance_mut::<libc::c_void>(page_size());
-        // SAFETY: a range of zero bytes covers no memory.
-        let unknown = unsafe { libc::madvise(address, 0, 9999) };
-        let errno = Errno::from_raw_os_error(
-            std::io::Error::last_os_error().raw_os_error().expect("errno"),
-        );
-        assert_eq!((unknown, errno), (-1, Errno::INVAL));
-        // SAFETY: as above.
-        let known = unsafe { libc::madvise(address, 0, libc::MADV_POPULATE_WRITE) };
-        assert_eq!(known, 0, "this kernel has MADV_POPULATE_WRITE (5.14)");
-        assert!(populates());
-    }
-}
+#[path = "../../tests/unit/linux/sys/unix.rs"]
+mod tests;
 
 /// Whether the kernel attaches the upper-layer protocol `name` to a TCP
 /// socket of this process (`"tls"` for `HardwareCaps::KTLS`): `TCP_ULP` on a new,
@@ -2728,72 +2547,13 @@ pub(crate) fn ulp_attaches(name: &[u8]) -> bool {
 }
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
-mod ulp_tests {
-    use super::ulp_attaches;
-
-    /// The probe tells a protocol the kernel has from one it has not: a
-    /// loaded `tls` module answers `ENOTCONN`; a name no module has never
-    /// attaches (negative control).
-    #[test]
-    fn ulp_probe_tells_loaded_from_unknown() {
-        assert!(!ulp_attaches(b"charon-no-such-ulp"));
-        if std::path::Path::new("/sys/module/tls").is_dir() {
-            assert!(ulp_attaches(b"tls"), "tls is loaded, so TCP_ULP must find it");
-        }
-    }
-}
+#[path = "../../tests/kernel/linux/sys/unix/ulp.rs"]
+mod ulp_tests;
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
-mod zero_read_tests {
-    use std::os::fd::AsFd as _;
-
-    use super::super::ZeroRead;
-    use super::zero_read;
-
-    /// Only message sockets read an empty message; a byte stream, a
-    /// `SOCK_SEQPACKET` socket (whose closed peer also reads zero) and a
-    /// pipe end at zero (negative controls).
-    #[test]
-    fn zero_read_tells_message_sockets_from_the_rest() {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-        let (dgram, _peer) = std::os::unix::net::UnixDatagram::pair().expect("unix datagram");
-        assert_eq!(zero_read(dgram.as_fd()), ZeroRead::EmptyMessage);
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
-        assert_eq!(zero_read(udp.as_fd()), ZeroRead::EmptyMessage);
-
-        let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("unix stream");
-        assert_eq!(zero_read(stream.as_fd()), ZeroRead::EndOfStream);
-        let (seq, _peer) =
-            socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)
-                .expect("seqpacket");
-        assert_eq!(zero_read(seq.as_fd()), ZeroRead::EndOfStream);
-        let (read, _write) = rustix::pipe::pipe().expect("pipe");
-        assert_eq!(zero_read(read.as_fd()), ZeroRead::EndOfStream);
-    }
-}
+#[path = "../../tests/kernel/linux/sys/unix/zero_read.rs"]
+mod zero_read_tests;
 
 #[cfg(all(test, kqueue, any(not(target_vendor = "apple"), darwin_msg_nosignal), not(miri)))]
-#[test]
-fn readiness_byte_estimates_do_not_shorten_datagrams() {
-    use rustix::fd::AsFd as _;
-    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-
-    let (tx, rx) = socketpair(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::empty(), None)
-        .expect("datagram pair");
-    let input = b"styx";
-    let mut output = [0; 4];
-    let tx = tx.as_fd();
-    let rx = rx.as_fd();
-    let send = Request::Send {
-        target: Target { descriptor: tx, registered: None },
-        buf: RawBuf::new(NonNull::from_ref(input).cast(), input.len()),
-    };
-    let recv = Request::Recv {
-        target: Target { descriptor: rx, registered: None },
-        buf: RawBuf::new(NonNull::from_mut(&mut output).cast(), output.len()),
-    };
-
-    assert_eq!(perform_ready(&send, tx, Some(1)), Ok(4));
-    assert_eq!(perform_ready(&recv, rx, Some(1)), Ok(4));
-    assert_eq!(&output, input);
-}
+#[path = "../../tests/kernel/kqueue/sys/unix/datagrams.rs"]
+mod datagrams_tests;

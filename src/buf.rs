@@ -18,25 +18,11 @@
 //!
 //! Bytes are reachable only in the states the user owns:
 //!
-//! ```compile_fail,E0599
-//! use charon::buf::{Heap, IoBuf};
-//! use charon::state::{InFlight, Running};
-//!
-//! fn peek(buf: &IoBuf<Heap, InFlight<Running>>) -> &[u8] {
-//!     buf.as_slice() // no accessor while the kernel owns the memory
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview.md")]
 //!
 //! and only an unsubmitted buffer can be filled:
 //!
-//! ```compile_fail,E0599
-//! use charon::buf::{Heap, IoBuf};
-//! use charon::state::Completed;
-//!
-//! fn refill(buf: &mut IoBuf<Heap, Completed>) {
-//!     buf.fill_from(b"again"); // `reset` it first
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview_2.md")]
 //!
 //! The memory behind a buffer makes one of six promises. All start
 //! from the first, then fork: one branch reaches the memory through an
@@ -61,54 +47,14 @@
 //!   changes (a shared file mapping) or that is not backed at all. No
 //!   accessor in any state:
 //!
-//! ```compile_fail,E0599
-//! use core::ptr::NonNull;
-//! use charon::buf::{IoBuf, KernelSource, OpaqueSource};
-//! use charon::state::Completed;
-//!
-//! struct FileWindow(NonNull<u8>, usize);
-//! // SAFETY: (sketch) a shared file mapping this value holds.
-//! unsafe impl KernelSource for FileWindow {
-//!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
-//! }
-//!
-//! // SAFETY: (sketch) as above.
-//! unsafe impl OpaqueSource for FileWindow {
-//!     fn capacity(&self) -> usize { self.1 }
-//! }
-//!
-//! fn peek(buf: &IoBuf<FileWindow, Completed>) -> &[u8] {
-//!     buf.as_slice() // another process may change these bytes
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview_3.md")]
 //!
 //! * [`MemorySource`], above [`KernelSource`]: the memory is mapped,
 //!   initialised and written by nothing else. Memory where plain loads
 //!   are slow or have side effects (write-combined or uncached mappings)
 //!   stops here, with no accessor:
 //!
-//! ```compile_fail,E0599
-//! use core::ptr::NonNull;
-//! use charon::buf::{IoBuf, KernelSource, MemorySource, OpaqueSource};
-//! use charon::state::Completed;
-//!
-//! struct Device(NonNull<u8>, usize);
-//! // SAFETY: (sketch) a mapped, initialised, uncached device window.
-//! unsafe impl KernelSource for Device {
-//!     fn as_ptr(&self) -> NonNull<u8> { self.0 }
-//! }
-//!
-//! // SAFETY: (sketch) as above.
-//! unsafe impl OpaqueSource for Device {
-//!     fn capacity(&self) -> usize { self.1 }
-//! }
-//! // SAFETY: (sketch) as above.
-//! unsafe impl MemorySource for Device {}
-//!
-//! fn peek(buf: &IoBuf<Device, Completed>) -> &[u8] {
-//!     buf.as_slice() // `Device` is not `CpuAccessible`
-//! }
-//! ```
+#![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview_4.md")]
 //!
 //! * [`CpuAccessible`], above [`MemorySource`]: user code may load the
 //!   bytes, through [`IoBuf::as_slice`].
@@ -140,66 +86,19 @@ use crate::state::{
 /// [`KernelSource`]. Descriptor messages can share a [`HandleSource`]
 /// range by descriptor.
 ///
-/// ```
-/// use charon::buf::{Heap, IoBuf, OpaqueSource};
-///
-/// /// Device memory with no mapping in this process.
-/// struct Vram(usize);
-/// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl OpaqueSource for Vram {
-///     fn capacity(&self) -> usize { self.0 }
-/// }
-///
-/// let mut buf = IoBuf::new(Vram(4096));
-/// buf.set_len(512);
-/// let buf = buf.widen::<charon::buffer_set![Heap, Vram], _>();
-/// let Ok(buf) = buf.narrow::<Vram, _>() else { unreachable!() };
-/// assert_eq!((buf.len(), buf.capacity()), (512, 4096));
-/// ```
+#[doc = include_str!("../tests/doctest/examples/portable/buf/opaque_source.md")]
 ///
 /// Its bytes have no accessor:
 ///
-/// ```compile_fail,E0599
-/// use charon::buf::{IoBuf, OpaqueSource};
-///
-/// struct Vram(usize);
-/// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl OpaqueSource for Vram {
-///     fn capacity(&self) -> usize { self.0 }
-/// }
-///
-/// fn peek(buf: &IoBuf<Vram, charon::state::Completed>) -> &[u8] {
-///     buf.as_slice() // there is no address to load from
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/opaque_source.md")]
 ///
 /// and no engine takes it, alone
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::OpaqueSource;
-///
-/// struct Vram(usize);
-/// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl OpaqueSource for Vram {
-///     fn capacity(&self) -> usize { self.0 }
-/// }
-///
-/// fn run(engine: &charon::engine::Engine<'_, Vram>) {}
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/opaque_source_2.md")]
 ///
 /// or in a set:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::{Heap, OpaqueSource};
-///
-/// struct Vram(usize);
-/// // SAFETY: (sketch) the value holds the device allocation.
-/// unsafe impl OpaqueSource for Vram {
-///     fn capacity(&self) -> usize { self.0 }
-/// }
-///
-/// fn run(engine: &charon::engine::Engine<'_, charon::buffer_set![Heap, Vram]>) {}
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/opaque_source_3.md")]
 ///
 /// # Safety
 ///
@@ -347,56 +246,11 @@ pub unsafe trait CpuAccessible: MemorySource {}
 /// Memory mapped read-only (a view of a `memfd` sealed against writes)
 /// is [`CpuAccessible`] without this, so it can be read but not filled:
 ///
-/// ```compile_fail,E0599
-/// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, IoBuf, KernelSource, MemorySource, OpaqueSource};
-/// use charon::state::Unsubmitted;
-///
-/// struct Sealed(NonNull<u8>, usize);
-/// // SAFETY: (sketch) a read-only view of a write-sealed memfd.
-/// unsafe impl KernelSource for Sealed {
-///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for Sealed {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl MemorySource for Sealed {}
-/// // SAFETY: (sketch) as above.
-/// unsafe impl CpuAccessible for Sealed {}
-///
-/// fn refill(buf: &mut IoBuf<Sealed, Unsubmitted>) {
-///     buf.fill_from(b"no"); // the pages are mapped read-only
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/cpu_writable.md")]
 ///
 /// and a set with such a member loses the store accessors too:
 ///
-/// ```compile_fail,E0599
-/// use core::ptr::NonNull;
-/// use charon::buf::{CpuAccessible, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource};
-/// use charon::state::Completed;
-///
-/// struct Sealed(NonNull<u8>, usize);
-/// // SAFETY: (sketch) a read-only view of a write-sealed memfd.
-/// unsafe impl KernelSource for Sealed {
-///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for Sealed {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-/// // SAFETY: (sketch) as above.
-/// unsafe impl MemorySource for Sealed {}
-/// // SAFETY: (sketch) as above.
-/// unsafe impl CpuAccessible for Sealed {}
-///
-/// fn scribble(buf: &mut IoBuf<charon::buffer_set![Heap, Sealed], Completed>) {
-///     let _ = buf.as_slice(); // fine: every member may be read
-///     buf.as_mut_slice().fill(0); // the buffer may be `Sealed`
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/cpu_writable_2.md")]
 ///
 /// # Safety
 ///
@@ -422,54 +276,19 @@ pub unsafe trait CpuWritable: CpuAccessible {}
 /// may still reach the object, for example by mapping the same `memfd`.
 /// Code that adds capacity to offset checks the sum.
 ///
-/// ```
-/// # #[cfg(unix)] {
-/// use std::fs::File;
-/// use std::os::fd::AsFd;
-/// use charon::buf::{HandleSource, IoBuf, OpaqueSource};
-/// use charon::op::BorrowedDescriptor;
-///
-/// /// A window of a file this value keeps open.
-/// struct FileRange { file: File, offset: u64, len: usize }
-/// // SAFETY: (sketch) the value owns the file, so the descriptor stays
-/// // open and names the same file; the range never changes.
-/// unsafe impl OpaqueSource for FileRange {
-///     fn capacity(&self) -> usize { self.len }
-/// }
-/// // SAFETY: as above.
-/// unsafe impl HandleSource for FileRange {
-///     fn descriptor(&self) -> BorrowedDescriptor<'_> { self.file.as_fd() }
-///     fn offset(&self) -> u64 { self.offset }
-/// }
-/// # }
-/// ```
+#[doc = include_str!("../tests/doctest/examples/unix/buf/handle_source.md")]
 ///
 /// It has no address, so no accessor:
 ///
-/// ```compile_fail,E0599
-/// use charon::buf::{HandleSource, IoBuf};
-///
-/// fn peek<F: HandleSource>(buf: &IoBuf<F, charon::state::Completed>) -> &[u8] {
-///     buf.as_slice() // the bytes are in the file, not at an address
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/handle_source.md")]
 ///
 /// and it cannot serve as the engine's addressable buffer source:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::HandleSource;
-///
-/// fn run<F: HandleSource>(engine: &charon::engine::Engine<'_, F>) {}
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/handle_source_2.md")]
 ///
 /// Memory with an address is not reached through a descriptor:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::{HandleSource, Heap};
-///
-/// fn by_descriptor<S: HandleSource>(_: &S) {}
-/// by_descriptor(&Heap::new(8));
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/handle_source_3.md")]
 ///
 /// # Safety
 ///
@@ -573,44 +392,8 @@ impl Drop for Heap {
 }
 
 #[cfg(test)]
-mod heap_aligned_tests {
-    use super::*;
-    use crate::error::ErrorKind;
-
-    #[test]
-    fn aligned_zeroes_memory_and_aligns_pointer() {
-        let heap = Heap::aligned(4096, 4096).expect("valid aligned heap");
-        let mut buf = IoBuf::new(heap);
-        assert_eq!(buf.capacity(), 4096);
-        assert_eq!(buf.len(), 0);
-        assert_eq!(buf.source.as_ptr().addr().get() & 4095, 0);
-        // Zero-initialized memory is readable once filled or sliced.
-        assert_eq!(buf.as_mut_slice(), &[]);
-        buf.fill_from(&vec![0x5a_u8; 4096]);
-        assert_eq!(buf.len(), 4096);
-        assert_eq!(buf.as_slice().as_ptr().addr() & 4095, 0);
-        assert!(buf.as_slice().iter().all(|&b| b == 0x5a));
-    }
-
-    #[test]
-    fn aligned_zero_capacity_retains_alignment_without_allocating() {
-        let mut buf = IoBuf::new(Heap::aligned(0, 4096).expect("empty aligned heap"));
-        assert_eq!(buf.len(), 0);
-        assert_eq!(buf.as_slice().as_ptr().addr(), 4096);
-        assert_eq!(buf.as_slice(), []);
-        assert_eq!(buf.as_mut_slice(), []);
-    }
-
-    #[test]
-    fn aligned_rejects_invalid_align_or_overflow() {
-        assert_eq!(Heap::aligned(4096, 0).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
-        assert_eq!(Heap::aligned(4096, 3).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
-        assert_eq!(
-            Heap::aligned(usize::MAX, 4096).err().map(|e| e.kind()),
-            Some(ErrorKind::InvalidInput)
-        );
-    }
-}
+#[path = "../tests/unit/portable/buf/heap_aligned.rs"]
+mod heap_aligned_tests;
 
 impl fmt::Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -670,92 +453,25 @@ mod sealed {
 /// [`IoBuf::widen`] and leaves with [`IoBuf::narrow`], which gives the
 /// member's own type, and with it every accessor that type has, back.
 ///
-/// ```
-/// use core::ptr::NonNull;
-/// use charon::buf::{
-///     CpuAccessible, CpuWritable, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource,
-/// };
-///
-/// /// Heap memory a pool hands out.
-/// struct Pooled(Heap);
-/// // SAFETY: every answer is the owned `Heap`'s.
-/// unsafe impl KernelSource for Pooled {
-///     fn as_ptr(&self) -> NonNull<u8> { self.0.as_ptr() }
-/// }
-///
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for Pooled {
-///     fn capacity(&self) -> usize { self.0.capacity() }
-/// }
-/// // SAFETY: as above.
-/// unsafe impl MemorySource for Pooled {}
-/// // SAFETY: as above.
-/// unsafe impl CpuAccessible for Pooled {}
-/// // SAFETY: as above.
-/// unsafe impl CpuWritable for Pooled {}
-///
-/// type Buffers = charon::buffer_set![Heap, Pooled];
-///
-/// let mut buf = IoBuf::new(Heap::new(8));
-/// buf.fill_from(b"obol");
-/// let buf = buf.widen::<Buffers, _>();
-/// assert_eq!(buf.as_slice(), b"obol"); // every member is `CpuAccessible`
-/// let Err(buf) = buf.narrow::<Pooled, _>() else { unreachable!() };
-/// let Ok(buf) = buf.narrow::<Heap, _>() else { unreachable!() };
-/// assert_eq!(buf.len(), 4);
-/// ```
+#[doc = include_str!("../tests/doctest/examples/portable/buf/cons.md")]
 ///
 /// A set is a list, not a mathematical set: `[A, B]` and `[B, A]` are
 /// different types, and a type listed twice cannot be narrowed to, since
 /// nothing says which position is meant:
 ///
-/// ```compile_fail,E0283
-/// use charon::buf::{Heap, IoBuf};
-///
-/// type Twice = charon::buffer_set![Heap, Heap];
-///
-/// let buf = IoBuf::new(Heap::new(8)).widen::<Twice, _>();
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/cons.md")]
 ///
 /// A set is only as capable as its weakest member, so one member that is
 /// only a [`KernelSource`] takes the accessors away until the buffer is
 /// narrowed:
 ///
-/// ```compile_fail,E0599
-/// use core::ptr::NonNull;
-/// use charon::buf::{Heap, IoBuf, KernelSource, OpaqueSource};
-/// use charon::state::Completed;
-///
-/// struct FileWindow(NonNull<u8>, usize);
-/// // SAFETY: (sketch) a shared file mapping this value holds.
-/// unsafe impl KernelSource for FileWindow {
-///     fn as_ptr(&self) -> NonNull<u8> { self.0 }
-/// }
-///
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for FileWindow {
-///     fn capacity(&self) -> usize { self.1 }
-/// }
-///
-/// type Buffers = charon::buffer_set![Heap, FileWindow];
-///
-/// fn peek(buf: &IoBuf<Buffers, Completed>) -> &[u8] {
-///     buf.as_slice() // the buffer may be a `FileWindow`
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/cons_2.md")]
 ///
 /// The two branches do not meet: a set of a [`Heap`] and a
 /// [`HandleSource`] is neither a [`KernelSource`] nor a [`HandleSource`],
 /// since the buffer may be either, and only [`OpaqueSource`] is left:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::{HandleSource, Heap};
-///
-/// fn by_descriptor<S: HandleSource>() {}
-/// fn mixed<F: HandleSource>() {
-///     by_descriptor::<charon::buffer_set![Heap, F]>(); // may be a `Heap`
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/cons_3.md")]
 #[derive(Debug)]
 pub enum Cons<H, T> {
     /// A buffer of the first type.
@@ -783,34 +499,7 @@ pub struct There<I>(PhantomData<fn() -> I>);
 /// `I` is inferred from `M` as long as `M` is listed once, so callers
 /// write it as `_`. Sealed: the sets are [`Cons`] lists only.
 ///
-/// ```compile_fail,E0277
-/// use core::ptr::NonNull;
-/// use charon::buf::{
-///     CpuAccessible, CpuWritable, Heap, IoBuf, KernelSource, MemorySource, OpaqueSource,
-/// };
-///
-/// /// Heap memory a pool hands out.
-/// struct Pooled(Heap);
-/// // SAFETY: every answer is the owned `Heap`'s.
-/// unsafe impl KernelSource for Pooled {
-///     fn as_ptr(&self) -> NonNull<u8> { self.0.as_ptr() }
-/// }
-///
-/// // SAFETY: (sketch) as above.
-/// unsafe impl OpaqueSource for Pooled {
-///     fn capacity(&self) -> usize { self.0.capacity() }
-/// }
-/// // SAFETY: as above.
-/// unsafe impl MemorySource for Pooled {}
-/// // SAFETY: as above.
-/// unsafe impl CpuAccessible for Pooled {}
-/// // SAFETY: as above.
-/// unsafe impl CpuWritable for Pooled {}
-///
-/// type Buffers = charon::buffer_set![Pooled];
-///
-/// let buf = IoBuf::new(Heap::new(8)).widen::<Buffers, _>(); // not a member
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/member.md")]
 pub trait Member<M, I>: sealed::Sealed + Sized {
     /// Wraps a member as the set.
     fn inject(member: M) -> Self;
@@ -869,36 +558,16 @@ pub struct ConsIndex<I>(PhantomData<fn() -> I>);
 /// `I` is inferred as `_` when `M` appears once in `Self`. Sealed: only
 /// [`SlabSlice`] itself and [`Cons`] lists satisfying [`Member`] implement it.
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::{Heap, Includes};
-/// use charon::slab::SlabSlice;
-///
-/// fn requires_slab<'a, S: Includes<SlabSlice<'a>, I>, I>() {}
-/// requires_slab::<Heap, _>(); // `Heap` does not include `SlabSlice`
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/includes.md")]
 ///
 /// Custom types cannot implement `Includes` because it is sealed:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::Includes;
-/// use charon::slab::SlabSlice;
-///
-/// struct Custom;
-/// impl<'a> Includes<SlabSlice<'a>, ()> for Custom {}
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/includes_2.md")]
 ///
 /// [`Engine::register_slab`](crate::engine::Engine::register_slab) also
 /// rejects buffer sets that do not contain [`SlabSlice`]:
 ///
-/// ```compile_fail,E0277
-/// use charon::buf::Heap;
-/// use charon::engine::Engine;
-/// use charon::slab::Slab;
-///
-/// fn try_pin(engine: &mut Engine<'_, charon::buffer_set![Heap]>, slab: &Slab) {
-///     let _ = engine.register_slab(slab);
-/// }
-/// ```
+#[doc = include_str!("../tests/doctest/compile-fail/portable/buf/includes_3.md")]
 pub trait Includes<M, I>: sealed::Sealed {}
 
 impl sealed::Sealed for SlabSlice<'_> {}
@@ -1125,14 +794,7 @@ impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
     /// Only where the user owns the buffer: an in-flight one stays the
     /// engine's.
     ///
-    /// ```compile_fail,E0599
-    /// use charon::buf::{Heap, IoBuf};
-    /// use charon::state::{InFlight, Running};
-    ///
-    /// fn take(buf: IoBuf<charon::buffer_set![Heap], InFlight<Running>>) {
-    ///     let _ = buf.narrow::<Heap, _>();
-    /// }
-    /// ```
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/buf/narrow.md")]
     ///
     /// # Errors
     ///
@@ -1283,272 +945,5 @@ impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fill_and_read_back() {
-        let mut buf = IoBuf::new(Heap::new(8));
-        assert!(buf.is_empty());
-        assert_eq!(buf.fill_from(b"0123456789"), 8);
-        assert_eq!(buf.as_slice(), b"01234567");
-        buf.as_mut_slice()[0] = b'x';
-        buf.set_len(3);
-        assert_eq!(buf.as_slice(), b"x12");
-    }
-
-    #[test]
-    fn full_lifecycle_keeps_the_same_memory() {
-        let mut buf = IoBuf::new(Heap::new(16));
-        buf.fill_from(b"charon");
-        let address = buf.as_slice().as_ptr();
-
-        let running = buf.submit();
-        assert_eq!(running.raw_parts().2, 6);
-        let canceling = running.cancel();
-        // SAFETY: no kernel is involved in this test.
-        let done = unsafe { canceling.complete_with_len(4) };
-        assert_eq!(done.as_slice(), b"char");
-
-        let again = done.reset();
-        assert_eq!(again.as_slice().as_ptr(), address);
-        drop(again.into_source());
-    }
-
-    #[test]
-    fn zero_capacity() {
-        let mut buf = IoBuf::new(Heap::new(0));
-        assert_eq!(buf.fill_from(b"abc"), 0);
-        assert_eq!(buf.capacity_mut().len(), 0);
-    }
-
-    #[test]
-    #[should_panic(expected = "exceeds capacity")]
-    fn set_len_is_bounded() {
-        IoBuf::new(Heap::new(2)).set_len(3);
-    }
-
-    /// Heap memory that says it is mapped by huge pages, to tell the
-    /// members of a set apart and see `page_size` forwarded.
-    #[derive(Debug)]
-    struct Huge(Heap);
-
-    // SAFETY: every answer but `page_size` is the owned `Heap`'s, and
-    // `page_size` is outside the contract.
-    unsafe impl KernelSource for Huge {
-        fn as_ptr(&self) -> NonNull<u8> {
-            self.0.as_ptr()
-        }
-
-        fn page_size(&self) -> PageSize {
-            PageSize::Huge
-        }
-    }
-
-    // SAFETY: as for `KernelSource` above.
-    unsafe impl OpaqueSource for Huge {
-        fn capacity(&self) -> usize {
-            self.0.capacity()
-        }
-    }
-
-    // SAFETY: as above.
-    unsafe impl MemorySource for Huge {}
-
-    // SAFETY: as above.
-    unsafe impl CpuAccessible for Huge {}
-
-    // SAFETY: as above.
-    unsafe impl CpuWritable for Huge {}
-
-    /// A buffer of no bytes, the third member.
-    #[derive(Debug)]
-    struct Empty;
-
-    type Three = crate::buffer_set![Heap, Huge, Empty];
-
-    // SAFETY: a zero-length member never reaches a kernel, and
-    // `as_ptr` is dangling and aligned, as an empty slice's is.
-    unsafe impl KernelSource for Empty {
-        fn as_ptr(&self) -> NonNull<u8> {
-            NonNull::dangling()
-        }
-
-        // Nothing fits in zero bytes; outside the contract either way.
-        fn protection(&self) -> Protection {
-            Protection::ReadOnly
-        }
-    }
-
-    // SAFETY: as for `KernelSource` above.
-    unsafe impl OpaqueSource for Empty {
-        fn capacity(&self) -> usize {
-            0
-        }
-    }
-
-    // SAFETY: zero bytes are trivially mapped, initialised and exclusive.
-    unsafe impl MemorySource for Empty {}
-
-    // SAFETY: as above.
-    unsafe impl CpuAccessible for Empty {}
-
-    // SAFETY: as above.
-    unsafe impl CpuWritable for Empty {}
-
-    #[test]
-    fn sets_forward_to_their_member() {
-        let mut head = IoBuf::new(Heap::new(8));
-        head.fill_from(b"head");
-        let address = head.as_slice().as_ptr();
-        let head = head.widen::<Three, _>();
-        assert_eq!((head.len(), head.capacity()), (4, 8));
-        assert_eq!(head.as_slice(), b"head");
-        assert_eq!(head.as_slice().as_ptr(), address);
-        assert_eq!(head.source.page_size(), PageSize::Base);
-        assert_eq!(head.protection(), Protection::ReadWrite);
-
-        let mut middle = IoBuf::new(Huge(Heap::new(16)));
-        middle.fill_from(b"middle");
-        let middle = middle.widen::<Three, _>();
-        assert_eq!((middle.len(), middle.capacity()), (6, 16));
-        assert_eq!(middle.source.page_size(), PageSize::Huge);
-
-        let tail = IoBuf::new(Empty).widen::<Three, _>();
-        assert_eq!(tail.capacity(), 0);
-        assert_eq!(tail.protection(), Protection::ReadOnly);
-        core::assert_matches!(tail.source, Cons::Tail(Cons::Tail(Cons::Head(_))));
-    }
-
-    #[test]
-    fn narrowing_returns_the_member_or_the_set_unchanged() {
-        let mut buf = IoBuf::new(Huge(Heap::new(16)));
-        buf.fill_from(b"middle");
-        let address = buf.as_slice().as_ptr();
-        let buf = buf.widen::<Three, _>();
-
-        let Err(buf) = buf.narrow::<Heap, _>() else { panic!("a `Huge` is not a `Heap`") };
-        let Err(buf) = buf.narrow::<Empty, _>() else { panic!("nor `Empty`") };
-        assert_eq!((buf.len(), buf.capacity()), (6, 16));
-        assert_eq!(buf.as_slice().as_ptr(), address);
-
-        let Ok(buf) = buf.narrow::<Huge, _>() else { panic!("a `Huge` is a `Huge`") };
-        assert_eq!(buf.as_slice(), b"middle");
-        assert_eq!(buf.as_slice().as_ptr(), address);
-    }
-
-    /// Memory with no address, only a size.
-    #[derive(Debug)]
-    struct Opaque(usize);
-
-    // SAFETY: test-only; the value stands for memory it holds, and no
-    // code reaches it.
-    unsafe impl OpaqueSource for Opaque {
-        fn capacity(&self) -> usize {
-            self.0
-        }
-    }
-
-    #[test]
-    fn sets_carry_memory_with_no_address() {
-        type Mixed = crate::buffer_set![Heap, Opaque];
-        let mut buf = IoBuf::new(Opaque(4096));
-        buf.set_len(512);
-        let buf = buf.widen::<Mixed, _>();
-        assert_eq!((buf.len(), buf.capacity()), (512, 4096));
-        let Err(buf) = buf.narrow::<Heap, _>() else { panic!("an `Opaque` is no `Heap`") };
-        let Ok(buf) = buf.narrow::<Opaque, _>() else { panic!("an `Opaque` is an `Opaque`") };
-        assert_eq!(buf.len(), 512);
-        assert_eq!(buf.into_source().0, 4096);
-
-        let mut heap = IoBuf::new(Heap::new(8));
-        heap.fill_from(b"obol");
-        let Ok(heap) = heap.widen::<Mixed, _>().narrow::<Heap, _>() else {
-            panic!("a `Heap` is a `Heap`")
-        };
-        assert_eq!(heap.as_slice(), b"obol");
-    }
-
-    /// A range of an object a borrowed descriptor names.
-    #[cfg(unix)]
-    #[derive(Debug)]
-    struct Window<'fd>(BorrowedDescriptor<'fd>, u64, usize);
-
-    // SAFETY: test-only; the borrow keeps the descriptor open for the
-    // value's life, and the answers never change.
-    #[cfg(unix)]
-    unsafe impl OpaqueSource for Window<'_> {
-        fn capacity(&self) -> usize {
-            self.2
-        }
-    }
-
-    // SAFETY: as above.
-    #[cfg(unix)]
-    unsafe impl HandleSource for Window<'_> {
-        fn descriptor(&self) -> BorrowedDescriptor<'_> {
-            self.0
-        }
-
-        fn offset(&self) -> u64 {
-            self.1
-        }
-    }
-
-    /// A second type for the same contract, so a set can hold both.
-    #[cfg(unix)]
-    #[derive(Debug)]
-    struct Other<'fd>(Window<'fd>);
-
-    // SAFETY: every answer is the owned `Window`'s.
-    #[cfg(unix)]
-    unsafe impl OpaqueSource for Other<'_> {
-        fn capacity(&self) -> usize {
-            self.0.capacity()
-        }
-    }
-
-    // SAFETY: as above.
-    #[cfg(unix)]
-    unsafe impl HandleSource for Other<'_> {
-        fn descriptor(&self) -> BorrowedDescriptor<'_> {
-            self.0.descriptor()
-        }
-
-        fn offset(&self) -> u64 {
-            self.0.offset()
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sets_forward_descriptor_and_offset() {
-        use std::os::fd::{AsFd as _, AsRawFd as _};
-        type Windows<'fd> = crate::buffer_set![Window<'fd>, Other<'fd>];
-        let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-        let (out, err) = (stdout.as_fd(), stderr.as_fd());
-        assert_ne!(out.as_raw_fd(), err.as_raw_fd());
-
-        let head = IoBuf::new(Window(out, 4096, 512)).widen::<Windows<'_>, _>();
-        assert_eq!(head.source.descriptor().as_raw_fd(), out.as_raw_fd());
-        assert_eq!((head.source.offset(), head.capacity()), (4096, 512));
-
-        let tail = IoBuf::new(Other(Window(err, 8192, 64))).widen::<Windows<'_>, _>();
-        assert_eq!(tail.source.descriptor().as_raw_fd(), err.as_raw_fd());
-        assert_eq!((tail.source.offset(), tail.capacity()), (8192, 64));
-
-        let Err(tail) = tail.narrow::<Window<'_>, _>() else { panic!("an `Other` is no `Window`") };
-        let Ok(tail) = tail.narrow::<Other<'_>, _>() else { panic!("an `Other` is an `Other`") };
-        assert_eq!(tail.into_source().offset(), 8192);
-    }
-
-    #[test]
-    fn sets_keep_len_through_the_lifecycle() {
-        let mut buf = IoBuf::new(Heap::new(8)).widen::<Three, _>();
-        buf.fill_from(b"charon");
-        // SAFETY: no kernel is involved in this test.
-        let done = unsafe { buf.submit().complete_with_len(4) };
-        let Ok(done) = done.narrow::<Heap, _>() else { panic!("a `Heap` is a `Heap`") };
-        assert_eq!(done.as_slice(), b"char");
-    }
-}
+#[path = "../tests/unit/portable/buf.rs"]
+mod tests;
