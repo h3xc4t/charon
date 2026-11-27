@@ -441,10 +441,9 @@ commands.
   handoff, portable chaining and registered memory on additional systems.
   Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
   IoRing. Each new route must meet the same admission and completion contract.
-- Extend protocol routing beyond the initial TLS 1.3 record route, additional
-  crypto/compute graph rewrites, executor adapters and additional native
-  drivers. Probe each hardware or kernel service and preserve the operation's
-  guarantees.
+- Extend protocol routing beyond the initial TLS 1.3 record route. Add
+  crypto and compute graph rewrites and more native drivers. Probe each
+  hardware or kernel service and preserve the operation's guarantees.
 - Implement remaining setup hooks, descriptor-producing graph ports and
   operation routes as their platform contracts become verifiable. The
   [coverage matrix](coverage.md) and [option catalogue](options.md) track status.
