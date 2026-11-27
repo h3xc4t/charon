@@ -44,6 +44,8 @@ impl Notification {
 
 impl WaitSource {
     fn wait(&self, timeout: Option<Duration>) -> Result<Notification, Error> {
+        #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+        let _ = timeout;
         match self {
             #[cfg(any(target_os = "linux", kqueue))]
             Self::Fd(fd) => {

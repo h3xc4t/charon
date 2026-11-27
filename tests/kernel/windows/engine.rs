@@ -1800,6 +1800,10 @@ fn engine_teardown_recovers_an_iocp_packet_if_registration_is_forgotten() {
     staged_readiness_packet(true);
 }
 
+#[expect(
+    clippy::mem_forget,
+    reason = "the regression bypasses guard drop to exercise engine teardown"
+)]
 fn staged_readiness_packet(forget_registration: bool) {
     use alloc::sync::Arc;
     use alloc::task::Wake;

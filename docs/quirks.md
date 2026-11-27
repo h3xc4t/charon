@@ -89,7 +89,8 @@ blocking the engine. Assign one waiter per signal when opting in.
 
 Native macOS tests cover rejection, process-directed delivery without sender
 information (`tests/process/unix/sigterm.rs`), and thread-directed wakeups
-(`a_thread_directed_signal_completes_a_blocking_wait`).
+(`a_thread_directed_signal_completes_a_blocking_wait`,
+`readiness_rechecks_thread_directed_signals`).
 
 ## Q3: console close, log-off and shutdown on Windows
 

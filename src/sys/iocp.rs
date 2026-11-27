@@ -1139,7 +1139,7 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
-    fn start_timer(&mut self, cookie: CompletionCookie, duration: core::time::Duration) -> Start {
+    fn start_timer(&mut self, cookie: CompletionCookie, duration: Duration) -> Start {
         if self.timers.add(cookie, duration) {
             Start::Accepted
         } else {
