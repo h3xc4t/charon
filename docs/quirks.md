@@ -37,8 +37,11 @@ pinning tests yet; until it lands, its route is refused as described.
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
+| Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | Planned |
+| Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | Planned |
 | `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
+| `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | Planned; a wiring shortage would report `LimitReached` and leave the reservation as it was |
 | File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
@@ -348,10 +351,10 @@ on it. Other advice is refused with `Unsupported`:
 
 | Advice | Windows candidate | Why it is not routed | Status |
 |---|---|---|---|
-| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | No opt-in planned |
+| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | Refused; planned T1 opt-in |
 | `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`) | Planned |
 | `Cold` | — | No call | Absent |
-| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | No opt-in planned |
+| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | Refused; planned T1 opt-in |
 | `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range | Absent |
 
 ### Files mapped into a reservation
@@ -371,11 +374,13 @@ enables fixed replacement of regular files in `KernelOnly` reservations.
 See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
 
 kqueue systems refuse CPU-visible file mappings with `Unsupported`. A CPU
-view needs every page mapped while the map can still fail, and charon
-routes no call that does this there.
+view needs every page mapped while the map can still fail. Planned: a
+vouched view wires every page with
 [`mlock(2)`](https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2)
-reports a shortage at the call, but is capped by `RLIMIT_MEMLOCK` and
-`vm.max_user_wired` and can be disabled for unprivileged users. FreeBSD's `MAP_PREFAULT_READ` maps
+after mapping and keeps it wired until unmap. `mlock` reports a shortage
+at the call, so the route can unmap and return `LimitReached`. Wiring
+counts against `RLIMIT_MEMLOCK` and `vm.max_user_wired`, and can be
+disabled for unprivileged users. FreeBSD's `MAP_PREFAULT_READ` maps
 only pages already resident, for read access; other pages and first writes
 still fault later
 ([`mmap(2)`](https://man.freebsd.org/cgi/man.cgi?query=mmap&sektion=2)).

@@ -13,8 +13,10 @@ and [file mappings](../quirks.md#files-mapped-into-a-reservation).
 
 The pool routes `MemAdvise(WillNeed)` through `PrefetchVirtualMemory`
 over whole accessible pages and leaves the caller's bytes unchanged.
-Every other advice mode returns the buffer with `Unsupported`.
-`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` pins both.
+Every other advice mode returns the buffer with `Unsupported`; planned
+T1 opt-ins open `DontNeed` and `Populate*` where they break a promise.
+`windows_prefetch_preserves_bytes_and_refuses_invalid_advice` pins the
+prefetch and every refusal.
 `windows_reservation_access_tracks_commit_decommit_and_live_slice`
 commits, refuses decommit under a live slice, decommits and recommits.
 Both pass cross-target checks only; native runs are tracked in
@@ -26,7 +28,8 @@ Decommit by fixed replacement needs Q15 and is refused by default.
 Mapping and unmapping regular files in `KernelOnly` reservations needs
 Q7. Both check access before replacement, keep live slices, and poison
 the affected granules on an ambiguous native error. CPU-visible file
-mappings are refused, vouched or not.
+mappings are refused, vouched or not, until the planned T2 route that
+wires every page with `mlock(2)` lands.
 
 The decommit and file-mapping fixtures, such as
 `kqueue_decommit_replaces_one_granule_and_preserves_its_neighbour` and

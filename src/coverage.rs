@@ -516,7 +516,12 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (`vm::Vouch`, T2): built on Linux, where the pool
         // maps, planned elsewhere; granules poisoned at the map-count
         // limit where the reservation cannot be named (Q7: T1, P10), built.
-        (K::MemMap | K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+        // A CPU-visible view wired with `mlock(2)` on the caller's word
+        // (T2), planned.
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(planned(OptInTier::T2))
+        }
+        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
             Some(built(OptInTier::T1))
         }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
@@ -534,7 +539,8 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
-        // Windows routes no `DontNeed`, so only the T1 case applies.
+        // Windows has no T2 case: `DontNeed` through `DiscardVirtualMemory`
+        // and `Populate*` through `PrefetchVirtualMemory` are T1.
         (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Windows) => {
             Some(planned(OptInTier::T1))
         }
