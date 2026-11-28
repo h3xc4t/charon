@@ -232,7 +232,10 @@ fn secondary_capability_loss_falls_back_while_queue_full_never_spills() {
         let done_pool = engine.wait().expect("wait pool").expect("pool completion");
         assert_eq!(done_pool.cookie, t_pool.cookie());
         assert_eq!(done_pool.outcome, TerminalOutcome::Completed(expected_u32));
-        assert_eq!(engine.secondary.in_flight(), 0);
+        assert_eq!(
+            engine.drivers.secondary(Backend::LinuxLibaio).expect("prototype").in_flight(),
+            0
+        );
 
         // 2. Accepted file routes to secondary (capacity = 1).
         let t_sec = engine
@@ -242,7 +245,10 @@ fn secondary_capability_loss_falls_back_while_queue_full_never_spills() {
                 offset: 0,
             })
             .expect("accepted fd routes to secondary");
-        assert_eq!(engine.secondary.in_flight(), 1);
+        assert_eq!(
+            engine.drivers.secondary(Backend::LinuxLibaio).expect("prototype").in_flight(),
+            1
+        );
 
         // 3. Second ReadDirect on accepted file hits queue-full Busy and MUST NOT
         //    spill to BlockingPool (AGENTS.md §7).
@@ -259,7 +265,10 @@ fn secondary_capability_loss_falls_back_while_queue_full_never_spills() {
         ctrl.post(Event::new(t_sec.cookie(), Ok(0)));
         let done_sec = engine.wait().expect("wait sec").expect("sec completion");
         assert_eq!(done_sec.cookie, t_sec.cookie());
-        assert_eq!(engine.secondary.in_flight(), 0);
+        assert_eq!(
+            engine.drivers.secondary(Backend::LinuxLibaio).expect("prototype").in_flight(),
+            0
+        );
     });
 }
 
@@ -403,12 +412,114 @@ fn adopted_descriptor_keeps_the_secondary_decline() {
         let adopted = engine.adopt(parcel).map_err(|(error, _)| error).expect("adopt");
         let submitted = engine
             .submit(SyscallOp::WatchVnode { target: adopted.into(), events: VnodeEvents::WRITE });
-        assert_eq!(engine.secondary.in_flight(), 0, "declined descriptor must skip the secondary");
+        assert_eq!(
+            engine.drivers.secondary(PROTOTYPE).expect("prototype").in_flight(),
+            0,
+            "declined descriptor must skip the secondary"
+        );
         // Linux primaries decline WatchVnode; kqueue watches it.
         if let Ok(ticket) = submitted {
             let _cancel = engine.cancel(ticket);
             let _ = engine.wait().expect("wait").expect("cancel completion");
         }
         drop(engine.unregister(adopted).expect("unregister"));
+    });
+}
+
+#[test]
+fn registered_and_bridged_secondaries_share_one_wait_target() {
+    use crate::sys::secondary::{BridgeWake, WaitBridge, prototype::Wake};
+    use crossbeam_channel::{bounded, select};
+
+    thread::scope(|scope| {
+        let controllers = core::cell::RefCell::new(Vec::new());
+        each(&ALL, |engine| {
+            let (ready, source) = bounded(1);
+            let (stop, stopped) = bounded::<()>(0);
+            let (forwarded, forwarded_rx) = bounded::<()>(1);
+            let wake = BridgeWake::new(
+                engine.remote.notifier.try_clone().expect("clone notifier"),
+                engine.remote.pool.clone(),
+            );
+            let bridge = WaitBridge::start(
+                scope,
+                wake,
+                move |wake| {
+                    loop {
+                        select! {
+                            recv(stopped) -> _ => break,
+                            recv(source) -> result => {
+                                if result.is_err() {
+                                    break;
+                                }
+                                wake.signal();
+                                forwarded.try_send(()).ok();
+                            }
+                        }
+                    }
+                },
+                move || drop(stop),
+            )
+            .expect("scoped bridge");
+            let bridged = engine
+                .install_prototype(
+                    Spec {
+                        backend: PROTOTYPE,
+                        kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+                        capacity: 1,
+                        probe_ok: true,
+                        auto_cancel: true,
+                        decline_fd: None,
+                    },
+                    Wake::Bridge(ready),
+                    Some(bridge),
+                )
+                .expect("bridged backend");
+            let registered_backend = if engine.active_backends().contains(BackendMask::LINUX_EPOLL)
+            {
+                Backend::LinuxIoUring
+            } else {
+                Backend::WinIoRing
+            };
+            let registered = engine
+                .install_prototype_secondary(Spec {
+                    backend: registered_backend,
+                    kinds: KindSet::of(&[SyscallOpKind::Read]),
+                    capacity: 1,
+                    probe_ok: true,
+                    auto_cancel: true,
+                    decline_fd: None,
+                })
+                .expect("direct backend");
+            let file = engine.register_as::<Seekable>(scratch_file()).expect("file");
+            let watch = engine
+                .submit(SyscallOp::WatchVnode { target: file.into(), events: VnodeEvents::WRITE })
+                .expect("watch");
+            let (reader, _writer) = std::io::pipe().expect("pipe");
+            let pipe = engine.register_as::<Sequential>(reader).expect("pipe");
+            #[cfg(target_os = "linux")]
+            engine.decline_on_uring(SyscallOpKind::Read);
+            let read = engine.submit(read_op(pipe.into(), 1)).expect("read");
+            assert_eq!(engine.backend_of(watch.cookie()), Some(PROTOTYPE));
+            assert_eq!(engine.backend_of(read.cookie()), Some(registered_backend));
+            let read_cookie = read.cookie();
+            let watch_cookie = watch.cookie();
+            assert!(engine.reap().is_none());
+            let producer = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                assert!(bridged.post(Event::new(watch_cookie, Ok(VnodeEvents::WRITE.bits()))));
+                forwarded_rx.recv_timeout(Duration::from_secs(3)).expect("bridge forwarded wake");
+                (registered, bridged)
+            });
+            assert_eq!(engine.wait().expect("bridged wait").expect("watch").cookie, watch_cookie);
+            let (registered, bridged) = producer.join().expect("producer");
+            let _read = engine.cancel(read);
+            let completion = engine.wait().expect("direct wait").expect("read");
+            assert_eq!(completion.cookie, read_cookie);
+            assert_eq!(registered.canceled(), vec![read_cookie]);
+            // The source sender outlives the engine. Only its interrupt
+            // can stop the bridge's idle wait at teardown.
+            controllers.borrow_mut().push(bridged);
+        });
     });
 }

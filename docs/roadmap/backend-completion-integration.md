@@ -1,42 +1,61 @@
 # Backend completion and registration integration
 
-Defines how optional secondary completion backends coexist alongside an engine's
-primary driver (`io_uring`, `epoll`, `kqueue`, or `IOCP`) while preserving
-slot ownership, routing priority, queue-full refusal, and teardown quiescence.
+The engine opens every built, enabled kernel backend it can bind at startup.
+It stores them in two `heapless::Vec` collections. Both have capacity for
+the largest kernel backend count across Linux, Windows, Darwin, BSD and
+illumos/Solaris, including common Unix candidates.
 
-## Architecture and contracts
+| Group | Wakeup path |
+| --- | --- |
+| Registered | The primary wait target occupies index zero. Other drivers attach a kernel wake source to it, including paths through an fd, an event filter or a completion port. |
+| Bridged | An independent blocking wait runs on a scoped thread and signals the primary target. This also applies to an independently waiting backend when it is the only kernel driver. Without a kernel multiplexer, the target uses the engine wake channel. |
 
-### 1. Backend identity, registration namespaces, capability loss, and resource holds
+A bridge publishes readiness before signaling. It owns its wait source.
+The engine owns submission, cancellation, completion draining and all
+in-flight resources. Drop interrupts each bridge and waits for it to
+release its wait source before dropping its owning driver.
 
-- **Per-slot owning backend (`Flight::backend`):** Every admitted operation records its exact owning `Backend` on its slot. `Engine::request_cancel` dispatches cancellation strictly to the owning driver (`Lane::of(backend, secondary)`), so cross-driver cancellations never reach another backend.
-- **Priority and queue-full preservation (`AGENTS.md` §7):** `Lanes::offer_all` evaluates `candidates(kind, self.active)` in `Backend` priority order. `Start::Declined` advances to the next candidate; `Start::Rejected(ErrorKind::Busy)` stops immediately and returns `Busy` intact without spilling to lower-priority backends.
-- **Registration namespaces and capability loss (`RegistrationNamespace`):** `RegisteredFile::secondary` tracks per-backend registration success (`registered: BackendMask`) and optional-registration failure (`declined: BackendMask`) alongside the primary's `Attachment`. If an optional secondary declines registration on a descriptor, primary registration still succeeds and the declined secondary returns `Start::Declined` for operations targeting that descriptor so they fall through to the next candidate. `register`, `adopt` and `adopt_pair` record the namespace; `unregister`, `detach` and `detach_pair` release it. A two-file request (`Splice`, `Tee`, `CopyFileRange`) counts a backend as registered only on both files and as declined on either.
-- **Resource holds:** Any operation accepted by a secondary backend, submitted directly or as a graph node, retains `Arc<OwnedDescriptor>` for every registered file it names (both files of a two-file request) in `Flight::hold` until terminal completion, so `Engine::unregister` and `Engine::detach` refuse with `ErrorKind::Busy` until the secondary completes.
-- **Duplicate, stale, and foreign completion filtering (`ActiveRegistry<CAP>`):** Each secondary tracks its own bounded in-flight `(slot, generation, kind)` cookies inline and drops duplicate completions, stale generations after slot reuse, and cookies owned by another backend before events enter `Engine::incoming`.
+## Native bindings
 
-### 2. Bounded notification protocol (`DrainGate`)
+Linux opens epoll alongside io_uring when both are enabled and pass startup.
+The ring's existing internal `IORING_OP_POLL_ADD` watches the epoll fd, which
+includes the shared eventfd and a timerfd for epoll deadlines. The ring
+resets the eventfd. The engine then polls epoll without blocking. If io_uring
+cannot open, epoll owns the wait and uses its own deadline as the wait timeout.
 
-`src/sys/secondary.rs::DrainGate` implements a five-state lock-free atomic protocol (`Idle`, `Armed`, `Notified`, `Draining`, `DrainingDirty`) enforcing `AGENTS.md` §11:
+Planned bindings live in their backend roadmaps. Linux native AIO with
+`IOCB_FLAG_RESFD` and FreeBSD kernel AIO with `EVFILT_AIO` are registered
+paths. Windows RIO queues a notification through `RIO_IOCP_COMPLETION`.
+Windows IoRing exposes an event through `SetIoRingCompletionEvent`, so a
+scoped bridge waits for that event and posts a wakeup to IOCP. The owner
+drains IoRing to empty before waiting for another empty-to-nonempty transition.
+See [RIONotify](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_rionotify)
+and [SetIoRingCompletionEvent](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-setioringcompletionevent).
 
-1. **Admission:** The engine calls `arm()` after admitting an operation and before submitting it. `arm` moves only `Idle -> Armed`, so a pending `Notified` or a drain in progress is kept. A producer therefore never notifies into `Idle` for live work, and `notify_ready()` ignores `Idle`: such a notify trails the drain of its own completion.
-2. **Producer:** Publishes completions (`Release`), then calls `DrainGate::notify_ready()`. Returns `true` iff transitioning `Armed -> Notified`, ringing the OS notifier at most once per armed cycle; all other transitions coalesce (setting `DrainingDirty` if the consumer is currently draining).
-3. **Consumer (`Engine::collect`):** Primary consumes/resets its OS notifier first (`primary.poll`), then the secondary calls `begin_drain()` (a swap, so it orders against a producer's compare-exchange; loom finds a lost reset with a plain store), drains completions to empty, and calls `finish_drain(in_flight > 0)`. If `finish_drain` observes `DrainingDirty`, it resets to `Draining` and returns `true` so the consumer loops immediately without sleeping (zero lost wakeups).
+## Ownership and routing
 
-### 3. Binding a secondary to its primary
-
-A secondary never hands its completions to the primary. It binds only its
-wakeup: the OS signals the primary's `Notifier` (an `eventfd`, `EVFILT_USER`
-or IOCP packet), or delivers into the primary's queue directly, and the next
-`Engine::collect` drains the secondary's own queue after `primary.poll`. Each
-backend's roadmap defines its binding and its reset, drain and rearm order
-against this protocol: Linux native AIO, FreeBSD kernel AIO, Windows `IoRing`,
-Windows registered I/O, and the remaining legacy backends.
+- `Flight::backend` identifies the sole cancellation target.
+- `Lanes::offer_all` tries active candidates in priority order. A side-effect-free
+  decline advances routing. A rejection, including `Busy`, returns the operation.
+- `RegistrationNamespace` tracks per-backend descriptor registration and refusal
+  independently of the primary attachment. A two-file request requires both
+  registrations and inherits either refusal. Secondary flights hold all
+  registered descriptors until terminal completion.
+- `ActiveRegistry` filters duplicate, stale and foreign cookies when a driver
+  receives completions through an independent queue. Readiness drivers such as
+  epoll validate cookies against their own pending slots.
+- `DrainGate` coalesces wakeups from a software producer. Arm before submission,
+  publish before notifying, consume the primary wake before draining, and loop
+  immediately on `DrainingDirty` before rearming.
 
 ## Verification
 
-- **Unit tests (`tests/unit/portable/sys/secondary.rs`):** `ActiveRegistry` capacity/duplicate/stale checks, `DrainGate` coalescing and dirty-rearm race, `RegistrationNamespace` capability loss.
-- **Loom concurrency model (`tests/loom/portable/sys/secondary.rs`):** `producer_and_consumer_never_lose_a_wakeup`, `concurrent_producers_coalesce_without_losing_completions` and `arming_a_second_operation_keeps_the_first_wakeup` under `--cfg=loom` (exhaustive interleavings). The consumer sleeps on a `loom::sync::Notify` whenever work is outstanding, so a lost wakeup deadlocks the model; each model also checks at most one ring per arm cycle. Run with `cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib secondary::model`.
-- **Kani proofs (`tests/kani/portable/sys/secondary.rs`):** `secondary_registry_rejects_duplicates_and_stale_generations` and `drain_gate_transitions_preserve_wakeup_invariant` (with negative controls; see [verification](../verification.md)).
-- **Live engine coexistence tests (`tests/kernel/unix/engine/secondary.rs`):** `Secondary::Prototype` running alongside Linux `io_uring`, `epoll`, kqueue and `BlockingPool` (labelled with a backend that ranks ahead of every Unix primary in the routing row under test) covering failed probe, cross-thread `Notifier` wakeup, duplicate/stale/foreign cookie filtering, `Busy` queue pressure without spilling, capability-loss fallback, `unregister` `Busy` hold for direct, graph-node and two-file operations, capability loss kept across detach and adopt, cross-driver cancellation, and scope teardown.
-
-[Architecture](../architecture.md) · [Coverage](../coverage.md) · [Verification](../verification.md)
+- `tests/kernel/linux/engine.rs` covers real epoll I/O, timers, cancellation and
+  remote wakeups behind a live io_uring primary.
+- `tests/kernel/unix/engine/secondary.rs` covers registered and bridged
+  prototypes, scoped shutdown, failed probes, descriptor holds, capability
+  loss, cancellation routing and queue pressure.
+- Unit tests cover the registration namespace, active cookie registry and
+  drain gate. The three `secondary::model` loom cases cover notification
+  interleavings. The [Kani inventory](../verification.md) lists the registry
+  and gate proofs and their negative controls.

@@ -12,10 +12,10 @@
 //! therefore need targets that outlive the call; the engine admits only
 //! `'static` borrows and registered files to them.
 //!
-//! Wakeups from blocking-pool workers arrive through an eventfd that is
-//! watched by a single-shot `IORING_OP_POLL_ADD`, re-armed after each
-//! wakeup. The poll references no user memory, so tearing down the ring
-//! with it pending is harmless.
+//! One rearmed `IORING_OP_POLL_ADD` watches the eventfd directly or the
+//! secondary epoll descriptor that watches it. The engine resets the
+//! eventfd and drains epoll after collecting the ring. The poll references
+//! no user memory.
 #![allow(unsafe_code, reason = "io_uring ring mappings and system calls")]
 
 use alloc::collections::VecDeque;
@@ -678,6 +678,7 @@ pub(crate) struct Driver<'env> {
     ring: Ring,
     opcodes: [bool; 256],
     eventfd: BorrowedFd<'env>,
+    wake_epoll: Option<OwnedFd>,
     /// Whether the eventfd poll is pending in the kernel.
     wake_armed: bool,
     /// One timeout per engine slot. The kernel reads it while preparing
@@ -770,6 +771,7 @@ impl<'env> Driver<'env> {
             ring,
             opcodes,
             eventfd,
+            wake_epoll: None,
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
@@ -831,7 +833,6 @@ impl<'env> Driver<'env> {
             )
             .ok();
         }
-        driver.arm_wake();
         Ok(driver)
     }
 
@@ -857,13 +858,22 @@ impl<'env> Driver<'env> {
         usize_from(self.ring.sq_entries)
     }
 
-    fn arm_wake(&mut self) {
+    pub(crate) const fn eventfd(&self) -> BorrowedFd<'env> {
+        self.eventfd
+    }
+
+    pub(crate) fn watch_epoll(&mut self, fd: OwnedFd) {
+        debug_assert!(!self.wake_armed);
+        self.wake_epoll = Some(fd);
+    }
+
+    pub(crate) fn arm_wake(&mut self) {
         if self.wake_armed {
             return;
         }
         let mut sqe = io_uring_sqe {
             opcode: IoringOp::PollAdd,
-            fd: self.eventfd.as_raw_fd(),
+            fd: self.wake_epoll.as_ref().map_or(self.eventfd, OwnedFd::as_fd).as_raw_fd(),
             ..Default::default()
         };
         sqe.op_flags.poll32_events = POLLIN;

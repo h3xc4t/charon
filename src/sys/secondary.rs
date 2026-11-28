@@ -405,135 +405,357 @@ impl<const CAP: usize> ActiveRegistry<CAP> {
     }
 }
 
-/// Optional secondary completion backend coexisting alongside a [`Primary`](super::Primary).
-///
-/// Zero-sized (`None`) when no secondary backend is active. Concrete platform
-/// drivers (`LinuxLibaio`, `WinIoRing`, `WinRio`, `BsdKernelAio`) plug in as
-/// variants in follow-up slices; the test build includes [`Prototype`] to
-/// verify coexistence, bounded wakeup draining, capability loss, cross-driver
-/// cancellation, and teardown end-to-end inside `Engine`.
+#[cfg(target_os = "linux")]
+use super::Driver as _;
+use super::{Event, Notifier, Primary, Request, Start, Wait};
+use crate::engine::Config;
+use crate::op::{OwnedDescriptor, SyscallOpKind};
+use crate::process::ProcessControlBlock;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+
+/// Each wait group can fit every kernel backend of the largest platform.
+/// Common Unix candidates apply to each Unix family, including illumos.
+const DRIVER_CAPACITY: usize = {
+    const UNIX: usize = Backend::PosixSigio.index() - Backend::PosixAio.index() + 1;
+    let counts = [
+        Backend::LinuxLibaio.index() - Backend::LinuxIoUring.index() + 1 + UNIX,
+        Backend::WinEventWait.index() - Backend::WinIoRing.index() + 1,
+        Backend::DarwinPosixAio.index() - Backend::DarwinKqueue.index() + 1 + UNIX,
+        Backend::BsdKernelAio.index() - Backend::BsdKqueue.index() + 1 + UNIX,
+        Backend::SolarisDevPoll.index() - Backend::SolarisEventPorts.index() + 1 + UNIX,
+    ];
+    let mut largest = 0;
+    let mut counts = counts.as_slice();
+    while let Some((&count, rest)) = counts.split_first() {
+        if count > largest {
+            largest = count;
+        }
+        counts = rest;
+    }
+    largest
+};
+
+/// An owner-thread driver. Wakeup producers never own these queues.
 #[derive(Debug)]
-pub(crate) enum Secondary {
-    /// No secondary backend active.
-    None,
-    #[cfg(test)]
-    #[cfg_attr(not(unix), expect(dead_code, reason = "the coexistence kernel tests are unix-only"))]
-    Prototype(prototype::Driver),
+pub(crate) enum DriverEntry<'env> {
+    Primary(Box<Primary<'env>>),
+    #[cfg(target_os = "linux")]
+    Epoll(Box<super::epoll::Driver<'env>>),
+    #[cfg(all(test, unix))]
+    Prototype(Box<prototype::Driver>),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "methods dispatch to runtime secondary drivers once platform variants are enabled"
-    )
-)]
-impl Secondary {
-    /// The secondary's [`Backend`] identity, if active.
-    pub(crate) const fn backend(&self) -> Option<Backend> {
+impl DriverEntry<'_> {
+    const fn secondary_backend(&self) -> Option<Backend> {
         match self {
-            Self::None => None,
-            #[cfg(test)]
+            Self::Primary(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) => Some(Backend::LinuxEpoll),
+            #[cfg(all(test, unix))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
     }
 
-    /// Whether this secondary handles `kind`.
-    pub(crate) const fn supports(&self, kind: crate::op::SyscallOpKind) -> bool {
+    pub(crate) fn supports(&self, kind: SyscallOpKind) -> bool {
         match self {
-            Self::None => {
-                let _ = kind;
-                false
-            }
-            #[cfg(test)]
+            Self::Primary(driver) => driver.supports(kind),
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.supports(kind),
+            #[cfg(all(test, unix))]
             Self::Prototype(driver) => driver.supports(kind),
         }
     }
 
-    /// Offers `request` to the secondary driver.
     pub(crate) fn start(
         &mut self,
         cookie: CompletionCookie,
-        request: &super::Request<'_>,
+        request: &Request<'_>,
         registration: RegistrationNamespace,
-    ) -> super::Start {
+    ) -> Start {
+        let _ = registration;
         match self {
-            Self::None => {
-                let _ = (cookie, request, registration);
-                super::Start::Declined
-            }
-            #[cfg(test)]
+            Self::Primary(driver) => driver.start(cookie, request),
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.start(cookie, request),
+            #[cfg(all(test, unix))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
     }
 
-    /// Requests cancellation of an in-flight operation owned by this secondary.
     pub(crate) fn cancel(&mut self, cookie: CompletionCookie) {
         match self {
-            Self::None => {
-                let _ = cookie;
-            }
-            #[cfg(test)]
+            Self::Primary(driver) => driver.cancel(cookie),
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.cancel(cookie),
+            #[cfg(all(test, unix))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
     }
 
-    /// Resets the secondary notification gate, drains validated completions
-    /// into `out`, and rearms if operations remain in flight.
-    pub(crate) fn poll(&mut self, out: &mut alloc::collections::VecDeque<super::Event>) {
+    fn poll(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
         match self {
-            Self::None => {
-                let _ = out;
+            Self::Primary(driver) => driver.poll(out, Wait::No),
+            #[cfg(target_os = "linux")]
+            Self::Epoll(driver) => driver.poll(out, Wait::No),
+            #[cfg(all(test, unix))]
+            Self::Prototype(driver) => {
+                driver.poll(out);
+                Ok(())
             }
-            #[cfg(test)]
-            Self::Prototype(driver) => driver.poll(out),
         }
     }
 
-    /// Registers a descriptor with the optional secondary, updating `ns` with
-    /// either registration success or capability loss. Never fails primary
-    /// registration.
+    #[cfg(all(test, unix))]
+    pub(crate) fn in_flight(&self) -> usize {
+        match self {
+            Self::Prototype(driver) => driver.in_flight(),
+            Self::Primary(_) => 0,
+            #[cfg(target_os = "linux")]
+            Self::Epoll(_) => 0,
+        }
+    }
+}
+
+/// The notifications a bridge forwards to the engine's wait target. The
+/// channel is the target when no kernel primary passed its probe.
+#[derive(Debug)]
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "native independent wait loops are added with their drivers")
+)]
+pub(crate) struct BridgeWake {
+    notifier: Notifier,
+    wake: crossbeam_channel::Sender<()>,
+}
+
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "native independent wait loops are added with their drivers")
+)]
+impl BridgeWake {
+    pub(crate) const fn new(notifier: Notifier, wake: crossbeam_channel::Sender<()>) -> Self {
+        Self { notifier, wake }
+    }
+
+    pub(crate) fn signal(&self) {
+        self.notifier.notify();
+        self.wake.try_send(()).ok();
+    }
+}
+
+/// One independently blocking wait loop, owned by its engine. Its interrupt
+/// must unblock the wait and tell the loop to exit, even before its first wait.
+pub(crate) struct WaitBridge<'env> {
+    interrupt: Option<Box<dyn FnOnce() + 'env>>,
+    stopped: crossbeam_channel::Receiver<()>,
+}
+
+impl core::fmt::Debug for WaitBridge<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WaitBridge").finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "native independent wait loops are added with their drivers")
+)]
+impl<'env> WaitBridge<'env> {
+    /// The wait loop publishes readiness before calling `wake.signal()`.
+    /// It owns only its wait source. Submission, CQ draining and resource
+    /// ownership stay with the engine. The caller supplies the driver's
+    /// interrupt and any one-shot rearm required by its wait source.
+    pub(crate) fn start<'scope, 'thread>(
+        scope: &'scope std::thread::Scope<'scope, 'thread>,
+        wake: BridgeWake,
+        run: impl FnOnce(BridgeWake) + Send + 'scope,
+        interrupt: impl FnOnce() + 'env,
+    ) -> Result<Self, Error> {
+        let (running, stopped) = crossbeam_channel::bounded::<()>(0);
+        std::thread::Builder::new().name("charon-backend-wait".into()).spawn_scoped(
+            scope,
+            move || {
+                run(wake);
+                drop(running);
+            },
+        )?;
+        Ok(Self { interrupt: Some(Box::new(interrupt)), stopped })
+    }
+}
+
+impl Drop for WaitBridge<'_> {
+    fn drop(&mut self) {
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt();
+        }
+        // Disconnection also acknowledges unwind. The outer scope joins.
+        self.stopped.recv().ok();
+    }
+}
+
+#[derive(Debug)]
+struct BridgedDriver<'env> {
+    // Stop waiting before dropping the owner's driver.
+    _wait: WaitBridge<'env>,
+    driver: DriverEntry<'env>,
+}
+
+/// Two fixed-capacity groups. The engine's wait target is at index zero
+/// of the registered group. If that target needs a separate waiting loop,
+/// its wait producer runs alongside the other scoped bridge threads.
+#[derive(Debug)]
+pub(crate) struct Drivers<'env> {
+    registered: heapless::Vec<DriverEntry<'env>, DRIVER_CAPACITY>,
+    bridged: heapless::Vec<BridgedDriver<'env>, DRIVER_CAPACITY>,
+    secondary_error: Option<Error>,
+}
+
+impl<'env> Drivers<'env> {
+    pub(crate) fn open(
+        config: &Config,
+        capacity: usize,
+        notifier: &'env Notifier,
+        pcb: &'env ProcessControlBlock,
+    ) -> Result<Self, Error> {
+        #[allow(unused_mut, reason = "Linux attaches an epoll secondary to io_uring")]
+        let mut primary = Primary::open(config, capacity, notifier, pcb);
+        #[cfg(target_os = "linux")]
+        let epoll = primary.configure_linux_wake(config, capacity, pcb);
+        let mut registered = heapless::Vec::new();
+        registered
+            .push(DriverEntry::Primary(Box::new(primary)))
+            .map_err(|_| Error::new(ErrorKind::Other))?;
+        #[cfg(target_os = "linux")]
+        if let Some(driver) = epoll {
+            registered
+                .push(DriverEntry::Epoll(Box::new(driver)))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+        }
+        Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
+    }
+
+    pub(crate) fn primary(&self) -> &Primary<'env> {
+        if let Some(DriverEntry::Primary(driver)) = self.registered.first() {
+            return driver;
+        }
+        missing_primary()
+    }
+
+    pub(crate) fn primary_mut(&mut self) -> &mut Primary<'env> {
+        if let Some(DriverEntry::Primary(driver)) = self.registered.first_mut() {
+            return driver;
+        }
+        missing_primary()
+    }
+
+    pub(crate) fn active(&self) -> BackendMask {
+        self.registered
+            .iter()
+            .skip(1)
+            .chain(self.bridged.iter().map(|entry| &entry.driver))
+            .filter_map(DriverEntry::secondary_backend)
+            .fold(self.primary().backend().map_or(BackendMask::empty(), Backend::mask), |set, b| {
+                set | b.mask()
+            })
+    }
+
+    fn secondaries_mut(&mut self) -> impl Iterator<Item = &mut DriverEntry<'env>> {
+        self.registered
+            .iter_mut()
+            .skip(1)
+            .chain(self.bridged.iter_mut().map(|entry| &mut entry.driver))
+    }
+
+    pub(crate) fn secondary(&self, backend: Backend) -> Option<&DriverEntry<'env>> {
+        self.registered
+            .iter()
+            .skip(1)
+            .chain(self.bridged.iter().map(|entry| &entry.driver))
+            .find(|driver| driver.secondary_backend() == Some(backend))
+    }
+
+    pub(crate) fn secondary_mut(&mut self, backend: Backend) -> Option<&mut DriverEntry<'env>> {
+        self.secondaries_mut().find(|driver| driver.secondary_backend() == Some(backend))
+    }
+
+    pub(crate) fn has_secondary(&self, backend: Backend) -> bool {
+        self.secondary(backend).is_some()
+    }
+
+    pub(crate) fn has_secondaries(&self) -> bool {
+        self.registered.len() > 1 || !self.bridged.is_empty()
+    }
+
     pub(crate) fn register_file(
         &mut self,
-        descriptor: &crate::op::OwnedDescriptor,
+        descriptor: &OwnedDescriptor,
         ns: &mut RegistrationNamespace,
     ) {
-        match self {
-            Self::None => {
-                let _ = (descriptor, ns);
+        for driver in self.secondaries_mut() {
+            #[cfg(all(test, unix))]
+            if let DriverEntry::Prototype(driver) = driver {
+                driver.register_file(descriptor, ns);
             }
-            #[cfg(test)]
-            Self::Prototype(driver) => driver.register_file(descriptor, ns),
+            let _ = (driver, descriptor, &ns);
         }
     }
 
-    /// Releases a descriptor's secondary registration when unregistered.
     pub(crate) fn unregister_file(
         &mut self,
-        descriptor: &crate::op::OwnedDescriptor,
+        descriptor: &OwnedDescriptor,
         ns: &mut RegistrationNamespace,
     ) {
-        match self {
-            Self::None => {
-                let _ = (descriptor, ns);
+        for driver in self.secondaries_mut() {
+            #[cfg(all(test, unix))]
+            if let DriverEntry::Prototype(driver) = driver {
+                driver.unregister_file(descriptor, ns);
             }
-            #[cfg(test)]
-            Self::Prototype(driver) => driver.unregister_file(descriptor, ns),
+            let _ = (driver, descriptor, &ns);
         }
     }
 
-    /// Number of operations currently tracked as in flight by this secondary.
-    #[cfg_attr(
-        not(all(test, unix)),
-        expect(dead_code, reason = "inspected by the unix coexistence kernel tests")
-    )]
-    pub(crate) const fn in_flight(&self) -> usize {
-        match self {
-            Self::None => 0,
-            #[cfg(test)]
-            Self::Prototype(driver) => driver.in_flight(),
+    pub(crate) fn poll_secondaries(&mut self, out: &mut VecDeque<Event>) {
+        let mut failure = None;
+        for driver in self.secondaries_mut() {
+            if let Err(error) = driver.poll(out) {
+                failure = Some(error);
+            }
+        }
+        self.secondary_error = failure;
+    }
+
+    pub(crate) fn check_wait(&self) -> Result<(), Error> {
+        self.secondary_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn stop_bridges(&mut self) {
+        self.bridged.clear();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn push_prototype(
+        &mut self,
+        driver: prototype::Driver,
+        bridge: Option<WaitBridge<'env>>,
+    ) -> Option<()> {
+        let backend = driver.backend();
+        if self.has_secondary(backend) || self.primary().backend() == Some(backend) {
+            return None;
+        }
+        let driver = DriverEntry::Prototype(Box::new(driver));
+        if let Some(wait) = bridge {
+            self.bridged.push(BridgedDriver { _wait: wait, driver }).ok()
+        } else {
+            self.registered.push(driver).ok()
         }
     }
+}
+
+#[cold]
+#[expect(clippy::panic, reason = "the wait target is inserted at index zero during startup")]
+fn missing_primary() -> ! {
+    panic!("engine has no wait target")
 }
 
 #[cfg(test)]
@@ -543,21 +765,37 @@ pub(crate) mod prototype {
     use alloc::sync::Arc;
     use std::sync::Mutex;
 
-    use super::{ActiveRegistry, DrainGate, RegistrationNamespace};
+    use super::{ActiveRegistry, BridgeWake, DrainGate, RegistrationNamespace};
     use crate::backend::Backend;
     use crate::cookie::CompletionCookie;
     use crate::coverage::KindSet;
     use crate::error::ErrorKind;
     use crate::op::{OwnedDescriptor, SyscallOpKind};
-    use crate::sys::{Event, Notifier, Request, Start};
+    use crate::sys::{Event, Request, Start};
 
     pub(crate) const PROTOTYPE_CAP: usize = 8;
 
     #[derive(Debug)]
+    pub(crate) enum Wake {
+        Direct(BridgeWake),
+        Bridge(crossbeam_channel::Sender<()>),
+    }
+
+    impl Wake {
+        fn signal(&self) {
+            match self {
+                Self::Direct(wake) => wake.signal(),
+                Self::Bridge(source) => {
+                    source.try_send(()).ok();
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
     struct Shared {
         gate: DrainGate,
-        notifier: Notifier,
-        wake: crossbeam_channel::Sender<()>,
+        wake: Wake,
         completed: Mutex<VecDeque<Event>>,
         canceled: Mutex<Vec<CompletionCookie>>,
         auto_cancel: bool,
@@ -581,8 +819,7 @@ pub(crate) mod prototype {
             }
             let rang = self.shared.gate.notify_ready();
             if rang {
-                self.shared.notifier.notify();
-                self.shared.wake.try_send(()).ok();
+                self.shared.wake.signal();
             }
             rang
         }
@@ -623,17 +860,12 @@ pub(crate) mod prototype {
     impl Driver {
         /// Probes and opens the prototype secondary, returning `None` if the
         /// simulated probe fails.
-        pub(crate) fn open(
-            spec: Spec,
-            notifier: Notifier,
-            wake: crossbeam_channel::Sender<()>,
-        ) -> Option<(Self, Controller)> {
+        pub(crate) fn open(spec: Spec, wake: Wake) -> Option<(Self, Controller)> {
             if !spec.probe_ok {
                 return None;
             }
             let shared = Arc::new(Shared {
                 gate: DrainGate::new(),
-                notifier,
                 wake,
                 completed: Mutex::new(VecDeque::new()),
                 canceled: Mutex::new(Vec::new()),
@@ -735,8 +967,7 @@ pub(crate) mod prototype {
 
         fn ring_if_armed(&self) {
             if self.shared.gate.notify_ready() {
-                self.shared.notifier.notify();
-                self.shared.wake.try_send(()).ok();
+                self.shared.wake.signal();
             }
         }
 

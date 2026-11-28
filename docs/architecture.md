@@ -87,14 +87,15 @@ in-flight operations on the socket. Inline also binds and listens on IP and
 Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
 on the pool; the primary connects to a path only with Q12, since the lookup
 runs on the engine thread ([sockets](sockets.md)). One primary owns the wait
-(io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). An optional
-secondary backend slot (`src/sys/secondary.rs`) coexists alongside the primary:
-each secondary tracks its own bounded in-flight cookies in `ActiveRegistry`
-(filtering duplicate, stale-generation, and foreign-backend completions),
-coordinates wakeups with the primary through `DrainGate` (reset-before-drain,
-post-before-notify, coalesced rearm), and records per-descriptor capability
-loss in `RegistrationNamespace` without degrading primary registration
-([backend completion integration](roadmap/backend-completion-integration.md)).
+(io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). The engine
+eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
+largest platform's kernel backend set. Index zero of the registered group is
+the primary wait target. A compatible backend binds its wakeup to that target
+through a kernel mechanism. Linux io_uring polls epoll's readiness fd when both
+are active. A backend that needs an independent wait uses a scoped bridge
+thread from the second group. The engine thread drains each backend's
+completions after processing the primary wakeup. See
+[backend completion integration](roadmap/backend-completion-integration.md).
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
