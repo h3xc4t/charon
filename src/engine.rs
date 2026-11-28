@@ -2884,7 +2884,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.active
     }
 
-    /// Installs a prototype secondary driver for coexistence tests (`PR #31`),
+    /// Installs a prototype secondary driver for coexistence tests,
     /// returning its controller if the simulated probe succeeds.
     #[cfg(test)]
     #[cfg_attr(not(unix), expect(dead_code, reason = "the coexistence kernel tests are unix-only"))]
@@ -3414,7 +3414,6 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
         self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        self.secondary.unregister_file(&registered.descriptor, &mut registered.secondary);
         Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
@@ -3478,7 +3477,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return Err((error, contents));
             }
         };
-        let (index, generation) = vacant.insert(contents.into_registration(attachment, mode));
+        let mut secondary = RegistrationNamespace::empty();
+        self.secondary.register_file(&contents.descriptor, &mut secondary);
+        let (index, generation) =
+            vacant.insert(contents.into_registration(attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -3690,9 +3692,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
-        let Some(file) = self.files.remove(id.index, id.generation) else {
+        let Some(mut file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        self.secondary.unregister_file(&file.descriptor, &mut file.secondary);
         #[cfg(target_os = "linux")]
         self.uncount(&file.load);
         let Some(descriptor) = Arc::into_inner(file.descriptor) else {
@@ -3740,10 +3743,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let [first, second] =
             [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
+                let mut secondary = RegistrationNamespace::empty();
+                self.secondary.register_file(&contents.descriptor, &mut secondary);
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
                 let (index, generation) =
-                    vacant.insert(contents.into_registration(attachment, mode));
+                    vacant.insert(contents.into_registration(attachment, mode, secondary));
                 ResourceId::new(index, generation)
             });
         Ok(parcel::AdoptedPair {
@@ -5254,14 +5259,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
-                // Setup runs on the engine after the backend finishes connecting;
-                // secondary backends hold the descriptor until terminal completion.
-                let hold = [
-                    (has_connect_setup(&op) || self.secondary.backend() == Some(backend))
-                        .then(|| registration(&request))
-                        .flatten(),
-                    None,
-                ];
+                // A secondary holds no reference of its own, so the flight
+                // holds every registered file the request names until
+                // terminal completion. Setup runs on the engine after the
+                // backend finishes connecting, so a connect holds its socket.
+                let hold = if self.secondary.backend() == Some(backend) {
+                    registered_files(&request)
+                        .map(|file| file.map(|registered| Arc::clone(&registered.descriptor)))
+                } else {
+                    [has_connect_setup(&op).then(|| registration(&request)).flatten(), None]
+                };
                 begin_change(&self.reservations, &op);
                 let on = count_flights(&mut self.files, &op);
                 let phase = FlightPhase::Running(Held::submit(op));
@@ -5761,8 +5768,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             begin_change(&self.reservations, sys_op);
         }
-        let keep_hold =
-            matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
+        // As in `submit`: a secondary and a connect's setup keep the hold.
+        let keep_hold = self.secondary.backend() == Some(backend)
+            || matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
             hold: if keep_hold { flight.hold } else { [None, None] },
@@ -8044,30 +8052,37 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
     }
 }
 
-/// The registration a request's target belongs to, if any.
+/// The secondary registrations of every registered file a request names:
+/// a backend counts as registered only on all of them and as declined on
+/// any of them.
 const fn secondary_registration(request: &Request<'_>) -> RegistrationNamespace {
-    match registered_file(request) {
-        Some(r) => r.secondary,
-        None => RegistrationNamespace::empty(),
+    match registered_files(request) {
+        [Some(target), Some(input)] => target.secondary.both(input.secondary),
+        [Some(file), None] | [None, Some(file)] => file.secondary,
+        [None, None] => RegistrationNamespace::empty(),
     }
 }
 
+/// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
-    registered_file(request).map(|registered| Arc::clone(&registered.descriptor))
+    let [target, _] = registered_files(request);
+    target.map(|registered| Arc::clone(&registered.descriptor))
 }
 
-const fn registered_file<'a>(request: &'a Request<'a>) -> Option<&'a RegisteredFile> {
+/// The registered files a request names, if any: its target, and the input
+/// of a two-file request.
+const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a RegisteredFile>; 2] {
     match *request {
         #[cfg(any(unix, windows))]
         Request::SendHandles { target, .. } | Request::RecvHandles { target, .. } => {
-            target.registered
+            [target.registered, None]
         }
         #[cfg(all(windows, charon_hazmat))]
-        Request::DeviceIoControl { target, .. } => target.registered,
+        Request::DeviceIoControl { target, .. } => [target.registered, None],
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => target.registered,
+        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => [target.registered, None],
         #[cfg(feature = "crypto")]
-        Request::Crypto(_) => None,
+        Request::Crypto(_) => [None, None],
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -8095,12 +8110,12 @@ const fn registered_file<'a>(request: &'a Request<'a>) -> Option<&'a RegisteredF
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
         | Request::RawUringCmd { target, .. }
-        | Request::Fallocate { target, .. }
-        // io_uring holds its own reference to the input.
-        | Request::Splice { to: target, .. }
-        | Request::Tee { to: target, .. }
-        // The pool holds its own references to both files.
-        | Request::CopyFileRange { to: target, .. } => target.registered,
+        | Request::Fallocate { target, .. } => [target.registered, None],
+        // io_uring and the pool hold their own reference to the input; a
+        // secondary holds none.
+        Request::Splice { from, to, .. }
+        | Request::Tee { from, to, .. }
+        | Request::CopyFileRange { from, to, .. } => [to.registered, from.registered],
         // io_uring and the pool hold their own references to directories.
         Request::Socket { .. }
         | Request::OpenAt { .. }
@@ -8116,7 +8131,7 @@ const fn registered_file<'a>(request: &'a Request<'a>) -> Option<&'a RegisteredF
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => None,
+        | Request::ResolveDns { .. } => [None, None],
     }
 }
 

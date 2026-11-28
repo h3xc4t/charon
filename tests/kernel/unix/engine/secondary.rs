@@ -24,12 +24,21 @@ use crate::op::VnodeEvents;
 use crate::resource::{Seekable, Sequential};
 use crate::sys::secondary::prototype::Spec;
 
+/// The prototype's label: `WatchVnode`'s routing row lists it, it ranks
+/// ahead of the kqueue primaries that accept `WatchVnode`, and no Unix host
+/// activates it otherwise, so the secondary is offered every watch first.
+const PROTOTYPE: Backend = Backend::WinIocp;
+const _: () = assert!(
+    PROTOTYPE.index() < Backend::DarwinKqueue.index()
+        && PROTOTYPE.index() < Backend::BsdKqueue.index()
+);
+
 #[test]
 fn secondary_failed_probe_preserves_primary_and_pool_routing() {
     each(&ALL, |engine| {
         let before = engine.active_backends();
         let ctrl = engine.install_prototype_secondary(Spec {
-            backend: Backend::SolarisEventPorts,
+            backend: PROTOTYPE,
             kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
             capacity: 4,
             probe_ok: false,
@@ -38,7 +47,7 @@ fn secondary_failed_probe_preserves_primary_and_pool_routing() {
         });
         assert!(ctrl.is_none(), "failed probe must not activate secondary");
         assert_eq!(engine.active_backends(), before);
-        assert!(!engine.active_backends().contains(BackendMask::SOLARIS_EVENT_PORTS));
+        assert!(!engine.active_backends().contains(PROTOTYPE.mask()));
     });
 }
 
@@ -47,7 +56,7 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
     each(&ALL, |engine| {
         let ctrl = engine
             .install_prototype_secondary(Spec {
-                backend: Backend::SolarisEventPorts,
+                backend: PROTOTYPE,
                 kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
                 capacity: 2,
                 probe_ok: true,
@@ -55,7 +64,7 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
                 decline_fd: None,
             })
             .expect("prototype secondary");
-        assert!(engine.active_backends().contains(BackendMask::SOLARIS_EVENT_PORTS));
+        assert!(engine.active_backends().contains(PROTOTYPE.mask()));
         assert!(engine.supports(SyscallOpKind::WatchVnode));
 
         let file = scratch_file();
@@ -259,7 +268,7 @@ fn secondary_scope_teardown_cancels_and_drains_both_drivers() {
     each(&ALL, |engine| {
         let _ctrl = engine
             .install_prototype_secondary(Spec {
-                backend: Backend::SolarisEventPorts,
+                backend: PROTOTYPE,
                 kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
                 capacity: 4,
                 probe_ok: true,
@@ -291,5 +300,115 @@ fn secondary_scope_teardown_cancels_and_drains_both_drivers() {
         }
         // Returning from `each` runs Engine::drop -> drain(), which must cancel
         // and drain both Primary and Secondary to quiescence without hanging.
+    });
+}
+
+/// A graph node the secondary accepts keeps its descriptor held, as a
+/// direct submit does, until its terminal completion.
+#[test]
+fn secondary_graph_node_holds_its_descriptor_until_completion() {
+    each(&ALL, |engine| {
+        let ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: PROTOTYPE,
+                kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+                capacity: 1,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: None,
+            })
+            .expect("prototype secondary");
+        let file_reg = engine.register_as::<Seekable>(scratch_file()).expect("register file");
+        let graph = OpGraph::build(|graph| {
+            graph.add(
+                SyscallOp::WatchVnode { target: file_reg.into(), events: VnodeEvents::WRITE },
+                &[],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let cookie = tickets.first().expect("ticket").cookie();
+        assert_eq!(
+            engine.unregister(file_reg).expect_err("held by secondary").kind(),
+            ErrorKind::Busy
+        );
+        ctrl.post(Event::new(cookie, Ok(VnodeEvents::WRITE.bits())));
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.cookie, cookie);
+        drop(engine.unregister(file_reg).expect("released at completion"));
+    });
+}
+
+/// A secondary keeps no reference to a two-file request's input, so the
+/// engine holds both files. The prototype is labelled io_uring, which
+/// `Splice`'s routing row lists ahead of the pool and which a pool-only
+/// engine never activates.
+#[cfg(target_os = "linux")]
+#[test]
+fn secondary_two_file_request_holds_its_input_until_completion() {
+    each(&[POOL], |engine| {
+        let ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: Backend::LinuxIoUring,
+                kinds: KindSet::of(&[SyscallOpKind::Splice]),
+                capacity: 1,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: None,
+            })
+            .expect("prototype secondary");
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let from = engine.register_as::<Sequential>(reader).expect("register pipe");
+        let to = engine.register_as::<Seekable>(scratch_file()).expect("register file");
+        let ticket = engine
+            .submit(SyscallOp::Splice {
+                from: from.into(),
+                from_offset: None,
+                to: to.into(),
+                to_offset: Some(0),
+                len: 16,
+            })
+            .expect("submit splice to secondary");
+        let cookie = ticket.cookie();
+        assert_eq!(engine.unregister(from).expect_err("input held").kind(), ErrorKind::Busy);
+        assert_eq!(engine.unregister(to).expect_err("output held").kind(), ErrorKind::Busy);
+        ctrl.post(Event::new(cookie, Ok(0)));
+        let done = engine.wait().expect("wait").expect("completion");
+        assert_eq!(done.cookie, cookie);
+        drop(engine.unregister(from).expect("input released"));
+        drop(engine.unregister(to).expect("output released"));
+    });
+}
+
+/// Adoption registers with the secondary as `register` does, so a
+/// descriptor the secondary declines stays off it after detach and adopt.
+#[test]
+fn adopted_descriptor_keeps_the_secondary_decline() {
+    each(&ALL, |engine| {
+        let file = scratch_file();
+        let raw = file.as_raw_fd();
+        let _ctrl = engine
+            .install_prototype_secondary(Spec {
+                backend: PROTOTYPE,
+                kinds: KindSet::of(&[SyscallOpKind::WatchVnode]),
+                capacity: 1,
+                probe_ok: true,
+                auto_cancel: true,
+                decline_fd: Some(raw),
+            })
+            .expect("prototype secondary");
+        let registered = engine.register_as::<Seekable>(file).expect("register file");
+        let parcel = engine.detach(&PCB, registered).expect("detach");
+        let adopted = engine.adopt(parcel).map_err(|(error, _)| error).expect("adopt");
+        let submitted = engine
+            .submit(SyscallOp::WatchVnode { target: adopted.into(), events: VnodeEvents::WRITE });
+        assert_eq!(engine.secondary.in_flight(), 0, "declined descriptor must skip the secondary");
+        // Linux primaries decline WatchVnode; kqueue watches it.
+        if let Ok(ticket) = submitted {
+            let _cancel = engine.cancel(ticket);
+            let _ = engine.wait().expect("wait").expect("cancel completion");
+        }
+        drop(engine.unregister(adopted).expect("unregister"));
     });
 }

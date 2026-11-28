@@ -101,3 +101,18 @@ fn registration_namespace_tracks_capability_loss_per_backend() {
     assert!(!ns.is_registered(Backend::LinuxLibaio));
     assert!(ns.is_declined(Backend::WinIoRing));
 }
+
+#[test]
+fn two_file_namespace_registers_on_both_and_declines_on_either() {
+    let mut target = RegistrationNamespace::empty();
+    let mut input = RegistrationNamespace::empty();
+    target.record_registered(Backend::LinuxLibaio);
+    input.record_registered(Backend::LinuxLibaio);
+    target.record_registered(Backend::WinRio);
+    input.record_declined(Backend::WinIoRing);
+    let both = target.both(input);
+    assert!(both.is_registered(Backend::LinuxLibaio));
+    assert!(!both.is_registered(Backend::WinRio), "registered on one file only");
+    assert!(both.is_declined(Backend::WinIoRing), "declined on the input");
+    assert!(!both.is_declined(Backend::LinuxLibaio));
+}

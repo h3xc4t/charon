@@ -290,6 +290,15 @@ impl RegistrationNamespace {
         self.registered.contains(backend.mask())
     }
 
+    /// The namespace of an operation on two resources: registered only
+    /// where both are, declined where either is.
+    pub(crate) const fn both(self, other: Self) -> Self {
+        Self {
+            registered: self.registered.intersection(other.registered),
+            declined: self.declined.union(other.declined),
+        }
+    }
+
     /// Whether `backend` previously declined registration on this resource.
     pub(crate) const fn is_declined(self, backend: Backend) -> bool {
         self.declined.contains(backend.mask())

@@ -977,10 +977,6 @@ pub(crate) enum Request<'a> {
         mode: crate::op::Allocation,
     },
     Splice {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(target_os = "linux"),
@@ -998,20 +994,12 @@ pub(crate) enum Request<'a> {
         len: u32,
     },
     Tee {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         to: Target<'a>,
         /// Read by every engine, as `Splice`'s.
         len: u32,
     },
     CopyFileRange {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "freebsd")),
