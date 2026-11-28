@@ -154,6 +154,9 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
 
+The [Darwin file I/O plan](roadmap/darwin-file-io.md) records the native
+kqueue completion route and the planned signal fallback for older macOS.
+
 `SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
 and option values.
@@ -363,7 +366,8 @@ are not compiled.
 
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
-also lists filters that charon has yet to use.
+also lists filters that charon has yet to use. The Apple AIO entry records
+macOS kernel support for the filter in addition to the ABI constant.
 
 | Filter | Apple | FreeBSD | DragonFly | Kind |
 |---|---|---|---|---|
@@ -373,7 +377,7 @@ also lists filters that charon has yet to use.
 | `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
 | `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | `MsgRing` |
-| `EVFILT_AIO` | yes | yes | yes | no kind yet (POSIX AIO completions; `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` would use it) |
+| `EVFILT_AIO` | macOS 26+ | yes | yes | Planned POSIX AIO completions through `DarwinPosixAio` and `BsdKernelAio` |
 | `EVFILT_PROC` | yes | yes | yes | no kind yet |
 | `EVFILT_FS` | yes | yes | yes | no kind yet |
 | `EVFILT_EXCEPT` | yes | no | yes | no kind yet |

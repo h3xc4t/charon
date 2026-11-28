@@ -32,6 +32,10 @@ drains IoRing to empty before waiting for another empty-to-nonempty transition.
 See [RIONotify](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_rionotify)
 and [SetIoRingCompletionEvent](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-setioringcompletionevent).
 
+[Darwin POSIX AIO](darwin-file-io.md) can register a child kqueue on
+macOS 26 and later. A reserved-signal fallback on older macOS and a GCD
+callback can also wake kqueue without a separate Charon waiter.
+
 ## Ownership and routing
 
 - `Flight::backend` identifies the sole cancellation target.
