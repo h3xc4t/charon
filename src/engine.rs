@@ -7785,6 +7785,13 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             // them.
             self.slots.leak();
             self.graphs.leak();
+        } else {
+            // Nothing is in flight: release what the secondary registered,
+            // as `unregister` would.
+            for (_, _, registered) in self.files.iter() {
+                let mut namespace = registered.secondary;
+                self.secondary.unregister_file(&registered.descriptor, &mut namespace);
+            }
         }
         // Before any field drops: `CpuPool`'s and `Pool`'s `Drop` wait for
         // every copy rayon and every job the workers still run, whose

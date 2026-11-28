@@ -31,6 +31,22 @@ slot ownership, routing priority, queue-full refusal, and teardown quiescence.
 | Windows `WinRio` + `IOCP` | Native `RIO_NOTIFICATION_COMPLETION` (`RIO_IOCP_COMPLETION`) with dedicated sentinel key | IOCP delivers sentinel key -> clear `notify_armed` -> drain `RIODequeueCompletion` to 0 -> if `in_flight > 0`, rearm `RIONotify` (posts immediately on gap completions) |
 | Windows `WinIoRing` + `IOCP` | `SetIoRingCompletionEvent` bridged via documented `CreateThreadpoolWait` / `SetThreadpoolWait` -> coalesced `PostQueuedCompletionStatus` (avoids undocumented `NtAssociateWaitCompletionPacket` per §9) | Clear armed flag -> `ResetEvent` -> drain `PopIoRingCompletion` -> rearm `SetThreadpoolWait` -> re-drain `PopIoRingCompletion` once to close rearm race; teardown cancels wait + `WaitForThreadpoolWaitCallbacks(wait, TRUE)` |
 
+The remaining completion mechanisms bind to a primary in the same way.
+Their opt-in tiers and quirks are planned with the remaining operation
+coverage; these rows record only how each would reach the primary.
+
+| Platform / Backend (planned) | Notification binding to primary | Reset / drain / rearm order |
+|---|---|---|
+| macOS `DarwinDispatchIo` + `kqueue` | `dispatch_io` handler posts through the primary's `EVFILT_USER` `Notifier`, as the prototype does | Primary consumes `EVFILT_USER` -> `begin_drain` -> drain the handler queue -> `finish_drain`; teardown waits for every handler before buffers are released |
+| `PosixAio` / `DarwinPosixAio` + primary | `SIGEV_THREAD` handler posts through the `Notifier`, avoiding signals; `SIGEV_SIGNAL` through Linux `signalfd` is the alternative, while macOS `EVFILT_SIGNAL` loses the cookie and must scan with `aio_error` | As `LinuxLibaio`: primary consumes its wakeup -> `begin_drain` -> `aio_error`/`aio_return` per admitted cookie -> `finish_drain` |
+| Windows `WinApc` + `IOCP` | Completion routines run on the engine thread during an alertable `GetQueuedCompletionStatusEx`, so they record results without a cross-thread wakeup | Alertable wait returns `WAIT_IO_COMPLETION` -> drain recorded results; no `DrainGate` producer runs on another thread |
+| Windows `WinEventWait` + `IOCP` | Each event handle bridged with `CreateThreadpoolWait` / `SetThreadpoolWait` to a coalesced `PostQueuedCompletionStatus`, as `WinIoRing` | As `WinIoRing`, which also removes the 64-handle `WaitForMultipleObjects` limit |
+
+Integration paths not yet routed through the secondary (planned):
+
+- **Streams:** `AcceptMultishot`, `RecvMultishot` and their fallbacks start on the primary directly, not through `offer_all`, so a secondary such as `WinRio` (listed for `Recv` and `RecvMultishot`) cannot serve a stream.
+- **Registered buffers:** `RegistrationNamespace` covers registered files only; `RegisteredSlab` attachment waits for the first secondary that registers buffers (`WinIoRing`, `WinRio`).
+- **Windows coexistence tests:** no kernel test yet runs a secondary beside IOCP and the task waiter's staged packets.
 ## Verification
 
 - **Unit tests (`tests/unit/portable/sys/secondary.rs`):** `ActiveRegistry` capacity/duplicate/stale checks, `DrainGate` coalescing and dirty-rearm race, `RegistrationNamespace` capability loss.
