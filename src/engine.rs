@@ -2882,7 +2882,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     /// Installs a prototype secondary driver for coexistence tests,
     /// returning its controller if the simulated probe succeeds.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     pub(crate) fn install_prototype_secondary(
         &mut self,
         spec: crate::sys::secondary::prototype::Spec,
@@ -2893,7 +2893,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.install_prototype(spec, Wake::Direct(wake), None)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     fn install_prototype(
         &mut self,
         spec: crate::sys::secondary::prototype::Spec,

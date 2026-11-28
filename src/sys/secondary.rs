@@ -442,7 +442,7 @@ pub(crate) enum DriverEntry<'env> {
     Primary(Box<Primary<'env>>),
     #[cfg(target_os = "linux")]
     Epoll(Box<super::epoll::Driver<'env>>),
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
 
@@ -452,7 +452,7 @@ impl DriverEntry<'_> {
             Self::Primary(_) => None,
             #[cfg(target_os = "linux")]
             Self::Epoll(_) => Some(Backend::LinuxEpoll),
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
     }
@@ -462,7 +462,7 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.supports(kind),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.supports(kind),
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
     }
@@ -478,7 +478,7 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.start(cookie, request),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.start(cookie, request),
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
     }
@@ -488,7 +488,7 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.cancel(cookie),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.cancel(cookie),
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
     }
@@ -498,7 +498,7 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.poll(out, Wait::No),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.poll(out, Wait::No),
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
                 Ok(())
@@ -506,7 +506,7 @@ impl DriverEntry<'_> {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     pub(crate) fn in_flight(&self) -> usize {
         match self {
             Self::Prototype(driver) => driver.in_flight(),
@@ -521,7 +521,7 @@ impl DriverEntry<'_> {
 /// channel is the target when no kernel primary passed its probe.
 #[derive(Debug)]
 #[cfg_attr(
-    not(all(test, unix)),
+    not(all(test, any(target_os = "linux", kqueue), not(miri))),
     expect(dead_code, reason = "native independent wait loops are added with their drivers")
 )]
 pub(crate) struct BridgeWake {
@@ -530,7 +530,7 @@ pub(crate) struct BridgeWake {
 }
 
 #[cfg_attr(
-    not(all(test, unix)),
+    not(all(test, any(target_os = "linux", kqueue), not(miri))),
     expect(dead_code, reason = "native independent wait loops are added with their drivers")
 )]
 impl BridgeWake {
@@ -558,7 +558,7 @@ impl core::fmt::Debug for WaitBridge<'_> {
 }
 
 #[cfg_attr(
-    not(all(test, unix)),
+    not(all(test, any(target_os = "linux", kqueue), not(miri))),
     expect(dead_code, reason = "native independent wait loops are added with their drivers")
 )]
 impl<'env> WaitBridge<'env> {
@@ -693,7 +693,7 @@ impl<'env> Drivers<'env> {
         ns: &mut RegistrationNamespace,
     ) {
         for driver in self.secondaries_mut() {
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.register_file(descriptor, ns);
             }
@@ -707,7 +707,7 @@ impl<'env> Drivers<'env> {
         ns: &mut RegistrationNamespace,
     ) {
         for driver in self.secondaries_mut() {
-            #[cfg(all(test, unix))]
+            #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.unregister_file(descriptor, ns);
             }
@@ -733,7 +733,7 @@ impl<'env> Drivers<'env> {
         self.bridged.clear();
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     pub(crate) fn push_prototype(
         &mut self,
         driver: prototype::Driver,
@@ -758,8 +758,7 @@ fn missing_primary() -> ! {
     panic!("engine has no wait target")
 }
 
-#[cfg(test)]
-#[cfg_attr(not(unix), expect(dead_code, reason = "the coexistence kernel tests are unix-only"))]
+#[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 pub(crate) mod prototype {
     use alloc::collections::VecDeque;
     use alloc::sync::Arc;
@@ -840,7 +839,6 @@ pub(crate) mod prototype {
         pub(crate) auto_cancel: bool,
         /// Optional raw descriptor value on which registration simulates
         /// capability loss (`record_declined`).
-        #[cfg(unix)]
         pub(crate) decline_fd: Option<std::os::fd::RawFd>,
     }
 
@@ -853,7 +851,6 @@ pub(crate) mod prototype {
         limit: usize,
         active: ActiveRegistry<PROTOTYPE_CAP>,
         shared: Arc<Shared>,
-        #[cfg(unix)]
         decline_fd: Option<std::os::fd::RawFd>,
     }
 
@@ -878,7 +875,6 @@ pub(crate) mod prototype {
                 limit: spec.capacity.min(PROTOTYPE_CAP),
                 active: ActiveRegistry::new(),
                 shared,
-                #[cfg(unix)]
                 decline_fd: spec.decline_fd,
             };
             Some((driver, controller))
@@ -901,17 +897,13 @@ pub(crate) mod prototype {
             descriptor: &OwnedDescriptor,
             ns: &mut RegistrationNamespace,
         ) {
-            #[cfg(unix)]
             if self.is_declined_fd(descriptor) {
                 ns.record_declined(self.backend);
                 return;
             }
-            #[cfg(not(unix))]
-            let _ = descriptor;
             ns.record_registered(self.backend);
         }
 
-        #[cfg(unix)]
         fn is_declined_fd(&self, descriptor: &OwnedDescriptor) -> bool {
             use std::os::fd::AsRawFd as _;
             self.decline_fd == Some(descriptor.as_raw_fd())

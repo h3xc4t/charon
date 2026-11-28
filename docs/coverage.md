@@ -384,7 +384,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_MACHPORT` | yes | no | no | no kind yet |
 | `EVFILT_VM` | yes | no | no | no kind yet |
 | `EVFILT_PROCDESC` | no | yes | no | no kind yet |
-| `EVFILT_LIO` | no | yes | no | no kind yet |
+| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no kind yet (list AIO completions) |
 | `EVFILT_SENDFILE` | no | yes | no | no kind yet |
 | `EVFILT_EMPTY` | no | yes | no | no kind yet |
 

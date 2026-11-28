@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `aio_read`, `aio_write`, `aio_fsync` with `SIGEV_KEVENT` | macOS 26 and later. Probe by submitting and consuming a completion at startup. | Registered. Attach an AIO kqueue to the primary with `EVFILT_READ`. |
 | `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | Verified on macOS 27.2.1. Probe symbols and behavior independently. | Registered, using the same AIO kqueue. |
+| `lio_listio(LIO_NOWAIT)` with group `SIGEV_KEVENT` | Verified on macOS 27.2.1. Batch path with one result per request after the group finishes. | Registered via `EVFILT_LIO`. Probe separately and verify partial admission before routing batches. |
 | POSIX AIO with `SIGEV_SIGNAL` | Available on older macOS. Proposed default-off process-signal reservation. | Registered. Observe a reserved signal through `EVFILT_SIGNAL` without a waiting thread. |
 | `aio_suspend` | Blocking wait over control blocks. | Requires a wait bridge if used. Prefer the registered paths. |
 
@@ -50,19 +51,20 @@ and [Apple's kqueue manual](https://developer.apple.com/library/archive/document
 
 | Interface | File I/O semantics and fit |
 | --- | --- |
-| GCD `dispatch_io` | Asynchronous stream or random-access channels over a file descriptor. Regular-file I/O runs in libdispatch's worker path. A callback can publish a result and trigger `EVFILT_USER`, so it belongs in the registered group without a Charon waiting thread. Verify short I/O, cancellation, buffer ownership and bounded teardown before routing it. [libdispatch file I/O](https://github.com/apple-oss-distributions/libdispatch/blob/main/src/io.c) |
+| GCD `dispatch_io` | Asynchronous stream or random-access channels over a file descriptor. Regular-file I/O runs in libdispatch's worker path. A callback can publish a result and trigger `EVFILT_USER`, so it belongs in the registered group without a Charon waiting thread. Verify short I/O, cancellation, buffer ownership and bounded teardown before routing it. [libdispatch disk queue](https://github.com/apple-oss-distributions/libdispatch/blob/2361ffb78a76f7ee488cd052eb0bc5c767118bf9/src/io.c#L2139-L2228) |
 | Metal 3 Fast Resource Loading | Asynchronous reads from URL-opened `MTLIOFileHandle` into CPU memory or Metal resources. A completion callback can wake kqueue. Its public API omits the initialized byte count. A local read across EOF returned success and left the final byte untouched. Keep it outside general `Read` routing. [Apple Metal resource loading](https://developer.apple.com/documentation/metal/resource-loading?language=objc) |
+| Carbon File Manager `PBReadForkAsync` and `PBWriteForkAsync` | Deprecated asynchronous APIs using fork references and parameter blocks. Their handle model is outside Charon's registered-descriptor contract. [Apple File System Performance Guidelines](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/FileSystem/Articles/FilePerformance.html) |
 | Foundation `FileHandle.AsyncBytes`, read notifications and Swift async wrappers | High-level byte iteration, notifications or scheduling, without a public positioned operation completion contract suitable for the engine. [Apple FileHandle](https://developer.apple.com/documentation/foundation/filehandle) |
 | kqueue vnode/read/write filters, FSEvents, poll/select and descriptor SIGIO | Readiness or file change notifications. They do not complete a submitted regular-file transfer or report its initialized byte count. [Apple kqueue manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html) |
 | `mmap`, read-ahead hints and `msync(MS_ASYNC)` | Page-fault handling, cache hints or deferred writeback, without a per-request transfer completion. [Apple msync manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/msync.2.html) |
 | `sendfile`, `copyfile` and APFS clone operations | Specialized synchronous transfer or copy operations, without a generic file completion queue. |
-| IOKit and DriverKit, File Provider, and Disk Arbitration | Driver, domain or device interfaces. Their callbacks do not supply arbitrary registered-descriptor reads, writes and fsync. |
+| IOKit, DriverKit, FSKit, File Provider and Disk Arbitration | Driver, partition, provider or device interfaces. Their callbacks do not supply arbitrary registered-descriptor reads, writes and fsync. [FSKit block device resources](https://developer.apple.com/documentation/fskit/fsblockdeviceresource) |
 
 ## Verification
 
 Unprivileged probes on macOS 27.2.1, Darwin 27.2.0, XNU
 `13432.41.4`, arm64 exercised scalar and vectored file reads/writes,
-fsync, a short read, a nested kqueue and multiple coalesced
+fsync, a short read, a nested kqueue, grouped list I/O and coalesced
 `SIGEV_SIGNAL` notifications. These establish mechanism feasibility.
 The Darwin backend still needs real-kernel tests for admission and
 cancellation races, errors and partial transfers, simultaneous engines,
