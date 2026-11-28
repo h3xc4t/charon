@@ -18,6 +18,7 @@ Start with registered buffer sends and receives on one verified socket kind. Use
 - [ ] Specify which mechanism owns the wait, how `RIO_IOCP_COMPLETION` notifications are armed and drained, and how cancellation or socket close affects completion and registration lifetime.
 - [ ] With one send in flight, submit a send and a receive using disjoint slices of its registration. Verify both refusals and retry after terminal completion. Also verify a pending receive blocks a send on that registration and a separate, nonoverlapping registration can make progress.
 - [ ] Test native loopback with two requests and generation reuse, late completions, full queues, failed registration and release ordering. Exercise ordinary IOCP routing alongside the selected coexistence mode.
+- [ ] Route stream starts through the engine's ordinary candidate order. `AcceptMultishot`, `RecvMultishot` and their single-shot fallbacks now start on the primary directly, bypassing `offer_all`, so RIO cannot serve `RecvMultishot` although its routing row lists it. Keep IOCP as the next candidate when RIO declines.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
