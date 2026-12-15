@@ -39,7 +39,10 @@ the same table (io_uring also asks its probe, so an old kernel shows less).
 Darwin kqueue supplies `Send` and `SendMsg` when the build targets macOS 11 or later.
 `RecvMsg` is available on macOS, including older supported deployments.
 FreeBSD supplies both datagram message routes. Other BSD and Apple
-targets decline them. The BSD pool's `Fallocate`
+targets decline them. `SendSegmentation::Offload` is a per-send request
+on these routes, not a separate route: Linux and Windows probe the socket
+before sending, FreeBSD and macOS refuse it
+([quirks](quirks.md#socket-families-and-privileges)). The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on

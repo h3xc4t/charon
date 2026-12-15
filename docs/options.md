@@ -134,8 +134,10 @@ reports the receive coalescing size in `ReceivedMessage::segments`
 ([sockets](sockets.md)). `SendMsg` and `SendMsgZeroCopy` take
 `SendSegmentation::Offload(size)` to split one send into datagrams of
 `size` bytes: a `UDP_SEGMENT` record on Linux, `UDP_SEND_MSG_SIZE` on
-Windows. FreeBSD and macOS refuse it with `Unsupported` before sending. The
-kernel fails the whole send, sending nothing, when the payload needs more
+Windows. Before sending, the engine probes the socket for that option and
+refuses with `Unsupported`, keeping the raw code, when the kernel lacks it;
+FreeBSD and macOS always refuse ([quirks](quirks.md#socket-families-and-privileges)).
+The kernel fails the whole send, sending nothing, when the payload needs more
 segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 
 ### Tier 2: Unix

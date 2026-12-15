@@ -27,11 +27,8 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
     if let Some(address) = message.destination {
         (family == family_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
     }
-    // Only Linux has a per-send segment size (`UDP_SEGMENT`).
-    if !cfg!(target_os = "linux")
-        && let SendSegmentation::Offload(_) = message.segmentation
-    {
-        return Err(Error::new(ErrorKind::Unsupported));
+    if let SendSegmentation::Offload(_) = message.segmentation {
+        offload_available(fd)?;
     }
     if let Some(info) = message.packet_info {
         (family == family_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
@@ -67,6 +64,37 @@ pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
         && sockopt::socket_protocol(fd)? == Some(ipproto::UDP))
     .ok_or(Error::new(ErrorKind::Unsupported))?;
     Ok(family)
+}
+
+/// Linux before 4.18 skips `SOL_UDP` send records and would send one large
+/// datagram, so probe by attempt: only a kernel with `UDP_SEGMENT` knows
+/// the option.
+#[cfg(target_os = "linux")]
+fn offload_available(fd: BorrowedFd<'_>) -> Result<(), Error> {
+    let mut size: libc::c_int = 0;
+    let mut len = u32::try_from(size_of::<libc::c_int>()).unwrap_or(4);
+    // SAFETY: `fd` is open for the borrow; `size` is a writable `c_int` and
+    // `len` holds its size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw mut size).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
+    Err(Error::with_os_code(ErrorKind::Unsupported, code))
+}
+
+/// Only Linux has a per-send segment size (`UDP_SEGMENT`).
+#[cfg(any(target_os = "freebsd", darwin_msg_nosignal))]
+const fn offload_available(_: BorrowedFd<'_>) -> Result<(), Error> {
+    Err(Error::new(ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "macos")]

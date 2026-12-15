@@ -85,3 +85,17 @@ fn segment_size_is_decoded_beside_packet_info_and_lost_only_by_truncation() {
     set_header(&mut storage, len_u32 - 2, libc::SOL_UDP, libc::UDP_GRO);
     assert_eq!(decode_control(&storage[..len - 2], false).1, ReceivedSegments::Unknown);
 }
+
+/// A socket whose kernel has no `UDP_SEGMENT` option refuses offload
+/// with `Unsupported`; a TCP socket stands in for a pre-4.18 kernel.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn offload_probe_refuses_without_the_option() {
+    use std::os::fd::AsFd as _;
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP socket");
+    offload_available(udp.as_fd()).expect("this kernel has UDP_SEGMENT");
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("TCP socket");
+    let error = offload_available(tcp.as_fd()).expect_err("TCP has no UDP_SEGMENT");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_ne!(error.os_code(), 0);
+}

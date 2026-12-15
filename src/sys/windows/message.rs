@@ -177,13 +177,22 @@ pub(crate) enum Operation<'a> {
 
 impl Operation<'_> {
     /// Check family agreement before Winsock can modify the socket.
-    pub(crate) fn check(&self, domain: SocketDomain) -> Result<(), Error> {
+    pub(crate) fn check(
+        &self,
+        socket: BorrowedHandle<'_>,
+        domain: SocketDomain,
+    ) -> Result<(), Error> {
         let Self::Send(message) = self else { return Ok(()) };
         let v4 = domain == SocketDomain::Ipv4;
         if message.destination.is_some_and(|address| address.is_ipv4() != v4)
             || message.packet_info.is_some_and(|info| info.source.is_ipv4() != v4)
         {
             return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        // Probe by attempt: a Winsock without send offload has no such option.
+        if let SendSegmentation::Offload(_) = message.segmentation {
+            super::socket_option(socket, IPPROTO_UDP, UDP_SEND_MSG_SIZE)
+                .map_err(|error| Error::with_os_code(ErrorKind::Unsupported, error.os_code()))?;
         }
         Ok(())
     }

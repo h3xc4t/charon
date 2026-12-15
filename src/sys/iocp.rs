@@ -903,7 +903,7 @@ impl<'env> Driver<'env> {
         let Some(domain) = message::udp_domain(target.descriptor) else {
             return Start::Declined;
         };
-        if let Err(error) = operation.check(domain) {
+        if let Err(error) = operation.check(target.descriptor, domain) {
             return Start::Rejected(error);
         }
         let index = usize_from(cookie.slot().value());
