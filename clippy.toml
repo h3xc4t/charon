@@ -1,5 +1,5 @@
 # Interface names that are written as identifiers in prose.
-doc-valid-idents = ["io_uring", "kqueue", "epoll", "eventfd", "IoRing", "DragonFly", "FreeBSD", "macOS", ".."]
+doc-valid-idents = ["io_uring", "kqueue", "epoll", "eventfd", "IoRing", "CryptoKit", "DragonFly", "FreeBSD", "macOS", ".."]
 
 # The guide uses 3 for free functions; an `impl` block counts as a level,
 # so methods get one more (AGENTS.md §0).

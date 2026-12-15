@@ -61,7 +61,11 @@ and decrypter refuse every call: QUIC carries no TLS records),
 held on the Rust side are wiped on drop with `zeroize`.
 
 **Per-OS primitives** (`src/sys/windows/cng.rs`,
-`src/sys/unix/apple_crypto.rs`): FFI only, no protocol logic.
+`src/sys/unix/apple_crypto.rs` and its Swift shim
+`src/sys/unix/cryptokit.swift`): FFI only, no protocol logic. `build.rs`
+compiles the shim with `xcrun swiftc` into a static library when a macOS
+host builds `quic` for macOS, and refuses a `MACOSX_DEPLOYMENT_TARGET`
+below 10.15, the first release with CryptoKit.
 
 | Primitive | Windows | macOS |
 |---|---|---|
@@ -69,7 +73,7 @@ held on the Rust side are wiped on drop with `zeroize`.
 | HMAC | `BCryptHash` with a key, `BCRYPT_HMAC_*` pseudo-handles | `CCHmac` |
 | AES-128/256-GCM seal and open | `BCryptEncrypt`/`BCryptDecrypt` with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, nonce copied per call | `CCCryptorGCMOneshotEncrypt`/`Decrypt`; decrypt checks the tag inside corecrypto and zeroes the output on mismatch |
 | one AES block (header protection) | `BCryptEncrypt` on an ECB key, no IV | `CCCrypt` with `kCCOptionECBMode`, no padding |
-| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is byte-reversed for every group and is reversed back; X25519 through an `ECDH` handle opened with `BCRYPT_ECC_CURVE_25519`, whose blobs hold the RFC 7748 little-endian u-coordinate and accept only a clamped scalar | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF) |
+| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is byte-reversed for every group and is reversed back; X25519 through an `ECDH` handle opened with `BCRYPT_ECC_CURVE_25519`, whose blobs hold the RFC 7748 little-endian u-coordinate and accept only a clamped scalar | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF); X25519 through CryptoKit `Curve25519.KeyAgreement`, with the scalar drawn and held on the Rust side |
 | signature verify | `BCryptVerifySignature`; RSA keys through `CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB)`, ECDSA DER signatures through `CryptDecodeObjectEx(X509_ECC_SIGNATURE)` | `SecKeyVerifySignature`; RSA keys are PKCS#1 and EC keys X9.63 as rustls supplies them; ECDSA `X962` algorithms take DER |
 | signing (server key) | `NCryptImportKey(NCRYPT_PKCS8_PRIVATE_KEY_BLOB)`, `NCryptSignHash`, ECDSA re-encoded to DER with `CryptEncodeObjectEx` | `SecKeyCreateWithData` and `SecKeyCreateSignature`; PKCS#8 unwrapped with the `pkcs8` and `sec1` crates, and an EC key must carry its public point |
 | random | `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)` | `SecRandomCopyBytes` |
@@ -79,13 +83,11 @@ Surface: TLS 1.3 only, QUIC version 1.
 | | Windows | macOS |
 |---|---|---|
 | suites | `TLS13_AES_128_GCM_SHA256`, `TLS13_AES_256_GCM_SHA384` | same |
-| key exchange | X25519, secp256r1, secp384r1 | secp256r1, secp384r1 |
+| key exchange | X25519, secp256r1, secp384r1 | same |
 | verify | ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
 | sign | ECDSA P-256, P-384; RSA-PSS | same |
 
-macOS leaves X25519 out: Security.framework has no X25519 (planned:
-CryptoKit). ChaCha20-Poly1305 is
-left out: QUIC header protection needs the raw
+ChaCha20-Poly1305 is left out: QUIC header protection needs the raw
 ChaCha20 stream cipher, which neither CNG nor CommonCrypto exposes.
 
 **Concurrency:** rustls requires `Send + Sync` QUIC keys. Microsoft

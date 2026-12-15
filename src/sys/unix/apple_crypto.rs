@@ -1,8 +1,10 @@
-//! `CommonCrypto` and `Security.framework` primitives for the QUIC rustls
-//! provider (`quic` feature, macOS).
+//! `CommonCrypto`, `Security.framework` and CryptoKit primitives for the
+//! QUIC rustls provider (`quic` feature, macOS).
 //!
 //! FFI only: [`crate::quic::provider`] assembles the provider from these
-//! calls. Security.framework comes through `security-framework-sys` and
+//! calls. CryptoKit has no C interface, so X25519 goes through the Swift
+//! shim `cryptokit.swift`, which build.rs compiles and links.
+//! Security.framework comes through `security-framework-sys` and
 //! `core-foundation-sys`; `CommonCrypto` has no maintained bindings, so its
 //! few functions are declared here from `CommonDigest.h`, `CommonHMAC.h`,
 //! `CommonCryptor.h` and the exported but private `CommonCryptorSPI.h`
@@ -504,26 +506,43 @@ fn check_point(curve: Curve, point: &[u8]) -> Result<(), OsFailure> {
     }
 }
 
-/// The NIST curve of `group`; Security.framework has no X25519, which the
-/// macOS provider does not offer.
-const fn group_curve(group: Group) -> Result<Curve, OsFailure> {
-    match group {
-        Group::P256 => Ok(Curve::P256),
-        Group::P384 => Ok(Curve::P384),
-        Group::X25519 => Err(OsFailure { step: "X25519 on macOS", code: 0 }),
-    }
+// The CryptoKit shim (`cryptokit.swift`), linked by build.rs on a macOS
+// host. Each call reads and writes exactly 32 bytes at each pointer, keeps
+// no pointer past its return and returns 0 on success.
+unsafe extern "C" {
+    fn charon_x25519_public(scalar: *const u8, share: *mut u8) -> i32;
+    fn charon_x25519_agree(scalar: *const u8, peer: *const u8, secret: *mut u8) -> i32;
 }
 
 /// An ephemeral ECDH private key.
-pub(crate) struct EcdhKey {
-    key: Mutex<Cf>,
-    curve: Curve,
+pub(crate) struct EcdhKey(Ecdh);
+
+enum Ecdh {
+    /// A Security.framework key on a NIST curve.
+    Nist { key: Mutex<Cf>, curve: Curve },
+    /// An X25519 scalar for CryptoKit.
+    X25519(Zeroizing<[u8; 32]>),
 }
 
 impl EcdhKey {
-    /// A fresh key pair and its public point `04 || X || Y`.
+    /// A fresh key pair and its public share: `04 || X || Y` on a NIST curve,
+    /// the RFC 7748 u-coordinate for X25519.
     pub(crate) fn generate(group: Group) -> Result<(Self, Vec<u8>), OsFailure> {
-        let curve = group_curve(group)?;
+        let curve = match group {
+            Group::P256 => Curve::P256,
+            Group::P384 => Curve::P384,
+            Group::X25519 => {
+                let mut scalar = Zeroizing::new([0_u8; 32]);
+                fill_random(scalar.as_mut_slice())?;
+                let mut share = [0_u8; 32];
+                // SAFETY: both buffers hold 32 bytes; CryptoKit clamps the scalar.
+                let code = unsafe { charon_x25519_public(scalar.as_ptr(), share.as_mut_ptr()) };
+                if code != 0 {
+                    return Err(OsFailure { step: "X25519 public key", code });
+                }
+                return Ok((Self(Ecdh::X25519(scalar)), share.to_vec()));
+            }
+        };
         let attrs = attributes(false, true, curve_bits(curve))?;
         let mut error: CFErrorRef = ptr::null_mut();
         // SAFETY: the attributes are live; the result is a Create result.
@@ -538,14 +557,19 @@ impl EcdhKey {
             unsafe { SecKeyCopyExternalRepresentation(public.0.cast_mut().cast(), &raw mut error) };
         let point = Cf::owned("SecKeyCopyExternalRepresentation", data.cast(), error)?.bytes();
         check_point(curve, &point)?;
-        Ok((Self { key: Mutex::new(key), curve }, point))
+        Ok((Self(Ecdh::Nist { key: Mutex::new(key), curve }), point))
     }
 
-    /// The raw shared secret (the x-coordinate, big-endian) with `peer`.
+    /// The raw shared secret with `peer`: the x-coordinate, big-endian, on a
+    /// NIST curve; the RFC 7748 output for X25519.
     pub(crate) fn agree(self, peer: &[u8]) -> Result<Vec<u8>, OsFailure> {
-        check_point(self.curve, peer)?;
-        let own = self.key.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let peer = key_from_data(peer, false, false, curve_bits(self.curve))?;
+        let (key, curve) = match self.0 {
+            Ecdh::Nist { key, curve } => (key, curve),
+            Ecdh::X25519(scalar) => return x25519_agree(&scalar, peer),
+        };
+        check_point(curve, peer)?;
+        let own = key.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let peer = key_from_data(peer, false, false, curve_bits(curve))?;
         let params = empty_dictionary()?;
         let mut error: CFErrorRef = ptr::null_mut();
         // SAFETY: both keys and the parameters are live; the result is a Copy
@@ -563,15 +587,38 @@ impl EcdhKey {
     }
 }
 
+/// X25519 through CryptoKit; the caller refuses an all-zero result.
+fn x25519_agree(scalar: &[u8; 32], peer: &[u8]) -> Result<Vec<u8>, OsFailure> {
+    let mut share: [u8; 32] =
+        peer.try_into().map_err(|_| OsFailure { step: "X25519 share length", code: 0 })?;
+    // RFC 7748 §5: the receiver masks the top bit of the u-coordinate.
+    share[31] &= 0x7f;
+    let mut secret = Zeroizing::new([0_u8; 32]);
+    // SAFETY: all three buffers hold 32 bytes.
+    let code = unsafe { charon_x25519_agree(scalar.as_ptr(), share.as_ptr(), secret.as_mut_ptr()) };
+    if code != 0 {
+        return Err(OsFailure { step: "X25519 agreement", code });
+    }
+    Ok(secret.to_vec())
+}
+
 #[cfg(test)]
 impl EcdhKey {
-    /// A fixed key pair, for known-answer tests: scalar `d` and its point.
+    /// A fixed key pair, for known-answer tests: scalar `d` and its share.
     pub(crate) fn from_private(group: Group, d: &[u8], point: &[u8]) -> Result<Self, OsFailure> {
-        let curve = group_curve(group)?;
+        let curve = match group {
+            Group::P256 => Curve::P256,
+            Group::P384 => Curve::P384,
+            Group::X25519 => {
+                let scalar =
+                    d.try_into().map_err(|_| OsFailure { step: "X25519 scalar", code: 0 })?;
+                return Ok(Self(Ecdh::X25519(Zeroizing::new(scalar))));
+            }
+        };
         let mut bytes = Zeroizing::new(point.to_vec());
         bytes.extend_from_slice(d);
         let key = key_from_data(&bytes, false, true, curve_bits(curve))?;
-        Ok(Self { key: Mutex::new(key), curve })
+        Ok(Self(Ecdh::Nist { key: Mutex::new(key), curve }))
     }
 }
 

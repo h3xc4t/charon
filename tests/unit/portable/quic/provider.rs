@@ -191,9 +191,8 @@ fn ecdh_matches_openssl() {
     }
 }
 
-/// X25519 against RFC 7748 §6.1 in both directions; this pins CNG's
-/// little-endian Curve25519 blobs and its reversed raw secret.
-#[cfg(windows)]
+/// X25519 against RFC 7748 §6.1 in both directions; on Windows this pins
+/// CNG's little-endian Curve25519 blobs and its reversed raw secret.
 #[test]
 fn x25519_matches_rfc_7748() {
     let alice_d = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
@@ -229,18 +228,14 @@ fn ecdh_refuses_bad_points() {
     assert_eq!(active.pub_key().len(), 65);
     assert!(active.complete(&off_curve).is_err());
 
-    #[cfg(windows)]
-    {
-        let active = X25519.start().expect("start");
-        assert_eq!(active.pub_key().len(), 32);
-        assert!(active.complete(&[0_u8; 32]).is_err(), "low-order share");
-        let active = X25519.start().expect("start");
-        assert!(active.complete(&[9_u8; 31]).is_err(), "short share");
-    }
+    let active = X25519.start().expect("start");
+    assert_eq!(active.pub_key().len(), 32);
+    assert!(active.complete(&[0_u8; 32]).is_err(), "low-order share");
+    let active = X25519.start().expect("start");
+    assert!(active.complete(&[9_u8; 31]).is_err(), "short share");
 }
 
 /// Two fresh X25519 keys agree through the rustls interface.
-#[cfg(windows)]
 #[test]
 fn x25519_round_trips() {
     let (a, b) = (X25519.start().expect("a"), X25519.start().expect("b"));

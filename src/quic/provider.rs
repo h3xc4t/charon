@@ -493,10 +493,6 @@ static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
 #[derive(Debug)]
 struct KxGroup(Group);
 
-#[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "Security.framework has no X25519 to offer")
-)]
 static X25519: KxGroup = KxGroup(Group::X25519);
 static SECP256R1: KxGroup = KxGroup(Group::P256);
 static SECP384R1: KxGroup = KxGroup(Group::P384);
@@ -747,19 +743,15 @@ impl SecureRandom for Random {
     }
 }
 
-/// The provider: TLS 1.3 AES-GCM suites; X25519 (Windows), P-256 and P-384
-/// key exchange.
+/// The provider: TLS 1.3 AES-GCM suites; X25519, P-256 and P-384 key
+/// exchange.
 pub(crate) fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![
             SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256),
             SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
         ],
-        // Security.framework has no X25519.
-        #[cfg(windows)]
         kx_groups: vec![&X25519, &SECP256R1, &SECP384R1],
-        #[cfg(target_os = "macos")]
-        kx_groups: vec![&SECP256R1, &SECP384R1],
         signature_verification_algorithms: VERIFY,
         secure_random: &Random,
         key_provider: &Keys,
