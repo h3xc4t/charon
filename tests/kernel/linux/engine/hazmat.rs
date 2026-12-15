@@ -52,7 +52,7 @@ fn uring_mixed_width_commands_keep_their_own_completions() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         socket.send_to(b"styx", socket.local_addr().expect("address")).expect("send");
         let id = engine.register(socket).expect("register");
-        let supports_wide = matches!(&engine.primary, Primary::Uring(driver) if driver.wide_commands());
+        let supports_wide = matches!(engine.drivers.primary(), Primary::Uring(driver) if driver.wide_commands());
         // Repeatedly mix widths so an extended entry needs padding at ring wrap.
         for turn in 0..12 {
             // SAFETY: SOCKET_URING_OP_SIOCINQ names no memory.

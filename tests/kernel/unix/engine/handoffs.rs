@@ -308,7 +308,7 @@ fn graph_receive_item_holds_buffer_until_last_consumer() {
                 let fallback = engine.stream_pool_available();
                 core::cfg_select! {
                     target_os = "linux" => fallback.or_else(|| {
-                        engine.primary.pbuf_ring().map(crate::sys::pbuf::KernelPbufRing::available_count)
+                        engine.drivers.primary().pbuf_ring().map(crate::sys::pbuf::KernelPbufRing::available_count)
                     }),
                     _ => fallback,
                 }

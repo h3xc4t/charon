@@ -2550,21 +2550,29 @@ fn a_link_timeout_cannot_bound_a_worker() {
             splice(a_reader.as_fd().into(), None, b_writer.as_fd().into(), None),
             SyscallOp::LinkTimeout { duration: Duration::from_millis(20) },
         ];
-        let requests =
-            describe_all(&ops, &engine.files, &engine.reservations, &engine.primary, engine.pcb)
-                .expect("describe");
+        let requests = describe_all(
+            &ops,
+            &engine.files,
+            &engine.reservations,
+            engine.drivers.primary(),
+            engine.pcb,
+        )
+        .expect("describe");
         let keys = engine.slots.next_keys::<2>().expect("room");
         let [splicing, deadline] = chain_cookies(&ops, keys).expect("cookies");
-        let started = engine.primary.start_chain([splicing, deadline].into_iter().zip(&requests));
+        let started = engine
+            .drivers
+            .primary_mut()
+            .start_chain([splicing, deadline].into_iter().zip(&requests));
         core::assert_matches!(started, Start::Accepted);
         thread::sleep(Duration::from_millis(200));
         let mut events = VecDeque::new();
-        engine.primary.poll(&mut events, Wait::No).expect("poll");
+        engine.drivers.primary_mut().poll(&mut events, Wait::No).expect("poll");
         assert!(events.is_empty(), "the deadline never fired: {events:?}");
 
-        engine.primary.cancel(splicing);
+        engine.drivers.primary_mut().cancel(splicing);
         while events.len() < 2 {
-            engine.primary.poll(&mut events, Wait::Yes).expect("poll");
+            engine.drivers.primary_mut().poll(&mut events, Wait::Yes).expect("poll");
         }
         let outcome = |cookie| {
             let event = events.iter().find(|event| event.cookie == cookie).expect("event");
@@ -4850,4 +4858,63 @@ fn stream_cq_headroom_enforces_reserve_and_teardown_drains_active_streams() {
         })
         .expect("teardown drains active streams cleanly");
     }
+}
+
+#[test]
+fn epoll_secondary_wakes_io_uring_for_io_timers_and_remote() {
+    use crate::resource::Sequential;
+    use std::io::Write as _;
+
+    let config = config(BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL);
+    Engine::<Heap>::scope(&PCB, &config, |engine| {
+        assert_eq!(engine.drivers.primary().backend(), Some(Backend::LinuxIoUring));
+        assert!(engine.active_backends().contains(BackendMask::LINUX_EPOLL));
+        engine.decline_on_uring(SyscallOpKind::Read);
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let pipe = engine.register_as::<Sequential>(reader).expect("register pipe");
+        let read = engine.submit(read_op(pipe.into(), 1)).expect("submit read");
+        assert_eq!(engine.backend_of(read.cookie()), Some(Backend::LinuxEpoll));
+        assert!(engine.reap().is_none());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                writer.write_all(b"x").expect("write");
+            });
+            let done = engine.wait().expect("wait").expect("epoll read");
+            assert_eq!(done.cookie, read.cookie());
+            core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"x");
+        });
+
+        engine.decline_on_uring(SyscallOpKind::Timeout);
+        let start = Instant::now();
+        let delay = Duration::from_millis(15);
+        let timer = engine.submit(SyscallOp::Timeout { duration: delay }).expect("submit timer");
+        assert_eq!(engine.backend_of(timer.cookie()), Some(Backend::LinuxEpoll));
+        assert_eq!(engine.wait().expect("wait").expect("epoll timer").cookie, timer.cookie());
+        assert!(start.elapsed() >= delay);
+
+        let timer = engine
+            .submit(SyscallOp::Timeout { duration: Duration::from_secs(30) })
+            .expect("submit cancelable timer");
+        let remote = engine.remote();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                remote.wake();
+            });
+            core::assert_matches!(engine.wait_or_wake().expect("remote wait"), Wakeup::Remote);
+        });
+        let cookie = timer.cookie();
+        let _timer = engine.cancel(timer);
+        assert_eq!(engine.wait().expect("wait").expect("canceled timer").cookie, cookie);
+
+        // The task waiter only sees io_uring's fd. Its wakeup must still
+        // carry the secondary's deadline with all other sources idle.
+        let driver = crate::task::Driver::new(engine);
+        let timeout = driver.submit(SyscallOp::Timeout { duration: delay }).expect("submit");
+        let mut readiness = driver.readiness().expect("register task readiness");
+        let completion = crate::task::test_support::local(readiness.run(timeout)).expect("wait");
+        assert_eq!(completion.outcome, TerminalOutcome::Completed(0));
+    })
+    .expect("Linux scope");
 }

@@ -186,11 +186,12 @@ impl BackendMask {
         primary.union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
     };
 
-    /// Backends that run beside the primary: `Inline`, `CpuBound` and the
+    /// Backends outside the kernel wait groups: `Inline`, `CpuBound` and the
     /// blocking pool. None owns the engine's wait.
     pub const AUXILIARY: Self = Self::INLINE.union(Self::CPU_BOUND).union(Self::BLOCKING_POOL);
 
-    /// Backends that own the engine's wait: at most one of them is active.
+    /// Kernel backend candidates. The engine selects one wait target and
+    /// can route work to multiple active candidates.
     pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
 }
 
@@ -324,7 +325,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Timers, signals and synchronisation.
         K::Timeout => B::INLINE // zero duration only
             .union(B::LINUX_IO_URING) // IORING_OP_TIMEOUT, no fd
-            .union(B::LINUX_EPOLL) // timer queue driving the wait timeout, no fd
+            .union(B::LINUX_EPOLL) // timer queue with wait timeout or timerfd
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER

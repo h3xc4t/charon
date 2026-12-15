@@ -4477,7 +4477,7 @@ fn vectored_multi_slab_fixed_and_fallback() {
             let pinning = engine.register_slab(&slab1).expect("register slab1");
             assert_eq!(engine.register_slab(&slab2).expect("register slab2"), pinning);
             #[cfg(target_os = "linux")]
-            let fixed = if let Primary::Uring(driver) = &engine.primary {
+            let fixed = if let Primary::Uring(driver) = engine.drivers.primary() {
                 let enabled = driver.fixed_vectored_opcodes();
                 Some(enabled.into_iter().filter(|&op| op && pinning == Pinning::Pinned).count())
             } else {
@@ -4598,9 +4598,12 @@ fn vectored_validation_returns_rejected_buffers() {
 #[cfg(feature = "crypto")]
 #[path = "engine/crypto_tls.rs"]
 mod crypto_tls;
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 #[path = "engine/datagram_messages.rs"]
 mod datagram_messages;
+#[path = "engine/secondary.rs"]
+mod secondary;
 #[path = "engine/typed_offsets.rs"]
 mod typed_offsets;
 

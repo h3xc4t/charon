@@ -5,9 +5,9 @@
 //! engine keeps alive until the driver reports the operation's terminal
 //! [`Event`].
 //!
-//! An engine has at most one *primary* driver, which owns the thread's wait
-//! (io_uring or epoll on Linux, kqueue on macOS and FreeBSD, an I/O
-//! completion port on Windows), plus optionally the blocking pool. Pool
+//! The primary owns the engine thread's wait (io_uring or epoll on Linux,
+//! kqueue on macOS and FreeBSD, an I/O completion port on Windows). Other
+//! drivers attach a kernel wakeup to it or use a scoped wait bridge. Pool
 //! workers wake the primary through its [`Notifier`].
 #![allow(unsafe_code, reason = "raw views of in-flight memory for drivers")]
 
@@ -57,6 +57,7 @@ pub(crate) mod modes;
 pub(crate) mod pbuf;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
+pub(crate) mod secondary;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
 #[cfg(unix)]
@@ -370,6 +371,8 @@ pub(crate) struct RegisteredFile {
     /// Direction-specific kernel TLS state probed on Linux/FreeBSD at
     /// registration and updated by `Engine::enable_ktls`.
     pub(crate) tls: crate::graph::KernelTls,
+    /// Per-descriptor secondary backend registration and capability-loss mask.
+    pub(crate) secondary: secondary::RegistrationNamespace,
     /// Its part in a reuseport shard's published connection count.
     #[cfg(target_os = "linux")]
     pub(crate) load: Load,
@@ -974,10 +977,6 @@ pub(crate) enum Request<'a> {
         mode: crate::op::Allocation,
     },
     Splice {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(target_os = "linux"),
@@ -995,20 +994,12 @@ pub(crate) enum Request<'a> {
         len: u32,
     },
     Tee {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         to: Target<'a>,
         /// Read by every engine, as `Splice`'s.
         len: u32,
     },
     CopyFileRange {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "freebsd")),
@@ -1692,6 +1683,32 @@ impl<'env> Primary<'env> {
             return Self::Epoll(driver);
         }
         Self::None
+    }
+
+    /// Registers epoll's readiness fd with io_uring before the first ring
+    /// entry. Its eventfd and timerfd participate in the same readiness poll.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configure_linux_wake(
+        &mut self,
+        config: &crate::engine::Config,
+        capacity: usize,
+        pcb: &'env ProcessControlBlock,
+    ) -> Option<epoll::Driver<'env>> {
+        let Self::Uring(ring) = self else {
+            return None;
+        };
+        let epoll = (|| {
+            if !config.backends.contains(crate::backend::BackendMask::LINUX_EPOLL) {
+                return None;
+            }
+            let capacity = capacity.min(crate::num::usize_from(ring.capacity()));
+            let driver =
+                epoll::Driver::new_secondary(ring.eventfd(), capacity, pcb.modes()).ok()?;
+            ring.watch_epoll(driver.readiness_fd().ok()?);
+            Some(driver)
+        })();
+        ring.arm_wake();
+        epoll
     }
 
     /// Operations whose result has arrived but whose memory the kernel

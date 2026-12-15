@@ -1,4 +1,4 @@
-//! Linux `epoll` driver: the fallback when io_uring is unavailable.
+//! Linux `epoll` readiness driver, also usable behind io_uring.
 //!
 //! A reactor adapted to the completion contract. Reads and writes on
 //! pollable descriptors (pipes, sockets, terminals) wait for readiness with
@@ -18,6 +18,9 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::event::Timespec;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
+};
 
 use super::unix::Readiness;
 use super::{
@@ -33,6 +36,7 @@ use crate::timers::Timers;
 
 /// Tag of the eventfd registration.
 const WAKE: u8 = 1;
+const TIMER: u8 = 2;
 
 /// Most events taken from the kernel per wait: the length of the array on
 /// `poll`'s stack the kernel fills, so no buffer is allocated or kept.
@@ -76,6 +80,8 @@ impl Pending<'_> {
 pub(crate) struct Driver<'env> {
     epoll: OwnedFd,
     eventfd: BorrowedFd<'env>,
+    timerfd: Option<OwnedFd>,
+    timer_armed: bool,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
     timers: Timers,
@@ -118,11 +124,61 @@ impl<'env> Driver<'env> {
         Ok(Self {
             epoll,
             eventfd,
+            timerfd: None,
+            timer_armed: false,
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
             ready: VecDeque::with_capacity(capacity),
             modes,
         })
+    }
+
+    pub(crate) fn new_secondary(
+        eventfd: BorrowedFd<'env>,
+        capacity: usize,
+        modes: &'env super::modes::Lock,
+    ) -> Result<Self, Error> {
+        let mut driver = Self::new(eventfd, capacity, modes)?;
+        let timerfd = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+        )?;
+        epoll::add(
+            &driver.epoll,
+            &timerfd,
+            EventData::new_u64(CompletionCookie::internal(TIMER).raw_value()),
+            EventFlags::IN,
+        )?;
+        driver.timerfd = Some(timerfd);
+        Ok(driver)
+    }
+
+    /// A secondary timer must make the epoll fd readable even when no
+    /// I/O completes. A zero `it_value` disarms timerfd, so use one ns for
+    /// a deadline that became due between expire and rearm.
+    fn arm_timer(&mut self) -> Result<(), Error> {
+        let Some(fd) = &self.timerfd else {
+            return Ok(());
+        };
+        let delay = self.timers.next_timeout().map_or(core::time::Duration::ZERO, |delay| {
+            delay.clamp(
+                core::time::Duration::from_nanos(1),
+                core::time::Duration::from_nanos(i64::MAX.unsigned_abs()),
+            )
+        });
+        if delay.is_zero() && !self.timer_armed {
+            return Ok(());
+        }
+        let spec = Itimerspec {
+            it_interval: Timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: Timespec {
+                tv_sec: i64::try_from(delay.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(delay.subsec_nanos()),
+            },
+        };
+        timerfd_settime(fd, TimerfdTimerFlags::empty(), &spec)?;
+        self.timer_armed = !delay.is_zero();
+        Ok(())
     }
 
     fn drain_wake(&self) {
@@ -251,7 +307,7 @@ impl DriverTrait for Driver<'_> {
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         out.extend(self.ready.drain(..));
         self.timers.expire(out);
-        let timeout = if wait == Wait::Yes && out.is_empty() {
+        let timeout = if wait == Wait::Yes && out.is_empty() && self.timerfd.is_none() {
             self.timers.next_timeout()
         } else {
             Some(core::time::Duration::ZERO)
@@ -271,13 +327,18 @@ impl DriverTrait for Driver<'_> {
             };
         for event in events {
             let cookie = CompletionCookie::new_with_raw_value(event.data.u64());
-            if cookie.is_internal() {
-                self.drain_wake();
-            } else {
+            if !cookie.is_internal() {
                 self.on_ready(cookie, out);
+            } else if cookie.kind_index() == TIMER
+                && let Some(fd) = &self.timerfd
+            {
+                rustix::io::read(fd, &mut [0_u8; 8]).ok();
+            } else if self.timerfd.is_none() {
+                // With a ring, the ring owns the shared eventfd reset.
+                self.drain_wake();
             }
         }
         self.timers.expire(out);
-        Ok(())
+        self.arm_timer()
     }
 }

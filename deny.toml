@@ -31,6 +31,12 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+# rustix 1.1.6, errno 0.3.15, async-io and polling still use windows-sys
+# 0.61. Remove these skips when they move to windows-sys 0.101.
+skip = [
+    { crate = "windows-sys@0.61.2", reason = "rustix, errno, async-io and polling have not moved to 0.101" },
+    { crate = "windows-link@0.2.1", reason = "pulled in by windows-sys 0.61" },
+]
 # Crates AGENTS.md §12 rules out.
 deny = [
     { crate = "anyhow" },
