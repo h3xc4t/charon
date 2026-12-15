@@ -207,19 +207,26 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on
+      # Apple silicon, which Miri cannot run; its portable backends can.
+      SOFT_CRYPTO: >-
+        target.'cfg(all())'.rustflags=['--cfg=sha2_backend="soft"',
+        '--cfg=aes_backend="soft"', '--cfg=polyval_backend="soft"',
+        '--cfg=chacha20_backend="soft"']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: cargo +nightly miri setup
       - run: cargo +nightly miri test --locked --lib
-      - run: cargo +nightly miri test --locked --lib --features crypto
+      - run: cargo +nightly miri test --locked --lib --features crypto --config "$SOFT_CRYPTO"
       # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
       # own intrusive list; charon's copies are checked under Tree Borrows.
       # Rayon's global threads never exit.
       - run: cargo +nightly miri test --locked --lib --features rayon
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io
+      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io --config "$SOFT_CRYPTO"
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
