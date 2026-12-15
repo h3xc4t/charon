@@ -23,8 +23,8 @@ from the operating system's crypto library through a rustls
 | Target | Provider | QUIC suites | Status |
 |---|---|---|---|
 | Linux, FreeBSD | system OpenSSL through `rustls-openssl` (default features off, not vendored) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | TLS glue shipped, adapter planned |
-| Windows | CNG (`BCrypt*`) through a Charon provider over `windows-sys` | AES-GCM | planned |
-| macOS | CommonCrypto and Security.framework through a Charon provider; AES-GCM uses the exported but private `CCCryptorGCM*` functions (`CommonCryptorSPI.h`), which Apple does not promise to keep | AES-GCM | planned |
+| Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | planned |
+| macOS | CommonCrypto and Security.framework through a Charon provider; AES-GCM uses the exported but private `CCCryptorGCMOneshot*` functions (`CommonCryptorSPI.h`), which Apple does not promise to keep | AES-128-GCM, AES-256-GCM | planned |
 
 `rustls-platform-verifier` will check peer certificates against the OS
 trust store, using the same provider; it joins with the adapter's API. On Linux and FreeBSD it reads the system
@@ -39,9 +39,68 @@ glue primitive comes from the provider:
 | quinn-proto need | Source |
 |---|---|
 | packet and header protection | the suite's `rustls::quic` keys |
-| Retry integrity tag (AES-128-GCM, fixed key and nonce) | the provider's library directly (`openssl::symm` on Linux and FreeBSD); rustls 0.23 builds no 16-byte `AeadKey` outside the crate |
+| Retry integrity tag (AES-128-GCM, fixed key and nonce) | the provider's library directly (`openssl::symm` on Linux and FreeBSD, the OS AES-GCM primitive below elsewhere); rustls 0.23 builds no 16-byte `AeadKey` outside the crate |
 | address-validation token key (HKDF-SHA256, then AES-256-GCM with a zero nonce) | the suite's `hkdf_provider`, then the AES-256 suite's QUIC packet key |
 | stateless-reset HMAC-SHA256 | `Hkdf::hmac_sign`; verified with a constant-time comparison from `subtle` |
+
+### Windows and macOS providers (planned)
+
+No maintained crate fits. `rustls-cng-crypto` 0.1.2 derives QUIC header
+masks with AES-CBC on a reused CNG key, which carries the chaining value
+into the next call, so every mask after the first is wrong; a resent
+Initial fails to authenticate. The CoreCrypto provider crates build
+AWS-LC on macOS. Charon therefore assembles its own provider from OS
+primitives and implements no primitive itself.
+
+**Shared assembly** (`src/quic/provider.rs`, one copy for both targets):
+the TLS 1.3 cipher suites, `Tls13AeadAlgorithm` with its record
+encrypter and decrypter, `rustls::quic::Algorithm` with packet and header
+keys, key-exchange groups, the `WebPkiSupportedAlgorithms` table, the
+`KeyProvider` and the `CryptoProvider` value. HKDF is rustls's
+`HkdfUsingHmac` over the OS HMAC; nonces are `cipher::Nonce`. Key bytes
+held on the Rust side are wiped on drop with `zeroize`.
+
+**Per-OS primitives** (`src/sys/windows/cng.rs`,
+`src/sys/unix/apple_crypto.rs`): FFI only, no protocol logic.
+
+| Primitive | Windows | macOS |
+|---|---|---|
+| SHA-256, SHA-384 (incremental, forkable) | `BCryptCreateHash`, `BCryptDuplicateHash` | `CC_SHA256_*`, `CC_SHA384_*` (context copied to fork) |
+| HMAC | `BCryptHash` with a key, `BCRYPT_HMAC_*` pseudo-handles | `CCHmac` |
+| AES-128/256-GCM seal and open | `BCryptEncrypt`/`BCryptDecrypt` with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, nonce copied per call | `CCCryptorGCMOneshotEncrypt`/`Decrypt`; decrypt checks the tag inside corecrypto and zeroes the output on mismatch |
+| one AES block (header protection) | `BCryptEncrypt` on an ECB key, no IV | `CCCrypt` with `kCCOptionECBMode`, no padding |
+| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is little-endian and is reversed | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF) |
+| signature verify | `BCryptVerifySignature`; RSA keys through `CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB)`, ECDSA DER signatures through `CryptDecodeObjectEx(X509_ECC_SIGNATURE)` | `SecKeyVerifySignature`; RSA keys are PKCS#1 and EC keys X9.63 as rustls supplies them; ECDSA `X962` algorithms take DER |
+| signing (server key) | `NCryptImportKey(NCRYPT_PKCS8_PRIVATE_KEY_BLOB)`, `NCryptSignHash`, ECDSA re-encoded to DER with `CryptEncodeObjectEx` | `SecKeyCreateWithData` and `SecKeyCreateSignature`; PKCS#8 unwrapped with the `pkcs8` and `sec1` crates, and an EC key must carry its public point |
+| random | `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)` | `SecRandomCopyBytes` |
+
+Surface: TLS 1.3 only, QUIC version 1.
+
+| | Windows | macOS |
+|---|---|---|
+| suites | `TLS13_AES_128_GCM_SHA256`, `TLS13_AES_256_GCM_SHA384` | same |
+| key exchange | X25519, secp256r1, secp384r1 | secp256r1, secp384r1 (Security.framework has no X25519) |
+| verify | ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
+| sign | ECDSA P-256, P-384; RSA-PSS | same |
+
+ChaCha20-Poly1305 is left out: QUIC header protection needs the raw
+ChaCha20 stream cipher, which neither CNG nor CommonCrypto exposes.
+
+**Concurrency:** rustls requires `Send + Sync` QUIC keys. Microsoft
+documents no concurrency guarantee for one CNG key handle, and a
+CommonCrypto cryptor is stateful, so each handle sits behind a
+`std::sync::Mutex`. With one engine per thread it is uncontended. The
+macOS one-shot GCM and ECB calls take raw key bytes and need no handle.
+
+**Evidence:** two endpoints on one provider hide symmetric bugs, so each
+primitive has a known-answer test from a published vector: FIPS 180-4
+hashes, RFC 4231 HMAC, RFC 5869 HKDF, NIST GCM vectors for AES-128 and
+AES-256, RFC 5903 and RFC 7748 key agreement (which pins the CNG byte
+order), ECDSA and RSA signatures made by OpenSSL on Linux, RFC 8448 for
+the TLS record path, and RFC 9001 A.2 and A.3 for QUIC keys and masks.
+Windows runs them natively. On macOS only cross-target Clippy runs here;
+it does not link, so the `CommonCryptorSPI` externs and every macOS
+vector stay unchecked until a native macOS run.
 
 ### Engine integration
 
@@ -74,8 +133,10 @@ glue primitive comes from the provider:
 Deterministic fixtures in `tests/unit/portable/quic/crypto.rs` run two
 endpoints in memory with a synthetic `Instant`. They cover the handshake,
 a lost first flight resent after the PTO, Retry with address validation,
-the RFC 9001 Retry tag vector, reset HMACs, token sealing, and refused
-configurations. They call OpenSSL, so Miri skips them. Planned: reordered
+the RFC 9001 Retry tag vector, the RFC 9001 A.3 protected server
+Initial, reset HMACs, token sealing, and refused configurations. They
+load a fixed P-256 certificate chain from DER fixtures and call the OS
+crypto library through FFI, so Miri skips them. Planned: reordered
 datagrams, idle timers and stateless reset in the fixtures, and kernel
 tests that run the exchange over loopback through the engine on each
 primary backend.
