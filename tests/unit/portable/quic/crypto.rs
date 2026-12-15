@@ -4,14 +4,6 @@ use core::net::SocketAddr;
 use core::time::Duration;
 use std::time::Instant;
 
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
-use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
-use openssl::nid::Nid;
-use openssl::pkey::{PKey, Private};
-use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
-use openssl::x509::{X509, X509NameBuilder};
 use quinn_proto::crypto::{HandshakeTokenKey as _, HmacKey as _};
 use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -20,61 +12,18 @@ fn provider() -> CryptoProvider {
     os_provider()
 }
 
-fn key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("P-256");
-    PKey::from_ec_key(EcKey::generate(&group).expect("EC key")).expect("PKey")
-}
-
-/// A certificate for `name` signed by `issuer` (self-signed when `None`).
-fn certificate(
-    name: &str,
-    key: &PKey<Private>,
-    issuer: Option<(&X509, &PKey<Private>)>,
-    ca: bool,
-) -> X509 {
-    let mut subject = X509NameBuilder::new().expect("name");
-    subject.append_entry_by_nid(Nid::COMMONNAME, name).expect("CN");
-    let subject = subject.build();
-    let mut serial = BigNum::new().expect("serial");
-    serial.rand(64, MsbOption::MAYBE_ZERO, false).expect("random serial");
-    let mut builder = X509::builder().expect("builder");
-    builder.set_version(2).expect("v3");
-    builder.set_serial_number(&serial.to_asn1_integer().expect("serial")).expect("serial");
-    builder.set_subject_name(&subject).expect("subject");
-    builder
-        .set_issuer_name(issuer.map_or(&subject, |(cert, _)| cert.subject_name()))
-        .expect("issuer");
-    builder.set_pubkey(key).expect("public key");
-    builder.set_not_before(&Asn1Time::days_from_now(0).expect("now")).expect("not before");
-    builder.set_not_after(&Asn1Time::days_from_now(1).expect("tomorrow")).expect("not after");
-    if ca {
-        builder
-            .append_extension(BasicConstraints::new().critical().ca().build().expect("CA"))
-            .expect("CA");
-    } else {
-        builder
-            .append_extension(BasicConstraints::new().critical().build().expect("leaf"))
-            .expect("leaf");
-        let context = builder.x509v3_context(issuer.map(|(cert, _)| &**cert), None);
-        let san = SubjectAlternativeName::new().dns(name).build(&context).expect("SAN");
-        builder.append_extension(san).expect("SAN");
-    }
-    builder.sign(issuer.map_or(key, |(_, key)| key), MessageDigest::sha256()).expect("sign");
-    builder.build()
-}
+/// P-256 fixture chain (CA and `localhost` leaf, valid until 2126) made
+/// with the `openssl` CLI, so the tests need no certificate builder.
+const CA_DER: &[u8] = include_bytes!("fixtures/ca.der");
+const LEAF_DER: &[u8] = include_bytes!("fixtures/leaf.der");
+const LEAF_KEY_PKCS8: &[u8] = include_bytes!("fixtures/leaf.key.der");
 
 /// TLS configurations for a server named `localhost` and a client that
 /// trusts only the fixture CA.
 fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
-    let ca_key = key();
-    let ca = certificate("fixture CA", &ca_key, None, true);
-    let leaf_key = key();
-    let leaf = certificate("localhost", &leaf_key, Some((&ca, &ca_key)), false);
     let provider = Arc::new(provider());
-    let chain = vec![CertificateDer::from(leaf.to_der().expect("leaf DER"))];
-    let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        leaf_key.private_key_to_pkcs8().expect("PKCS#8"),
-    ));
+    let chain = vec![CertificateDer::from(LEAF_DER)];
+    let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY_PKCS8));
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
@@ -83,7 +32,7 @@ fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         .expect("server certificate");
     server.alpn_protocols = vec![b"fixture".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from(ca.to_der().expect("CA DER"))).expect("root");
+    roots.add(CertificateDer::from(CA_DER)).expect("root");
     let mut client = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
@@ -376,4 +325,63 @@ fn configurations_quic_cannot_use_are_refused() {
         crypto::ClientConfig::start_session(Arc::clone(&config), 2, "localhost", &params).is_err()
     );
     assert!(crypto::ClientConfig::start_session(config, QUIC_V1, "not a name!", &params).is_err());
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+    digits
+        .chunks(2)
+        .map(|pair| {
+            u8::from_str_radix(core::str::from_utf8(pair).expect("ASCII"), 16).expect("hex")
+        })
+        .collect()
+}
+
+/// RFC 9001 Appendix A.3: the server Initial packet, protected with the
+/// provider's own QUIC packet and header keys. Both endpoints of the
+/// in-memory fixtures share one provider, so only a known answer catches
+/// a key that is wrong the same way on both sides.
+#[test]
+fn initial_protection_matches_rfc_9001() {
+    let provider = provider();
+    let suite = provider
+        .cipher_suites
+        .iter()
+        .filter_map(rustls::SupportedCipherSuite::tls13)
+        .find(|suite| suite.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
+        .expect("AES-128-GCM suite");
+    let quic = suite.quic.expect("QUIC keys for AES-128-GCM");
+    let keys = tls::Keys::initial(
+        Version::V1,
+        suite,
+        quic,
+        &hex("8394c8f03e515708"),
+        rustls::Side::Server,
+    );
+    let header = hex("c1000000010008f067a5502a4262b50040750001");
+    let mut payload = hex("02000000000600405a020000560303ee fce7f7b37ba1d1632e96677825ddf739
+         88cfc79825df566dc5430b9a045a1200 130100002e00330024001d00209d3c94
+         0d89690b84d08a60993c144eca684d10 81287c834d5311bcf32bb9da1a002b00
+         020304");
+    let tag = keys.local.packet.encrypt_in_place(1, &header, &mut payload).expect("seal");
+    payload.extend_from_slice(tag.as_ref());
+    let sample = payload.get(2..18).expect("sample").to_vec();
+    assert_eq!(sample, hex("2cd0991cd25b0aac406a5816b6394100"));
+    // Two masks from one header key: a key that carries state between
+    // calls protects only the first packet correctly.
+    for _ in 0..2 {
+        let mut protected = header.clone();
+        let (first, rest) = protected.split_first_mut().expect("header");
+        let pn = rest.get_mut(17..).expect("packet number");
+        keys.local.header.encrypt_in_place(&sample, first, pn).expect("mask");
+        protected.extend_from_slice(&payload);
+        assert_eq!(
+            protected,
+            hex("cf000000010008f067a5502a4262b500 4075c0d95a482cd0991cd25b0aac406a
+                 5816b6394100f37a1c69797554780bb3 8cc5a99f5ede4cf73c3ec2493a1839b3
+                 dbcba3f6ea46c5b7684df3548e7ddeb9 c3bf9c73cc3f3bded74b562bfb19fb84
+                 022f8ef4cdd93795d77d06edbb7aaf2f 58891850abbdca3d20398c276456cbc4
+                 2158407dd074ee")
+        );
+    }
 }

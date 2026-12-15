@@ -570,5 +570,5 @@ impl crypto::AeadKey for TokenAead {
 
 #[cfg(test)]
 #[cfg(not(miri))]
-#[path = "../../tests/unit/unix/quic/crypto.rs"]
+#[path = "../../tests/unit/portable/quic/crypto.rs"]
 mod tests;

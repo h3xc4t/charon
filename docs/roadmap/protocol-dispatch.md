@@ -71,7 +71,7 @@ glue primitive comes from the provider:
 
 ### Tests
 
-Deterministic fixtures in `tests/unit/unix/quic/crypto.rs` run two
+Deterministic fixtures in `tests/unit/portable/quic/crypto.rs` run two
 endpoints in memory with a synthetic `Instant`. They cover the handshake,
 a lost first flight resent after the PTO, Retry with address validation,
 the RFC 9001 Retry tag vector, reset HMACs, token sealing, and refused
