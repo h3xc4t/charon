@@ -51,12 +51,30 @@ impl Rig {
         }
     }
 
+    /// Negative control: drains once and ignores `finish_drain`'s request to
+    /// drain again, so a completion posted during the drain is never rung.
+    fn poll_without_retry(&self, drained: &mut usize, expected: usize) -> usize {
+        self.gate.begin_drain();
+        *drained += self.take();
+        self.gate.finish_drain(*drained < expected);
+        usize::from(*drained < expected)
+    }
+
     /// Consumer loop. It sleeps on the notifier whenever work is outstanding,
     /// so a lost ring deadlocks the model.
-    fn consume(&self, expected: usize, mut arms: usize) {
+    fn consume(&self, expected: usize, arms: usize) {
+        self.consume_with(expected, arms, Self::poll);
+    }
+
+    fn consume_with(
+        &self,
+        expected: usize,
+        mut arms: usize,
+        poll: impl Fn(&Self, &mut usize, usize) -> usize,
+    ) {
         let mut drained = 0;
         loop {
-            arms += self.poll(&mut drained, expected);
+            arms += poll(self, &mut drained, expected);
             if drained == expected {
                 break;
             }
@@ -130,5 +148,26 @@ fn arming_a_second_operation_keeps_the_first_wakeup() {
         rig.consume(2, 1);
         first.join().expect("first");
         second.join().expect("second");
+    });
+}
+
+/// Negative control: without the drain retry the model must fail. Loom's
+/// first failing schedule leaves the gate `Draining`: a completion posted
+/// during the drain was neither taken nor rung.
+#[test]
+#[should_panic(expected = "left: Draining")]
+fn skipping_the_drain_retry_loses_a_wakeup() {
+    loom::model(|| {
+        let rig = Rig::new();
+        rig.gate.arm();
+        let producer = {
+            let rig = Arc::clone(&rig);
+            thread::spawn(move || {
+                rig.post();
+                rig.post();
+            })
+        };
+        rig.consume_with(2, 1, Rig::poll_without_retry);
+        producer.join().expect("producer join");
     });
 }
