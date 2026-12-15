@@ -23,8 +23,8 @@ from the operating system's crypto library through a rustls
 | Target | Provider | QUIC suites | Status |
 |---|---|---|---|
 | Linux, FreeBSD | system OpenSSL through `rustls-openssl` (default features off, not vendored) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | TLS glue shipped, adapter planned |
-| Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | planned |
-| macOS | CommonCrypto and Security.framework through a Charon provider; AES-GCM uses the exported but private `CCCryptorGCMOneshot*` functions (`CommonCryptorSPI.h`), which Apple does not promise to keep | AES-128-GCM, AES-256-GCM | planned |
+| Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | TLS glue shipped and run natively, adapter planned |
+| macOS | CommonCrypto and Security.framework through a Charon provider; AES-GCM uses the exported but private `CCCryptorGCMOneshot*` functions (`CommonCryptorSPI.h`), which Apple does not promise to keep | AES-128-GCM, AES-256-GCM | TLS glue shipped, cross-checked only; native run planned |
 
 `rustls-platform-verifier` will check peer certificates against the OS
 trust store, using the same provider; it joins with the adapter's API. On Linux and FreeBSD it reads the system
@@ -43,7 +43,7 @@ glue primitive comes from the provider:
 | address-validation token key (HKDF-SHA256, then AES-256-GCM with a zero nonce) | the suite's `hkdf_provider`, then the AES-256 suite's QUIC packet key |
 | stateless-reset HMAC-SHA256 | `Hkdf::hmac_sign`; verified with a constant-time comparison from `subtle` |
 
-### Windows and macOS providers (planned)
+### Windows and macOS providers
 
 No maintained crate fits. `rustls-cng-crypto` 0.1.2 derives QUIC header
 masks with AES-CBC on a reused CNG key, which carries the chaining value
@@ -104,7 +104,8 @@ blocks, and OpenSSL-made ECDH secrets (which pin the CNG byte order) and
 ECDSA and RSA signatures (`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
 Windows runs them natively. On macOS only cross-target Clippy runs here;
-it does not link, so the `CommonCryptorSPI` externs and every macOS
+it does not link, so the CommonCrypto externs (`CommonCryptorSPI`
+included), the Security.framework calls and every macOS
 vector stay unchecked until a native macOS run.
 
 ### Engine integration

@@ -33,6 +33,8 @@ use rustls::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "macos")]
+use crate::sys::unix::apple_crypto as os;
 #[cfg(windows)]
 use crate::sys::windows::cng as os;
 

@@ -48,7 +48,7 @@ tokio = ["dep:tokio"]
 async-io = ["dep:async-io"]
 # TLS glue for the planned QUIC adapter, over the system OpenSSL. Linux and
 # FreeBSD only for now (docs/roadmap/protocol-dispatch.md).
-quic = ["dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography"]
+quic = ["dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography", "dep:security-framework-sys", "dep:core-foundation-sys", "dep:pkcs8", "dep:sec1"]
 
 # docs.rs builds one page per target with a driver.
 [package.metadata.docs.rs]
@@ -238,7 +238,7 @@ strip = "none"
 # GetSystemInfo), the console control handler (SignalWait),
 # GetAddrInfoExW (ResolveDns), and buffered DeviceIoControl with a check
 # of the handle's completion notification flags. No default features.
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", windows))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))'.dependencies]
 # QUIC state machine without I/O; no default features, so no ring, no
 # rustls-ring glue and no runtime (`quic`, AGENTS.md §12).
 quinn-proto = { version = "0.11.19", default-features = false, optional = true }
@@ -258,6 +258,16 @@ rustls-openssl = { version = "0.4.2", default-features = false, optional = true 
 # OpenSSL AES-128-GCM for the QUIC Retry tag, which rustls cannot key from
 # outside; already a dependency of rustls-openssl.
 openssl = { version = "0.10.82", default-features = false, optional = true }
+
+# The macOS QUIC provider (`quic`): Security.framework key, signature and
+# random APIs, the CoreFoundation types they take, and PKCS#8/SEC1 decoding
+# to turn a private key into the X9.63 or PKCS#1 bytes Security imports.
+# No default features (AGENTS.md §12).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework-sys = { version = "2.17.0", default-features = false, optional = true }
+core-foundation-sys = { version = "0.8.7", default-features = false, optional = true }
+pkcs8 = { version = "0.11.0", default-features = false, optional = true }
+sec1 = { version = "0.8.1", default-features = false, features = ["der"], optional = true }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock", "Win32_System_Ioctl", "Win32_System_WindowsProgramming", "Wdk_System_SystemServices", "Win32_System_Pipes"] }
