@@ -21,7 +21,8 @@ family/type pair is valid, so no compile-time pairing is needed yet.
 Windows `AF_UNIX` and all other families and socket types below are
 planned.
 
-`SendMsg` sends one IPv4 or IPv6 UDP datagram through Linux io_uring,
+`SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
+`SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
 Linux epoll, FreeBSD kqueue, macOS kqueue on a macOS 11 or newer
 deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
 an explicit destination or connected peer, and optional source address

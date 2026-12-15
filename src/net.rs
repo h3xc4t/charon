@@ -27,6 +27,24 @@ pub struct SendPacketInfo {
     pub interface: Option<core::num::NonZeroU32>,
 }
 
+/// Whether the kernel splits one UDP message send into datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SendSegmentation {
+    /// Follow the socket: one datagram, or datagrams of the
+    /// [`CommonSocketSetup::udp_gso_size`](crate::options::CommonSocketSetup::udp_gso_size)
+    /// or [`CommonConnectSetup::udp_gso_size`](crate::options::CommonConnectSetup::udp_gso_size)
+    /// it was created with.
+    Socket,
+    /// Ask the kernel to split the payload into datagrams of this size, the
+    /// last possibly shorter, overriding the socket's size for this send:
+    /// a `UDP_SEGMENT` record on Linux, `UDP_SEND_MSG_SIZE` on Windows.
+    /// Other targets refuse it with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
+    /// The kernel rejects the whole send, sending nothing, when the payload
+    /// needs more datagrams than it allows or the size does not fit the path.
+    Offload(core::num::NonZeroU16),
+}
+
 /// Which control data a UDP message receive requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceiveControl {

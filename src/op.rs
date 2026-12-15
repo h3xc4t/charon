@@ -1127,6 +1127,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
@@ -1197,6 +1199,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
     },
     /// Receive on a socket without copying out of kernel buffers using the
     /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
@@ -2301,17 +2305,35 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RecvMsg { target: t, bufs, control }
             }
-            Self::SendMsg { target, bufs, destination, packet_info } => {
+            Self::SendMsg { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsg { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsg {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsg { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsg { target: t, bufs, destination, packet_info, segmentation }
             }
-            Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
+            Self::SendMsgZeroCopy { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsgZeroCopy {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsgZeroCopy {
+                    target: t,
+                    bufs,
+                    destination,
+                    packet_info,
+                    segmentation,
+                }
             }
             #[cfg(any(unix, windows))]
             Self::SendHandles {

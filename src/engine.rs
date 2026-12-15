@@ -8275,11 +8275,12 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
         },
-        SyscallOp::SendMsg { target, ref bufs, destination, packet_info }
-        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info } => {
+        SyscallOp::SendMsg { target, ref bufs, destination, packet_info, segmentation }
+        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info, segmentation } =>
+        {
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;
-            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info };
+            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info, segmentation };
             if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) {
                 Request::SendMsgZeroCopy { target, message }
             } else {

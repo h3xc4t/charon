@@ -16,13 +16,22 @@ use crate::net::{
 use crate::sys::control::Record;
 use crate::sys::{Ready, RecvMsg};
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
-use crate::{net::SendPacketInfo, sys::SendMsg};
+use crate::{
+    net::{SendPacketInfo, SendSegmentation},
+    sys::SendMsg,
+};
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
     let family = udp_family(fd)?;
     if let Some(address) = message.destination {
         (family == family_of(address.ip())).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    }
+    // Only Linux has a per-send segment size (`UDP_SEGMENT`).
+    if !cfg!(target_os = "linux")
+        && let SendSegmentation::Offload(_) = message.segmentation
+    {
+        return Err(Error::new(ErrorKind::Unsupported));
     }
     if let Some(info) = message.packet_info {
         (family == family_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
@@ -166,6 +175,97 @@ impl Control {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+impl Control {
+    // SAFETY: cmsghdr contains only integer fields; zero is a valid value.
+    const EMPTY: Self = unsafe { core::mem::zeroed() };
+}
+
+/// The `UDP_SEGMENT` record carries a `u16`.
+#[cfg(target_os = "linux")]
+const SEND_SEGMENT_LEN: u32 = 2;
+// SAFETY: these libc macros operate on small integer constants only.
+#[cfg(target_os = "linux")]
+const SEND_SEGMENT_CMSG_LEN: u32 = unsafe { libc::CMSG_LEN(SEND_SEGMENT_LEN) };
+// SAFETY: these libc macros operate on small integer constants only.
+#[cfg(target_os = "linux")]
+const SEND_SEGMENT_SPACE: u32 = unsafe { libc::CMSG_SPACE(SEND_SEGMENT_LEN) };
+
+/// One `UDP_SEGMENT` record, padded to its full control space.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Segment {
+    alignment: [usize; 0],
+    header: libc::cmsghdr,
+    padding: [u8; HEADER.saturating_sub(size_of::<libc::cmsghdr>())],
+    data: [u8; crate::num::usize_from(SEND_SEGMENT_SPACE) - HEADER],
+}
+
+#[cfg(target_os = "linux")]
+impl Segment {
+    // SAFETY: cmsghdr contains only integer fields; zero is a valid value.
+    const EMPTY: Self = unsafe { core::mem::zeroed() };
+
+    fn new(size: core::num::NonZeroU16) -> Self {
+        let mut segment = Self::EMPTY;
+        segment.header.cmsg_len = u16::try_from(SEND_SEGMENT_CMSG_LEN).unwrap_or_default().into();
+        segment.header.cmsg_level = libc::SOL_UDP;
+        segment.header.cmsg_type = libc::UDP_SEGMENT;
+        segment.data[..2].copy_from_slice(&size.get().to_ne_bytes());
+        segment
+    }
+}
+
+/// A send's control records. The fixed-size segment record comes first, so
+/// the packet-info record that follows starts at its aligned space.
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[repr(C)]
+struct SendControl {
+    #[cfg(target_os = "linux")]
+    segment: Segment,
+    info: Control,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<Segment>() == crate::num::usize_from(SEND_SEGMENT_SPACE));
+    assert!(core::mem::offset_of!(SendControl, info) == size_of::<Segment>());
+    assert!(size_of::<SendControl>() <= CONTROL_BYTES);
+};
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+impl SendControl {
+    /// The records `message` needs, with the offset and length of the bytes
+    /// the kernel reads, or `None` when it needs none.
+    fn new(message: &SendMsg) -> Option<(Self, usize, u32)> {
+        let (info, info_space) = message
+            .packet_info
+            .filter(|info| {
+                // An unspecified source requests the socket's ordinary selection.
+                !cfg!(target_os = "freebsd")
+                    || !info.source.is_ipv4()
+                    || !info.source.is_unspecified()
+            })
+            .map_or((Control::EMPTY, 0), Control::new);
+        core::cfg_select! {
+            target_os = "linux" => {
+                let segment = match message.segmentation {
+                    SendSegmentation::Socket => None,
+                    SendSegmentation::Offload(size) => Some(Segment::new(size)),
+                };
+                let (start, segment_space) = if segment.is_some() {
+                    (0, SEND_SEGMENT_SPACE)
+                } else {
+                    (core::mem::offset_of!(Self, info), 0)
+                };
+                let len = segment_space.checked_add(info_space)?;
+                (len > 0).then(|| (Self { segment: segment.unwrap_or(Segment::EMPTY), info }, start, len))
+            }
+            _ => (info_space > 0).then_some((Self { info }, 0, info_space)),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
 fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize) {
     // Darwin rejects a datagram with no iovecs. One zero-length iovec
     // sends an empty datagram on all supported kernels.
@@ -180,19 +280,14 @@ fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize)
 pub(super) fn send(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<u32, Errno> {
     let (mut vectors, count) = send_vectors(message);
     let address = message.destination.map(SocketAddrAny::from);
-    let mut control = message
-        .packet_info
-        .filter(|info| {
-            // An unspecified source requests the socket's ordinary selection.
-            !cfg!(target_os = "freebsd") || !info.source.is_ipv4() || !info.source.is_unspecified()
-        })
-        .map(Control::new);
+    let mut control = SendControl::new(message);
     let (name, name_len) = address.as_ref().map_or((null_mut(), 0), |address| {
         (address.as_ptr().cast_mut().cast(), address.addr_len())
     });
-    let (control_ptr, control_len) = control
-        .as_mut()
-        .map_or((null_mut(), 0), |(control, space)| (core::ptr::from_mut(control).cast(), *space));
+    let (control_ptr, control_len) =
+        control.as_mut().map_or((null_mut(), 0), |(control, start, len)| {
+            (core::ptr::from_mut(control).cast::<u8>().wrapping_add(*start).cast(), *len)
+        });
     // SAFETY: msghdr has only integer and raw pointer fields. All-zero
     // initialization includes the private padding on musl.
     let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
@@ -418,8 +513,8 @@ pub(crate) mod ring {
     use core::ptr::NonNull;
 
     use super::{
-        CONTROL_BYTES, Control, ControlBuffer, Errno, IPV4_SPACE, Ready, ReceiveControl, RecvMsg,
-        SendMsg, SocketAddrAny, received, wants_control,
+        CONTROL_BYTES, ControlBuffer, Errno, IPV4_SPACE, Ready, ReceiveControl, RecvMsg,
+        SendControl, SendMsg, SocketAddrAny, received, wants_control,
     };
 
     /// A request whose metadata must outlive SQ staging and execution.
@@ -507,18 +602,18 @@ pub(crate) mod ring {
                 header.msg_name = name.cast();
                 header.msg_namelen = len;
             }
-            if let Some((control, space)) = send.packet_info.map(Control::new) {
-                // SAFETY: The control record and padding are initialized
-                // for space bytes, which fit the aligned slot buffer.
+            if let Some((control, start, len)) = SendControl::new(send) {
+                // SAFETY: The records and padding are initialized for len
+                // bytes from start, which fit the aligned slot buffer.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        (&raw const control).cast::<u8>(),
+                        (&raw const control).cast::<u8>().wrapping_add(start),
                         self.control.get().cast(),
-                        crate::num::usize_from(space),
+                        crate::num::usize_from(len),
                     );
                 }
                 header.msg_control = self.control.get().cast();
-                header.msg_controllen = u16::try_from(space).map_err(|_| Errno::INVAL)?.into();
+                header.msg_controllen = u16::try_from(len).map_err(|_| Errno::INVAL)?.into();
             }
             Ok(())
         }

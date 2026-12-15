@@ -131,7 +131,12 @@ verified by the tests that come with each field.
 
 The two UDP rows are tier 1 and engine features at once. `RecvMsg`
 reports the receive coalescing size in `ReceivedMessage::segments`
-([sockets](sockets.md)). Send segmentation through `SendMsg` is planned.
+([sockets](sockets.md)). `SendMsg` and `SendMsgZeroCopy` take
+`SendSegmentation::Offload(size)` to split one send into datagrams of
+`size` bytes: a `UDP_SEGMENT` record on Linux, `UDP_SEND_MSG_SIZE` on
+Windows. FreeBSD and macOS refuse it with `Unsupported` before sending. The
+kernel fails the whole send, sending nothing, when the payload needs more
+segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 
 ### Tier 2: Unix
 

@@ -551,6 +551,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                         bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
                         destination,
                         packet_info: Some(info),
+                        segmentation: crate::net::SendSegmentation::Socket,
                     })
                     .expect("submit");
                 let done = only(engine);
@@ -570,6 +571,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                     bufs: heapless::Vec::new(),
                     destination: None,
                     packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
                 })
                 .expect("submit empty");
             let done = only(engine);
@@ -577,6 +579,38 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
             core::assert_matches!(done.done, Done::SendMsg(bufs) if bufs.is_empty());
             assert_eq!(receiver.recv(&mut [0; 8]).expect("empty datagram"), 0);
             assert!(engine.reap().is_none());
+        });
+    }
+}
+
+/// `UDP_SEND_MSG_SIZE` splits one send into datagrams of the requested
+/// size, beside a packet-info record.
+#[test]
+fn iocp_offloaded_udp_message_splits_into_datagrams() {
+    let size = core::num::NonZeroU16::new(3).expect("nonzero");
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let receiver = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
+            let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            let source = sender.local_addr().expect("source address");
+            let id = engine.register(sender).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::SendMsg {
+                    target: id.into(),
+                    bufs: [filled(b"abcd"), filled(b"efg")].into_iter().collect(),
+                    destination: Some(receiver.local_addr().expect("address")),
+                    packet_info: Some(crate::net::SendPacketInfo { source: ip, interface: None }),
+                    segmentation: crate::net::SendSegmentation::Offload(size),
+                })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
+            let mut bytes = [0_u8; 8];
+            for expected in [b"abc".as_slice(), b"def", b"g"] {
+                let (len, from) = receiver.recv_from(&mut bytes).expect("one segment");
+                assert_eq!(bytes.get(..len), Some(expected));
+                assert_eq!(from, source);
+            }
         });
     }
 }
@@ -600,6 +634,7 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
                     bufs: [filled(b"intact")].into_iter().collect(),
                     destination: Some(peer),
                     packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
                 })
                 .expect_err("wrong datagram target");
             assert_eq!(refused.error.kind(), error);
