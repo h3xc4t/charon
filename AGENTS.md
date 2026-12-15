@@ -96,6 +96,12 @@ crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
 threads never exit, which `-Zmiri-ignore-leaks` allows.
 
+With `quic`, which builds only on Linux and FreeBSD and needs the
+system OpenSSL headers, run `clippy --all-targets`, `test --lib` (both
+profiles), `doc` and the MSRV check once more with `--features quic`; CI
+does. `check-targets` cannot build `openssl-sys` for FreeBSD, so FreeBSD
+`quic` is verified natively.
+
 Run native `test --lib --features tokio,async-io -- task_readiness_tests`
 and the cross-target, docs and MSRV gates with all features when touching
 executor adapters. Verify the Windows staged-packet cases and Unix pipe

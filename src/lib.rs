@@ -63,6 +63,8 @@ pub mod parcel;
 pub mod path;
 mod pool;
 pub mod process;
+#[cfg(all(feature = "quic", any(target_os = "linux", target_os = "freebsd")))]
+mod quic;
 pub mod quirks;
 pub mod resource;
 pub mod slab;
