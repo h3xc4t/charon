@@ -44,7 +44,7 @@ use security_framework_sys::key::{
 use security_framework_sys::random::{SecRandomCopyBytes, kSecRandomDefault};
 use zeroize::Zeroizing;
 
-use crate::quic::provider::{Curve, Digest, OsFailure, SignKind, VerifyKind};
+use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind};
 
 /// `CC_SHA256_CTX` (`CommonDigest.h`): `CC_LONG count[2], hash[8], wbuf[16]`.
 #[repr(C)]
@@ -504,6 +504,16 @@ fn check_point(curve: Curve, point: &[u8]) -> Result<(), OsFailure> {
     }
 }
 
+/// The NIST curve of `group`; Security.framework has no X25519, which the
+/// macOS provider does not offer.
+const fn group_curve(group: Group) -> Result<Curve, OsFailure> {
+    match group {
+        Group::P256 => Ok(Curve::P256),
+        Group::P384 => Ok(Curve::P384),
+        Group::X25519 => Err(OsFailure { step: "X25519 on macOS", code: 0 }),
+    }
+}
+
 /// An ephemeral ECDH private key.
 pub(crate) struct EcdhKey {
     key: Mutex<Cf>,
@@ -512,7 +522,8 @@ pub(crate) struct EcdhKey {
 
 impl EcdhKey {
     /// A fresh key pair and its public point `04 || X || Y`.
-    pub(crate) fn generate(curve: Curve) -> Result<(Self, Vec<u8>), OsFailure> {
+    pub(crate) fn generate(group: Group) -> Result<(Self, Vec<u8>), OsFailure> {
+        let curve = group_curve(group)?;
         let attrs = attributes(false, true, curve_bits(curve))?;
         let mut error: CFErrorRef = ptr::null_mut();
         // SAFETY: the attributes are live; the result is a Create result.
@@ -555,7 +566,8 @@ impl EcdhKey {
 #[cfg(test)]
 impl EcdhKey {
     /// A fixed key pair, for known-answer tests: scalar `d` and its point.
-    pub(crate) fn from_private(curve: Curve, d: &[u8], point: &[u8]) -> Result<Self, OsFailure> {
+    pub(crate) fn from_private(group: Group, d: &[u8], point: &[u8]) -> Result<Self, OsFailure> {
+        let curve = group_curve(group)?;
         let mut bytes = Zeroizing::new(point.to_vec());
         bytes.extend_from_slice(d);
         let key = key_from_data(&bytes, false, true, curve_bits(curve))?;

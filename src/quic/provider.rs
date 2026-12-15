@@ -90,6 +90,14 @@ pub(crate) enum Curve {
     P384,
 }
 
+/// Key-exchange groups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Group {
+    P256,
+    P384,
+    X25519,
+}
+
 /// A signature check the OS performs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum VerifyKind {
@@ -483,22 +491,28 @@ static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
 // Key exchange.
 
 #[derive(Debug)]
-struct KxGroup(Curve);
+struct KxGroup(Group);
 
-static SECP256R1: KxGroup = KxGroup(Curve::P256);
-static SECP384R1: KxGroup = KxGroup(Curve::P384);
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "Security.framework has no X25519 to offer")
+)]
+static X25519: KxGroup = KxGroup(Group::X25519);
+static SECP256R1: KxGroup = KxGroup(Group::P256);
+static SECP384R1: KxGroup = KxGroup(Group::P384);
 
-const fn group_name(curve: Curve) -> NamedGroup {
-    match curve {
-        Curve::P256 => NamedGroup::secp256r1,
-        Curve::P384 => NamedGroup::secp384r1,
+const fn group_name(group: Group) -> NamedGroup {
+    match group {
+        Group::P256 => NamedGroup::secp256r1,
+        Group::P384 => NamedGroup::secp384r1,
+        Group::X25519 => NamedGroup::X25519,
     }
 }
 
 impl SupportedKxGroup for KxGroup {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let (key, public) = os::EcdhKey::generate(self.0)?;
-        Ok(Box::new(ActiveKx { curve: self.0, key, public }))
+        Ok(Box::new(ActiveKx { group: self.0, key, public }))
     }
 
     fn name(&self) -> NamedGroup {
@@ -507,7 +521,7 @@ impl SupportedKxGroup for KxGroup {
 }
 
 struct ActiveKx {
-    curve: Curve,
+    group: Group,
     key: os::EcdhKey,
     public: Vec<u8>,
 }
@@ -520,6 +534,10 @@ impl ActiveKeyExchange for ActiveKx {
                 .agree(peer_pub_key)
                 .map_err(|_| Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare))?,
         );
+        // RFC 8446 §7.4.2: an all-zero X25519 secret means a low-order peer key.
+        if self.group == Group::X25519 && secret.iter().all(|&byte| byte == 0) {
+            return Err(Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare));
+        }
         Ok(SharedSecret::from(secret.as_slice()))
     }
 
@@ -528,7 +546,7 @@ impl ActiveKeyExchange for ActiveKx {
     }
 
     fn group(&self) -> NamedGroup {
-        group_name(self.curve)
+        group_name(self.group)
     }
 }
 
@@ -729,13 +747,18 @@ impl SecureRandom for Random {
     }
 }
 
-/// The provider: TLS 1.3 AES-GCM suites, P-256 and P-384 key exchange.
+/// The provider: TLS 1.3 AES-GCM suites; X25519 (Windows), P-256 and P-384
+/// key exchange.
 pub(crate) fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![
             SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256),
             SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
         ],
+        // Security.framework has no X25519.
+        #[cfg(windows)]
+        kx_groups: vec![&X25519, &SECP256R1, &SECP384R1],
+        #[cfg(target_os = "macos")]
         kx_groups: vec![&SECP256R1, &SECP384R1],
         signature_verification_algorithms: VERIFY,
         secure_random: &Random,

@@ -69,7 +69,7 @@ held on the Rust side are wiped on drop with `zeroize`.
 | HMAC | `BCryptHash` with a key, `BCRYPT_HMAC_*` pseudo-handles | `CCHmac` |
 | AES-128/256-GCM seal and open | `BCryptEncrypt`/`BCryptDecrypt` with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, nonce copied per call | `CCCryptorGCMOneshotEncrypt`/`Decrypt`; decrypt checks the tag inside corecrypto and zeroes the output on mismatch |
 | one AES block (header protection) | `BCryptEncrypt` on an ECB key, no IV | `CCCrypt` with `kCCOptionECBMode`, no padding |
-| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is little-endian and is reversed | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF) |
+| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is byte-reversed for every group and is reversed back; X25519 through an `ECDH` handle opened with `BCRYPT_ECC_CURVE_25519`, whose blobs hold the RFC 7748 little-endian u-coordinate and accept only a clamped scalar | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF) |
 | signature verify | `BCryptVerifySignature`; RSA keys through `CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB)`, ECDSA DER signatures through `CryptDecodeObjectEx(X509_ECC_SIGNATURE)` | `SecKeyVerifySignature`; RSA keys are PKCS#1 and EC keys X9.63 as rustls supplies them; ECDSA `X962` algorithms take DER |
 | signing (server key) | `NCryptImportKey(NCRYPT_PKCS8_PRIVATE_KEY_BLOB)`, `NCryptSignHash`, ECDSA re-encoded to DER with `CryptEncodeObjectEx` | `SecKeyCreateWithData` and `SecKeyCreateSignature`; PKCS#8 unwrapped with the `pkcs8` and `sec1` crates, and an EC key must carry its public point |
 | random | `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)` | `SecRandomCopyBytes` |
@@ -79,12 +79,12 @@ Surface: TLS 1.3 only, QUIC version 1.
 | | Windows | macOS |
 |---|---|---|
 | suites | `TLS13_AES_128_GCM_SHA256`, `TLS13_AES_256_GCM_SHA384` | same |
-| key exchange | secp256r1, secp384r1 | secp256r1, secp384r1 |
+| key exchange | X25519, secp256r1, secp384r1 | secp256r1, secp384r1 |
 | verify | ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
 | sign | ECDSA P-256, P-384; RSA-PSS | same |
 
-X25519 is left out: Security.framework has no X25519, and CNG offers it
-only through a separately opened algorithm handle. ChaCha20-Poly1305 is
+macOS leaves X25519 out: Security.framework has no X25519 (planned:
+CryptoKit). ChaCha20-Poly1305 is
 left out: QUIC header protection needs the raw
 ChaCha20 stream cipher, which neither CNG nor CommonCrypto exposes.
 
@@ -100,8 +100,9 @@ Private keys load from unencrypted PKCS#8 only.
 `tests/unit/portable/quic/provider.rs` pins each primitive against an
 independent implementation: FIPS 180-4 hashes, RFC 4231 HMAC, RFC 5869
 HKDF, McGrew–Viega GCM cases for AES-128 and AES-256, FIPS-197 AES
-blocks, and OpenSSL-made ECDH secrets (which pin the CNG byte order) and
-ECDSA and RSA signatures (`fixtures/provider_kat.py`). The RFC 9001 A.3
+blocks, OpenSSL-made ECDH secrets (which pin the CNG byte order), RFC
+7748 X25519 vectors, and ECDSA and RSA signatures
+(`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
 Windows runs them natively. On macOS only cross-target Clippy runs here;
 it does not link, so the CommonCrypto externs (`CommonCryptorSPI`

@@ -166,32 +166,54 @@ fn quic_aes_256_packet_key_round_trips() {
 }
 
 /// ECDH with a fixed private key against OpenSSL's shared secret; this
-/// pins CNG's little-endian raw-secret order.
+/// pins CNG's reversed raw-secret order.
 #[test]
 fn ecdh_matches_openssl() {
     let cases = [
         (
-            Curve::P256,
+            Group::P256,
             &include_bytes!("fixtures/p256.d")[..],
             &include_bytes!("fixtures/p256.pub")[..],
             &include_bytes!("fixtures/p256.peer")[..],
             &include_bytes!("fixtures/p256.shared")[..],
         ),
         (
-            Curve::P384,
+            Group::P384,
             &include_bytes!("fixtures/p384.d")[..],
             &include_bytes!("fixtures/p384.pub")[..],
             &include_bytes!("fixtures/p384.peer")[..],
             &include_bytes!("fixtures/p384.shared")[..],
         ),
     ];
-    for (curve, d, point, peer, shared) in cases {
-        let key = os::EcdhKey::from_private(curve, d, point).expect("fixed key");
+    for (group, d, point, peer, shared) in cases {
+        let key = os::EcdhKey::from_private(group, d, point).expect("fixed key");
+        assert_eq!(key.agree(peer).expect("agree"), shared, "{group:?}");
+    }
+}
+
+/// X25519 against RFC 7748 §6.1 in both directions; this pins CNG's
+/// little-endian Curve25519 blobs and its reversed raw secret.
+#[cfg(windows)]
+#[test]
+fn x25519_matches_rfc_7748() {
+    let alice_d = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let alice = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    let bob_d = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let bob = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    // RFC 7748 §5: the receiver masks the top bit of the u-coordinate.
+    let mut bob_high = bob.clone();
+    bob_high[31] |= 0x80;
+    for (d, share, peer) in
+        [(&alice_d, &alice, &bob), (&bob_d, &bob, &alice), (&alice_d, &alice, &bob_high)]
+    {
+        let key = os::EcdhKey::from_private(Group::X25519, d, share).expect("fixed key");
         assert_eq!(key.agree(peer).expect("agree"), shared);
     }
 }
 
-/// Malformed and off-curve peer points are refused.
+/// Malformed and off-curve peer points are refused, and so is a low-order
+/// X25519 share.
 #[test]
 fn ecdh_refuses_bad_points() {
     let peer = include_bytes!("fixtures/p256.peer");
@@ -200,12 +222,32 @@ fn ecdh_refuses_bad_points() {
     let mut compressed = peer.to_vec();
     compressed[0] = 0x02;
     for bad in [&off_curve[..], &compressed[..], &peer[..64], &[0_u8; 65][..]] {
-        let (key, _) = os::EcdhKey::generate(Curve::P256).expect("key");
+        let (key, _) = os::EcdhKey::generate(Group::P256).expect("key");
         assert!(key.agree(bad).is_err(), "{bad:02x?}");
     }
     let active = SECP256R1.start().expect("start");
     assert_eq!(active.pub_key().len(), 65);
     assert!(active.complete(&off_curve).is_err());
+
+    #[cfg(windows)]
+    {
+        let active = X25519.start().expect("start");
+        assert_eq!(active.pub_key().len(), 32);
+        assert!(active.complete(&[0_u8; 32]).is_err(), "low-order share");
+        let active = X25519.start().expect("start");
+        assert!(active.complete(&[9_u8; 31]).is_err(), "short share");
+    }
+}
+
+/// Two fresh X25519 keys agree through the rustls interface.
+#[cfg(windows)]
+#[test]
+fn x25519_round_trips() {
+    let (a, b) = (X25519.start().expect("a"), X25519.start().expect("b"));
+    let (a_pub, b_pub) = (a.pub_key().to_vec(), b.pub_key().to_vec());
+    let ab = a.complete(&b_pub).expect("a agrees");
+    let ba = b.complete(&a_pub).expect("b agrees");
+    assert_eq!(ab.secret_bytes(), ba.secret_bytes());
 }
 
 /// OpenSSL signatures verify; a changed message does not.

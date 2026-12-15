@@ -15,8 +15,9 @@ use windows_sys::Win32::Foundation::NTSTATUS;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_AES_ECB_ALG_HANDLE, BCRYPT_AES_GCM_ALG_HANDLE, BCRYPT_ALG_HANDLE,
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-    BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDH_P256_ALG_HANDLE,
-    BCRYPT_ECDH_P384_ALG_HANDLE, BCRYPT_ECDH_PUBLIC_P256_MAGIC, BCRYPT_ECDH_PUBLIC_P384_MAGIC,
+    BCRYPT_ECC_CURVE_25519, BCRYPT_ECC_CURVE_NAME, BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB,
+    BCRYPT_ECDH_ALGORITHM, BCRYPT_ECDH_P256_ALG_HANDLE, BCRYPT_ECDH_P384_ALG_HANDLE,
+    BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC, BCRYPT_ECDH_PUBLIC_P256_MAGIC, BCRYPT_ECDH_PUBLIC_P384_MAGIC,
     BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_P384_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
     BCRYPT_ECDSA_PUBLIC_P384_MAGIC, BCRYPT_FLAGS, BCRYPT_HASH_HANDLE,
     BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_HMAC_SHA384_ALG_HANDLE, BCRYPT_HMAC_SHA512_ALG_HANDLE,
@@ -24,20 +25,21 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO, BCRYPT_RSA_ALG_HANDLE, BCRYPT_RSAKEY_BLOB,
     BCRYPT_RSAPUBLIC_BLOB, BCRYPT_SECRET_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_SHA256_ALGORITHM,
     BCRYPT_SHA384_ALG_HANDLE, BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALG_HANDLE,
-    BCRYPT_SHA512_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCreateHash, BCryptDecrypt,
-    BCryptDeriveKey, BCryptDestroyHash, BCryptDestroyKey, BCryptDestroySecret, BCryptDuplicateHash,
-    BCryptEncrypt, BCryptExportKey, BCryptFinalizeKeyPair, BCryptFinishHash, BCryptGenRandom,
-    BCryptGenerateKeyPair, BCryptGenerateSymmetricKey, BCryptHash, BCryptHashData,
-    BCryptImportKeyPair, BCryptSecretAgreement, BCryptVerifySignature, CERT_ECC_SIGNATURE,
-    CNG_RSA_PUBLIC_KEY_BLOB, CRYPT_INTEGER_BLOB, CryptDecodeObjectEx, CryptEncodeObjectEx,
-    MS_KEY_STORAGE_PROVIDER, NCRYPT_ALGORITHM_GROUP_PROPERTY, NCRYPT_KEY_HANDLE,
-    NCRYPT_LENGTH_PROPERTY, NCRYPT_PAD_PSS_FLAG, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NCRYPT_PROV_HANDLE,
-    NCRYPT_SILENT_FLAG, NCryptFreeObject, NCryptGetProperty, NCryptImportKey,
+    BCRYPT_SHA512_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider,
+    BCryptCreateHash, BCryptDecrypt, BCryptDeriveKey, BCryptDestroyHash, BCryptDestroyKey,
+    BCryptDestroySecret, BCryptDuplicateHash, BCryptEncrypt, BCryptExportKey,
+    BCryptFinalizeKeyPair, BCryptFinishHash, BCryptGenRandom, BCryptGenerateKeyPair,
+    BCryptGenerateSymmetricKey, BCryptHash, BCryptHashData, BCryptImportKeyPair,
+    BCryptOpenAlgorithmProvider, BCryptSecretAgreement, BCryptSetProperty, BCryptVerifySignature,
+    CERT_ECC_SIGNATURE, CNG_RSA_PUBLIC_KEY_BLOB, CRYPT_INTEGER_BLOB, CryptDecodeObjectEx,
+    CryptEncodeObjectEx, MS_KEY_STORAGE_PROVIDER, NCRYPT_ALGORITHM_GROUP_PROPERTY,
+    NCRYPT_KEY_HANDLE, NCRYPT_LENGTH_PROPERTY, NCRYPT_PAD_PSS_FLAG, NCRYPT_PKCS8_PRIVATE_KEY_BLOB,
+    NCRYPT_PROV_HANDLE, NCRYPT_SILENT_FLAG, NCryptFreeObject, NCryptGetProperty, NCryptImportKey,
     NCryptOpenStorageProvider, NCryptSignHash, X509_ASN_ENCODING, X509_ECC_SIGNATURE,
 };
 
 use crate::num::usize_from;
-use crate::quic::provider::{Curve, Digest, OsFailure, SignKind, VerifyKind};
+use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind};
 
 /// Largest input one CNG call takes; longer input is fed in chunks.
 const CHUNK: usize = 1 << 30;
@@ -394,59 +396,143 @@ const fn xy_len(curve: Curve) -> usize {
     }
 }
 
-/// An uncompressed SEC1 point, `04 || X || Y`.
-const fn point_len(curve: Curve) -> usize {
-    match curve {
-        Curve::P256 => 65,
-        Curve::P384 => 97,
-    }
-}
-
-/// A `BCRYPT_ECCPUBLIC_BLOB`: the 8-byte `BCRYPT_ECCKEY_BLOB` header, then
-/// `X || Y`.
-const fn blob_len(curve: Curve) -> usize {
-    match curve {
-        Curve::P256 => 72,
-        Curve::P384 => 104,
-    }
-}
-
 const _: () = assert!(size_of::<BCRYPT_ECCKEY_BLOB>() == 8);
 
-/// A `BCRYPT_ECCPUBLIC_BLOB` from an uncompressed SEC1 point `04 || X || Y`.
-fn ecc_public_blob(curve: Curve, magic: u32, point: &[u8]) -> Result<Vec<u8>, OsFailure> {
-    let field = field_len(curve);
-    let Some((&0x04, xy)) = point.split_first() else {
-        return Err(OsFailure { step: "EC point form", code: 0 });
-    };
-    if xy.len() != xy_len(curve) {
-        return Err(OsFailure { step: "EC point length", code: 0 });
-    }
+/// A `BCRYPT_ECCPUBLIC_BLOB`: the 8-byte `BCRYPT_ECCKEY_BLOB` header, then
+/// `X || Y` (and `d` for a private blob).
+fn ecc_blob(magic: u32, field: usize, xy: &[u8]) -> Result<Vec<u8>, OsFailure> {
     let header = BCRYPT_ECCKEY_BLOB { dwMagic: magic, cbKey: len32("EC point", field)? };
-    let mut blob = Vec::with_capacity(blob_len(curve));
+    let mut blob = Vec::with_capacity(size_of::<BCRYPT_ECCKEY_BLOB>().saturating_add(xy.len()));
     blob.extend_from_slice(&header.dwMagic.to_ne_bytes());
     blob.extend_from_slice(&header.cbKey.to_ne_bytes());
     blob.extend_from_slice(xy);
     Ok(blob)
 }
 
-/// An ephemeral ECDH private key.
-pub(crate) struct EcdhKey {
-    key: Mutex<KeyPair>,
-    curve: Curve,
+/// `X || Y` from an uncompressed SEC1 point `04 || X || Y`.
+const fn sec1_xy(curve: Curve, point: &[u8]) -> Result<&[u8], OsFailure> {
+    let Some((&0x04, xy)) = point.split_first() else {
+        return Err(OsFailure { step: "EC point form", code: 0 });
+    };
+    if xy.len() != xy_len(curve) {
+        return Err(OsFailure { step: "EC point length", code: 0 });
+    }
+    Ok(xy)
 }
 
-const fn ecdh_alg(curve: Curve) -> (BCRYPT_ALG_HANDLE, u32, u32) {
-    match curve {
-        Curve::P256 => (BCRYPT_ECDH_P256_ALG_HANDLE, 256, BCRYPT_ECDH_PUBLIC_P256_MAGIC),
-        Curve::P384 => (BCRYPT_ECDH_P384_ALG_HANDLE, 384, BCRYPT_ECDH_PUBLIC_P384_MAGIC),
+/// A `BCRYPT_ECCPUBLIC_BLOB` from an uncompressed SEC1 point `04 || X || Y`.
+fn ecc_public_blob(curve: Curve, magic: u32, point: &[u8]) -> Result<Vec<u8>, OsFailure> {
+    ecc_blob(magic, field_len(curve), sec1_xy(curve, point)?)
+}
+
+/// An algorithm CNG has no pseudo-handle for, closed on drop.
+struct AlgProvider(Handle<BCRYPT_ALG_HANDLE>);
+
+impl Drop for AlgProvider {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned, closed once, after every key made from it.
+        let _status = unsafe { BCryptCloseAlgorithmProvider(self.0.0, 0) };
     }
 }
 
+impl AlgProvider {
+    /// ECDH over Curve25519, set by curve name (no pseudo-handle exists).
+    fn x25519() -> Result<Self, OsFailure> {
+        /// `"curve25519"` and its NUL, in UTF-16 bytes.
+        const NAME_BYTES: u32 = 22;
+        let mut alg: BCRYPT_ALG_HANDLE = ptr::null_mut();
+        // SAFETY: CNG writes the opened handle; the name is a static string.
+        let code = unsafe {
+            BCryptOpenAlgorithmProvider(&raw mut alg, BCRYPT_ECDH_ALGORITHM, ptr::null(), 0)
+        };
+        status("BCryptOpenAlgorithmProvider", code)?;
+        let alg = Self(Handle(alg));
+        // SAFETY: the handle is open; the value is the static NUL-terminated
+        // curve name of `NAME_BYTES` bytes.
+        let code = unsafe {
+            BCryptSetProperty(
+                alg.0.0,
+                BCRYPT_ECC_CURVE_NAME,
+                BCRYPT_ECC_CURVE_25519.cast(),
+                NAME_BYTES,
+                0,
+            )
+        };
+        status("BCryptSetProperty ECCCurveName", code)?;
+        Ok(alg)
+    }
+}
+
+/// The algorithm handle for `group`, and the provider that owns it when it is
+/// not a pseudo-handle.
+fn ecdh_alg(group: Group) -> Result<(BCRYPT_ALG_HANDLE, Option<AlgProvider>), OsFailure> {
+    Ok(match group {
+        Group::P256 => (BCRYPT_ECDH_P256_ALG_HANDLE, None),
+        Group::P384 => (BCRYPT_ECDH_P384_ALG_HANDLE, None),
+        Group::X25519 => {
+            let owner = AlgProvider::x25519()?;
+            (owner.0.0, Some(owner))
+        }
+    })
+}
+
+/// Key size in bits, coordinate bytes and public blob magic of `group`.
+const fn ecdh_params(group: Group) -> (u32, usize, u32) {
+    match group {
+        Group::P256 => (256, 32, BCRYPT_ECDH_PUBLIC_P256_MAGIC),
+        Group::P384 => (384, 48, BCRYPT_ECDH_PUBLIC_P384_MAGIC),
+        Group::X25519 => (255, 32, BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC),
+    }
+}
+
+/// CNG's `X || Y` for a TLS key share: SEC1 `04 || X || Y` for the NIST
+/// curves; for X25519 the RFC 7748 little-endian u-coordinate, which CNG
+/// also holds little-endian, as X with a zero Y. CNG refuses an X with the
+/// top bit set, which RFC 7748 §5 has receivers mask.
+fn share_xy(group: Group, share: &[u8]) -> Result<Vec<u8>, OsFailure> {
+    match group {
+        Group::P256 => sec1_xy(Curve::P256, share).map(<[u8]>::to_vec),
+        Group::P384 => sec1_xy(Curve::P384, share).map(<[u8]>::to_vec),
+        Group::X25519 => {
+            if share.len() != 32 {
+                return Err(OsFailure { step: "X25519 key length", code: 0 });
+            }
+            let mut xy = share.to_vec();
+            if let Some(top) = xy.last_mut() {
+                *top &= 0x7f;
+            }
+            xy.resize(64, 0);
+            Ok(xy)
+        }
+    }
+}
+
+/// The TLS key share for CNG's exported `X || Y`; the inverse of
+/// [`share_xy`].
+fn xy_share(group: Group, xy: &[u8]) -> Vec<u8> {
+    match group {
+        Group::P256 | Group::P384 => [&[0x04][..], xy].concat(),
+        Group::X25519 => xy.get(..32).unwrap_or_default().to_vec(),
+    }
+}
+
+/// Owned together so the key is destroyed before its algorithm provider.
+struct EcdhState {
+    key: KeyPair,
+    alg: Option<AlgProvider>,
+}
+
+/// An ephemeral ECDH or X25519 private key.
+pub(crate) struct EcdhKey {
+    state: Mutex<EcdhState>,
+    group: Group,
+}
+
 impl EcdhKey {
-    /// A fresh key pair and its public point `04 || X || Y`.
-    pub(crate) fn generate(curve: Curve) -> Result<(Self, Vec<u8>), OsFailure> {
-        let (alg, bits, _magic) = ecdh_alg(curve);
+    /// A fresh key pair and its TLS key share.
+    pub(crate) fn generate(group: Group) -> Result<(Self, Vec<u8>), OsFailure> {
+        let (alg, owner) = ecdh_alg(group)?;
+        let (bits, field, _magic) = ecdh_params(group);
         let mut handle: BCRYPT_KEY_HANDLE = ptr::null_mut();
         // SAFETY: CNG allocates the key; it is finalized before any use.
         let code = unsafe { BCryptGenerateKeyPair(alg, &raw mut handle, bits, 0) };
@@ -457,7 +543,7 @@ impl EcdhKey {
         status("BCryptFinalizeKeyPair", code)?;
 
         let header = size_of::<BCRYPT_ECCKEY_BLOB>();
-        let mut blob = vec![0_u8; blob_len(curve)];
+        let mut blob = vec![0_u8; header.saturating_add(field.saturating_mul(2))];
         let len = len32("BCryptExportKey", blob.len())?;
         let mut written = 0_u32;
         // SAFETY: the key is live; CNG writes at most `len` bytes.
@@ -476,24 +562,24 @@ impl EcdhKey {
         if usize_from(written) != blob.len() {
             return Err(OsFailure { step: "BCryptExportKey length", code: 0 });
         }
-        let mut point = Vec::with_capacity(point_len(curve));
-        point.push(0x04);
-        point.extend_from_slice(blob.get(header..).unwrap_or_default());
-        Ok((Self { key: Mutex::new(key), curve }, point))
+        let share = xy_share(group, blob.get(header..).unwrap_or_default());
+        Ok((Self { state: Mutex::new(EcdhState { key, alg: owner }), group }, share))
     }
 
-    /// The raw shared secret (the x-coordinate, big-endian) with `peer`.
+    /// The raw shared secret with the peer's key share: the big-endian
+    /// x-coordinate for the NIST curves, the RFC 7748 output for X25519.
     pub(crate) fn agree(self, peer: &[u8]) -> Result<Vec<u8>, OsFailure> {
-        let (alg, _bits, magic) = ecdh_alg(self.curve);
-        let own = self.key.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let blob = ecc_public_blob(self.curve, magic, peer)?;
+        let (_bits, field, magic) = ecdh_params(self.group);
+        let own = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let alg = own.alg.as_ref().map_or_else(|| ecdh_pseudo(self.group), |owner| owner.0.0);
+        let blob = ecc_blob(magic, field, &share_xy(self.group, peer)?)?;
         let peer = KeyPair::import(alg, BCRYPT_ECCPUBLIC_BLOB, &blob)?;
         let mut secret: BCRYPT_SECRET_HANDLE = ptr::null_mut();
         // SAFETY: both keys are live; CNG allocates the secret.
-        let code = unsafe { BCryptSecretAgreement(own.0.0, peer.0.0, &raw mut secret, 0) };
+        let code = unsafe { BCryptSecretAgreement(own.key.0.0, peer.0.0, &raw mut secret, 0) };
         status("BCryptSecretAgreement", code)?;
         let secret = SecretHandle(secret);
-        let mut out = vec![0_u8; field_len(self.curve)];
+        let mut out = vec![0_u8; field];
         let len = len32("BCryptDeriveKey", out.len())?;
         let mut written = 0_u32;
         // SAFETY: the secret is live; CNG writes at most `len` bytes.
@@ -512,28 +598,50 @@ impl EcdhKey {
         if usize_from(written) != out.len() {
             return Err(OsFailure { step: "BCryptDeriveKey length", code: 0 });
         }
-        // BCRYPT_KDF_RAW_SECRET is little-endian (BCryptDeriveKey remarks).
+        // BCRYPT_KDF_RAW_SECRET is reversed (BCryptDeriveKey remarks): the
+        // NIST x-coordinate comes little-endian, and X25519's output,
+        // little-endian on the wire, comes big-endian.
         out.reverse();
         Ok(out)
     }
 }
 
+/// The pseudo-handle of a NIST group; X25519 has none and never reaches it.
+const fn ecdh_pseudo(group: Group) -> BCRYPT_ALG_HANDLE {
+    match group {
+        Group::P384 => BCRYPT_ECDH_P384_ALG_HANDLE,
+        Group::P256 | Group::X25519 => BCRYPT_ECDH_P256_ALG_HANDLE,
+    }
+}
+
 #[cfg(test)]
 impl EcdhKey {
-    /// A fixed key pair, for known-answer tests: scalar `d` and its point.
-    pub(crate) fn from_private(curve: Curve, d: &[u8], point: &[u8]) -> Result<Self, OsFailure> {
+    /// A fixed key pair, for known-answer tests: big-endian scalar `d` (for
+    /// X25519 the RFC 7748 little-endian scalar, which CNG takes only
+    /// clamped) and its key share.
+    pub(crate) fn from_private(group: Group, d: &[u8], share: &[u8]) -> Result<Self, OsFailure> {
         use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_ECCPRIVATE_BLOB, BCRYPT_ECDH_PRIVATE_P256_MAGIC, BCRYPT_ECDH_PRIVATE_P384_MAGIC,
+            BCRYPT_ECCPRIVATE_BLOB, BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC,
+            BCRYPT_ECDH_PRIVATE_P256_MAGIC, BCRYPT_ECDH_PRIVATE_P384_MAGIC,
         };
-        let (alg, _bits, _public) = ecdh_alg(curve);
-        let magic = match curve {
-            Curve::P256 => BCRYPT_ECDH_PRIVATE_P256_MAGIC,
-            Curve::P384 => BCRYPT_ECDH_PRIVATE_P384_MAGIC,
+        let (alg, owner) = ecdh_alg(group)?;
+        let (_bits, field, _public) = ecdh_params(group);
+        let (magic, d) = match group {
+            Group::P256 => (BCRYPT_ECDH_PRIVATE_P256_MAGIC, d.to_vec()),
+            Group::P384 => (BCRYPT_ECDH_PRIVATE_P384_MAGIC, d.to_vec()),
+            Group::X25519 => {
+                let mut d = d.to_vec();
+                if let [low, .., high] = d.as_mut_slice() {
+                    *low &= 0xf8;
+                    *high = (*high & 0x7f) | 0x40;
+                }
+                (BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC, d)
+            }
         };
-        let mut blob = ecc_public_blob(curve, magic, point)?;
-        blob.extend_from_slice(d);
+        let mut blob = ecc_blob(magic, field, &share_xy(group, share)?)?;
+        blob.extend_from_slice(&d);
         let key = KeyPair::import(alg, BCRYPT_ECCPRIVATE_BLOB, &blob)?;
-        Ok(Self { key: Mutex::new(key), curve })
+        Ok(Self { state: Mutex::new(EcdhState { key, alg: owner }), group })
     }
 }
 
@@ -567,8 +675,37 @@ const MIN_RSA_BITS: u32 = 2048;
 /// Largest RSA modulus accepted for verification, in bits.
 const MAX_RSA_BITS: u32 = 8192;
 
+/// A crypt32 decode result. Pointers inside the decoded structure point into
+/// `words`, so it stays alive while they are read.
+struct Decoded {
+    /// u64 elements keep the decoded structure's pointers aligned.
+    words: Vec<u64>,
+    /// Bytes crypt32 wrote, at most `words.len() * 8`.
+    len: usize,
+}
+
+impl Decoded {
+    const fn bytes(&self) -> &[u8] {
+        // SAFETY: `words` owns `words.len() * 8 >= len` initialised bytes.
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    /// The bytes a decoded blob points at, refused unless they lie inside
+    /// this buffer.
+    fn blob(&self, blob: &CRYPT_INTEGER_BLOB) -> Result<&[u8], OsFailure> {
+        const OUTSIDE: OsFailure = OsFailure { step: "crypt32 blob bounds", code: 0 };
+        let len = usize_from(blob.cbData);
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let start = blob.pbData.addr().checked_sub(self.words.as_ptr().addr()).ok_or(OUTSIDE)?;
+        let end = start.checked_add(len).ok_or(OUTSIDE)?;
+        self.bytes().get(start..end).ok_or(OUTSIDE)
+    }
+}
+
 /// Decode with crypt32 into a buffer sized by a first call.
-fn decode(kind: *const u8, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
+fn decode(kind: *const u8, der: &[u8]) -> Result<Decoded, OsFailure> {
     let len = len32("CryptDecodeObjectEx", der.len())?;
     let mut size = 0_u32;
     // SAFETY: a null output asks only for the size.
@@ -587,7 +724,6 @@ fn decode(kind: *const u8, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
     if ok == 0 {
         return Err(OsFailure { step: "CryptDecodeObjectEx size", code: 0 });
     }
-    // u64 elements keep the decoded structure's pointers aligned.
     let mut out = vec![0_u64; usize_from(size).div_ceil(8)];
     // SAFETY: `out` holds at least `size` bytes, aligned for the structure.
     let ok = unsafe {
@@ -605,16 +741,13 @@ fn decode(kind: *const u8, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
     if ok == 0 {
         return Err(OsFailure { step: "CryptDecodeObjectEx", code: 0 });
     }
-    Ok(out.iter().flat_map(|word| word.to_ne_bytes()).take(usize_from(size)).collect())
+    let len = usize_from(size).min(out.len().saturating_mul(8));
+    Ok(Decoded { words: out, len })
 }
 
 /// Copy a little-endian crypt32 integer into a big-endian field of `field`
 /// bytes, refusing a value that does not fit.
-fn be_field(blob: &CRYPT_INTEGER_BLOB, field: usize, out: &mut Vec<u8>) -> Result<(), OsFailure> {
-    let len = usize_from(blob.cbData);
-    // SAFETY: crypt32 set `pbData` to `cbData` bytes inside the decode buffer,
-    // which the caller keeps alive.
-    let le = unsafe { core::slice::from_raw_parts(blob.pbData, len) };
+fn be_field(le: &[u8], field: usize, out: &mut Vec<u8>) -> Result<(), OsFailure> {
     let trimmed = match le.iter().rposition(|&b| b != 0) {
         Some(top) => le.get(..=top).unwrap_or_default(),
         None => &[],
@@ -633,16 +766,16 @@ fn be_field(blob: &CRYPT_INTEGER_BLOB, field: usize, out: &mut Vec<u8>) -> Resul
 /// A DER ECDSA signature as CNG's fixed-width `r || s`.
 fn ecdsa_raw(curve: Curve, der: &[u8]) -> Result<Vec<u8>, OsFailure> {
     let decoded = decode(X509_ECC_SIGNATURE, der)?;
-    if decoded.len() < size_of::<CERT_ECC_SIGNATURE>() {
+    if decoded.len < size_of::<CERT_ECC_SIGNATURE>() {
         return Err(OsFailure { step: "X509_ECC_SIGNATURE size", code: 0 });
     }
     // SAFETY: crypt32 wrote a CERT_ECC_SIGNATURE at the start of the buffer;
     // the read is unaligned-safe.
-    let sig = unsafe { ptr::read_unaligned(decoded.as_ptr().cast::<CERT_ECC_SIGNATURE>()) };
+    let sig = unsafe { ptr::read_unaligned(decoded.words.as_ptr().cast::<CERT_ECC_SIGNATURE>()) };
     let field = field_len(curve);
     let mut raw = Vec::with_capacity(xy_len(curve));
-    be_field(&sig.r, field, &mut raw)?;
-    be_field(&sig.s, field, &mut raw)?;
+    be_field(decoded.blob(&sig.r)?, field, &mut raw)?;
+    be_field(decoded.blob(&sig.s)?, field, &mut raw)?;
     Ok(raw)
 }
 
@@ -764,6 +897,7 @@ impl Padding {
 
 fn rsa_public(der: &[u8]) -> Result<KeyPair, OsFailure> {
     let blob = decode(CNG_RSA_PUBLIC_KEY_BLOB, der)?;
+    let blob = blob.bytes();
     if blob.len() < size_of::<BCRYPT_RSAKEY_BLOB>() {
         return Err(OsFailure { step: "CNG_RSA_PUBLIC_KEY_BLOB size", code: 0 });
     }
@@ -772,7 +906,7 @@ fn rsa_public(der: &[u8]) -> Result<KeyPair, OsFailure> {
     if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&header.BitLength) {
         return Err(OsFailure { step: "RSA modulus size", code: 0 });
     }
-    KeyPair::import(BCRYPT_RSA_ALG_HANDLE, BCRYPT_RSAPUBLIC_BLOB, &blob)
+    KeyPair::import(BCRYPT_RSA_ALG_HANDLE, BCRYPT_RSAPUBLIC_BLOB, blob)
 }
 
 /// An imported private signing key.
