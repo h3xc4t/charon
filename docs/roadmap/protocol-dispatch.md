@@ -53,9 +53,9 @@ AWS-LC on macOS. Charon therefore assembles its own provider from OS
 primitives and implements no primitive itself.
 
 **Shared assembly** (`src/quic/provider.rs`, one copy for both targets):
-the TLS 1.3 cipher suites, `Tls13AeadAlgorithm` with its record
-encrypter and decrypter, `rustls::quic::Algorithm` with packet and header
-keys, key-exchange groups, the `WebPkiSupportedAlgorithms` table, the
+the TLS 1.3 cipher suites, `Tls13AeadAlgorithm` (whose record encrypter
+and decrypter refuse every call: QUIC carries no TLS records),
+`rustls::quic::Algorithm` with packet and header keys, key-exchange groups, the `WebPkiSupportedAlgorithms` table, the
 `KeyProvider` and the `CryptoProvider` value. HKDF is rustls's
 `HkdfUsingHmac` over the OS HMAC; nonces are `cipher::Nonce`. Key bytes
 held on the Rust side are wiped on drop with `zeroize`.
@@ -79,11 +79,13 @@ Surface: TLS 1.3 only, QUIC version 1.
 | | Windows | macOS |
 |---|---|---|
 | suites | `TLS13_AES_128_GCM_SHA256`, `TLS13_AES_256_GCM_SHA384` | same |
-| key exchange | X25519, secp256r1, secp384r1 | secp256r1, secp384r1 (Security.framework has no X25519) |
+| key exchange | secp256r1, secp384r1 | secp256r1, secp384r1 |
 | verify | ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
 | sign | ECDSA P-256, P-384; RSA-PSS | same |
 
-ChaCha20-Poly1305 is left out: QUIC header protection needs the raw
+X25519 is left out: Security.framework has no X25519, and CNG offers it
+only through a separately opened algorithm handle. ChaCha20-Poly1305 is
+left out: QUIC header protection needs the raw
 ChaCha20 stream cipher, which neither CNG nor CommonCrypto exposes.
 
 **Concurrency:** rustls requires `Send + Sync` QUIC keys. Microsoft
@@ -92,12 +94,15 @@ CommonCrypto cryptor is stateful, so each handle sits behind a
 `std::sync::Mutex`. With one engine per thread it is uncontended. The
 macOS one-shot GCM and ECB calls take raw key bytes and need no handle.
 
-**Evidence:** two endpoints on one provider hide symmetric bugs, so each
-primitive has a known-answer test from a published vector: FIPS 180-4
-hashes, RFC 4231 HMAC, RFC 5869 HKDF, NIST GCM vectors for AES-128 and
-AES-256, RFC 5903 and RFC 7748 key agreement (which pins the CNG byte
-order), ECDSA and RSA signatures made by OpenSSL on Linux, RFC 8448 for
-the TLS record path, and RFC 9001 A.2 and A.3 for QUIC keys and masks.
+Private keys load from unencrypted PKCS#8 only.
+
+**Evidence:** two endpoints on one provider hide symmetric bugs, so
+`tests/unit/portable/quic/provider.rs` pins each primitive against an
+independent implementation: FIPS 180-4 hashes, RFC 4231 HMAC, RFC 5869
+HKDF, McGrew–Viega GCM cases for AES-128 and AES-256, FIPS-197 AES
+blocks, and OpenSSL-made ECDH secrets (which pin the CNG byte order) and
+ECDSA and RSA signatures (`fixtures/provider_kat.py`). The RFC 9001 A.3
+vector covers QUIC keys and masks.
 Windows runs them natively. On macOS only cross-target Clippy runs here;
 it does not link, so the `CommonCryptorSPI` externs and every macOS
 vector stay unchecked until a native macOS run.

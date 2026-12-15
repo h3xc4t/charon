@@ -51,9 +51,13 @@ fn crypto_step_failed(step: &str) -> ! {
 }
 
 /// The operating system's crypto library as a rustls provider: the system
-/// OpenSSL, through `rustls-openssl`.
+/// OpenSSL through `rustls-openssl` on Linux and FreeBSD, Charon's own
+/// assembly over the OS primitives elsewhere.
 pub(crate) fn os_provider() -> CryptoProvider {
-    rustls_openssl::default_provider()
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    return rustls_openssl::default_provider();
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    return super::provider::provider();
 }
 
 fn accept_version(version: u32) -> Result<Version, UnsupportedVersion> {
@@ -101,17 +105,22 @@ fn retry_tag(orig_dst_cid: &ConnectionId, parts: &[&[u8]]) -> Option<[u8; TAG_LE
     for part in parts {
         aad.extend_from_slice(part);
     }
-    let mut tag = [0_u8; TAG_LEN];
-    openssl::symm::encrypt_aead(
-        openssl::symm::Cipher::aes_128_gcm(),
-        &RETRY_KEY,
-        Some(&RETRY_NONCE),
-        &aad,
-        &[],
-        &mut tag,
-    )
-    .ok()?;
-    Some(tag)
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        let mut tag = [0_u8; TAG_LEN];
+        openssl::symm::encrypt_aead(
+            openssl::symm::Cipher::aes_128_gcm(),
+            &RETRY_KEY,
+            Some(&RETRY_NONCE),
+            &aad,
+            &[],
+            &mut tag,
+        )
+        .ok()?;
+        Some(tag)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    super::provider::aes128_gcm_tag(&RETRY_KEY, &RETRY_NONCE, &aad)
 }
 
 struct HeaderKey(Box<dyn tls::HeaderProtectionKey>);

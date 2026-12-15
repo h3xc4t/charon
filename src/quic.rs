@@ -11,3 +11,5 @@
 )]
 
 pub(crate) mod crypto;
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub(crate) mod provider;
