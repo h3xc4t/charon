@@ -172,7 +172,13 @@ summary checklist in the PR body to record sign-off.
   under the parallel suite: the fixed-replacement `mmap` is refused by the
   kernel, and the engine reports it as [Q7](quirks.md) requires.
 - [ ] Find why fixed replacement fails with `ENOMEM` on DragonFly under
-  load, and decide whether the unmap should retry. Reproduce
+  load, and decide whether the unmap should retry. It needs the kqueue
+  tests running in parallel: alone the test passed 40 of 40, the module
+  serially 15 of 15, and the module in parallel failed about one run in
+  ten. A C reproducer of `MAP_FIXED` replacement over a shared file
+  mapping, with mapped I/O and concurrent mappings or fixed replacements
+  on other threads, did not fail in 50,000 rounds, and no failure
+  occurred in 30 runs under `ktrace`. Reproduce
   `a_cancelled_close_hands_the_descriptor_back` (not seen in 25 runs).
   Repeat at the MSRV once DragonFly packages it.
 
