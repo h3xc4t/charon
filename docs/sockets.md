@@ -249,6 +249,18 @@ process after an interrupted transfer.
     `u64` values for caller framing. Windows uses
     `SyscallOp::send_handle_range_to_process` with the explicit process
     handle. The peer must validate the extent before mapping.
+  - On UDP `RecvMsg` control truncation (`MSG_CTRUNC`), Linux shortens
+    `cmsg_len` to the bytes written while Darwin keeps the full length (which
+    can exceed `msg_controllen`), and Windows `WSARecvMsg` completes with
+    `ERROR_MORE_DATA` while reporting the required control size; Charon
+    always bounds decoding by the supplied control capacity, publishes packet
+    info only from complete records, and preserves the copied payload with
+    independent payload/control truncation flags.
+  - On Windows `SendHandles`/`RecvHandles`, the sender verifies the peer PID
+    via `SIO_AF_UNIX_GETPEERPID` (zero-initialized `ULONG` output) before
+    duplicating, and refuses handles still associated with an IOCP (detach
+    first via `Engine::detach`, since a receiver's `CreateIoCompletionPort`
+    fails with `ERROR_INVALID_PARAMETER` on an already-associated handle).
   - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
     preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
     heap allocation). To view a received memory handle's bytes, the

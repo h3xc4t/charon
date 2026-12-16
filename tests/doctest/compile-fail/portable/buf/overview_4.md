@@ -12,6 +12,7 @@ unsafe impl KernelSource for Device {
 // SAFETY: (sketch) as above.
 unsafe impl OpaqueSource for Device {
     fn capacity(&self) -> usize { self.1 }
+    fn initially_initialized(&self) -> usize { 0 }
 }
 // SAFETY: (sketch) as above.
 unsafe impl MemorySource for Device {}

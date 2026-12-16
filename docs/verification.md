@@ -143,6 +143,9 @@ The module column names the implementation under proof. Run
 
 | Module | Harness | Property |
 |---|---|---|
+| `buf.rs` | `iobuf_new_establishes_initialized_invariant` | Wrapping any source with arbitrary `usize` capacity and `initially_initialized` establishes `0 == len <= initialized <= capacity`, clamping `initialized` to `capacity` |
+| | `iobuf_transitions_preserve_initialized_invariant` | From any valid `IoBuf` (`0 <= len <= initialized <= capacity`, unbounded `usize`), every length, initialisation, lifecycle (`submit`, `cancel`, `complete`, `complete_with_len`, `unsent`, `unread`, `reset`) and buffer-set (`widen`/`narrow`) transition preserves the invariant without overflow and never shrinks `initialized`. Negative control: omitting `initialized` advancement in `IoBuf::complete_with_len` |
+| | `iobuf_cpu_writable_ops_preserve_initialized_invariant` | For `Heap` buffers up to 4 bytes (`try_heap` and `try_heap_zeroed`), `fill_from`, `put_slice`, `zero_init` and `zero_fill` stay within allocation bounds and preserve `0 <= len <= initialized <= capacity` |
 | `cookie.rs` | `user_cookies_round_trip` | Every kind, slot and generation comes back unchanged |
 | | `user_cookies_are_injective` | Equal cookies mean equal kind, slot and generation |
 | | `internal_cookies_are_disjoint` | No internal cookie equals a user cookie |

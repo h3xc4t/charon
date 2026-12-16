@@ -1405,9 +1405,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                     && matches!(out.cpu_view(), CpuView::ReadWrite)
                 {
                     let (ptr, cap, _) = out.raw_parts();
-                    // SAFETY: backend finished with `out`, which allows CPU writes
-                    // across `cap` bytes; wipe any partial/unauthenticated bytes.
-                    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
+                    // SAFETY: backend finished with `out`, which allows
+                    // exclusive CPU writes across `cap` bytes and has at least
+                    // `initialized_len()` leading bytes initialised.
+                    unsafe { zeroize_uninit_buf(ptr, cap, out.initialized_len()) };
                 }
                 Done::TlsRecord {
                     // SAFETY: forwarded from the caller.
@@ -1458,6 +1459,30 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             None
         }
     }
+}
+
+/// Volatile-zeroes `cap` exclusively writable bytes at `ptr` whose tail
+/// `init..cap` may still be uninitialised, without ever forming `&mut [u8]`
+/// over uninitialised memory.
+///
+/// # Safety
+///
+/// `ptr` must point to `cap` exclusively writable bytes (no kernel or other
+/// Rust reference may access them), and the first `init.min(cap)` bytes must
+/// already be initialised.
+#[cfg(feature = "crypto")]
+unsafe fn zeroize_uninit_buf(ptr: NonNull<u8>, cap: usize, init: usize) {
+    let init = init.min(cap);
+    let uninit_tail = cap.saturating_sub(init);
+    if uninit_tail > 0 {
+        // SAFETY: `init <= cap` stays within the `cap`-byte allocation.
+        let tail_ptr = unsafe { ptr.as_ptr().add(init) };
+        // SAFETY: `tail_ptr` is exclusively writable for `uninit_tail` bytes;
+        // writing zeroes initialises `init..cap` before forming `&mut [u8]`.
+        unsafe { tail_ptr.write_bytes(0, uninit_tail) };
+    }
+    // SAFETY: `ptr` is exclusively writable and now initialised across `0..cap`.
+    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
 }
 
 const fn apply_event_payload<S: KernelSource>(
@@ -1593,14 +1618,15 @@ struct HandoffPool {
 }
 
 impl HandoffPool {
-    fn new(count: u32, buffer_size: u32) -> Self {
+    fn new(count: u32, buffer_size: u32) -> Result<Self, Error> {
         let total = usize_from(count);
         let cap = usize_from(buffer_size);
-        let mut free = Vec::with_capacity(total);
+        let mut free = Vec::new();
+        free.try_reserve_exact(total).map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
         for _ in 0..total {
-            free.push(Heap::new(cap));
+            free.push(Heap::try_new(cap)?);
         }
-        Self { free, buffer_size, total }
+        Ok(Self { free, buffer_size, total })
     }
 
     const fn available(&self) -> usize {
@@ -2801,6 +2827,7 @@ impl<'env> Parts<'env> {
             #[cfg(windows)]
             self.pcb.winsock().start().ok();
         }
+        let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
@@ -2827,7 +2854,7 @@ impl<'env> Parts<'env> {
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
             graphs: Slots::new(self.graphs),
-            handoff_pool: HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size),
+            handoff_pool,
             stream_pool: self.stream_pool,
             stream_buffers: self.stream_buffers,
             stream_buffer_size: self.stream_buffer_size,
@@ -3503,6 +3530,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the operation intact with [`ErrorKind::InvalidInput`] if
     /// it names a registered descriptor or a reservation's range.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_op(
         &self,
         op: SyscallOp<'env, 'static, S>,
@@ -3538,6 +3569,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Returns the operation and leaves the registration intact on
     /// rejection. Other registered descriptors and reservation ranges
     /// are refused. Descriptor and block checks are as for [`Self::detach`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_bundle<'p, K: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3603,6 +3638,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// registration keeps its ID on the pool route. On io_uring a failed
     /// fixed-file update can leave an earlier registration using its ordinary
     /// descriptor under the same ID.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_pair<'p, A: Kind, B: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3828,6 +3867,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// descriptor to spare for the duplicate a backend keeps
     /// ([`ErrorKind::LimitReached`]), or the chosen backend refuses it
     /// right now.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -3852,6 +3895,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// As for [`submit`](Self::submit).
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn queue(
         &mut self,
         op: SyscallOp<'env, 'static, S>,
@@ -3994,6 +4041,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if ops.iter().any(|op| op.kind() == SyscallOpKind::LinkTimeout) {
             return self.submit_chain(ops);
         }
+        #[allow(
+            clippy::result_large_err,
+            reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+        )]
         let Ok(graph) = OpGraph::build(|builder| {
             let mut previous = None;
             for op in ops {
@@ -5223,6 +5274,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -5301,6 +5356,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit_bounce<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -8395,7 +8454,18 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             cmd_op: cmd.cmd_op,
             cmd: cmd.cmd,
-            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+            buf: buf
+                .as_ref()
+                .map(|buf| {
+                    // The driver may read past `len` and its writes never
+                    // advance `initialized`, so only a fully initialised
+                    // buffer keeps stale heap bytes away from it.
+                    if buf.initialized() < buf.capacity() {
+                        return Err(Error::new(ErrorKind::InvalidInput));
+                    }
+                    raw(buf, Flow::In)
+                })
+                .transpose()?,
         },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.

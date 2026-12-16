@@ -1580,8 +1580,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`] and returns the operation intact.
     ///
     /// `buf`, if any, goes in the entry's `addr` and `len`, which the
-    /// command may read and write; it must be writable
-    /// ([`ErrorKind::InvalidInput`] otherwise). The engine keeps it until
+    /// command may read and write across its whole capacity; it must be
+    /// writable and fully initialised (`initialized() == capacity()`, for
+    /// example from [`IoBuf::try_heap_zeroed`](crate::buf::IoBuf::try_heap_zeroed)
+    /// or after [`zero_init`](crate::buf::IoBuf::zero_init)), and
+    /// [`ErrorKind::InvalidInput`] otherwise. The engine keeps it until
     /// the terminal completion and hands it back with its `len` unchanged.
     /// The outcome's count is the command's result, as for
     /// [`RawFcntl`](Self::RawFcntl). A failure and a cancellation are

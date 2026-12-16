@@ -12,6 +12,7 @@ unsafe impl KernelSource for FileWindow {
 // SAFETY: (sketch) as above.
 unsafe impl OpaqueSource for FileWindow {
     fn capacity(&self) -> usize { self.1 }
+    fn initially_initialized(&self) -> usize { self.1 }
 }
 
 type Buffers = charon::buffer_set![Heap, FileWindow];

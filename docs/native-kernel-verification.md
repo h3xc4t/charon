@@ -58,33 +58,40 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
-- [ ] On PR #19, verify TCP setup success, rejection before side effects,
-  graph ordering and raw TCP rejection with `CAP_NET_RAW`. Run io_uring
-  staging and padding tests and exercise the wide command on a kernel that
-  probes both mixed-width SQEs and its opcode. Verify intact refusal on an
-  older kernel. [Linux and IOCP work](https://github.com/h3xc4t/charon/pull/19)
+- [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
+  `connect_setup_refuses_unsupported_options_before_connect`,
+  `connect_setup_failure_reports_the_live_connection`,
+  `canceled_connect_setup_only_applies_on_success`,
+  `graph_waits_for_connect_setup_before_starting_dependents`, and
+  `connect_setup_refuses_raw_tcp_before_connect` with `CAP_NET_RAW`) and
+  mixed-width `uring_cmd128` (`mixed_width_staging_keeps_all_bytes_and_filters_failed_padding`,
+  `uring_mixed_width_commands_keep_their_own_completions` on Linux 7.3+ and
+  intact refusal on Linux 6.1). Done on Linux 7.3 / 6.1 x86_64 and Linux 6.8
+  arm64 in debug and release.
 - [ ] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
   Unix datagrams carrying rights, and dedicated `SCM_RIGHTS` receipt with
-  atomic close-on-exec and descriptor-count checks.
-  [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
-- [ ] On native fixtures, verify direct-file AIO alignment, short I/O,
-  saturation and teardown, then AF_XDP and RDMA capability and refusal
-  on their scoped hardware. Record each probe and run independently.
-  [AIO](https://github.com/h3xc4t/charon/pull/32) · [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
+  atomic close-on-exec and descriptor-count checks across hosted Linux images.
+- [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
+  hosted images, then AF_XDP and RDMA capability and refusal on their scoped
+  hardware. Record each probe and run independently.
+  [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
 
 ## NT
 
 - [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
   signal delivery, cancellation and teardown. Record the native Rust host.
-- [ ] On PR #19, run `pending_lookup_cancellation_discards_only_its_own_result`
-  and `canceled_lookup_cannot_discard_another_slots_result`. Verify delayed
-  callbacks, empty canceled output, slot reuse and teardown.
-  [IOCP DNS](https://github.com/h3xc4t/charon/pull/19)
+- [ ] On Windows, run IOCP DNS cancellation tests:
+  `pending_lookup_cancellation_discards_only_its_own_result`,
+  `canceled_lookup_cannot_discard_another_slots_result`,
+  `queued_callback_is_discarded_and_its_slot_reused`,
+  `provider_abort_fails_as_a_timeout` (confirm the exact Winsock error code
+  returned on an expired provider wait; test assumes `WSA_E_CANCELLED`), and
+  `teardown_leaves_a_pending_lookup_its_record_and_port`. Also observe a
+  synchronous `GetAddrInfoExW` return natively.
 - [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
-  on unsupported handles. Exercise native socket setup and both Windows
-  handle-transfer routes with their ownership gates.
-  [RawIoctl](https://github.com/h3xc4t/charon/pull/20) · [Sockets](https://github.com/h3xc4t/charon/pull/22) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+  on unsupported handles, native socket setup and both Windows handle-transfer
+  routes across hosted Windows images (x64 and ARM64).
 - [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
   completion coexistence, registration lifetime and refusal when absent.
   Verify that an in-flight RIO send excludes disjoint slices of its own

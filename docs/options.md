@@ -8,10 +8,14 @@ accepted sockets reach the caller.
 `OpenSetup` selects file caching. The types and platform implementations
 live in `src/options.rs`.
 
-Planned work includes additional connect fields, post-creation options,
-non-IP family options, and wiring the eBPF map helpers into the listener
-lifecycle.
-A setup naming either steering map currently returns `Unsupported`.
+Planned work includes additional connect fields, post-creation options, and
+non-IP family options. Linux `Steering::Ebpf` in `SocketSetup` refuses a
+socket array or load map at socket creation; pass steering maps through
+`Engine::register_reuseport_listener` (verified with BPF privileges via
+`cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
+`SetOption` inspects the socket without mutating it (`SO_DOMAIN`/`SO_TYPE`/
+`SO_PROTOCOL` on Linux/FreeBSD, `SO_PROTOCOL_INFOW` on Windows, and
+`getsockname` + `SO_TYPE` + `TCP_NODELAY` read on XNU/DragonFly).
 
 ## Tiers
 
@@ -383,11 +387,19 @@ control operations require the gates below. `RawFcntl` (`FcntlCall`,
   every Unix `RawIoctl` request.
 
 On Windows, use `charon::hazmat::device_io_control` to construct
-`SyscallOp::DeviceIoControl` under the same T3 gate. IOCP accepts
-`FSCTL_GET_COMPRESSION` on registered overlapped disk handles that post
-packets on immediate success. The control takes no input and writes two
-bytes into an engine-owned output buffer. See the [Windows control
-contract and verification commands](windows-raw-ioctl-plan.md).
+`SyscallOp::DeviceIoControl` under the same T3 gate. IOCP admits only the
+read-only `METHOD_BUFFERED` `FSCTL_GET_COMPRESSION` (no input, two-byte
+little-endian compression format written to a writable output buffer) on
+registered overlapped disk handles without `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
+(refusing borrowed/synchronous handles and other codes intact). Both immediate
+success and `ERROR_IO_PENDING` settle once from the completion packet; failure
+and cancellation return an empty output, and `CancelIoEx` cancels outstanding
+requests while the engine retains the handle, output buffer and `OVERLAPPED`
+through completion or teardown. On Linux, `charon::hazmat::uring_cmd128` uses
+`IORING_OP_URING_CMD128` on mixed-width (`IORING_SETUP_SQE_MIXED`) rings,
+reserving two adjacent SQEs and padding ring wrap with an internal NOP whose
+success CQE is skipped and whose failure CQE stays internal. See
+[native runs](native-runs.md) for Windows NTFS/FAT verification commands.
 
 What a raw control reaches on several systems is a typed, safe
 operation or setup instead, in the tiers above:

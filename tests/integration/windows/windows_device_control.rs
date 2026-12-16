@@ -75,8 +75,7 @@ fn control<'e, 'fd>(
     capacity: usize,
 ) -> SyscallOp<'e, 'fd, Heap> {
     let mut out = IoBuf::new(Heap::new(capacity));
-    out.capacity_mut().fill(0xa5);
-    out.set_len(capacity);
+    out.fill_from(&vec![0xa5; capacity]);
     // SAFETY: the fixtures use local filesystem handles with no outside users.
     unsafe { hazmat::device_io_control(target, code, out) }
 }

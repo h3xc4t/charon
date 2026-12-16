@@ -33,6 +33,7 @@
 //! [`ErrorKind::LimitReached`] before mutating buffers or sequence state.
 
 use core::fmt;
+use core::mem::MaybeUninit;
 use std::sync::Mutex;
 
 use aes_gcm::aead::inout::InOutBuf;
@@ -488,6 +489,52 @@ impl TlsRecordCipher {
         Ok(wire_len)
     }
 
+    /// Seals a pre-populated TLS 1.3 inner plaintext (`plaintext || content_type`)
+    /// in place into uninitialised header and tag slices, returning the wire
+    /// length written.
+    ///
+    /// On error (such as sequence exhaustion), `ct_in_place` is wiped with
+    /// `zeroize` and the sequence number is not incremented.
+    pub(crate) fn seal_record_parts(
+        &self,
+        plaintext_len: usize,
+        hdr_dst: &mut [MaybeUninit<u8>],
+        ct_in_place: &mut [u8],
+        tag_dst: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
+        let result = self.seal_record_parts_inner(plaintext_len, hdr_dst, ct_in_place, tag_dst);
+        if result.is_err() {
+            ct_in_place.zeroize();
+        }
+        result
+    }
+
+    fn seal_record_parts_inner(
+        &self,
+        plaintext_len: usize,
+        hdr_dst: &mut [MaybeUninit<u8>],
+        ct_in_place: &mut [u8],
+        tag_dst: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
+        let wire_len = tls13_wire_len(plaintext_len)?;
+        let inner_len = plaintext_len.checked_add(1).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (hdr_dst.len() == TLS_HEADER_LEN
+            && ct_in_place.len() == inner_len
+            && tag_dst.len() == AEAD_TAG_LEN)
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (seq, next_seq, next_used) =
+            tls13_next_sequence(guard.next_seq, guard.records_used, guard.key.record_limit)?;
+        let header = tls13_record_header(plaintext_len)?;
+        let nonce = tls13_nonce(&guard.key.iv, seq);
+        hdr_dst.write_copy_of_slice(&header);
+        let tag = aead_seal_in_place(&guard.key.key, &nonce, &header, ct_in_place)?;
+        tag_dst.write_copy_of_slice(&tag);
+        guard.next_seq = next_seq;
+        guard.records_used = next_used;
+        Ok(wire_len)
+    }
+
     /// Authenticates and decrypts one TLS 1.3 wire record in place inside
     /// `wire_record`, then copies verified plaintext into `out`.
     ///
@@ -509,17 +556,39 @@ impl TlsRecordCipher {
         wire_record: &mut [u8],
         out: &mut [u8],
     ) -> Result<(usize, TlsContentType), Error> {
-        let result = self.open_record_inner(wire_record, out);
+        let result = self.open_record_verify(wire_record, out.len(), |verified| {
+            if let Some(dst) = out.get_mut(..verified.len()) {
+                dst.copy_from_slice(verified);
+            }
+        });
         // Always wipe the engine's private scratch buffer after touching
         // plaintext/ciphertext.
         wire_record.zeroize();
         result
     }
 
-    fn open_record_inner(
+    /// Like [`Self::open_record_from_scratch`], writing verified plaintext into
+    /// an uninitialised destination slice without forming `&mut [u8]` over
+    /// uninitialised bytes.
+    pub(crate) fn open_record_from_scratch_uninit(
         &self,
         wire_record: &mut [u8],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> Result<(usize, TlsContentType), Error> {
+        let result = self.open_record_verify(wire_record, out.len(), |verified| {
+            if let Some(dst) = out.get_mut(..verified.len()) {
+                dst.write_copy_of_slice(verified);
+            }
+        });
+        wire_record.zeroize();
+        result
+    }
+
+    fn open_record_verify(
+        &self,
+        wire_record: &mut [u8],
+        out_len: usize,
+        write_out: impl FnOnce(&[u8]),
     ) -> Result<(usize, TlsContentType), Error> {
         let body_len = tls13_parse_header(wire_record)?;
         let expected_wire =
@@ -546,15 +615,12 @@ impl TlsRecordCipher {
 
         aead_open_in_place(&guard.key.key, &nonce, &header, ct_mut, &tag)?;
         let (plaintext_len, content_type) = tls13_strip_inner_plaintext(ct_mut)?;
-        (plaintext_len <= TLS_MAX_PLAINTEXT_LEN && plaintext_len <= out.len())
+        (plaintext_len <= TLS_MAX_PLAINTEXT_LEN && plaintext_len <= out_len)
             .ok_or(Error::new(ErrorKind::InvalidInput))?;
         let Some(verified) = ct_mut.get(..plaintext_len) else {
             return Err(Error::new(ErrorKind::InvalidData));
         };
-        let Some(dst) = out.get_mut(..plaintext_len) else {
-            return Err(Error::new(ErrorKind::InvalidInput));
-        };
-        dst.copy_from_slice(verified);
+        write_out(verified);
         guard.next_seq = next_seq;
         guard.records_used = next_used;
         Ok((plaintext_len, content_type))
@@ -743,18 +809,26 @@ pub fn aead_seal(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    (plaintext.len() <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let total =
-        plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let Some(dst) = out.get_mut(..total) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
-    let Some((ct_dst, tag_dst)) = dst.split_at_mut_checked(plaintext.len()) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
+    let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
     let buf = InOutBuf::new(plaintext, ct_dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let tag = seal_inout(key, nonce, aad, buf)?;
     tag_dst.copy_from_slice(&tag);
+    Ok(total)
+}
+
+/// Like [`aead_seal`], writing `ciphertext || tag` into an uninitialised
+/// destination slice without forming `&mut [u8]` over uninitialised bytes.
+pub(crate) fn aead_seal_uninit(
+    key: &AeadKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut [MaybeUninit<u8>],
+) -> Result<usize, Error> {
+    let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
+    let ct_init = ct_dst.write_copy_of_slice(plaintext);
+    let tag = aead_seal_in_place(key, nonce, aad, ct_init)?;
+    tag_dst.write_copy_of_slice(&tag);
     Ok(total)
 }
 
@@ -776,6 +850,62 @@ pub fn aead_open(
     ciphertext_and_tag: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
+    let pt_len = ct.len();
+    let buf = InOutBuf::new(ct, dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    if let Err(err) = open_inout(key, nonce, aad, buf, &tag) {
+        dst.zeroize();
+        return Err(err);
+    }
+    Ok(pt_len)
+}
+
+/// Like [`aead_open`], writing verified plaintext into an uninitialised
+/// destination slice without forming `&mut [u8]` over uninitialised bytes.
+///
+/// If authentication fails, the touched prefix of `out` is wiped with
+/// `zeroize` before returning [`ErrorKind::InvalidData`].
+pub(crate) fn aead_open_uninit(
+    key: &AeadKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &mut [MaybeUninit<u8>],
+) -> Result<usize, Error> {
+    let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
+    let pt_len = ct.len();
+    let dst_init = dst.write_copy_of_slice(ct);
+    aead_open_in_place(key, nonce, aad, dst_init, &tag)?;
+    Ok(pt_len)
+}
+
+/// Checks the lengths for sealing `plaintext` into `out` and splits
+/// `out` into the ciphertext and tag destinations, returning the total.
+fn seal_parts<'o, T>(
+    plaintext: &[u8],
+    out: &'o mut [T],
+) -> Result<(&'o mut [T], &'o mut [T], usize), Error> {
+    (plaintext.len() <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let total =
+        plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let Some(dst) = out.get_mut(..total) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    let Some((ct_dst, tag_dst)) = dst.split_at_mut_checked(plaintext.len()) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    Ok((ct_dst, tag_dst, total))
+}
+
+/// Ciphertext, tag and plaintext destination of an AEAD open.
+type OpenParts<'c, 'o, T> = (&'c [u8], [u8; AEAD_TAG_LEN], &'o mut [T]);
+
+/// Checks the lengths for opening `ciphertext_and_tag` into `out`,
+/// returning the ciphertext, the tag and the plaintext destination.
+fn open_parts<'c, 'o, T>(
+    ciphertext_and_tag: &'c [u8],
+    out: &'o mut [T],
+) -> Result<OpenParts<'c, 'o, T>, Error> {
     let pt_len = ciphertext_and_tag
         .len()
         .checked_sub(AEAD_TAG_LEN)
@@ -789,12 +919,7 @@ pub fn aead_open(
     let Some(dst) = out.get_mut(..pt_len) else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    let buf = InOutBuf::new(ct, dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    if let Err(err) = open_inout(key, nonce, aad, buf, &tag) {
-        dst.zeroize();
-        return Err(err);
-    }
-    Ok(pt_len)
+    Ok((ct, tag, dst))
 }
 
 fn aead_seal_in_place(

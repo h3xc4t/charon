@@ -23,6 +23,18 @@ fn uring_commands_reach_the_driver() {
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(4));
         core::assert_matches!(done.done, Done::RawUringCmd(Some(ref buf)) if buf.as_slice() == b"obol");
+        // An uninitialised tail would reach the driver: refused intact.
+        let mut partial = IoBuf::new(Heap::new(8));
+        partial.fill_from(b"obol");
+        // SAFETY: as above.
+        let cmd = unsafe { hazmat::uring_cmd(SIOCINQ, [0; 16]) };
+        let op = SyscallOp::RawUringCmd { target: socket.as_fd().into(), cmd, buf: Some(partial) };
+        let rejected = engine.submit(op).expect_err("partly initialised");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RawUringCmd { buf: Some(ref buf), .. } if buf.as_slice() == b"obol"
+        );
     });
     each(&[EPOLL, POOL], |engine| {
         assert!(!engine.supports(SyscallOpKind::RawUringCmd));
