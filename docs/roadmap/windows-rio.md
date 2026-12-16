@@ -1,26 +1,44 @@
 # Windows registered socket I/O
 
-Start with registered buffer sends and receives on one verified socket kind. Use the Windows socket lifecycle and completion integration plans.
+Planned. RIO (`Backend::WinRio`) serves `Send` and `Recv` on IPv4 and IPv6 TCP stream sockets the caller opts in, from slab buffers registered with the engine.
 
-## Completion integration and quirks
+## Native findings
 
-- **Native IOCP integration (`RIO_IOCP_COMPLETION`):** Configure `RIOCreateCompletionQueue` with `RIO_NOTIFICATION_COMPLETION { Type: RIO_IOCP_COMPLETION }` targeting the primary IOCP handle with a dedicated sentinel completion key and engine-owned `OVERLAPPED`.
-- **Reset/drain/rearm order:** Pin the one-shot notification protocol from [engine and routing](../architecture.md#engine-and-routing):
-  1. Arm with `RIONotify(cq)` only when `rio_in_flight > 0` and `!notify_armed`.
-  2. When IOCP delivers the RIO sentinel key, clear `notify_armed = false` before draining.
-  3. Drain `RIODequeueCompletion` in a loop until it returns 0.
-  4. If `rio_in_flight > 0`, call `RIONotify(cq)` to rearm (`RIONotify` posts immediately to IOCP if new completions arrived between drain and rearm).
+Measured on Windows Server 2025 (build 26100) with a standalone probe program. These set the contract below.
 
-## Implementation and acceptance
+| Finding | Observed |
+|---|---|
+| Socket flag | `RIOCreateRequestQueue` needs a socket created with `WSA_FLAG_REGISTERED_IO`; others fail with `WSAEOPNOTSUPP` (10045). `accept` inherits the listener's flag. |
+| RIO-only socket | On a flagged socket, overlapped `WSASend` and `WSARecv` and blocking `send` fail with `WSAENOTSOCK` (10038), with or without a request queue or port association. `ConnectEx`, `setsockopt` and `shutdown` work. |
+| Irreversible | A second `RIOCreateRequestQueue` on a socket fails with `WSAEFAULT` (10014), even after its completion queue is closed. `RIOSend` on a queue whose completion queue is closed is accepted and its completion is lost. |
+| Cancellation | `CancelIoEx` on the socket returns `ERROR_NOT_FOUND` (1168); `shutdown(SD_BOTH)` does not complete a pending receive. Only `closesocket` ends it, with `WSAECONNABORTED` (10053). |
+| Notification | A completion queue with `RIO_IOCP_COMPLETION` posts one packet per `RIONotify` with the configured key and `OVERLAPPED` and 0 bytes. A second `RIONotify` while armed returns `WSAEALREADY` (10037); on a non-empty queue it posts at once. |
+| Capacity | A request queue larger than the completion queue's free room, or a full request queue, fails with `WSAENOBUFS` (10055). More buffers than the queue allows fails with `WSAEINVAL` (10022). |
+| Ranges | A slice outside its registration is accepted at submit and completes with `WSAEINVAL`. |
+| Deregistration | `RIODeregisterBuffer` with a receive pending completes that receive with `WSAEINVAL` when data arrives and writes nothing. |
+| Errors | Peer reset completes with `WSAECONNRESET` (10054); graceful close and short receives complete with status 0 and the byte count. |
+| Blocking | `RIOSend` of 64 MiB returns in about 130 µs. |
+| Loopback sends | A send completes in about 40 µs when the peer reads, and after about 1 s when it does not. |
 
-- [ ] Probe extension-table availability and compatible socket creation. Establish request and completion capacities and register slab ranges with dedicated identities.
-- [ ] Reserve the whole `RIO_BUFFERID` for an in-flight send. Admit a send only when the registration has no outstanding sends or receives. Return the conflicting request intact with `Busy` until terminal completion, including after cancellation is requested. Key the reservation by registration across socket queues.
-- [ ] Specify which mechanism owns the wait, how `RIO_IOCP_COMPLETION` notifications are armed and drained, and how cancellation or socket close affects completion and registration lifetime.
-- [ ] With one send in flight, submit a send and a receive using disjoint slices of its registration. Verify both refusals and retry after terminal completion. Also verify a pending receive blocks a send on that registration and a separate, nonoverlapping registration can make progress.
-- [ ] Test native loopback with two requests and generation reuse, late completions, full queues, failed registration and release ordering. Exercise ordinary IOCP routing alongside the selected coexistence mode.
-- [ ] Route stream starts through the engine's ordinary candidate order. `AcceptMultishot`, `RecvMultishot` and their single-shot fallbacks now start on the primary directly, bypassing `offer_all`, so RIO cannot serve `RecvMultishot` although its routing row lists it. Keep IOCP as the next candidate when RIO declines.
+## Contract
 
-Update the affected architecture, coverage and quirks alongside the route.
+- **Opt-in per socket.** `Engine::register_for_rio` takes a caller-created IPv4 or IPv6 TCP stream socket with `WSA_FLAG_REGISTERED_IO`, connected or not. Listeners and UDP are refused. Other sockets use `register`.
+- **Registration order.** Every other fallible step runs first. Creating the request queue is last because it cannot be undone. `WSAEOPNOTSUPP` refuses the socket; `WSAENOBUFS` (no completion-queue room) is `Busy`. Both return the descriptor.
+- **Routing.** The socket keeps its port association for `Connect` (`ConnectEx`). Its attachment makes IOCP and the pool decline `Send`, `Recv` and every other data-transfer kind before any syscall. RIO serves `Send` and `Recv` whose buffers lie in a slab registered with `Engine::register_slab`. Anything else on the socket, including `RecvMultishot`, other buffers and the message kinds, is `Unsupported`. A full request queue is `Busy` and never spills.
+- **Buffers.** `register_slab` also registers the slab with `RIORegisterBuffer` when RIO is active. A send reserves its whole registration: a send is admitted only when the registration has no outstanding sends or receives. A conflicting request returns intact with `Busy` until terminal completion.
+- **Cancellation closes the socket.** Any cancel of an in-flight RIO operation (explicit, a dropped task future, a deadline or a failed link) closes the socket. Every operation on it then ends with an error, so no stream bytes are silently consumed.
+- **Lifetime.** Detach and parcel are `Unsupported`. Unregister closes the socket after its operations end and returns nothing.
+- **Notification.** The completion queue posts to the primary port with the wake key and an engine-owned `OVERLAPPED`, so both the engine wait and the task readiness waiter wake as for other secondaries. The driver drains in `poll` and rearms while operations are in flight: arm only when `in_flight > 0` and not armed, clear the armed flag before draining, drain until `RIODequeueCompletion` returns 0, then rearm. `WSAEALREADY` means armed; `RIO_CORRUPT_CQ` is a driver error.
+- **Teardown.** Close the RIO sockets, drain to zero in flight, deregister buffers, then close the completion queue. If operations never finish, leak the queue, buffers and sockets.
+
+## Acceptance
+
+- [ ] Driver, registration, routing and buffer reservation as above, with `Backend::WinRio` in coverage.
+- [ ] Native loopback tests: send and receive, disjoint-slice refusal and retry, full queue, stale cookies, cancel closing the socket, unregister closing it, teardown with operations in flight. The peer must read before a send completion is expected.
+- [ ] Native test: register an unconnected flagged socket, connect, then send.
+- [ ] Route stream starts through `offer_all` (`AcceptMultishot`, `RecvMultishot` start on the primary directly today) so a RIO socket's `RecvMultishot` is refused, not sent to IOCP.
+- [ ] Quirks entry `#windows-rio`, coverage rows and architecture updated with the route.
+
 Record native execution separately from cross-target checks.
 
 [Architecture](../architecture.md) · [Sockets](../sockets.md) · [Secondary backends](../architecture.md#engine-and-routing)
