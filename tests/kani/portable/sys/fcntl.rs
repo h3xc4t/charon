@@ -23,6 +23,8 @@ fn f_setfd(os: FcntlOs) -> i32 {
         FcntlOs::Linux => linux::F_SETFD,
         FcntlOs::FreeBsd => freebsd::F_SETFD,
         FcntlOs::DragonFly => dragonfly::F_SETFD,
+        FcntlOs::NetBsd => netbsd::F_SETFD,
+        FcntlOs::OpenBsd => openbsd::F_SETFD,
         FcntlOs::Apple => apple::F_SETFD,
         FcntlOs::Other => 2,
     }
@@ -33,6 +35,8 @@ fn f_setfl(os: FcntlOs) -> i32 {
         FcntlOs::Linux => linux::F_SETFL,
         FcntlOs::FreeBsd => freebsd::F_SETFL,
         FcntlOs::DragonFly => dragonfly::F_SETFL,
+        FcntlOs::NetBsd => netbsd::F_SETFL,
+        FcntlOs::OpenBsd => openbsd::F_SETFL,
         FcntlOs::Apple => apple::F_SETFL,
         FcntlOs::Other => 4,
     }
@@ -43,6 +47,8 @@ fn f_dupfd(os: FcntlOs) -> i32 {
         FcntlOs::Linux => linux::F_DUPFD,
         FcntlOs::FreeBsd => freebsd::F_DUPFD,
         FcntlOs::DragonFly => dragonfly::F_DUPFD,
+        FcntlOs::NetBsd => netbsd::F_DUPFD,
+        FcntlOs::OpenBsd => openbsd::F_DUPFD,
         FcntlOs::Apple => apple::F_DUPFD,
         FcntlOs::Other => 0,
     }
@@ -53,6 +59,8 @@ fn f_dupfd_cloexec(os: FcntlOs) -> i32 {
         FcntlOs::Linux => linux::F_DUPFD_CLOEXEC,
         FcntlOs::FreeBsd => freebsd::F_DUPFD_CLOEXEC,
         FcntlOs::DragonFly => dragonfly::F_DUPFD_CLOEXEC,
+        FcntlOs::NetBsd => netbsd::F_DUPFD_CLOEXEC,
+        FcntlOs::OpenBsd => openbsd::F_DUPFD_CLOEXEC,
         FcntlOs::Apple => apple::F_DUPFD_CLOEXEC,
         FcntlOs::Other => 1030,
     }
@@ -114,6 +122,8 @@ fn engine_owned_state_is_never_admitted() {
             }
             FcntlOs::FreeBsd => cmd == freebsd::F_SETOWN,
             FcntlOs::DragonFly => cmd == dragonfly::F_SETOWN,
+            FcntlOs::NetBsd => cmd == netbsd::F_SETOWN,
+            FcntlOs::OpenBsd => cmd == openbsd::F_SETOWN,
             FcntlOs::Apple => cmd == apple::F_SETOWN,
             FcntlOs::Other => false,
         };

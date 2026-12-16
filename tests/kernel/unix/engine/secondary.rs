@@ -167,6 +167,8 @@ fn secondary_wakes_primary_filters_duplicates_and_stale_and_cancels_across_drive
     });
 }
 
+// The test opens direct files, which OpenBSD refuses.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn secondary_capability_loss_falls_back_while_queue_full_never_spills() {
     // On EPOLL and POOL, LinuxLibaio has higher priority than BlockingPool for

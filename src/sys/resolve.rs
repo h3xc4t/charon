@@ -115,8 +115,9 @@ fn gai_error(code: c_int) -> Error {
     let kind = match code {
         libc::EAI_SYSTEM => return std::io::Error::last_os_error().into(),
         libc::EAI_NONAME => ErrorKind::NotFound,
-        // glibc: the name exists but has no address (of the family).
-        #[cfg(target_os = "linux")]
+        // glibc and NetBSD: the name exists but has no address (of the
+        // family).
+        #[cfg(any(target_os = "linux", target_os = "netbsd"))]
         libc::EAI_NODATA => ErrorKind::NotFound,
         // glibc: the name has addresses, none of the family asked for.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]

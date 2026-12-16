@@ -167,7 +167,11 @@ FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
 transfers, positioned writes to an `O_APPEND` descriptor, borrowed
 descriptors and other file types continue to the pool. `ReadvDirect` and
 `WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
-FreeBSD 15.1 amd64 on ZFS and UFS; DragonFly has no driver.
+FreeBSD 15.1 amd64 on ZFS and UFS. NetBSD, OpenBSD and DragonFly keep file
+I/O on the pool: NetBSD's kernel AIO notifies by signal only (`sys_aio.c`
+accepts `SIGEV_NONE` through `SIGEV_SA`, and `kern_event.c` gives
+`EVFILT_AIO` no filter operations), OpenBSD has no POSIX AIO, and
+DragonFly's AIO system calls return `ENOSYS` (`sys/kern/vfs_aio.c`).
 `DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
 startup probe on earlier releases. It has cross-target checks only; the
 native run is pending.
@@ -175,7 +179,7 @@ native run is pending.
 The [Darwin file I/O reference](darwin-file-io.md) records the planned
 vectored, grouped and signal-based routes for older macOS.
 
-`SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. The
+`SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
 and option values.
 
@@ -377,34 +381,53 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
 `Connect` route and applies its [supported options](options.md#after-creation)
-before success. Native runs cover macOS and FreeBSD. DragonFly and Apple's
-other systems follow their kernel sources; DragonFly and iOS pass
-cross-target Clippy with no new warnings, and tvOS, watchOS and visionOS
-are not compiled.
+before success. Native runs cover macOS, FreeBSD, NetBSD 11.1, an OpenBSD
+8.0 snapshot and DragonFly 6.4.2 amd64; the OpenBSD and DragonFly runs use
+packaged Rust below the MSRV ([native runs](native-runs.md#recorded-runs)).
+Apple's other systems follow their kernel sources; iOS passes
+cross-target Clippy, and tvOS, watchOS and visionOS are not compiled.
+
+NetBSD and OpenBSD share the BSD cells with these limits:
+
+- The wakeup is `EVFILT_USER` through `libc`, since `rustix` 1.1.6 has no
+  user filter there. On a kernel without the filter, engine startup fails
+  with the `kevent` error unless the configuration excludes kqueue.
+- `SendMsg` and `RecvMsg` use kqueue readiness as on FreeBSD, verified
+  natively. `SendHandles`, `RecvHandles` and `WatchVnode` decline to the
+  pool, as on DragonFly. `CopyFileRange` is refused (no
+  system call). `RawFcntl` uses each system's closed command table
+  (`src/sys/fcntl.rs`), verified natively.
+- Registering a blocking internet socket fails with `Unsupported`: `fstat`
+  numbers only Unix-domain sockets, so charon cannot tell whether two
+  registrations share its mode ([Q8](quirks.md#q8-a-sockets-blocking-mode-is-shared-by-its-duplicates)).
+  A non-blocking one registers.
+- OpenBSD has no `sigtimedwait`, so `SignalWait` takes signals as on Apple
+  systems, behind `SIGNAL_WAIT_MAY_BLOCK` (Q2). OpenBSD also has no direct
+  I/O (`CacheMode::Direct` is refused) and no TCP keepalive tuning.
 
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
 also lists filters that charon has yet to use. The Apple AIO entry records
 macOS kernel support for the filter in addition to the ABI constant.
 
-| Filter | Apple | FreeBSD | DragonFly | Kind |
-|---|---|---|---|---|
-| `EVFILT_READ` | yes | yes | yes | `Read`, `Recv`, `Accept` |
-| `EVFILT_WRITE` | yes | yes | yes | `Write`, `Send`, `Connect` |
-| `EVFILT_TIMER` | yes | yes | yes | `Timeout` |
-| `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
-| `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
-| `EVFILT_USER` | yes | yes | yes | `MsgRing` |
-| `EVFILT_AIO` | macOS 26+ | yes | yes | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
-| `EVFILT_PROC` | yes | yes | yes | no kind yet |
-| `EVFILT_FS` | yes | yes | yes | no kind yet |
-| `EVFILT_EXCEPT` | yes | no | yes | no kind yet |
-| `EVFILT_MACHPORT` | yes | no | no | no kind yet |
-| `EVFILT_VM` | yes | no | no | no kind yet |
-| `EVFILT_PROCDESC` | no | yes | no | no kind yet |
-| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no kind yet (list AIO completions) |
-| `EVFILT_SENDFILE` | no | yes | no | no kind yet |
-| `EVFILT_EMPTY` | no | yes | no | no kind yet |
+| Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
+|---|---|---|---|---|---|---|
+| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
+| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
+| `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
+| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` |
+| `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
+| `EVFILT_USER` | yes | yes | yes | yes | yes | `MsgRing` |
+| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
+| `EVFILT_PROC` | yes | yes | yes | yes | yes | no kind yet |
+| `EVFILT_FS` | yes | yes | yes | no | yes | no kind yet |
+| `EVFILT_EXCEPT` | yes | no | no | yes | yes | no kind yet |
+| `EVFILT_MACHPORT` | yes | no | no | no | no | no kind yet |
+| `EVFILT_VM` | yes | no | no | no | no | no kind yet |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | no kind yet |
+| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | no kind yet (list AIO completions) |
+| `EVFILT_SENDFILE` | no | yes | no | no | no | no kind yet |
+| `EVFILT_EMPTY` | no | yes | yes | no | no | no kind yet |
 
 ### Socket families and message I/O
 
@@ -421,6 +444,5 @@ above:
   requires Q13) and Windows (IOCP over registered `AF_UNIX` streams with
   `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see the matrix and
   [socket catalogue](sockets.md).
-- **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
-  (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
-  Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).
+- **Target OS drivers not built yet:** Solaris/illumos
+  (`SolarisEventPorts`, `SolarisDevPoll`).

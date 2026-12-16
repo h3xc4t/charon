@@ -14,8 +14,9 @@ integration commit.
 | NT | Windows Server VM. Record the build and architecture. Windows client and ARM64 coverage require an appropriate guest or hosted image. | Windows Server x64 and Windows 11 ARM64. |
 | XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
 | FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
-| NetBSD | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
-| DragonFly BSD | No provisioned guest or host confirmed. Needs an x86-64 guest or a collaborator. | None. |
+| NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
+| OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
+| DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
 | illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
 | Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
 
@@ -131,20 +132,30 @@ summary checklist in the PR body to record sign-off.
 
 ## NetBSD
 
-- [ ] Provision native access and establish the toolchain, kqueue build
+- [x] Provision native access and establish the toolchain, kqueue build
   and runtime probe. Pin notifier behavior, fd identity, signals and
-  supported filters before enabling coverage.
-- [ ] Run kqueue and pool-only smoke tests for pipes and sockets, timer
-  and signal wakeups, cancellation, stale events and teardown.
-  [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)
+  supported filters. [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)
+- [x] Run kqueue and pool-only tests for pipes and sockets, timer and
+  signal wakeups, cancellation, stale events and teardown, in both
+  profiles.
+- [x] Pin UDP packet information, source selection and truncation, then
+  route `SendMsg` and `RecvMsg` (also on OpenBSD).
+- [x] Run the `fcntl` command table (`raw_fcntl`) natively.
+
+## OpenBSD
+
+- [x] Run the NetBSD checks on a guest, in both profiles, with packaged
+  Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
+  `raw_fcntl` and the resolver codes pass.
+- [ ] Repeat at the MSRV once OpenBSD packages it.
 
 ## DragonFly BSD
 
-- [ ] Provision native access and build the existing kqueue and pool-only
-  routes. Record runtime support and unsupported operations.
-- [ ] Run native file and socket I/O, readiness, wakeups, signals,
-  cancellation and teardown. Update coverage from the observed results.
-  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [x] Provision native access and run kqueue and pool-only, in both
+  profiles, with packaged Rust below the MSRV.
+- [ ] Find the cause of the intermittent single-test failures (about one
+  full library run in five, a different test each time), and repeat at the
+  MSRV once DragonFly packages it.
 
 ## illumos
 

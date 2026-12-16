@@ -38,11 +38,11 @@ Missing backends are skipped without an error.
 | Platform | Primary | Also |
 |---|---|---|
 | Linux | io_uring, or epoll when io_uring is refused | `LinuxLibaio` (`O_DIRECT` files), blocking pool, `CpuBound` (`rayon`), `Inline` for proven never-blocking work |
-| macOS, FreeBSD (DragonFly builds the same driver, unchecked) | kqueue | Blocking pool, `CpuBound` (`rayon`), `Inline` |
+| macOS, FreeBSD, NetBSD (OpenBSD and DragonFly build the same driver, unchecked) | kqueue | Kernel AIO for registered files on FreeBSD and macOS 26, blocking pool, `CpuBound` (`rayon`), `Inline` |
 | Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 
 The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
-macOS and FreeBSD (kqueue and pool-only), and Windows (IOCP and pool-only).
+macOS, FreeBSD and NetBSD (kqueue and pool-only), and Windows (IOCP and pool-only).
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
 whether it runs natively, needs an opt-in, is planned, or has no mechanism
 there. Socket operations cover IPv4/IPv6 and Unix-domain stream and datagram

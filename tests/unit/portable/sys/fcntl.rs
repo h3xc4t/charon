@@ -1,7 +1,13 @@
 use super::*;
 
-const UNIX_SYSTEMS: [FcntlOs; 4] =
-    [FcntlOs::Linux, FcntlOs::FreeBsd, FcntlOs::DragonFly, FcntlOs::Apple];
+const UNIX_SYSTEMS: [FcntlOs; 6] = [
+    FcntlOs::Linux,
+    FcntlOs::FreeBsd,
+    FcntlOs::DragonFly,
+    FcntlOs::NetBsd,
+    FcntlOs::OpenBsd,
+    FcntlOs::Apple,
+];
 
 #[test]
 fn current_os_matches_target() {
@@ -11,12 +17,18 @@ fn current_os_matches_target() {
     assert_eq!(FcntlOs::CURRENT, FcntlOs::FreeBsd);
     #[cfg(target_os = "dragonfly")]
     assert_eq!(FcntlOs::CURRENT, FcntlOs::DragonFly);
+    #[cfg(target_os = "netbsd")]
+    assert_eq!(FcntlOs::CURRENT, FcntlOs::NetBsd);
+    #[cfg(target_os = "openbsd")]
+    assert_eq!(FcntlOs::CURRENT, FcntlOs::OpenBsd);
     #[cfg(target_vendor = "apple")]
     assert_eq!(FcntlOs::CURRENT, FcntlOs::Apple);
     #[cfg(not(any(
         target_os = "linux",
         target_os = "freebsd",
         target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
         target_vendor = "apple"
     )))]
     assert_eq!(FcntlOs::CURRENT, FcntlOs::Other);
@@ -180,6 +192,8 @@ fn f_setown(os: FcntlOs) -> i32 {
         FcntlOs::Linux => linux::F_SETOWN,
         FcntlOs::FreeBsd => freebsd::F_SETOWN,
         FcntlOs::DragonFly => dragonfly::F_SETOWN,
+        FcntlOs::NetBsd => netbsd::F_SETOWN,
+        FcntlOs::OpenBsd => openbsd::F_SETOWN,
         FcntlOs::Apple | FcntlOs::Other => apple::F_SETOWN,
     }
 }

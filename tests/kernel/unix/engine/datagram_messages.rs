@@ -4,38 +4,42 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::net::UdpSocket;
 
 use super::*;
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 use crate::net::SendPacketInfo;
 use crate::net::{ReceiveControl, ReceivedControl, ReceivedPacketInfo, ReceivedSegments};
 
 const BACKEND: BackendMask = core::cfg_select! {
     target_os = "linux" => BackendMask::LINUX_EPOLL,
-    target_os = "freebsd" => BackendMask::BSD_KQUEUE,
+    bsd_dstaddr => BackendMask::BSD_KQUEUE,
     _ => BackendMask::DARWIN_KQUEUE,
 };
 
 const IPV4_PACKET_INFO: libc::c_int = core::cfg_select! {
-    target_os = "freebsd" => libc::IP_RECVDSTADDR,
+    bsd_dstaddr => libc::IP_RECVDSTADDR,
     _ => libc::IP_PKTINFO,
 };
 
+/// `IP_RECVTTL` (`netinet/in.h`), which the libc crate leaves out on
+/// NetBSD and OpenBSD.
+const IP_RECVTTL: libc::c_int = core::cfg_select! {
+    target_os = "netbsd" => 23,
+    target_os = "openbsd" => 31,
+    _ => libc::IP_RECVTTL,
+};
 const MESSAGE_BACKENDS: &[BackendMask] = core::cfg_select! {
     target_os = "linux" => &[BackendMask::LINUX_IO_URING, BACKEND],
     _ => &[BACKEND],
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn message_sends_one_datagram_and_returns_every_segment() {
     each(MESSAGE_BACKENDS, |engine| {
         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             let local = SocketAddr::new(ip, 0);
             let receiver = UdpSocket::bind(local).expect("receiver");
-            let bind_ip = if cfg!(target_os = "freebsd") && ip.is_ipv4() {
-                Ipv4Addr::UNSPECIFIED.into()
-            } else {
-                ip
-            };
+            let bind_ip =
+                if cfg!(bsd_dstaddr) && ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { ip };
             let sender = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).expect("sender");
             receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
             let destination = receiver.local_addr().expect("address");
@@ -79,7 +83,7 @@ fn message_sends_one_datagram_and_returns_every_segment() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn message_refuses_unix_datagrams_intact() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -108,7 +112,7 @@ fn message_refuses_unix_datagrams_intact() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     each(&[BACKEND], |engine| {
@@ -140,7 +144,7 @@ fn canceling_message_before_readiness_returns_the_payload_without_sending() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn message_preserves_kernel_refusal_of_an_invalid_interface() {
     each(MESSAGE_BACKENDS, |engine| {
@@ -226,7 +230,7 @@ fn receive_returns_source_packet_info_and_per_segment_lengths() {
             core::assert_matches!(
                 message.control,
                 ReceivedControl::Complete(Some(ReceivedPacketInfo { destination, interface }))
-                    if destination == ip && interface.is_some() != (cfg!(target_os = "freebsd") && ip.is_ipv4())
+                    if destination == ip && interface.is_some() != (cfg!(bsd_dstaddr) && ip.is_ipv4())
             );
             assert!(engine.reap().is_none());
         }
@@ -240,7 +244,7 @@ fn receive_reports_control_truncation_separately_and_accepts_empty_payload() {
         let socket = UdpSocket::bind(local).expect("receive socket");
         let peer = UdpSocket::bind(local).expect("peer");
         set_control_option(&socket, libc::IPPROTO_IP, IPV4_PACKET_INFO);
-        set_control_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTTL);
+        set_control_option(&socket, libc::IPPROTO_IP, IP_RECVTTL);
         // Linux sizes its buffer for packet info and a segment size, which
         // TTL alone would fit beside.
         #[cfg(target_os = "linux")]
@@ -532,7 +536,7 @@ mod freebsd;
 /// Linux splits an offloaded send into datagrams of the requested size, with
 /// a packet-info record beside the segment record. Other Unix targets refuse
 /// it before sending, returning the operation intact.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[test]
 fn offloaded_send_splits_on_linux_and_is_refused_elsewhere() {
     use crate::net::SendSegmentation;

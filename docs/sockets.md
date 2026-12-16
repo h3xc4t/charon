@@ -23,14 +23,18 @@ planned.
 
 `SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
 `SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
-Linux epoll, FreeBSD kqueue, macOS kqueue on a macOS 11 or newer
-deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
+Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue on a macOS
+11 or newer deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
 an explicit destination or connected peer, and optional source address
 and interface packet info. An empty list
 sends a zero-byte datagram. The engine checks socket family, type and
 protocol before submission, and returns source buffers unchanged at
-completion. FreeBSD IPv4 accepts an explicit source address only on a
-wildcard-bound socket and refuses an interface selection before sending.
+completion. FreeBSD, NetBSD and OpenBSD IPv4 send the source with
+`IP_SENDSRCADDR`: it applies only on a wildcard-bound socket, and an
+interface selection is refused before sending. NetBSD has no
+`SO_PROTOCOL` and rustix reads it on neither, so there any internet
+datagram socket counts as UDP, the only datagram protocol both kernels
+offer in those families.
 Windows requires a registered overlapped UDP socket.
 
 `NetOp::lower` preserves stream byte counts and datagram boundaries in
@@ -41,13 +45,16 @@ its native-only contract.
 
 `RecvMsg` receives one IPv4 or IPv6 UDP datagram, or one coalesced batch
 (below), through Linux io_uring,
-Linux epoll, FreeBSD kqueue, macOS kqueue or Windows IOCP. It returns
+Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue or Windows
+IOCP. It returns
 the source address, the copied bytes across the supplied writable
 segments, and a payload-truncation flag. Select
 `ReceiveControl::PacketInfo` to collect destination and interface info.
-The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD) for IPv4 or
-`IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on Windows) for IPv6. FreeBSD IPv4
-reports the destination only. Windows requires a registered overlapped
+The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD, NetBSD and
+OpenBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on Windows) for
+IPv6, or sets the `PKTINFO` setup flag. FreeBSD, NetBSD and OpenBSD IPv4
+report the destination only. Native NetBSD 11.1 and OpenBSD 8.0 snapshot
+runs pass the datagram message tests. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
 control buffer holds one packet-info record and, on Linux and Windows,

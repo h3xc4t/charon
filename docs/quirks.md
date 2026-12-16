@@ -18,7 +18,7 @@ pinning tests yet; until it lands, its route is refused as described.
 | Opt-in | Tier | Gives up | Status |
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
-| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| `SignalWait` on Apple systems and OpenBSD, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
 | Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](darwin-file-io.md#posix-aio-completion-paths) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
@@ -135,6 +135,12 @@ peer, default teardown, grace expiry and teardown immediately after release.
 Apple kqueue reports signal delivery without consuming it. A competing
 waiter can consume a pending signal between `sigpending` and `sigwait`,
 blocking the engine. Assign one waiter per signal when opting in.
+
+OpenBSD has no `sigtimedwait`, so its kqueue driver takes signals the same
+way behind the same opt-in and refuses `SignalWait` without it. The 10 ms
+recheck answers an Apple gap (`pthread_kill` does not wake kqueue) and is
+not applied there. OpenBSD's route passes the native signal tests on an
+OpenBSD 8.0 snapshot.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
@@ -277,7 +283,8 @@ the raw errno, since it can also indicate allocation failure.
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
 `Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
 can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
-refuse the whole write with `EFBIG`. A transfer starting at or past
+refuse the whole write with `EFBIG`, and NetBSD FFS and DragonFly HAMMER2
+do (native NetBSD 11.1 and DragonFly 6.4.2 `tests/process/unix/limits.rs`). A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
 `NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
@@ -756,8 +763,10 @@ destination. With `CONFIG_ANON_VMA_NAME`, Charon uses each reservation's
 reservation and return `LimitReached` with `NoEffect`. Without names,
 file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 
-On macOS, FreeBSD and DragonFly BSD, both `MemMap` and `MemUnmap` require
-the flag. The pool checks that the target is a regular file open for
+On macOS, FreeBSD, DragonFly BSD, NetBSD and OpenBSD, both `MemMap` and
+`MemUnmap` require the flag. OpenBSD has no unified buffer cache: `read(2)`
+on the file sees bytes written through the mapping only after `MemUnmap`
+(probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
 reading and writing before mapping it into a `KernelOnly` reservation.
 It restores anonymous, inaccessible pages on unmap. Fixed replacement can
 remove the old mapping before returning an error. See the
@@ -795,6 +804,7 @@ before registration retain their original mode.
 | FreeBSD | `fcntl(F_KINFO)` supplies `kf_sock_pcb`. Missing or forbidden lookup prevents changing a blocking socket. |
 | macOS | `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` supplies a salted 64-bit hash in `soi_so`. A hash collision could restore a live socket's mode prematurely. Sandbox restrictions can prevent lookup. |
 | Other Apple targets | Registering a blocking socket on kqueue is `Unsupported`. |
+| NetBSD, OpenBSD | Device and inode from `fstat`, which numbers Unix-domain sockets only (`unp_ino`). Registering a blocking internet socket is `Unsupported`. Native NetBSD 11.1 runs show distinct Unix socket inodes, a shared inode per duplicate and inode 0 for IPv4; OpenBSD is unverified. |
 
 Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and

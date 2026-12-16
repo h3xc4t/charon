@@ -2,7 +2,7 @@
 
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZeroU32;
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 use core::ptr::null_mut;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 
@@ -15,13 +15,13 @@ use crate::net::{
 };
 use crate::sys::control::Record;
 use crate::sys::{Ready, RecvMsg};
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 use crate::{
     net::{SendPacketInfo, SendSegmentation},
     sys::SendMsg,
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> {
     let family = udp_family(fd)?;
     if let Some(address) = message.destination {
@@ -32,7 +32,7 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
     }
     if let Some(info) = message.packet_info {
         (family == family_of(info.source)).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        #[cfg(target_os = "freebsd")]
+        #[cfg(bsd_dstaddr)]
         if info.source.is_ipv4() && info.interface.is_some() {
             return Err(Error::new(ErrorKind::Unsupported));
         }
@@ -46,7 +46,7 @@ pub(crate) fn check(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<(), Error> 
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const fn family_of(ip: IpAddr) -> AddressFamily {
     match ip {
         IpAddr::V4(_) => AddressFamily::INET,
@@ -92,9 +92,23 @@ fn offload_available(fd: BorrowedFd<'_>) -> Result<(), Error> {
 }
 
 /// Only Linux has a per-send segment size (`UDP_SEGMENT`).
-#[cfg(any(target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(bsd_dstaddr, darwin_msg_nosignal))]
 const fn offload_available(_: BorrowedFd<'_>) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Unsupported))
+}
+
+/// NetBSD has no `SO_DOMAIN` or `SO_PROTOCOL`, and rustix reads neither
+/// on OpenBSD. Neither kernel has another datagram protocol in the
+/// internet families, so a datagram socket there is UDP.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
+    use rustix::net::{SocketType, sockopt};
+
+    let family = rustix::net::getsockname(fd)?.address_family();
+    (matches!(family, AddressFamily::INET | AddressFamily::INET6)
+        && sockopt::socket_type(fd)? == SocketType::DGRAM)
+        .ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(family)
 }
 
 #[cfg(target_os = "macos")]
@@ -117,7 +131,7 @@ pub(crate) fn udp_family(fd: BorrowedFd<'_>) -> Result<AddressFamily, Error> {
 
 /// The largest packet-info record is 20 bytes. Reserve four more so that
 /// the space the kernel can read, including ABI padding, is initialized.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[repr(C)]
 struct Control {
     alignment: [usize; 0],
@@ -126,9 +140,9 @@ struct Control {
     data: [u8; 24],
 }
 
-const IPV4_LEN: u32 = if cfg!(target_os = "freebsd") { 4 } else { 12 };
+const IPV4_LEN: u32 = if cfg!(bsd_dstaddr) { 4 } else { 12 };
 const IPV4_RECV_KIND: libc::c_int = core::cfg_select! {
-    target_os = "freebsd" => libc::IP_RECVDSTADDR,
+    bsd_dstaddr => libc::IP_RECVDSTADDR,
     _ => libc::IP_PKTINFO,
 };
 const IPV6_LEN: u32 = 20;
@@ -136,19 +150,19 @@ const IPV6_LEN: u32 = 20;
 // SAFETY: these libc macros operate on small integer constants only.
 const HEADER_LEN: u32 = unsafe { libc::CMSG_LEN(0) };
 // SAFETY: these libc macros operate on small integer constants only.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const IPV4_CMSG_LEN: u32 = unsafe { libc::CMSG_LEN(IPV4_LEN) };
 // SAFETY: these libc macros operate on small integer constants only.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const IPV6_CMSG_LEN: u32 = unsafe { libc::CMSG_LEN(IPV6_LEN) };
 // SAFETY: these libc macros operate on small integer constants only.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const IPV4_SPACE: u32 = unsafe { libc::CMSG_SPACE(IPV4_LEN) };
 // SAFETY: these libc macros operate on small integer constants only.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const IPV6_SPACE: u32 = unsafe { libc::CMSG_SPACE(IPV6_LEN) };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 const _: () = {
     assert!(IPV4_CMSG_LEN < 256 && IPV6_CMSG_LEN < 256);
     assert!(IPV4_SPACE < 256 && IPV6_SPACE < 256);
@@ -158,7 +172,7 @@ const _: () = {
     assert!(size_of::<Control>() >= crate::num::usize_from(IPV6_SPACE));
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 impl Control {
     fn new(info: SendPacketInfo) -> (Self, u32) {
         let mut data = [0; 24];
@@ -166,7 +180,7 @@ impl Control {
         let (level, kind, len, space) = match info.source {
             IpAddr::V4(source) => {
                 let kind = core::cfg_select! {
-                    target_os = "freebsd" => {{
+                    bsd_dstaddr => {{
                         data[..4].copy_from_slice(&source.octets());
                         libc::IP_SENDSRCADDR
                     }}
@@ -202,7 +216,7 @@ impl Control {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 impl Control {
     // SAFETY: cmsghdr contains only integer fields; zero is a valid value.
     const EMPTY: Self = unsafe { core::mem::zeroed() };
@@ -245,7 +259,7 @@ impl Segment {
 
 /// A send's control records. The fixed-size segment record comes first, so
 /// the packet-info record that follows starts at its aligned space.
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 #[repr(C)]
 struct SendControl {
     #[cfg(target_os = "linux")]
@@ -260,7 +274,7 @@ const _: () = {
     assert!(size_of::<SendControl>() <= CONTROL_BYTES);
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 impl SendControl {
     /// The records `message` needs, with the offset and length of the bytes
     /// the kernel reads, or `None` when it needs none.
@@ -269,9 +283,7 @@ impl SendControl {
             .packet_info
             .filter(|info| {
                 // An unspecified source requests the socket's ordinary selection.
-                !cfg!(target_os = "freebsd")
-                    || !info.source.is_ipv4()
-                    || !info.source.is_unspecified()
+                !cfg!(bsd_dstaddr) || !info.source.is_ipv4() || !info.source.is_unspecified()
             })
             .map_or((Control::EMPTY, 0), Control::new);
         core::cfg_select! {
@@ -293,7 +305,7 @@ impl SendControl {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize) {
     // Darwin rejects a datagram with no iovecs. One zero-length iovec
     // sends an empty datagram on all supported kernels.
@@ -304,7 +316,7 @@ fn send_vectors(message: &SendMsg) -> ([libc::iovec; crate::op::MAX_IOV], usize)
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+#[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
 pub(super) fn send(fd: BorrowedFd<'_>, message: &SendMsg) -> Result<u32, Errno> {
     let (mut vectors, count) = send_vectors(message);
     let address = message.destination.map(SocketAddrAny::from);
@@ -365,9 +377,9 @@ const _: () = {
     assert!(LEVEL_OFFSET + size_of::<libc::c_int>() <= HEADER);
     assert!(KIND_OFFSET + size_of::<libc::c_int>() <= HEADER);
     assert!(HEADER >= size_of::<libc::cmsghdr>());
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(bsd_dstaddr))]
     assert!(size_of::<libc::in_pktinfo>() == crate::num::usize_from(IPV4_LEN));
-    #[cfg(target_os = "freebsd")]
+    #[cfg(bsd_dstaddr)]
     assert!(size_of::<libc::in_addr>() == crate::num::usize_from(IPV4_LEN));
     assert!(size_of::<libc::in6_pktinfo>() == crate::num::usize_from(IPV6_LEN));
     assert!(!COALESCES || size_of::<libc::c_int>() == crate::num::usize_from(SEGMENT_LEN));
@@ -482,7 +494,7 @@ fn record_size(bytes: &[u8]) -> Option<usize> {
 fn packet_info(level: i32, kind: i32, bytes: &[u8]) -> Result<Option<ReceivedPacketInfo>, ()> {
     let (destination, index) = match (level, kind) {
         (libc::IPPROTO_IP, IPV4_RECV_KIND) => core::cfg_select! {
-            target_os = "freebsd" => {{
+            bsd_dstaddr => {{
                 let record: [u8; 4] = bytes.try_into().map_err(|_| ())?;
                 (IpAddr::from(record), 0)
             }}

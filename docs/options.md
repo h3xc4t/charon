@@ -15,7 +15,8 @@ socket array or load map at socket creation; pass steering maps through
 `cargo test --lib reuseport -- --ignored`). Admission for `ConnectSetup` and
 `SetOption` inspects the socket without mutating it (`SO_DOMAIN`/`SO_TYPE`/
 `SO_PROTOCOL` on Linux/FreeBSD, `SO_PROTOCOL_INFOW` on Windows, and
-`getsockname` + `SO_TYPE` + `TCP_NODELAY` read on XNU/DragonFly).
+`getsockname` + `SO_TYPE` + `TCP_NODELAY` read on XNU, DragonFly, NetBSD
+and OpenBSD).
 
 ## Tiers
 
@@ -71,13 +72,15 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   event reports it, so no other operation sees it unconfigured. On failure,
   the accepted socket is closed (`FailureEffect::NoEffect` on the caller's
   side; the peer saw a connection open and close).
-- **`ConnectSetup`.** On Linux, Windows, FreeBSD, DragonFly and Apple systems,
+- **`ConnectSetup`.** On Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems,
   `SyscallOp::ConnectWithSetup` accepts `TCP_NODELAY`, `SO_KEEPALIVE` and
   TCP keepalive parameters on registered IPv4 and IPv6 TCP streams. It
   checks the socket type, address family and TCP support before connect.
-  Apple systems and DragonFly, which lack `SO_PROTOCOL`, use the socket
+  Apple systems, DragonFly, NetBSD and OpenBSD, which lack `SO_PROTOCOL`, use the socket
   name for the family and a read-only `TCP_NODELAY` query on the
-  unconnected stream. Windows reads `SO_PROTOCOL_INFOW`.
+  unconnected stream. Windows reads `SO_PROTOCOL_INFOW`. OpenBSD has no
+  TCP keepalive parameters and refuses them with `Unsupported`; TCP Fast
+  Open is refused on NetBSD and OpenBSD.
   Options apply after connect and before success. If an option fails,
   the socket stays connected and earlier options may remain applied.
   The result is `FailureEffect::Uncertain`. Empty setup uses the plain
@@ -85,11 +88,11 @@ the caller no longer holds its descriptor. Post-creation setup follows the same 
   Use an operation graph for dependencies that wait for setup.
 - **`OpenSetup` (built).** `SyscallOp::OpenAt` carries `setup: OpenSetup`
   (`CacheMode::{Cached, Direct}`) for unbuffered direct opens (`O_DIRECT`
-  on Linux/FreeBSD/DragonFly, `F_NOCACHE` on Apple,
+  on Linux/FreeBSD/DragonFly/NetBSD, `F_NOCACHE` on Apple,
   `FILE_FLAG_NO_BUFFERING` on Windows).
 - **`SetOption`.** `SyscallOp::SetOption` applies one
   `SocketOption::TcpNoDelay(bool)` during execution on Inline. Linux,
-  Windows, FreeBSD, DragonFly and Apple systems admit registered IPv4 and IPv6 TCP streams after
+  Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems admit registered IPv4 and IPv6 TCP streams after
   checking the socket type, address family and TCP support. A stale
   registration returns `BadDescriptor`. Borrowed sockets and incompatible
   descriptors are refused before mutation. A failed option call returns
@@ -132,6 +135,14 @@ verified by the tests that come with each field.
 | UDP send segmentation (GSO/USO) | `UDP_SEGMENT` | not in libc | not in libc | not in libc | `UDP_SEND_MSG_SIZE` | libc, windows-sys |
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
 | `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `SIO_AF_UNIX_GETPEERPID` | *unverified* |
+
+NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
+linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
+`IPV6_TCLASS`, `SO_RCVLOWAT` and `TCP_MAXSEG`. NetBSD also sets the TCP
+keepalive parameters. Packet information uses `IP_RECVDSTADDR` and
+`IPV6_RECVPKTINFO`. Fast open and the other
+system-specific rows, including `SharedPort`, are `Unsupported` there. Native NetBSD 11.1 and OpenBSD
+8.0 snapshot runs cover the connect-setup, keepalive and `SetOption` tests.
 
 The two UDP rows are tier 1 and engine features at once. `RecvMsg`
 reports the receive coalescing size in `ReceivedMessage::segments`
@@ -291,7 +302,8 @@ operation it belongs to is built.
 
 Bypassing the page cache (`OpenSetup::direct()`, `CacheMode::Direct`;
 implemented across `src/options.md`/options & `src/direct.rs`) uses
-`O_DIRECT` on Linux, FreeBSD, and DragonFly, `fcntl(F_NOCACHE, 1)` immediately
+`O_DIRECT` on Linux, FreeBSD, DragonFly and NetBSD (OpenBSD has no direct
+I/O and refuses it with `Unsupported`), `fcntl(F_NOCACHE, 1)` immediately
 after opening on Apple (closing the new descriptor cleanly on error), and
 `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` flags (`sys::windows::open_flags`)
 for Windows handles. At registration, `Engine` probes alignment requirements

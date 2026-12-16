@@ -576,7 +576,8 @@ pub struct SignalInfo {
     /// The signal.
     pub signal: AnySignal,
     /// Who sent it and how, where the backend's kernel reports it: `None`
-    /// where it does not (the macOS opt-in route, Windows console events),
+    /// where it does not (the macOS opt-in route, Windows console events,
+    /// DragonFly `kill(2)`),
     /// so a missing sender never reads as a `kill(2)` from process zero.
     pub origin: Option<SignalOrigin>,
 }
@@ -960,7 +961,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         offset: Option<u64>,
     },
     /// Write the first `buf.len()` bytes. A write that crosses the
-    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit; one
+    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit
+    /// (FreeBSD ZFS, NetBSD FFS and DragonFly HAMMER2 may fail it whole, like
+    /// a write past it); one
     /// starting at or past it fails with [`ErrorKind::LimitReached`] and
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless

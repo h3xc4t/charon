@@ -17,13 +17,13 @@ fn only_complete_packet_info_is_published() {
     let full_len = HEADER + crate::num::usize_from(IPV4_LEN);
     let full_len_u32 = u32::try_from(full_len).expect("record length");
     set_header(&mut storage, full_len_u32, libc::IPPROTO_IP, IPV4_RECV_KIND);
-    if !cfg!(target_os = "freebsd") {
+    if !cfg!(bsd_dstaddr) {
         storage[HEADER..HEADER + 4].copy_from_slice(&1_u32.to_ne_bytes());
     }
     storage[full_len - 4..full_len].copy_from_slice(&[127, 0, 0, 1]);
     let info = ReceivedPacketInfo {
         destination: IpAddr::from([127, 0, 0, 1]),
-        interface: if cfg!(target_os = "freebsd") { None } else { NonZeroU32::new(1) },
+        interface: if cfg!(bsd_dstaddr) { None } else { NonZeroU32::new(1) },
     };
     assert_eq!(
         decode_control(&storage[..full_len], false).0,

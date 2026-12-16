@@ -297,7 +297,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["time"] }
 # kqueue targets: the `process` feature exports `rustix::process::Signal`,
 # the type `EventFilter::Signal` takes, for `SignalWait`. Adds no
 # dependency.
-[target."cfg(any(target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\"))".dependencies]
+[target."cfg(any(target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\", target_os = \"netbsd\", target_os = \"openbsd\"))".dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 
 # The signal mask (pthread_sigmask(3)) for `SignalWait`, with signalfd(2)
@@ -308,5 +308,5 @@ rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 # targets are those of `build.rs`'s
 # `cfg(kqueue)` and Linux; already in the tree through rustix, at the same
 # version.
-[target."cfg(any(target_os = \"linux\", target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\"))".dependencies]
+[target."cfg(any(target_os = \"linux\", target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\", target_os = \"netbsd\", target_os = \"openbsd\"))".dependencies]
 libc = { version = "0.2.191", default-features = false }
