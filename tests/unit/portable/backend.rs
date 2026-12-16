@@ -27,6 +27,8 @@ fn documented_traces() {
 
     let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadDirect, seccomp_linux), Some(Backend::LinuxLibaio));
+    let linux_secondary = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
+    assert_eq!(select(SyscallOpKind::ReadvDirect, linux_secondary), Some(Backend::BlockingPool));
 
     let windows_11 = B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::OpenAt, windows_11), Some(Backend::BlockingPool));
@@ -49,7 +51,10 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
     assert!(!BackendMask::PRIMARY.intersects(BackendMask::AUXILIARY));
     assert_eq!(BackendMask::PRIMARY | BackendMask::AUXILIARY, BackendMask::all());
     if cfg!(target_os = "linux") {
-        assert_eq!(primaries, BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL);
+        assert_eq!(
+            primaries,
+            BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL | BackendMask::LINUX_LIBAIO
+        );
     } else {
         assert!(primaries.bits().count_ones() <= 1);
     }

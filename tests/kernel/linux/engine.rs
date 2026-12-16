@@ -3271,6 +3271,9 @@ fn path_operations_link() {
 #[path = "engine/signals.rs"]
 mod signals;
 
+#[path = "engine/libaio.rs"]
+mod libaio;
+
 /// `file`, opened again read-only: writes to it fail.
 fn reopened_read_only(file: &OwnedFd) -> OwnedFd {
     use std::os::fd::AsRawFd as _;

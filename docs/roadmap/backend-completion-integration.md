@@ -23,12 +23,13 @@ includes the shared eventfd and a timerfd for epoll deadlines. The ring
 resets the eventfd. The engine then polls epoll without blocking. If io_uring
 cannot open, epoll owns the wait and uses its own deadline as the wait timeout.
 
-Planned bindings live in their backend roadmaps. Linux native AIO with
-`IOCB_FLAG_RESFD` and FreeBSD kernel AIO with `EVFILT_AIO` are registered
-paths. Windows RIO queues a notification through `RIO_IOCP_COMPLETION`.
-Windows IoRing exposes an event through `SetIoRingCompletionEvent`, so a
-scoped bridge waits for that event and posts a wakeup to IOCP. The owner
-drains IoRing to empty before waiting for another empty-to-nonempty transition.
+Linux native AIO is a registered secondary using `IOCB_FLAG_RESFD` for
+registered regular `O_DIRECT` reads and writes. FreeBSD kernel AIO with
+`EVFILT_AIO` remains planned as a registered path. Windows RIO queues a
+notification through `RIO_IOCP_COMPLETION`. Windows IoRing exposes an event through
+`SetIoRingCompletionEvent`, so a scoped bridge waits for that event and posts
+a wakeup to IOCP. The owner drains IoRing to empty before waiting for another
+empty-to-nonempty transition.
 See [RIONotify](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_rionotify)
 and [SetIoRingCompletionEvent](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-setioringcompletionevent).
 

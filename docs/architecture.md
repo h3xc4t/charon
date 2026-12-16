@@ -96,6 +96,10 @@ are active. A backend that needs an independent wait uses a scoped bridge
 thread from the second group. The engine thread drains each backend's
 completions after processing the primary wakeup. See
 [backend completion integration](roadmap/backend-completion-integration.md).
+Linux native AIO is another secondary: `ReadDirect` and `WriteDirect` on
+registered regular files opened with `O_DIRECT` use `IOCB_FLAG_RESFD` to
+notify that same primary. It activates only when a Linux primary and
+`io_setup` probe succeed; it never owns a blocking wait or starts a worker.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The

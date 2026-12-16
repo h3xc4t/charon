@@ -141,7 +141,6 @@ operation's admission and routing as shown in the matrix.
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `AsyncCancel`
 - `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
@@ -156,6 +155,12 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
+
+Linux native AIO is an additional secondary route, not a primary column in
+this matrix: `LinuxLibaio` runs `ReadDirect` and `WriteDirect` on registered
+regular files opened with `O_DIRECT` and forwards `AsyncCancel` through
+`io_cancel`. It activates only beside a working Linux primary and after
+`io_setup` succeeds; otherwise routing continues to the next available backend.
 
 The [Darwin file I/O plan](roadmap/darwin-file-io.md) records the native
 kqueue completion route and the planned signal fallback for older macOS.

@@ -3250,7 +3250,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let inline = RegisteredFile::classify(&descriptor);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
-        self.drivers.register_file(&descriptor, &mut secondary);
+        self.drivers.register_file(&descriptor, direct, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
@@ -3486,7 +3486,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 }
             };
         let mut secondary = RegistrationNamespace::empty();
-        self.drivers.register_file(&contents.descriptor, &mut secondary);
+        self.drivers.register_file(&contents.descriptor, contents.direct, &mut secondary);
         let (index, generation) =
             vacant.insert(contents.into_registration(attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
@@ -3753,7 +3753,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let [first, second] =
             [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
                 let mut secondary = RegistrationNamespace::empty();
-                self.drivers.register_file(&contents.descriptor, &mut secondary);
+                self.drivers.register_file(&contents.descriptor, contents.direct, &mut secondary);
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
                 let (index, generation) =

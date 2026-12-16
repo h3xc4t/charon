@@ -250,7 +250,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as holding a valid registration for this resource.
     #[cfg_attr(
-        not(any(test, kani)),
+        not(any(test, kani, target_os = "linux")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_registered(&mut self, backend: Backend) {
@@ -261,7 +261,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as having declined registration (capability loss).
     #[cfg_attr(
-        not(any(test, kani)),
+        not(any(test, kani, target_os = "linux")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_declined(&mut self, backend: Backend) {
@@ -272,7 +272,7 @@ impl RegistrationNamespace {
 
     /// Clears registration state for `backend` after unregistration.
     #[cfg_attr(
-        not(any(test, kani)),
+        not(any(test, kani, target_os = "linux")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn clear(&mut self, backend: Backend) {
@@ -283,7 +283,7 @@ impl RegistrationNamespace {
 
     /// Whether `backend` holds an active registration for this resource.
     #[cfg_attr(
-        not(any(test, kani)),
+        not(any(test, kani, target_os = "linux")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) const fn is_registered(self, backend: Backend) -> bool {
@@ -306,6 +306,10 @@ impl RegistrationNamespace {
 }
 
 /// One active entry tracked by [`ActiveRegistry`].
+#[cfg_attr(
+    not(any(test, kani)),
+    expect(dead_code, reason = "only prototype secondary drivers use this table")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
     cookie: CompletionCookie,
@@ -321,6 +325,10 @@ struct Entry {
 /// - **Duplicate completions:** a cookie is completed at most once.
 /// - **Stale-generation / foreign completions:** cookies that do not match an
 ///   active `(slot, generation, kind)` entry are rejected cleanly.
+#[cfg_attr(
+    not(any(test, kani)),
+    expect(dead_code, reason = "only prototype secondary drivers use this table")
+)]
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveRegistry<const CAP: usize> {
     entries: [Option<Entry>; CAP],
@@ -442,6 +450,8 @@ pub(crate) enum DriverEntry<'env> {
     Primary(Box<Primary<'env>>),
     #[cfg(target_os = "linux")]
     Epoll(Box<super::epoll::Driver<'env>>),
+    #[cfg(target_os = "linux")]
+    Libaio(Box<super::libaio::Driver<'env>>),
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
@@ -452,6 +462,8 @@ impl DriverEntry<'_> {
             Self::Primary(_) => None,
             #[cfg(target_os = "linux")]
             Self::Epoll(_) => Some(Backend::LinuxEpoll),
+            #[cfg(target_os = "linux")]
+            Self::Libaio(_) => Some(Backend::LinuxLibaio),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
@@ -462,6 +474,8 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.supports(kind),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.supports(kind),
+            #[cfg(target_os = "linux")]
+            Self::Libaio(driver) => driver.supports(kind),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
@@ -478,6 +492,8 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.start(cookie, request),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.start(cookie, request),
+            #[cfg(target_os = "linux")]
+            Self::Libaio(driver) => driver.start(cookie, request),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
@@ -488,6 +504,8 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.cancel(cookie),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.cancel(cookie),
+            #[cfg(target_os = "linux")]
+            Self::Libaio(driver) => driver.cancel(cookie),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
@@ -498,6 +516,8 @@ impl DriverEntry<'_> {
             Self::Primary(driver) => driver.poll(out, Wait::No),
             #[cfg(target_os = "linux")]
             Self::Epoll(driver) => driver.poll(out, Wait::No),
+            #[cfg(target_os = "linux")]
+            Self::Libaio(driver) => driver.poll(out, Wait::No),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
@@ -513,6 +533,8 @@ impl DriverEntry<'_> {
             Self::Primary(_) => 0,
             #[cfg(target_os = "linux")]
             Self::Epoll(_) => 0,
+            #[cfg(target_os = "linux")]
+            Self::Libaio(_) => 0,
         }
     }
 }
@@ -621,6 +643,11 @@ impl<'env> Drivers<'env> {
         #[allow(unused_mut, reason = "Linux attaches an epoll secondary to io_uring")]
         let mut primary = Primary::open(config, capacity, notifier, pcb);
         #[cfg(target_os = "linux")]
+        let has_primary = primary.backend().is_some();
+        #[cfg(target_os = "linux")]
+        let libaio_capacity =
+            primary.capacity().map_or(capacity, |cap| capacity.min(crate::num::usize_from(cap)));
+        #[cfg(target_os = "linux")]
         let epoll = primary.configure_linux_wake(config, capacity, pcb);
         let mut registered = heapless::Vec::new();
         registered
@@ -630,6 +657,17 @@ impl<'env> Drivers<'env> {
         if let Some(driver) = epoll {
             registered
                 .push(DriverEntry::Epoll(Box::new(driver)))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+        }
+        #[cfg(target_os = "linux")]
+        if has_primary
+            && config.backends.contains(Backend::LinuxLibaio.mask())
+            && let Notifier::EventFd(eventfd) = notifier
+            && let Ok(driver) =
+                super::libaio::Driver::new(libaio_capacity, std::os::fd::AsFd::as_fd(eventfd))
+        {
+            registered
+                .push(DriverEntry::Libaio(Box::new(driver)))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
@@ -690,14 +728,19 @@ impl<'env> Drivers<'env> {
     pub(crate) fn register_file(
         &mut self,
         descriptor: &OwnedDescriptor,
+        direct: Option<crate::direct::DirectAlign>,
         ns: &mut RegistrationNamespace,
     ) {
         for driver in self.secondaries_mut() {
+            #[cfg(target_os = "linux")]
+            if let DriverEntry::Libaio(_) = driver {
+                super::libaio::Driver::register_file(descriptor, direct, ns);
+            }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.register_file(descriptor, ns);
             }
-            let _ = (driver, descriptor, &ns);
+            let _ = (driver, descriptor, direct, &ns);
         }
     }
 
@@ -707,6 +750,10 @@ impl<'env> Drivers<'env> {
         ns: &mut RegistrationNamespace,
     ) {
         for driver in self.secondaries_mut() {
+            #[cfg(target_os = "linux")]
+            if let DriverEntry::Libaio(_) = driver {
+                super::libaio::Driver::unregister_file(ns);
+            }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.unregister_file(descriptor, ns);

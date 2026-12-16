@@ -255,6 +255,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvHandles,
             K::SignalWait,
         ])),
+        (Backend::LinuxLibaio, Os::Linux) => {
+            KindSet::of(&[K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        }
         // FreeBSD supplies the datagram and vnode routes.
         // The driver gates them on other BSD targets.
         (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
@@ -380,6 +383,7 @@ const READINESS: KindSet = KindSet::of(&[
 pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_IO_URING)
     .union(BackendMask::LINUX_EPOLL)
+    .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::DARWIN_KQUEUE)
     .union(BackendMask::BSD_KQUEUE)

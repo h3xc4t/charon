@@ -48,6 +48,8 @@ mod handle_wire;
 pub(crate) mod iocp;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
+#[cfg(target_os = "linux")]
+pub(crate) mod libaio;
 #[cfg(any(windows, test))]
 pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", test, kani))]
