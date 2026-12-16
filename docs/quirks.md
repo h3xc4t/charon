@@ -19,7 +19,7 @@ pinning tests yet; until it lands, its route is refused as described.
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
 | `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
-| Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](roadmap/darwin-file-io.md#posix-aio-completion-paths) |
+| Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](darwin-file-io.md#posix-aio-completion-paths) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
@@ -73,9 +73,10 @@ cancellation races, borrowed/buffered/pipe fallback, `detach`/`adopt`,
 `io_uring` coexistence, capacity clamping, multi-op batches, saturation, and
 teardown.
 
-## FreeBSD kernel AIO
+## Kernel AIO
 
-The `BsdKernelAio` secondary submits `aio_read`, `aio_write` and
+The `BsdKernelAio` (FreeBSD) and `DarwinPosixAio` (macOS 26 and later)
+secondaries share one driver. On FreeBSD it submits `aio_read`, `aio_write` and
 `aio_fsync` with `SIGEV_KEVENT` naming its own kqueue, and the kqueue
 primary watches that queue with a level `EVFILT_READ`. The kernel's
 one-shot `EVFILT_AIO` event carries the `aiocb` address as its identifier
@@ -93,6 +94,24 @@ position semantics. `EAGAIN` at submission (`vfs.aio.max_aio_queue_per_proc`,
 tests in `tests/kernel/freebsd/engine/kernel_aio.rs`, and every shared
 engine test on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
 `TMPDIR` on ZFS and on UFS, in both profiles.
+
+XNU reports completion differently. It consumes the job while reporting the event
+and puts the errno and result in `ext[0]` and `ext[1]`, so the AIO queue
+is drained only with `kevent64` and `aio_return` is never called. A
+kqueue's event ABI is fixed by its first use, which is why the AIO queue
+is separate from the primary. XNU before macOS 26 refuses `SIGEV_KEVENT`
+with `EINVAL`, and it checks the sigevent before the descriptor, so the
+driver probes with descriptor -1 and a nonnull buffer. `EBADF` activates it
+and `EINVAL` leaves file I/O on the pool. Neither result queues a request.
+On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
+`EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
+is requested and reports the normal outcome. The engine retains the buffer
+and descriptor until that event.
+`kern.aioprocmax` (16 by default) caps a process's requests, and
+`EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
+only; the same test file runs natively on macOS once the
+[native checklist](native-kernel-verification.md) item is done. See
+[XNU `kern_aio.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_aio.c).
 
 ## Q1: a zero-copy send's buffer is released by the peer
 

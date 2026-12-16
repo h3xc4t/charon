@@ -1,12 +1,43 @@
-//! `BsdKernelAio` on registered regular files of the file system `TMPDIR`
-//! names (UFS or ZFS): positioned transfers, `fsync`, EOF, declines,
-//! cancellation and teardown with requests in flight.
+//! Kernel AIO (`BsdKernelAio`, `DarwinPosixAio`) on registered regular files
+//! of the file system `TMPDIR` names (UFS or ZFS on FreeBSD, APFS on macOS):
+//! positioned transfers, `fsync`, EOF, declines, cancellation and teardown
+//! with requests in flight.
 
 use super::*;
 
 use std::os::unix::fs::FileExt as _;
 
-const AIO: BackendMask = ALL[1];
+const AIO_BACKEND: Backend =
+    if cfg!(target_vendor = "apple") { Backend::DarwinPosixAio } else { Backend::BsdKernelAio };
+const AIO: BackendMask = KQUEUE.union(AIO_BACKEND.mask());
+
+/// Whether the kernel binds AIO completions to a kqueue: always on FreeBSD,
+/// from macOS 26 on Apple systems.
+fn binds_completions() -> bool {
+    if !cfg!(target_vendor = "apple") {
+        return true;
+    }
+    let output =
+        std::process::Command::new("sw_vers").arg("-productVersion").output().expect("sw_vers");
+    let version = String::from_utf8(output.stdout).expect("UTF-8");
+    let major: u32 =
+        version.trim().split('.').next().and_then(|it| it.parse().ok()).expect("major");
+    major >= 26
+}
+
+/// Runs `test` on a kqueue + AIO engine, or checks that the probe failed
+/// where the kernel cannot bind completions.
+fn with_aio(test: impl Fn(&mut Engine<'_, Heap>)) {
+    Engine::scope(&PCB, &config(AIO), |engine| {
+        if engine.active_backends() == AIO {
+            test(engine);
+        } else {
+            assert!(!binds_completions(), "the AIO probe failed: {:?}", engine.active_backends());
+            assert_eq!(engine.active_backends(), KQUEUE);
+        }
+    })
+    .expect("engine");
+}
 
 fn read_at<'e, 'fd>(
     target: TargetDescriptor<'e, 'fd>,
@@ -17,12 +48,12 @@ fn read_at<'e, 'fd>(
 }
 
 fn on_aio(engine: &Engine<'_, Heap>, ticket: &Ticket<'_, Running>) -> bool {
-    engine.backend_of(ticket.cookie()) == Some(Backend::BsdKernelAio)
+    engine.backend_of(ticket.cookie()) == Some(AIO_BACKEND)
 }
 
 #[test]
 fn registered_files_transfer_and_sync_through_kernel_aio() {
-    each(&[AIO], |engine| {
+    with_aio(|engine| {
         let file = engine.register(scratch_file()).expect("register");
 
         let ticket = engine
@@ -82,7 +113,7 @@ fn registered_files_transfer_and_sync_through_kernel_aio() {
 
 #[test]
 fn kernel_aio_declines_position_appends_and_unregistered_files() {
-    each(&[AIO], |engine| {
+    with_aio(|engine| {
         let file = engine.register(scratch_file()).expect("register");
         put_at(engine, file.into(), b"abc");
 
@@ -115,13 +146,16 @@ fn kernel_aio_declines_position_appends_and_unregistered_files() {
         // Reads on the append descriptor still use AIO.
         let ticket = engine.submit(read_at(file.into(), 8, 0)).expect("submit");
         assert!(on_aio(engine, &ticket));
-        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        // The pool's positioned write honors the offset on Darwin and
+        // appends on FreeBSD.
+        let len = if cfg!(target_vendor = "apple") { 3 } else { 4 };
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(len));
     });
 }
 
 #[test]
 fn kernel_aio_cancel_yields_one_terminal_outcome() {
-    each(&[AIO], |engine| {
+    with_aio(|engine| {
         let file = engine.register(scratch_file()).expect("register");
         put_at(engine, file.into(), &[7; 4096]);
         for _ in 0..16 {
@@ -141,7 +175,7 @@ fn kernel_aio_cancel_yields_one_terminal_outcome() {
 
 #[test]
 fn kernel_aio_teardown_drains_requests_in_flight() {
-    each(&[AIO], |engine| {
+    with_aio(|engine| {
         let file = engine.register(scratch_file()).expect("register");
         put_at(engine, file.into(), &vec![1; 65536]);
         for _ in 0..8 {
@@ -153,12 +187,20 @@ fn kernel_aio_teardown_drains_requests_in_flight() {
 
 #[test]
 fn kernel_aio_needs_the_kqueue_primary() {
-    for backends in [BackendMask::BSD_KERNEL_AIO | POOL, BackendMask::BSD_KERNEL_AIO] {
+    for backends in [AIO_BACKEND.mask() | POOL, AIO_BACKEND.mask()] {
         Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
-            assert!(!engine.active_backends().contains(BackendMask::BSD_KERNEL_AIO));
+            assert!(!engine.active_backends().contains(AIO_BACKEND.mask()));
         })
         .expect("engine");
     }
+}
+
+#[test]
+fn kernel_aio_activates_where_the_kernel_binds_completions() {
+    Engine::<Heap>::scope(&PCB, &config(AIO), |engine| {
+        assert_eq!(engine.active_backends().contains(AIO_BACKEND.mask()), binds_completions());
+    })
+    .expect("engine");
 }
 
 /// Writes `bytes` at offset 0 and checks it all landed.
@@ -172,7 +214,7 @@ fn put_at<'e>(engine: &mut Engine<'e, Heap>, target: TargetDescriptor<'e, '_>, b
 
 #[test]
 fn kernel_aio_reads_what_other_writers_wrote() {
-    each(&[AIO], |engine| {
+    with_aio(|engine| {
         let fd = scratch_file();
         let mirror = std::fs::File::from(fd.try_clone().expect("dup"));
         mirror.write_all_at(b"from outside", 0).expect("write");

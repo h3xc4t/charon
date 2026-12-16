@@ -57,7 +57,7 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub(crate) mod posix_aio;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;

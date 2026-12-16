@@ -109,6 +109,10 @@ summary checklist in the PR body to record sign-off.
 - [ ] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
   [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
+- [ ] On macOS 26 or later, run `test --lib -- kernel_aio` in both
+  profiles: `DarwinPosixAio` must activate and pass transfers, EOF,
+  declines, cancellation and teardown. On macOS 15 the same filter must
+  pass with the driver inactive.
 
 ## FreeBSD
 

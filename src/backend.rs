@@ -44,7 +44,8 @@ flat_enum! {
         DarwinKqueue,
         /// Darwin Grand Central Dispatch I/O channels.
         DarwinDispatchIo,
-        /// Darwin kernel POSIX AIO.
+        /// Darwin kernel POSIX AIO with `EVFILT_AIO` completions (macOS 26
+        /// and later): registered regular files.
         DarwinPosixAio,
         /// BSD `kqueue`.
         BsdKqueue,
@@ -174,6 +175,8 @@ impl BackendMask {
     pub const IMPLEMENTED: Self = {
         let primary = if cfg!(target_os = "linux") {
             Self::LINUX_IO_URING.union(Self::LINUX_EPOLL).union(Self::LINUX_LIBAIO)
+        } else if cfg!(target_os = "macos") {
+            Self::DARWIN_KQUEUE.union(Self::DARWIN_POSIX_AIO)
         } else if cfg!(target_vendor = "apple") {
             Self::DARWIN_KQUEUE
         } else if cfg!(target_os = "freebsd") {

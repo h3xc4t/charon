@@ -3936,8 +3936,8 @@ mod handoffs;
 #[cfg(charon_hazmat)]
 #[path = "engine/hazmat.rs"]
 mod hazmat;
-#[cfg(target_os = "freebsd")]
-#[path = "../freebsd/engine/kernel_aio.rs"]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+#[path = "../kqueue/engine/kernel_aio.rs"]
 mod kernel_aio;
 #[path = "engine/process_pool.rs"]
 mod process_pool;

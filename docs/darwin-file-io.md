@@ -1,10 +1,14 @@
 # Darwin asynchronous file I/O
 
+The Darwin file I/O interfaces, which one charon uses, and the routes still
+planned. The shipped route's contract is in
+[quirks](quirks.md#kernel-aio) and [coverage](coverage.md).
+
 ## POSIX AIO completion paths
 
 | Interface | Availability | Engine wait group |
 | --- | --- | --- |
-| `aio_read`, `aio_write`, `aio_fsync` with `SIGEV_KEVENT` | macOS 26 and later. Probe by submitting and consuming a completion at startup. | Registered. Attach an AIO kqueue to the primary with `EVFILT_READ`. |
+| `aio_read`, `aio_write`, `aio_fsync` with `SIGEV_KEVENT` | macOS 26 and later. Shipped as `DarwinPosixAio`, probed with descriptor -1 at startup. | Registered. An AIO kqueue attached to the primary with `EVFILT_READ`. |
 | `aio_readv`, `aio_writev` with `SIGEV_KEVENT` | Verified on macOS 27.2.1. Probe symbols and behavior independently. | Registered, using the same AIO kqueue. |
 | `lio_listio(LIO_NOWAIT)` with group `SIGEV_KEVENT` | Verified on macOS 27.2.1. Batch path with one result per request after the group finishes. | Registered via `EVFILT_LIO`. Probe separately and verify partial admission before routing batches. |
 | POSIX AIO with `SIGEV_SIGNAL` | Available on older macOS. Proposed default-off process-signal reservation. | Registered. Observe a reserved signal through `EVFILT_SIGNAL` without a waiting thread. |
@@ -18,18 +22,15 @@ The filter number alone does not establish support. XNU executes the
 file requests on its AIO workers and publishes terminal status through
 the kernel interface.
 
-For the first slice, use positioned regular-file read/write and fsync.
-Refuse positioned writes to an append descriptor before submission. Keep
-the descriptor, buffer and stable `aiocb` alive until the terminal event,
-including after `aio_cancel`. Give the AIO queue fd in `sigev_signo`
-and the completion cookie in `sigev_value`. The kernel adds one-shot
-`EVFILT_AIO` registrations. Validate the cookie, `aiocb` identity,
-signed result and initialized byte count before releasing the slot.
-`kevent64` returns errno in `ext[0]` and the operation result in
-`ext[1]`, consuming the AIO result. The queue ABI is fixed at first use,
-so retain the primary's existing ABI by draining a separate AIO kqueue.
-See [AIO result delivery](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_aio.c#L2377-L2403)
-and [kqueue ABI selection](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_event.c#L7353-L7393).
+The first route ships as `DarwinPosixAio`: positioned reads and writes and
+`fsync` through `SIGEV_KEVENT` (see [quirks](quirks.md#kernel-aio)).
+Cancellation leaves an accepted request in flight until its normal event.
+It has only cross-target checks so far; the native macOS 26 run and the
+macOS 15 decline check are open in the
+[native kernel checklist](native-kernel-verification.md). Planned:
+`aio_readv` and `aio_writev` for the vectored direct kinds, grouped
+`lio_listio` submission, and the older-macOS signal fallback below.
+The other interfaces are evaluated, not planned.
 
 The signal fallback uses AIO's `SIGEV_SIGNAL`, including `SIGIO` if
 reserved. Descriptor readiness via `O_ASYNC` and `F_SETOWN` serves a
@@ -49,6 +50,8 @@ and [Apple's kqueue manual](https://developer.apple.com/library/archive/document
 
 ## Other public system interfaces
 
+Evaluated and not used:
+
 | Interface | File I/O semantics and fit |
 | --- | --- |
 | GCD `dispatch_io` | Asynchronous stream or random-access channels over a file descriptor. Regular-file I/O runs in libdispatch's worker path. A callback can publish a result and trigger `EVFILT_USER`, so it belongs in the registered group without a Charon waiting thread. Verify short I/O, cancellation, buffer ownership and bounded teardown before routing it. [libdispatch disk queue](https://github.com/apple-oss-distributions/libdispatch/blob/2361ffb78a76f7ee488cd052eb0bc5c767118bf9/src/io.c#L2139-L2228) |
@@ -66,7 +69,7 @@ Unprivileged probes on macOS 27.2.1, Darwin 27.2.0, XNU
 `13432.41.4`, arm64 exercised scalar and vectored file reads/writes,
 fsync, a short read, a nested kqueue, grouped list I/O and coalesced
 `SIGEV_SIGNAL` notifications. These establish mechanism feasibility.
-The Darwin backend still needs real-kernel tests for admission and
-cancellation races, errors and partial transfers, simultaneous engines,
-teardown, and macOS 15 or earlier fallback. Test both states of any
+`tests/kernel/kqueue/engine/kernel_aio.rs` covers admission, EOF,
+declines, cancellation, teardown and the macOS 15 decline; it still needs
+a native macOS 26 run, plus simultaneous engines. Test both states of any
 signal opt-in, including late notifications and reservation collisions.
