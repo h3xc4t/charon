@@ -59,11 +59,16 @@ impl Inline {
                     && matches!(target.registered, Some(registered) if registered.inline)
             }
             Request::MemCopy { copy } => copy.len() <= INLINE_COPY_MAX,
+            #[cfg(feature = "crypto")]
+            Request::Crypto(crypto) => crypto.fits_inline(),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => false,
             // The table's word: a command that cannot wait.
             Request::RawFcntl { may_block, .. } => !may_block && cfg!(unix),
             Request::Bind { .. }
             | Request::Listen { .. }
             | Request::Socket { setup: Some(_), .. } => true,
+            Request::SetOption { .. } => options::TYPED_TCP_SETUP,
             // No other Windows backend creates a socket.
             Request::Socket { setup: None, .. } => cfg!(windows),
             Request::LinkTimeout { .. }
@@ -238,7 +243,14 @@ impl Driver for Inline {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
-        coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
+        let crypto_ok = cfg!(feature = "crypto")
+            || !matches!(
+                kind,
+                SyscallOpKind::AeadEncrypt | SyscallOpKind::AeadDecrypt | SyscallOpKind::Hash
+            );
+        crypto_ok
+            && coverage::native(Backend::Inline, Os::CURRENT).contains(kind)
+            && (kind != SyscallOpKind::SetOption || options::TYPED_TCP_SETUP)
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
@@ -253,12 +265,30 @@ impl Driver for Inline {
             }
             Request::Read { target, buf, .. } | Request::Write { target, buf, .. } => (target, buf),
             Request::MemCopy { copy } => return self.copy(cookie, copy),
+            #[cfg(feature = "crypto")]
+            Request::Crypto(crypto) => {
+                if !crypto.fits_inline() {
+                    return Start::Declined;
+                }
+                self.ready.push_back(crypto.run(cookie));
+                return Start::Accepted;
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { .. } | Request::TlsRecv { .. } => return Start::Declined,
             #[cfg(unix)]
             Request::RawFcntl { target, may_block: false, .. } => {
                 let result = sys::os::perform_blocking(request, target.descriptor, &self.local);
                 self.ready.push_back(Event::new(cookie, result));
                 return Start::Accepted;
             }
+            #[cfg(any(target_os = "linux", kqueue, windows))]
+            Request::SetOption { target, option } => {
+                let result = options::set_option(target.descriptor, option).map(|()| 0);
+                self.ready.push_back(Event::new(cookie, result));
+                return Start::Accepted;
+            }
+            #[cfg(not(any(target_os = "linux", kqueue, windows)))]
+            Request::SetOption { .. } => return Start::Declined,
             Request::Bind { target, .. } | Request::Listen { target, .. } => {
                 return self.socket_call(cookie, request, target);
             }

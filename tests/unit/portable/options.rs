@@ -60,5 +60,6 @@ mod linux_sockets;
 #[path = "../unix/options.rs"]
 mod unix_platform;
 
+#[cfg(target_os = "linux")]
 #[path = "../linux/options.rs"]
 mod linux_platform;

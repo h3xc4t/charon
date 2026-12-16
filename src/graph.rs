@@ -174,19 +174,52 @@ pub enum Ownership {
     Observed,
 }
 
-/// Whether kernel TLS (kTLS) encrypts what is sent on a sequential
-/// descriptor: a property of that descriptor, set by the caller's
-/// `setsockopt(TCP_ULP, "tls")` and `TLS_TX`, never of the whole plan. The planner drops an
-/// `AeadEncrypt` before a send only where the send's descriptor node says
-/// [`Tx`](Self::Tx); a send with no descriptor node, or one on an
-/// [`Off`](Self::Off) descriptor, keeps its encryption.
+/// Whether kernel TLS (kTLS) protects TX, RX, or both directions on a
+/// sequential descriptor: a property of that descriptor, probed independently
+/// per direction on Linux (`SOL_TLS` `TLS_TX` / `TLS_RX`) and FreeBSD
+/// (`TCP_TXTLS_MODE` / `TCP_RXTLS_MODE`), never of the whole plan.
+///
+/// The planner drops an `AeadEncrypt` before a send only where the send's
+/// descriptor has TX kTLS ([`Tx`](Self::Tx) or [`TxRx`](Self::TxRx)), and
+/// drops an `AeadDecrypt` after a receive only where the receive's descriptor
+/// has RX kTLS ([`Rx`](Self::Rx) or [`TxRx`](Self::TxRx)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum KernelTls {
-    /// No kernel TLS: bytes sent go out as given.
+    /// No kernel TLS in either direction: bytes go out and arrive as given.
     #[default]
     Off,
-    /// Kernel TLS transmit is configured: the kernel encrypts what is sent.
+    /// Kernel TLS transmit is active; receive stays in user space.
     Tx,
+    /// Kernel TLS receive is active; transmit stays in user space.
+    Rx,
+    /// Kernel TLS is active in both transmit and receive directions.
+    TxRx,
+}
+
+impl KernelTls {
+    /// Builds a [`KernelTls`] state from independent TX and RX probe flags.
+    #[must_use]
+    pub const fn from_directions(tx: bool, rx: bool) -> Self {
+        match (tx, rx) {
+            (false, false) => Self::Off,
+            (true, false) => Self::Tx,
+            (false, true) => Self::Rx,
+            (true, true) => Self::TxRx,
+        }
+    }
+
+    /// Whether kernel TLS encrypts outbound records on this descriptor.
+    #[must_use]
+    pub const fn has_tx(self) -> bool {
+        matches!(self, Self::Tx | Self::TxRx)
+    }
+
+    /// Whether kernel TLS authenticates and decrypts inbound records on this
+    /// descriptor.
+    #[must_use]
+    pub const fn has_rx(self) -> bool {
+        matches!(self, Self::Rx | Self::TxRx)
+    }
 }
 
 impl Ownership {
@@ -231,6 +264,8 @@ flat_enum! {
         RecvSequential,
         /// Userspace AEAD encryption over a buffer.
         AeadEncrypt,
+        /// Userspace AEAD decryption and authentication over a buffer.
+        AeadDecrypt,
         /// Single CPU/SIMD buffer transform.
         CpuTransform,
         /// Kernel-space splice from a seekable source to a sequential sink.
@@ -294,6 +329,11 @@ pub enum NodeOp {
         /// Whether the caller receives the encrypted buffer back in `Done`.
         ownership: Ownership,
     },
+    /// Authenticate and decrypt a buffer with userspace AEAD ([`Port::Buffer`]).
+    AeadDecrypt {
+        /// Whether the caller receives the decrypted buffer back in `Done`.
+        ownership: Ownership,
+    },
     /// Run a CPU/SIMD buffer transform ([`Port::Buffer`]).
     CpuTransform {
         /// Which transform to run.
@@ -344,6 +384,7 @@ impl NodeOp {
             Self::SendSequential { .. } => NodeOpKind::SendSequential,
             Self::RecvSequential { .. } => NodeOpKind::RecvSequential,
             Self::AeadEncrypt { .. } => NodeOpKind::AeadEncrypt,
+            Self::AeadDecrypt { .. } => NodeOpKind::AeadDecrypt,
             Self::CpuTransform { .. } => NodeOpKind::CpuTransform,
             Self::Splice => NodeOpKind::Splice,
             Self::CopyFileRange => NodeOpKind::CopyFileRange,
@@ -367,6 +408,7 @@ impl NodeOp {
             | Self::ReadSeekable { .. }
             | Self::RecvSequential { .. }
             | Self::AeadEncrypt { .. }
+            | Self::AeadDecrypt { .. }
             | Self::CpuTransform { .. }
             | Self::FusedCpuTransform { .. } => Port::Buffer,
             Self::WriteSeekable { .. }
@@ -392,6 +434,7 @@ impl NodeOp {
             | Self::SendSequential { ownership }
             | Self::RecvSequential { ownership }
             | Self::AeadEncrypt { ownership }
+            | Self::AeadDecrypt { ownership }
             | Self::CpuTransform { ownership, .. }
             | Self::FusedCpuTransform { ownership, .. } => ownership.is_observed(),
             Self::SeekableSource
@@ -849,6 +892,26 @@ impl<'g> GraphBuilder<'g> {
         )
     }
 
+    /// Adds a userspace AEAD decryption and authentication node over `data`
+    /// (`BufferPort`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    pub fn aead_decrypt(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        ownership: Ownership,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_node(
+            NodeOp::AeadDecrypt { ownership },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
     /// Adds a CPU/SIMD buffer transform node over `data` (`BufferPort`).
     ///
     /// # Errors
@@ -1017,13 +1080,15 @@ impl Shape {
     #[doc = include_str!("../tests/doctest/examples/portable/graph/plan.md")]
     #[must_use]
     pub fn plan(&self, caps: &PlanCaps) -> PlannedGraph {
-        self.plan_for_engine(*caps, u64::MAX, u64::MAX, u64::MAX)
+        self.plan_for_engine(*caps, u64::MAX, u64::MAX, u64::MAX, KtlsMask::NONE)
     }
 
     /// Rewrites this graph for an engine submission whose active backends
     /// match `caps`, whose pipe / splice-capable endpoints are given by
-    /// `pipe_nodes` and `splice_peers` bit masks, and whose contiguous same-target
-    /// read/write predecessor links are indicated by `vectored_cont`.
+    /// `pipe_nodes` and `splice_peers` bit masks, whose contiguous same-target
+    /// read/write predecessor links are indicated by `vectored_cont`, and
+    /// whose registered descriptors with active kTLS TX / RX directions are
+    /// marked in `ktls`.
     #[must_use]
     pub(crate) fn plan_for_engine(
         &self,
@@ -1031,6 +1096,7 @@ impl Shape {
         pipe_nodes: u64,
         splice_peers: u64,
         vectored_cont: u64,
+        ktls: KtlsMask,
     ) -> PlannedGraph {
         let mask = SpliceMask { pipes: pipe_nodes, peers: splice_peers };
         let planned = plan_bounded::<MAX_NODES, MAX_EDGES>(
@@ -1039,6 +1105,7 @@ impl Shape {
             caps,
             mask,
             vectored_cont,
+            ktls,
         );
         let mut nodes = heapless::Vec::new();
         nodes.extend_from_slice(planned.nodes.as_slice()).ok();
@@ -1103,6 +1170,41 @@ pub enum GraphOp<'e, S: KernelSource> {
         /// Index of the producer node providing the intermediate buffer.
         source: u16,
     },
+    /// Protects one TLS 1.3 record in software unless fused with a kTLS TX
+    /// [`SendSequential`](Self::SendSequential).
+    #[cfg(feature = "crypto")]
+    TlsEncrypt {
+        /// Plaintext source: either a caller-owned buffer or an intermediate
+        /// handoff producer node index.
+        input: TlsEncryptInput<S>,
+        /// Directional TLS 1.3 software cipher used when kTLS TX is inactive.
+        cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
+        /// Record content type (`ApplicationData`, `Alert`, `Handshake`, ...).
+        content_type: crate::net::TlsContentType,
+    },
+    /// Authenticates and decrypts one TLS 1.3 record from an intermediate
+    /// [`RecvSequential`](Self::RecvSequential) into `out`, unless fused with
+    /// a kTLS RX receive.
+    #[cfg(feature = "crypto")]
+    TlsDecrypt {
+        /// Index of the producer node receiving the TLS wire record.
+        source: u16,
+        /// Directional TLS 1.3 software cipher used when kTLS RX is inactive.
+        cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
+        /// Caller-owned plaintext output buffer returned in `Done::TlsRecord`.
+        out: IoBuf<S, Unsubmitted>,
+    },
+}
+
+/// Plaintext input to a graph TLS 1.3 encryption stage.
+#[cfg(feature = "crypto")]
+#[derive(Debug)]
+pub enum TlsEncryptInput<S: KernelSource> {
+    /// Caller-owned plaintext buffer returned in `Done::Buffer` after the
+    /// encrypt stage (or its fused kTLS TX send) finishes.
+    Buf(IoBuf<S, Unsubmitted>),
+    /// Graph-owned intermediate buffer produced by an upstream node.
+    Handoff(u16),
 }
 
 impl<'e, S: KernelSource> GraphOp<'e, S> {
@@ -1114,6 +1216,10 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
             Self::RecvSequential { .. } | Self::StreamItem { .. } => SyscallOpKind::Recv,
             Self::WriteSeekable { .. } => SyscallOpKind::Write,
             Self::SendSequential { .. } => SyscallOpKind::Send,
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt { .. } => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::TlsDecrypt { .. } => SyscallOpKind::AeadDecrypt,
         }
     }
 
@@ -1121,6 +1227,8 @@ impl<'e, S: KernelSource> GraphOp<'e, S> {
     pub(crate) const fn registrations(&self) -> [Option<ResourceId<'e>>; 2] {
         match self {
             Self::StreamItem { .. } | Self::ReadOpened { .. } => [None, None],
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt { .. } | Self::TlsDecrypt { .. } => [None, None],
             Self::Syscall(op) => op.registrations(),
             Self::ReadSeekable { file, .. } | Self::WriteSeekable { file, .. } => {
                 [Some(file.id()), None]
@@ -1197,6 +1305,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     /// exceed [`MAX_EDGES`], and with [`ErrorKind::InvalidInput`] for a
     /// [`LinkTimeout`](SyscallOp::LinkTimeout), which bounds the one
     /// operation before it in a chain and has none in a graph.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn add(
         &mut self,
         op: SyscallOp<'e, 'static, S>,
@@ -1205,6 +1317,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         self.add_syscall(op, after)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn add_syscall<P: PortKind>(
         &mut self,
         op: SyscallOp<'e, 'static, S>,
@@ -1237,6 +1353,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     ///
     /// As for [`Self::add`]. Graph admission requires exactly one open and
     /// one read for this handoff.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn open_seekable(
         &mut self,
         dir: Option<DirectoryDescriptor<'e, 'static>>,
@@ -1448,6 +1568,113 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
             ],
             after,
         )
+    }
+
+    /// Protects one TLS 1.3 record from caller-owned `buf` into an intermediate
+    /// buffer (`BufferPort`), or fuses into a kTLS TX send when the downstream
+    /// [`send_sequential`](Self::send_sequential) targets a socket with TX kTLS
+    /// enabled.
+    ///
+    /// The buffer is returned in [`Done::Buffer`](crate::op::Done::Buffer)
+    /// once this node (or its fused kTLS TX send) completes.
+    ///
+    /// # Errors
+    ///
+    /// Hands back `buf` if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    #[cfg(feature = "crypto")]
+    pub fn tls_encrypt_buf(
+        &mut self,
+        buf: IoBuf<S, Unsubmitted>,
+        cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
+        content_type: crate::net::TlsContentType,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, (Error, IoBuf<S, Unsubmitted>)> {
+        let dst = match self.shape.check(&[], after) {
+            Ok(dst) => dst,
+            Err(error) => return Err((error, buf)),
+        };
+        if self.ops.is_full() {
+            return Err((Error::new(ErrorKind::Busy), buf));
+        }
+        self.ops
+            .push(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), cipher, content_type })
+            .ok();
+        Ok(self.shape.commit(
+            dst,
+            NodeOp::AeadEncrypt { ownership: Ownership::Intermediate },
+            Port::Buffer,
+            &[],
+            after,
+        ))
+    }
+
+    /// Protects one TLS 1.3 record from an upstream intermediate buffer `data`
+    /// (`BufferPort`), or fuses into a kTLS TX send when the downstream
+    /// [`send_sequential`](Self::send_sequential) targets a socket with TX kTLS
+    /// enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Busy`] if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    #[cfg(feature = "crypto")]
+    pub fn tls_encrypt_handoff(
+        &mut self,
+        data: NodeId<'g, BufferPort>,
+        cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
+        content_type: crate::net::TlsContentType,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, BufferPort>, Error> {
+        self.push_handoff(
+            NodeOp::AeadEncrypt { ownership: Ownership::Intermediate },
+            GraphOp::TlsEncrypt {
+                input: TlsEncryptInput::Handoff(data.index),
+                cipher,
+                content_type,
+            },
+            &[(data.index, Port::Buffer, EdgeKind::DataHandoff)],
+            after,
+        )
+    }
+
+    /// Authenticates and decrypts one TLS 1.3 record received by `wire` into
+    /// caller-owned `out`, or fuses into a kTLS RX receive when `wire` is a
+    /// [`recv_sequential`](Self::recv_sequential) on a socket with RX kTLS
+    /// enabled.
+    ///
+    /// Completes with [`Done::TlsRecord`](crate::op::Done::TlsRecord). On
+    /// authentication failure `out` never exposes unauthenticated plaintext
+    /// and downstream dependents are cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Hands back `out` if adding the node or its edges would exceed
+    /// [`MAX_NODES`] or [`MAX_EDGES`].
+    #[cfg(feature = "crypto")]
+    pub fn tls_decrypt(
+        &mut self,
+        wire: NodeId<'g, BufferPort>,
+        cipher: alloc::sync::Arc<crate::crypto::TlsRecordCipher>,
+        out: IoBuf<S, Unsubmitted>,
+        after: &[NodeId<'g, NoData>],
+    ) -> Result<NodeId<'g, NoData>, (Error, IoBuf<S, Unsubmitted>)> {
+        let edges = [(wire.index, Port::Buffer, EdgeKind::DataHandoff)];
+        let dst = match self.shape.check(&edges, after) {
+            Ok(dst) => dst,
+            Err(error) => return Err((error, out)),
+        };
+        if self.ops.is_full() {
+            return Err((Error::new(ErrorKind::Busy), out));
+        }
+        self.ops.push(GraphOp::TlsDecrypt { source: wire.index, cipher, out }).ok();
+        Ok(self.shape.commit(
+            dst,
+            NodeOp::AeadDecrypt { ownership: Ownership::Observed },
+            Port::Buffer,
+            &edges,
+            after,
+        ))
     }
 }
 
@@ -1885,12 +2112,23 @@ impl SpliceMask {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KtlsMask {
+    pub(crate) tx: u64,
+    pub(crate) rx: u64,
+}
+
+impl KtlsMask {
+    pub(crate) const NONE: Self = Self { tx: 0, rx: 0 };
+}
+
 fn plan_bounded<const N: usize, const E: usize>(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
     caps: PlanCaps,
     mask: SpliceMask,
     vectored_cont: u64,
+    ktls: KtlsMask,
 ) -> BoundedPlan<N, E> {
     if nodes.is_empty() {
         return BoundedPlan {
@@ -1901,7 +2139,7 @@ fn plan_bounded<const N: usize, const E: usize>(
     }
 
     let stats = EdgeStats::<N>::collect::<E>(nodes, edges);
-    let plan_state = lower_nodes::<N>(nodes, &stats, caps, mask, vectored_cont);
+    let plan_state = lower_nodes::<N>(nodes, &stats, caps, mask, vectored_cont, ktls);
     let planned_edges = remap_edges::<N, E>(edges, &plan_state.orig_to_planned);
 
     BoundedPlan {
@@ -1919,6 +2157,7 @@ fn lower_nodes<const N: usize>(
     caps: PlanCaps,
     mask: SpliceMask,
     vectored_cont: u64,
+    ktls: KtlsMask,
 ) -> PlanPassState<N> {
     let mut defer_from: [Option<(u16, NodeOp)>; N] = [None; N];
     let mut vectored_skip = [false; N];
@@ -1962,7 +2201,7 @@ fn lower_nodes<const N: usize>(
             continue;
         }
         if let Some((consumer_u16, fused_op)) =
-            try_defer_forward(nodes, i, node.op, stats, &defer_from, caps, mask)
+            try_defer_forward(nodes, i, node.op, stats, &defer_from, caps, mask, ktls)
             && let Some(slot) = defer_from.get_mut(usize::from(consumer_u16))
         {
             *slot = Some((i_u16, fused_op));
@@ -2006,6 +2245,7 @@ const fn vectored_merged_op(op: NodeOp, caps: PlanCaps) -> Option<(SyscallOpKind
         | NodeOp::SendSequential { .. }
         | NodeOp::RecvSequential { .. }
         | NodeOp::AeadEncrypt { .. }
+        | NodeOp::AeadDecrypt { .. }
         | NodeOp::CpuTransform { .. }
         | NodeOp::Splice
         | NodeOp::CopyFileRange
@@ -2048,6 +2288,7 @@ fn vectored_next<const N: usize>(
         | NodeOp::SendSequential { .. }
         | NodeOp::RecvSequential { .. }
         | NodeOp::AeadEncrypt { .. }
+        | NodeOp::AeadDecrypt { .. }
         | NodeOp::CpuTransform { .. }
         | NodeOp::Splice
         | NodeOp::CopyFileRange
@@ -2127,6 +2368,7 @@ fn try_emit_vectored<const N: usize>(
 
 /// Checks whether node `i` can fuse into its unique buffer consumer `v`,
 /// deferring emission until `v` is visited.
+#[expect(clippy::too_many_arguments, reason = "bounded topological rewrite check")]
 fn try_defer_forward<const N: usize>(
     nodes: &[GraphNode],
     i: usize,
@@ -2135,6 +2377,7 @@ fn try_defer_forward<const N: usize>(
     defer_from: &[Option<(u16, NodeOp)>],
     caps: PlanCaps,
     mask: SpliceMask,
+    ktls: KtlsMask,
 ) -> Option<(u16, NodeOp)> {
     if stats.defer_blocked.get(i).copied().unwrap_or(true) {
         return None;
@@ -2154,9 +2397,13 @@ fn try_defer_forward<const N: usize>(
         return None;
     }
     let consumer_op = nodes.get(consumer)?.op;
-    let sink = stats.seq_in_tls.get(consumer).copied().unwrap_or(KernelTls::Off);
+    let tx_ok = stats.seq_in_tls.get(consumer).copied().unwrap_or(KernelTls::Off).has_tx()
+        || (ktls.tx & steps::bit(consumer)) != 0;
+    let rx_ok = stats.seq_in_tls.get(i).copied().unwrap_or(KernelTls::Off).has_rx()
+        || (ktls.rx & steps::bit(i)) != 0;
+    let tls_pair = KernelTls::from_directions(tx_ok, rx_ok);
     let splice_ok = mask.allows(i, consumer);
-    let fused_op = match_rewrite(op_i, consumer_op, caps, sink, splice_ok)?;
+    let fused_op = match_rewrite(op_i, consumer_op, caps, tls_pair, splice_ok)?;
     Some((consumer_u16, fused_op))
 }
 
@@ -2190,19 +2437,22 @@ pub struct PlanCaps {
 enum RequiredCap {
     Splice,
     CopyFileRange,
-    /// The consumer's own descriptor encrypts with kernel TLS.
+    /// The consumer's own descriptor encrypts with kernel TLS (TX).
     KtlsTxSink,
+    /// The producer's own descriptor decrypts with kernel TLS (RX).
+    KtlsRxSource,
     CpuBound,
 }
 
 impl RequiredCap {
-    /// `sink` is the kernel TLS state of the consumer's descriptor node
-    /// ([`EdgeStats::seq_in_tls`]).
-    const fn is_available(self, caps: PlanCaps, sink: KernelTls, splice_ok: bool) -> bool {
+    /// `tls` carries the consumer's TX kTLS state and the producer's RX kTLS
+    /// state independently.
+    const fn is_available(self, caps: PlanCaps, tls: KernelTls, splice_ok: bool) -> bool {
         match self {
             Self::Splice => caps.has_splice && splice_ok,
             Self::CopyFileRange => caps.has_copy_file_range,
-            Self::KtlsTxSink => matches!(sink, KernelTls::Tx),
+            Self::KtlsTxSink => tls.has_tx(),
+            Self::KtlsRxSource => tls.has_rx(),
             Self::CpuBound => caps.cpu_bound,
         }
     }
@@ -2213,13 +2463,14 @@ enum FusedOpKind {
     Splice,
     CopyFileRange,
     SendSequential,
+    RecvSequential,
     FusedCpuTransform,
 }
 
 impl FusedOpKind {
     const fn preserves_buffer_output(self) -> bool {
         match self {
-            Self::FusedCpuTransform => true,
+            Self::FusedCpuTransform | Self::RecvSequential => true,
             Self::Splice | Self::CopyFileRange | Self::SendSequential => false,
         }
     }
@@ -2235,7 +2486,7 @@ struct RewriteRule {
 }
 
 /// `const` rewrite rule table applied in one topological pass (`0..nodes.len()`).
-const REWRITE_RULES: [RewriteRule; 6] = [
+const REWRITE_RULES: [RewriteRule; 7] = [
     RewriteRule {
         producer: NodeOpKind::ReadSeekable,
         consumer: NodeOpKind::SendSequential,
@@ -2270,6 +2521,13 @@ const REWRITE_RULES: [RewriteRule; 6] = [
         cap: RequiredCap::KtlsTxSink,
         allow_observed_consumer: false,
         fused: FusedOpKind::SendSequential,
+    },
+    RewriteRule {
+        producer: NodeOpKind::RecvSequential,
+        consumer: NodeOpKind::AeadDecrypt,
+        cap: RequiredCap::KtlsRxSource,
+        allow_observed_consumer: true,
+        fused: FusedOpKind::RecvSequential,
     },
     RewriteRule {
         producer: NodeOpKind::CpuTransform,
@@ -2344,6 +2602,28 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
             | NodeOp::WriteSeekable { .. }
             | NodeOp::RecvSequential { .. }
             | NodeOp::AeadEncrypt { .. }
+            | NodeOp::AeadDecrypt { .. }
+            | NodeOp::CpuTransform { .. }
+            | NodeOp::Splice
+            | NodeOp::CopyFileRange
+            | NodeOp::FusedCpuTransform { .. }
+            | NodeOp::Readv
+            | NodeOp::Writev
+            | NodeOp::ReadvDirect
+            | NodeOp::WritevDirect
+            | NodeOp::Barrier
+            | NodeOp::Syscall(_) => None,
+        },
+        FusedOpKind::RecvSequential => match consumer {
+            NodeOp::AeadDecrypt { ownership } => Some(NodeOp::RecvSequential { ownership }),
+            NodeOp::SeekableSource
+            | NodeOp::SequentialSource { .. }
+            | NodeOp::BufferSource { .. }
+            | NodeOp::ReadSeekable { .. }
+            | NodeOp::WriteSeekable { .. }
+            | NodeOp::SendSequential { .. }
+            | NodeOp::RecvSequential { .. }
+            | NodeOp::AeadEncrypt { .. }
             | NodeOp::CpuTransform { .. }
             | NodeOp::Splice
             | NodeOp::CopyFileRange
@@ -2369,6 +2649,7 @@ const fn build_fused_op(fused: FusedOpKind, producer: NodeOp, consumer: NodeOp) 
                 | NodeOp::SendSequential { .. }
                 | NodeOp::RecvSequential { .. }
                 | NodeOp::AeadEncrypt { .. }
+                | NodeOp::AeadDecrypt { .. }
                 | NodeOp::CpuTransform { .. }
                 | NodeOp::Splice
                 | NodeOp::CopyFileRange
@@ -2423,7 +2704,8 @@ impl<const N: usize> EdgeStats<N> {
         let mut buf_in_count = [0_u16; N];
         let mut defer_blocked = [false; N];
         let mut seq_in_any = [false; N];
-        let mut seq_in_plain = [false; N];
+        let mut seq_in_no_tx = [false; N];
+        let mut seq_in_no_rx = [false; N];
         let mut total_out = [0_u16; N];
         let mut total_in = [0_u16; N];
         let mut sole_out_dep = [None; N];
@@ -2447,16 +2729,19 @@ impl<const N: usize> EdgeStats<N> {
                 linear_dep,
             );
             if edge.port == Port::Sequential
-                && let (Some(any), Some(plain)) = (
+                && let (Some(any), Some(no_tx), Some(no_rx)) = (
                     seq_in_any.get_mut(usize::from(edge.dst)),
-                    seq_in_plain.get_mut(usize::from(edge.dst)),
+                    seq_in_no_tx.get_mut(usize::from(edge.dst)),
+                    seq_in_no_rx.get_mut(usize::from(edge.dst)),
                 )
             {
                 *any = true;
-                *plain |= !matches!(
-                    nodes.get(usize::from(edge.src)).map(|node| node.op),
-                    Some(NodeOp::SequentialSource { tls: KernelTls::Tx })
-                );
+                let src_tls = match nodes.get(usize::from(edge.src)).map(|node| node.op) {
+                    Some(NodeOp::SequentialSource { tls }) => tls,
+                    _ => KernelTls::Off,
+                };
+                *no_tx |= !src_tls.has_tx();
+                *no_rx |= !src_tls.has_rx();
             }
             if edge.port != Port::Buffer {
                 continue;
@@ -2492,8 +2777,12 @@ impl<const N: usize> EdgeStats<N> {
 
         let seq_in_tls = core::array::from_fn(|i| {
             let any = seq_in_any.get(i).copied().unwrap_or(false);
-            let plain = seq_in_plain.get(i).copied().unwrap_or(true);
-            if any && !plain { KernelTls::Tx } else { KernelTls::Off }
+            if !any {
+                return KernelTls::Off;
+            }
+            let no_tx = seq_in_no_tx.get(i).copied().unwrap_or(true);
+            let no_rx = seq_in_no_rx.get(i).copied().unwrap_or(true);
+            KernelTls::from_directions(!no_tx, !no_rx)
         });
         Self {
             buf_out_count,

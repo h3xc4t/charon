@@ -41,8 +41,8 @@ impl CompletionCookie {
 
     /// A driver-internal cookie with the given tag.
     #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(dead_code, reason = "only io_uring and epoll issue internal operations")
+        not(any(target_os = "linux", windows, test)),
+        expect(dead_code, reason = "only io_uring, epoll and IoRing issue internal operations")
     )]
     pub(crate) const fn internal(tag: u8) -> Self {
         Self::DEFAULT.with_kind_index(tag).with_slab(Self::INTERNAL_SLAB)

@@ -40,6 +40,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
+use core::task::Poll;
 use core::time::Duration;
 use portable_atomic::{AtomicBool, Ordering};
 use std::thread::{self, Scope};
@@ -48,21 +49,34 @@ use std::time::Instant;
 use arbitrary_int::u24;
 use crossbeam_channel::{Receiver, Sender};
 
+#[cfg(feature = "crypto")]
+use zeroize::Zeroize as _;
+
 use crate::backend::{Backend, BackendMask, TRANSFER_ROUTES, candidates};
 use crate::bounce::{self, BounceAction, BounceSource, BounceStage};
+#[cfg(feature = "crypto")]
+use crate::buf::CpuView;
 use crate::buf::{Heap, IoBuf, KernelSource, OpaqueSource, Protection};
 use crate::caps::HardwareCaps;
 use crate::cookie::CompletionCookie;
+#[cfg(feature = "crypto")]
+use crate::cpu::CryptoRequest;
 use crate::cpu::{CpuPool, MemCopy};
+#[cfg(feature = "crypto")]
+use crate::crypto::{TLS_MAX_PLAINTEXT_LEN, TLS_RECORD_OVERHEAD, TlsTrafficKey};
 use crate::error::{Error, ErrorKind};
+#[cfg(feature = "crypto")]
+use crate::graph::TlsEncryptInput;
 use crate::graph::repeat::{self, Need, Repeat, StreamEnd};
 use crate::graph::steps::{self, Ending, Progress, Step};
 use crate::graph::{
-    FusedRole, GraphOp, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp, OpGraph, OutcomeTarget,
-    PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId, RepeatTicket,
-    VectoredLinks, map_fused_outcome,
+    FusedRole, GraphOp, KernelTls, KtlsMask, MAX_EDGES, MAX_NODES, MAX_REPEAT_IN_FLIGHT, NodeOp,
+    OpGraph, OutcomeTarget, PlanCaps, PlannedGraph, RepeatEnd, RepeatEvent, RepeatGraph, RepeatId,
+    RepeatTicket, VectoredLinks, map_fused_outcome,
 };
 use crate::inline::Inline;
+#[cfg(feature = "crypto")]
+use crate::net::{TlsContentType, TlsDirection};
 use crate::num::usize_from;
 use crate::op::{
     Advice, BorrowedDescriptor, CancelEffect, Completion, DirectoryDescriptor, Disposition, Done,
@@ -85,6 +99,7 @@ use crate::stream::{
 };
 use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
+use crate::sys::secondary::{Drivers, RegistrationNamespace};
 use crate::sys::{
     Attachment, Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary,
     RawBuf, RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead,
@@ -394,6 +409,7 @@ enum Held<S: KernelSource, P: Phase> {
     RecvMsg(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
     SendZeroCopy(IoBuf<S, InFlight<P>>),
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, InFlight<P>>, MAX_IOV>),
+    RecvZeroCopy(IoBuf<S, InFlight<P>>),
     #[cfg(unix)]
     SendHandles(crate::op::HandleList),
     #[cfg(windows)]
@@ -407,6 +423,7 @@ enum Held<S: KernelSource, P: Phase> {
     Connect(Option<ConnectSetup>),
     Bind,
     Listen,
+    SetOption,
     Shutdown,
     WatchVnode,
     OpenAt {
@@ -466,6 +483,36 @@ enum Held<S: KernelSource, P: Phase> {
     FusedSplice {
         partner: CompletionCookie,
     },
+    #[cfg(feature = "crypto")]
+    AeadSeal {
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    AeadOpen {
+        src: IoBuf<S, InFlight<P>>,
+        dst: IoBuf<S, InFlight<P>>,
+    },
+    #[cfg(feature = "crypto")]
+    Hash(IoBuf<S, InFlight<P>>),
+    /// Unfused graph TLS 1.3 record encryption (owns caller buffer when input is `Buf`).
+    #[cfg(feature = "crypto")]
+    TlsEncrypt(Option<IoBuf<S, InFlight<P>>>),
+    /// Unfused graph TLS 1.3 record decryption.
+    #[cfg(feature = "crypto")]
+    TlsDecrypt(IoBuf<S, InFlight<P>>),
+    /// Fused `TlsEncrypt -> SendSequential` lowered to kTLS TX `sendmsg`.
+    #[cfg(feature = "crypto")]
+    FusedTlsSend {
+        buf: Option<IoBuf<S, InFlight<P>>>,
+        partner: CompletionCookie,
+    },
+    /// Fused `RecvSequential -> TlsDecrypt` lowered to kTLS RX `recvmsg`.
+    #[cfg(feature = "crypto")]
+    FusedTlsRecv {
+        out: IoBuf<S, InFlight<P>>,
+        partner: CompletionCookie,
+    },
     MemAdvise {
         buf: IoBuf<S, InFlight<P>>,
         advice: Advice,
@@ -517,6 +564,7 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::SendMsgZeroCopy { bufs, .. } => {
                 Self::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::submit).collect())
             }
+            SyscallOp::RecvZeroCopy { buf, .. } => Self::RecvZeroCopy(buf.submit()),
             #[cfg(any(unix, windows))]
             SyscallOp::SendHandles { handles, .. } => Self::SendHandles(handles),
             #[cfg(unix)]
@@ -531,6 +579,7 @@ impl<S: KernelSource> Held<S, Running> {
             }
             SyscallOp::Bind { .. } => Self::Bind,
             SyscallOp::Listen { .. } => Self::Listen,
+            SyscallOp::SetOption { .. } => Self::SetOption,
             SyscallOp::Shutdown { .. } => Self::Shutdown,
             SyscallOp::WatchVnode { .. } => Self::WatchVnode,
             SyscallOp::OpenAt { path, disposition, .. } => Self::OpenAt { path, disposition },
@@ -559,6 +608,16 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::LinkTimeout { .. } => Self::LinkTimeout,
             SyscallOp::SignalWait { buf } => Self::SignalWait(buf),
             SyscallOp::ResolveDns { host, buf, .. } => Self::ResolveDns { host, buf },
+            #[cfg(feature = "crypto")]
+            SyscallOp::AeadSeal { src, dst, .. } => {
+                Self::AeadSeal { src: src.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::AeadOpen { src, dst, .. } => {
+                Self::AeadOpen { src: src.submit(), dst: dst.submit() }
+            }
+            #[cfg(feature = "crypto")]
+            SyscallOp::Hash { buf, .. } => Self::Hash(buf.submit()),
         }
     }
 
@@ -604,6 +663,10 @@ impl<S: KernelSource> Held<S, Running> {
             op @ (SyscallOp::SendHandles { .. } | SyscallOp::RecvHandles { .. }) => {
                 Self::submit(op)
             }
+            #[cfg(feature = "crypto")]
+            op @ (SyscallOp::AeadSeal { .. }
+            | SyscallOp::AeadOpen { .. }
+            | SyscallOp::Hash { .. }) => Self::submit(op),
             other @ (SyscallOp::Read { .. }
             | SyscallOp::Write { .. }
             | SyscallOp::ReadDirect { .. }
@@ -614,12 +677,14 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::RecvMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::SendMsgZeroCopy { .. }
+            | SyscallOp::RecvZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
@@ -675,6 +740,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::SendMsgZeroCopy(bufs) => {
                 Held::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::cancel).collect())
             }
+            Self::RecvZeroCopy(buf) => Held::RecvZeroCopy(buf.cancel()),
             #[cfg(any(unix, windows))]
             Self::SendHandles(handles) => Held::SendHandles(handles),
             #[cfg(any(unix, windows))]
@@ -684,6 +750,7 @@ impl<S: KernelSource> Held<S, Running> {
             Self::Connect(setup) => Held::Connect(setup),
             Self::Bind => Held::Bind,
             Self::Listen => Held::Listen,
+            Self::SetOption => Held::SetOption,
             Self::Shutdown => Held::Shutdown,
             Self::WatchVnode => Held::WatchVnode,
             Self::OpenAt { path, disposition } => Held::OpenAt { path, disposition },
@@ -715,6 +782,24 @@ impl<S: KernelSource> Held<S, Running> {
             Self::HandoffSend => Held::HandoffSend,
             Self::FusedCopyFileRange { partner } => Held::FusedCopyFileRange { partner },
             Self::FusedSplice { partner } => Held::FusedSplice { partner },
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { src, dst } => Held::AeadSeal { src: src.cancel(), dst: dst.cancel() },
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { src, dst } => Held::AeadOpen { src: src.cancel(), dst: dst.cancel() },
+            #[cfg(feature = "crypto")]
+            Self::Hash(buf) => Held::Hash(buf.cancel()),
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(buf) => Held::TlsEncrypt(buf.map(IoBuf::cancel)),
+            #[cfg(feature = "crypto")]
+            Self::TlsDecrypt(out) => Held::TlsDecrypt(out.cancel()),
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { buf, partner } => {
+                Held::FusedTlsSend { buf: buf.map(IoBuf::cancel), partner }
+            }
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { out, partner } => {
+                Held::FusedTlsRecv { out: out.cancel(), partner }
+            }
             Self::MemAdvise { buf, advice } => Held::MemAdvise { buf: buf.cancel(), advice },
             Self::VmCommit(range) => Held::VmCommit(range),
             Self::VmDecommit(range) => Held::VmDecommit(range),
@@ -737,6 +822,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => None,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => None,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => None,
             Self::VmCommit(range) => Some((range, Change::Commit)),
             Self::VmDecommit(range) => Some((range, Change::Decommit)),
             Self::MemMap(range) => Some((range, Change::Map)),
@@ -755,11 +848,13 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -811,6 +906,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::RecvMsg(_) => SyscallOpKind::RecvMsg,
             Self::SendZeroCopy(_) => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy(_) => SyscallOpKind::SendMsgZeroCopy,
+            Self::RecvZeroCopy(_) => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
             Self::SendHandles(_) => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
@@ -820,6 +916,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => SyscallOpKind::Connect,
             Self::Bind => SyscallOpKind::Bind,
             Self::Listen => SyscallOpKind::Listen,
+            Self::SetOption => SyscallOpKind::SetOption,
             Self::Shutdown => SyscallOpKind::Shutdown,
             Self::WatchVnode => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -838,6 +935,16 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Splice | Self::FusedSplice { .. } => SyscallOpKind::Splice,
             Self::Tee => SyscallOpKind::Tee,
             Self::CopyFileRange | Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::TlsEncrypt(_) => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { .. } | Self::TlsDecrypt(_) => SyscallOpKind::AeadDecrypt,
+            #[cfg(feature = "crypto")]
+            Self::Hash(_) => SyscallOpKind::Hash,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { .. } => SyscallOpKind::RecvMsg,
             Self::TransferIn(_)
             | Self::TransferOut(_)
             | Self::TransferCopy { .. }
@@ -863,6 +970,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => false,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => false,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => false,
             Self::Socket | Self::Accept { .. } | Self::OpenAt { .. } => true,
             Self::Read(_)
             | Self::Write(_)
@@ -878,9 +993,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Connect(_)
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Close(_)
@@ -930,6 +1047,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => FailureEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => FailureEffect::NoEffect,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => FailureEffect::NoEffect,
             // As for the operation it lowered to.
             Self::Transfer(SyscallOpKind::CopyFileRange) => FailureEffect::Uncertain,
             Self::TransferIn(_)
@@ -956,10 +1081,12 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::Statx { .. }
@@ -1024,6 +1151,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::SendHandles(_) | Self::RecvHandles(_) => CancelEffect::NoEffect,
             #[cfg(all(windows, charon_hazmat))]
             Self::DeviceIoControl(_) => CancelEffect::NoEffect,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. }
+            | Self::AeadOpen { .. }
+            | Self::Hash(_)
+            | Self::TlsEncrypt(_)
+            | Self::TlsDecrypt(_)
+            | Self::FusedTlsSend { .. }
+            | Self::FusedTlsRecv { .. } => CancelEffect::NoEffect,
             // The driver may have acted on a cancelled command.
             Self::Connect(_) | Self::RawUringCmd(_) => CancelEffect::Uncertain,
             Self::Read(_)
@@ -1040,10 +1175,12 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::RecvMsg(_)
             | Self::SendZeroCopy(_)
             | Self::SendMsgZeroCopy(_)
+            | Self::RecvZeroCopy(_)
             | Self::Socket
             | Self::Accept { .. }
             | Self::Bind
             | Self::Listen
+            | Self::SetOption
             | Self::Shutdown
             | Self::WatchVnode
             | Self::OpenAt { .. }
@@ -1150,6 +1287,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                     bufs.into_iter().map(|buf| unsafe { buf.complete() }).collect(),
                 )
             }
+            Self::RecvZeroCopy(buf) => {
+                let len = usize_from(transferred);
+                // SAFETY: forwarded from the caller; the driver wrote `transferred` bytes.
+                Done::RecvZeroCopy(unsafe { buf.complete_with_len(len) })
+            }
             #[cfg(any(unix, windows))]
             Self::SendHandles(handles) => Done::SendHandles(handles),
             #[cfg(any(unix, windows))]
@@ -1164,6 +1306,7 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::Connect(_) => Done::Connect,
             Self::Bind => Done::Bind,
             Self::Listen => Done::Listen,
+            Self::SetOption => Done::SetOption,
             Self::Shutdown => Done::Shutdown,
             // Failures and cancellations move nothing; a delivery never is empty.
             Self::WatchVnode => Done::WatchVnode(
@@ -1228,6 +1371,51 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::HandoffSend
             | Self::FusedCopyFileRange { .. }
             | Self::FusedSplice { .. } => Done::Handoff,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { src, dst } | Self::AeadOpen { src, dst } => Done::Aead {
+                // SAFETY: forwarded from the caller.
+                src: unsafe { src.complete() },
+                // SAFETY: forwarded from the caller; on error `transferred == 0`
+                // and `aead_open` already wiped `dst`.
+                dst: unsafe { dst.complete_with_len(usize_from(transferred)) },
+            },
+            #[cfg(feature = "crypto")]
+            Self::Hash(buf) => Done::Hash {
+                // SAFETY: forwarded from the caller.
+                buf: unsafe { buf.complete() },
+                digest: None,
+            },
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(Some(buf)) | Self::FusedTlsSend { buf: Some(buf), .. } => {
+                // SAFETY: forwarded from the caller.
+                Done::Buffer(unsafe { buf.complete() })
+            }
+            #[cfg(feature = "crypto")]
+            Self::TlsEncrypt(None) | Self::FusedTlsSend { buf: None, .. } => Done::Handoff,
+            #[cfg(feature = "crypto")]
+            Self::TlsDecrypt(out) => Done::TlsRecord {
+                // SAFETY: forwarded from the caller; `TlsRecordCipher::open_record`
+                // never touches `out` on authentication failure (`transferred == 0`).
+                buf: unsafe { out.complete_with_len(usize_from(transferred)) },
+                content_type: None,
+            },
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { out, .. } => {
+                if !matches!(outcome, TerminalOutcome::Completed(_))
+                    && matches!(out.cpu_view(), CpuView::ReadWrite)
+                {
+                    let (ptr, cap, _) = out.raw_parts();
+                    // SAFETY: backend finished with `out`, which allows
+                    // exclusive CPU writes across `cap` bytes and has at least
+                    // `initialized_len()` leading bytes initialised.
+                    unsafe { zeroize_uninit_buf(ptr, cap, out.initialized_len()) };
+                }
+                Done::TlsRecord {
+                    // SAFETY: forwarded from the caller.
+                    buf: unsafe { out.complete_with_len(usize_from(transferred)) },
+                    content_type: None,
+                }
+            }
             // SAFETY: forwarded from the caller.
             Self::MemAdvise { buf, .. } => Done::MemAdvise(unsafe { buf.complete() }),
             Self::VmCommit(_) => Done::VmCommit,
@@ -1250,10 +1438,14 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
     }
 
     const fn fused_partner(&self) -> Option<CompletionCookie> {
-        let (Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner }) = *self else {
-            return None;
-        };
-        Some(partner)
+        match *self {
+            Self::FusedCopyFileRange { partner } | Self::FusedSplice { partner } => Some(partner),
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
+                Some(partner)
+            }
+            _ => None,
+        }
     }
 
     const fn take_vectored(&mut self) -> Option<VectoredCarrier> {
@@ -1267,6 +1459,64 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             None
         }
     }
+}
+
+/// Volatile-zeroes `cap` exclusively writable bytes at `ptr` whose tail
+/// `init..cap` may still be uninitialised, without ever forming `&mut [u8]`
+/// over uninitialised memory.
+///
+/// # Safety
+///
+/// `ptr` must point to `cap` exclusively writable bytes (no kernel or other
+/// Rust reference may access them), and the first `init.min(cap)` bytes must
+/// already be initialised.
+#[cfg(feature = "crypto")]
+unsafe fn zeroize_uninit_buf(ptr: NonNull<u8>, cap: usize, init: usize) {
+    let init = init.min(cap);
+    let uninit_tail = cap.saturating_sub(init);
+    if uninit_tail > 0 {
+        // SAFETY: `init <= cap` stays within the `cap`-byte allocation.
+        let tail_ptr = unsafe { ptr.as_ptr().add(init) };
+        // SAFETY: `tail_ptr` is exclusively writable for `uninit_tail` bytes;
+        // writing zeroes initialises `init..cap` before forming `&mut [u8]`.
+        unsafe { tail_ptr.write_bytes(0, uninit_tail) };
+    }
+    // SAFETY: `ptr` is exclusively writable and now initialised across `0..cap`.
+    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
+}
+
+const fn apply_event_payload<S: KernelSource>(
+    done: &mut Done<S>,
+    outcome: TerminalOutcome,
+    event: &Event,
+) {
+    if let Done::RecvMsg { message, .. } = done {
+        *message = event.message;
+    }
+    #[cfg(feature = "crypto")]
+    if let Done::Hash { digest, .. } = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *digest = event.digest;
+    }
+    #[cfg(feature = "crypto")]
+    if let Done::TlsRecord { content_type, .. } = done
+        && matches!(outcome, TerminalOutcome::Completed(_))
+    {
+        *content_type = event.tls_record_type;
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = outcome;
+}
+
+const fn take_fused_partner_done<S: KernelSource>(done: &mut Done<S>) -> Done<S> {
+    #[cfg(feature = "crypto")]
+    if matches!(done, Done::Buffer(_)) {
+        return core::mem::replace(done, Done::Handoff);
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = done;
+    Done::Handoff
 }
 
 fn complete_readv_bufs<S: KernelSource, P: Phase>(
@@ -1368,14 +1618,15 @@ struct HandoffPool {
 }
 
 impl HandoffPool {
-    fn new(count: u32, buffer_size: u32) -> Self {
+    fn new(count: u32, buffer_size: u32) -> Result<Self, Error> {
         let total = usize_from(count);
         let cap = usize_from(buffer_size);
-        let mut free = Vec::with_capacity(total);
+        let mut free = Vec::new();
+        free.try_reserve_exact(total).map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
         for _ in 0..total {
-            free.push(Heap::new(cap));
+            free.push(Heap::try_new(cap)?);
         }
-        Self { free, buffer_size, total }
+        Ok(Self { free, buffer_size, total })
     }
 
     const fn available(&self) -> usize {
@@ -1412,6 +1663,7 @@ struct GraphBuf {
     memory: GraphMemory,
     len: u32,
     holders: u64,
+    exact_send: bool,
 }
 
 #[derive(Debug)]
@@ -1488,6 +1740,12 @@ impl Expect {
             Request::Timeout { .. } => Self::Never,
             #[cfg(any(unix, windows))]
             Request::SendHandles { .. } | Request::RecvHandles { .. } => Self::Bytes(1),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsSend { buf, .. } => Self::Bytes(buf.len),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::TlsRecv { .. } => Self::Success,
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => Self::Success,
             Request::Recv { .. }
             | Request::Send { .. }
             | Request::SendZeroCopy { .. }
@@ -1498,6 +1756,7 @@ impl Expect {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::Shutdown { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
@@ -1568,6 +1827,20 @@ enum PlannedOp<'env, S: KernelSource> {
         len: u32,
         partner: CompletionCookie,
     },
+    #[cfg(feature = "crypto")]
+    FusedTlsSend {
+        stream: Registered<'env, crate::resource::Sequential>,
+        input: TlsEncryptInput<S>,
+        content_type: TlsContentType,
+        partner: CompletionCookie,
+    },
+    #[cfg(feature = "crypto")]
+    FusedTlsRecv {
+        stream: Registered<'env, crate::resource::Sequential>,
+        out: IoBuf<S, Unsubmitted>,
+        max_len: u32,
+        partner: CompletionCookie,
+    },
 }
 
 impl<'env, S: KernelSource> PlannedOp<'env, S> {
@@ -1577,6 +1850,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::Vectored { op, .. } => op.kind(),
             Self::FusedCopyFileRange { .. } => SyscallOpKind::CopyFileRange,
             Self::FusedSplice { .. } => SyscallOpKind::Splice,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { .. } => SyscallOpKind::SendMsg,
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsRecv { .. } => SyscallOpKind::RecvMsg,
         }
     }
 
@@ -1586,6 +1863,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
             Self::Vectored { op, .. } => op.registrations(),
             Self::FusedCopyFileRange { from, to, .. } => [Some(from.id()), Some(to.id())],
             Self::FusedSplice { from, to, .. } => [Some(*from), Some(*to)],
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { stream, .. } | Self::FusedTlsRecv { stream, .. } => {
+                [Some(stream.id()), None]
+            }
         }
     }
 
@@ -1593,6 +1874,10 @@ impl<'env, S: KernelSource> PlannedOp<'env, S> {
         match *self {
             Self::Direct(_) | Self::Vectored { .. } => None,
             Self::FusedCopyFileRange { partner, .. } | Self::FusedSplice { partner, .. } => {
+                Some(partner)
+            }
+            #[cfg(feature = "crypto")]
+            Self::FusedTlsSend { partner, .. } | Self::FusedTlsRecv { partner, .. } => {
                 Some(partner)
             }
         }
@@ -1859,6 +2144,19 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
             unstarted_syscall(op)
         }
         PlannedOp::Direct(GraphOp::ReadOpened { buf, .. }) => Done::Read(buf.unread()),
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(buf), .. })
+        | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Buf(buf), .. } => {
+            Done::Buffer(buf.unsent())
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(_), .. })
+        | PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(_), .. } => Done::Handoff,
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { out, .. })
+        | PlannedOp::FusedTlsRecv { out, .. } => {
+            Done::TlsRecord { buf: out.unread(), content_type: None }
+        }
         PlannedOp::Direct(
             GraphOp::StreamItem { .. }
             | GraphOp::ReadSeekable { .. }
@@ -1902,6 +2200,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::SendMsgZeroCopy { bufs, .. } => {
             Done::SendMsgZeroCopy(bufs.into_iter().map(IoBuf::unsent).collect())
         }
+        SyscallOp::RecvZeroCopy { buf, .. } => Done::RecvZeroCopy(buf.unsent()),
         #[cfg(any(unix, windows))]
         SyscallOp::SendHandles { handles, .. } => Done::SendHandles(handles),
         #[cfg(unix)]
@@ -1919,6 +2218,7 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::Connect { .. } | SyscallOp::ConnectWithSetup { .. } => Done::Connect,
         SyscallOp::Bind { .. } => Done::Bind,
         SyscallOp::Listen { .. } => Done::Listen,
+        SyscallOp::SetOption { .. } => Done::SetOption,
         SyscallOp::Shutdown { .. } => Done::Shutdown,
         SyscallOp::WatchVnode { .. } => Done::WatchVnode(None),
         SyscallOp::OpenAt { path, .. } => Done::OpenAt { file: None, path },
@@ -1957,6 +2257,12 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
             buf.clear();
             Done::ResolveDns { host, buf }
         }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadSeal { src, dst, .. } | SyscallOp::AeadOpen { src, dst, .. } => {
+            Done::Aead { src: src.unsent(), dst: dst.unread() }
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Hash { buf, .. } => Done::Hash { buf: buf.unsent(), digest: None },
     }
 }
 
@@ -2237,9 +2543,8 @@ pub struct RejectedGraph<'e, S: KernelSource> {
     pub graph: OpGraph<'e, S>,
 }
 
-/// A completion engine: one primary backend (io_uring or epoll on Linux,
-/// kqueue on macOS and FreeBSD, an I/O completion port on Windows) plus
-/// the blocking pool.
+/// A completion engine with one wait target, optional coexisting kernel
+/// backends, and optional inline, worker-pool and CPU routes.
 ///
 /// Not `Send` or `Sync`: one engine belongs to one thread.
 #[derive(Debug)]
@@ -2271,7 +2576,7 @@ pub struct Engine<'env, S: KernelSource> {
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
-    primary: Primary<'env>,
+    drivers: Drivers<'env>,
     pool: Option<Pool>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool>,
@@ -2286,6 +2591,8 @@ pub struct Engine<'env, S: KernelSource> {
     remote: Arc<RemoteShared>,
     /// Signalled by a [`Remote`] when there is no primary to notify.
     wake: Receiver<()>,
+    /// Owned here so scope teardown shuts it down even if the task forgot it.
+    task_waiter: Option<crate::task::readiness::Waiter>,
     /// From [`Config::quirks`].
     quirks: Quirks,
     /// From [`Config::release_grace`].
@@ -2444,7 +2751,8 @@ impl<S: KernelSource> Engine<'_, S> {
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(Primary::notifier(allowed)?);
-        let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
+        let drivers = Drivers::open(config, usize_from(limit), shared.notifier(), pcb)?;
+        let primary = drivers.primary();
         let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
             .then(|| StreamBufPool::new(config.stream_buffers, config.stream_buffer_size))
             .transpose()?;
@@ -2470,7 +2778,7 @@ impl<S: KernelSource> Engine<'_, S> {
             shared: &shared,
             pcb,
         };
-        thread::scope(move |scope| parts.run(scope, primary, f))
+        thread::scope(move |scope| parts.run(scope, drivers, f))
     }
 }
 
@@ -2507,10 +2815,10 @@ impl<'env> Parts<'env> {
     fn run<'scope, S: KernelSource, R>(
         self,
         scope: &'scope Scope<'scope, 'env>,
-        primary: Primary<'env>,
+        drivers: Drivers<'env>,
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
-        let mut active = primary.backend().map_or(BackendMask::empty(), Backend::mask);
+        let mut active = drivers.active();
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
         if inline.is_some() {
             active |= BackendMask::INLINE;
@@ -2519,6 +2827,7 @@ impl<'env> Parts<'env> {
             #[cfg(windows)]
             self.pcb.winsock().start().ok();
         }
+        let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
@@ -2545,7 +2854,7 @@ impl<'env> Parts<'env> {
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
             graphs: Slots::new(self.graphs),
-            handoff_pool: HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size),
+            handoff_pool,
             stream_pool: self.stream_pool,
             stream_buffers: self.stream_buffers,
             stream_buffer_size: self.stream_buffer_size,
@@ -2554,7 +2863,7 @@ impl<'env> Parts<'env> {
             repeaters: (self.repeaters > 0).then(|| Slots::new(self.repeaters)),
             active,
             inline,
-            primary,
+            drivers,
             pool,
             cpu,
             incoming: VecDeque::with_capacity(cap_usize),
@@ -2562,6 +2871,7 @@ impl<'env> Parts<'env> {
             stream_ready: VecDeque::with_capacity(cap_usize),
             remote,
             wake,
+            task_waiter: None,
             quirks: self.quirks,
             release_grace: self.release_grace,
             caps: self.pcb.hardware_caps(),
@@ -2590,12 +2900,38 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.handoff_pool.buffer_size()
     }
 
-    /// The backends this engine routes to: its primary backend, if one
-    /// passed its probe, `Inline` and `CpuBound` (`rayon` feature) if
-    /// allowed, and the blocking pool, if it has workers.
+    /// Enabled backends that opened and can receive work, including every
+    /// secondary whose wakeup was attached at startup.
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
+    }
+
+    /// Installs a prototype secondary driver for coexistence tests,
+    /// returning its controller if the simulated probe succeeds.
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+    pub(crate) fn install_prototype_secondary(
+        &mut self,
+        spec: crate::sys::secondary::prototype::Spec,
+    ) -> Option<crate::sys::secondary::prototype::Controller> {
+        use crate::sys::secondary::{BridgeWake, prototype::Wake};
+        let wake =
+            BridgeWake::new(self.remote.notifier.try_clone().ok()?, self.remote.pool.clone());
+        self.install_prototype(spec, Wake::Direct(wake), None)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+    fn install_prototype(
+        &mut self,
+        spec: crate::sys::secondary::prototype::Spec,
+        wake: crate::sys::secondary::prototype::Wake,
+        bridge: Option<crate::sys::secondary::WaitBridge<'env>>,
+    ) -> Option<crate::sys::secondary::prototype::Controller> {
+        let (driver, controller) = crate::sys::secondary::prototype::Driver::open(spec, wake)?;
+        let backend = driver.backend();
+        self.drivers.push_prototype(driver, bridge)?;
+        self.active |= backend.mask();
+        Some(controller)
     }
 
     /// The CPU instruction sets and kernel offloads of this process,
@@ -2634,19 +2970,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return false;
         }
         if kind == SyscallOpKind::AcceptMultishot {
-            return self.primary.supports(SyscallOpKind::AcceptMultishot)
-                || self.primary.supports(SyscallOpKind::Accept);
+            return self.drivers.primary().supports(SyscallOpKind::AcceptMultishot)
+                || self.drivers.primary().supports(SyscallOpKind::Accept);
         }
         if kind == SyscallOpKind::RecvMultishot {
-            return (self.primary.supports(SyscallOpKind::RecvMultishot)
-                && self.primary.pbuf_bgid().is_some())
-                || (self.stream_pool.is_some() && self.primary.supports(SyscallOpKind::Recv));
+            return (self.drivers.primary().supports(SyscallOpKind::RecvMultishot)
+                && self.drivers.primary().pbuf_bgid().is_some())
+                || (self.stream_pool.is_some()
+                    && self.drivers.primary().supports(SyscallOpKind::Recv));
         }
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
-            Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
-            Lane::Primary => self.primary.supports(kind),
-            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
-            Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
+        candidates(kind, self.active).any(|backend| {
+            match Lane::of(backend, self.drivers.has_secondary(backend)) {
+                Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
+                Lane::Primary => self.drivers.primary().supports(kind),
+                Lane::Secondary => {
+                    self.drivers.secondary(backend).is_some_and(|driver| driver.supports(kind))
+                }
+                Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
+                Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
+            }
         })
     }
 
@@ -2656,7 +2998,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if self.stream_cq_reserve == 0 {
             return true;
         }
-        let Some(cq_entries) = self.primary.cq_entries() else {
+        let Some(cq_entries) = self.drivers.primary().cq_entries() else {
             return true;
         };
         // Reserved slots will hold operations of an admitted repeater.
@@ -2742,7 +3084,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None).map(|(id, kind)| Resource::new(id, kind))
+        self.register_owned(descriptor.into(), None, Primary::register)
+            .map(|(id, kind)| Resource::new(id, kind))
     }
 
     /// Like [`register`](Self::register), for a descriptor the caller
@@ -2757,7 +3100,157 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), Some(K::KIND)).map(|(id, _)| Registered::new(id))
+        self.register_owned(descriptor.into(), Some(K::KIND), Primary::register)
+            .map(|(id, _)| Registered::new(id))
+    }
+
+    /// Like [`register`](Self::register), for an overlapped disk file whose
+    /// positioned `Read`, `Write`, `ReadDirect` and `WriteDirect` should run
+    /// through IoRing ([`Backend::WinIoRing`]).
+    ///
+    /// IoRing refuses handles associated with a completion port, so when the
+    /// engine runs IoRing this leaves the file unassociated. IOCP then
+    /// declines every operation on it and the blocking pool serves what
+    /// IoRing does not: `FsSync`, the vectored kinds and the rest. Without
+    /// an active IoRing driver, or for any other handle, this is
+    /// [`register`](Self::register). A [`parcel`] adopted elsewhere is
+    /// associated again there.
+    ///
+    /// Whether the IoRing submission returns before the transfer completes
+    /// depends on the storage stack; charon has measured no speed-up.
+    ///
+    /// # Errors
+    ///
+    /// As for [`register`](Self::register).
+    #[cfg(windows)]
+    pub fn register_for_ioring(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        let descriptor = descriptor.into();
+        let unassociated = self.drivers.has_secondary(Backend::WinIoRing)
+            && crate::sys::ioring::Driver::eligible(&descriptor, Attachment::Plain);
+        let attach = |primary: &mut Primary<'env>, slot, descriptor: &OwnedDescriptor| {
+            if unassociated { Ok(Attachment::Plain) } else { primary.register(slot, descriptor) }
+        };
+        self.register_owned(descriptor, None, attach).map(|(id, kind)| Resource::new(id, kind))
+    }
+
+    /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
+    /// reuseport socket-array shard. The listener must already use
+    /// `SO_REUSEPORT`. Configure the group's steering program separately.
+    ///
+    /// The engine uses the listener's ordinary descriptor on every
+    /// primary. Socket-array membership follows the kernel listener:
+    /// unregistering returns the enrolled socket, and closing its final
+    /// descriptor releases the shard. Keep the program or map alive to
+    /// retain the routing configuration.
+    ///
+    /// With `load_map`, a `BPF_F_MMAPABLE` `BPF_MAP_TYPE_ARRAY` of `u32`
+    /// values, the engine publishes 0 at `shard_index` and then the number
+    /// of connections registered through
+    /// [`register_connection`](Self::register_connection) that name this
+    /// listener. Unregistering or detaching the listener, or the end of the
+    /// scope, publishes 0 again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the listener on refusal. In addition to registration
+    /// errors, the kernel can refuse an occupied shard, an incompatible
+    /// socket or map, or insufficient BPF permissions. A refused
+    /// registration leaves both maps unchanged.
+    #[cfg(target_os = "linux")]
+    pub fn register_reuseport_listener(
+        &mut self,
+        listener: impl Into<OwnedDescriptor>,
+        sockarray: BorrowedDescriptor<'_>,
+        load_map: Option<BorrowedDescriptor<'_>>,
+        shard_index: u32,
+    ) -> Result<Registered<'env, crate::resource::Listener>, (Error, OwnedDescriptor)> {
+        use std::os::fd::AsFd as _;
+
+        let mut mapped = None;
+        let (id, _) =
+            self.register_owned(listener.into(), Some(ResourceKind::Listener), |_, _, socket| {
+                let fd = socket.as_fd();
+                let protocol = rustix::net::sockopt::socket_protocol(fd)?;
+                (protocol == Some(rustix::net::ipproto::TCP))
+                    .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                mapped = load_map
+                    .map(|map| crate::options::linux::CounterSlot::map(map, shard_index))
+                    .transpose()?;
+                // Publishing is the last fallible step. An ordinary descriptor
+                // needs no ring update, so collision leaves no kernel attachment.
+                crate::options::linux::insert_reuseport_listener(sockarray, shard_index, fd)?;
+                Ok(Attachment::Plain)
+            })?;
+        if let Some(slot) = mapped
+            && let Some(file) = self.files.get_mut(id.index, id.generation)
+        {
+            file.load = crate::sys::Load::Listener(crate::sys::PublishedLoad::new(slot));
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Register a connected stream socket, typically one accepted from
+    /// `listener`, and count it in the load `listener` publishes (see
+    /// [`register_reuseport_listener`](Self::register_reuseport_listener)).
+    /// Unregistering or detaching the connection uncounts it. A connection
+    /// still registered when its listener leaves the engine is no longer
+    /// counted anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection, with nothing counted, on any registration
+    /// error, and with [`ErrorKind::BadDescriptor`] if `listener` is not
+    /// registered (any more) or [`ErrorKind::InvalidInput`] if it publishes
+    /// no load.
+    #[cfg(target_os = "linux")]
+    pub fn register_connection(
+        &mut self,
+        connection: impl Into<OwnedDescriptor>,
+        listener: Registered<'env, crate::resource::Listener>,
+    ) -> Result<Registered<'env, crate::resource::Sequential>, (Error, OwnedDescriptor)> {
+        use crate::sys::Load;
+
+        let connection = connection.into();
+        let listener = listener.id();
+        let count = match self.files.get(listener.index, listener.generation) {
+            Some(RegisteredFile { load: Load::Listener(published), .. }) => published.count,
+            Some(_) => return Err((Error::new(ErrorKind::InvalidInput), connection)),
+            None => return Err((Error::new(ErrorKind::BadDescriptor), connection)),
+        };
+        let Some(count) = count.checked_add(1) else {
+            return Err((Error::new(ErrorKind::Busy), connection));
+        };
+        let (id, _) =
+            self.register_owned(connection, Some(ResourceKind::Sequential), Primary::register)?;
+        if let Some(file) = self.files.get_mut(id.index, id.generation) {
+            file.load = Load::Connection { index: listener.index, generation: listener.generation };
+        }
+        if let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+            self.files.get_mut(listener.index, listener.generation)
+        {
+            published.publish(count);
+        }
+        Ok(Registered::new(id))
+    }
+
+    /// Uncounts a connection leaving the engine from the listener that
+    /// counts it, if that listener is still registered.
+    /// `unregister` and `take_detached_contents` are the only paths that
+    /// remove a registration before the engine drops.
+    #[cfg(target_os = "linux")]
+    fn uncount(&mut self, load: &crate::sys::Load) {
+        use crate::sys::Load;
+
+        if let Load::Connection { index, generation } = *load
+            && let Some(RegisteredFile { load: Load::Listener(published), .. }) =
+                self.files.get_mut(index, generation)
+            && let Some(count) = published.count.checked_sub(1)
+        {
+            published.publish(count);
+        }
     }
 
     /// Classifies `descriptor`, checks it is `expected` if one is given,
@@ -2766,6 +3259,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
+        attach: impl FnOnce(&mut Primary<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
@@ -2799,11 +3293,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
-        let mode = match self.primary.adopt_mode(&descriptor, kind, self.pcb) {
+        let mode = match self.drivers.primary().adopt_mode(&descriptor, kind, self.pcb) {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let attachment = match self.primary.register(vacant.key().0, &descriptor) {
+        let attachment = match attach(self.drivers.primary_mut(), vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the
@@ -2813,14 +3307,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         let inline = RegisteredFile::classify(&descriptor);
+        let tls = crate::sys::os::probe_descriptor_tls(borrowed);
+        let mut secondary = RegistrationNamespace::empty();
+        self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
             direct,
+            tls,
+            secondary,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
             flights: 0,
+            #[cfg(target_os = "linux")]
+            load: crate::sys::Load::None,
         });
         Ok((ResourceId::new(index, generation), kind))
     }
@@ -2839,6 +3340,63 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let registered =
             self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         Ok(registered.direct)
+    }
+
+    /// Per-descriptor kernel TLS state probed at registration and updated by
+    /// `enable_ktls` (under the `crypto` feature).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more).
+    pub fn descriptor_tls(&self, id: impl Into<ResourceId<'env>>) -> Result<KernelTls, Error> {
+        let id = id.into();
+        let registered =
+            self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        Ok(registered.tls)
+    }
+
+    /// Installs TLS 1.3 kernel offload on a registered sequential socket for
+    /// one direction (`Tx` or `Rx`), returning the updated per-descriptor
+    /// [`KernelTls`] state.
+    ///
+    /// Independent TX and RX installation allows directional fallback: if the
+    /// kernel accepts TX and refuses RX (or vice versa), the accepted
+    /// direction lowers in [`submit_graph`](Self::submit_graph) while the
+    /// other stays on the software AEAD route.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::BadDescriptor`] if `stream` is not registered.
+    /// * [`ErrorKind::Busy`] if any operation naming `stream` is in flight.
+    /// * [`ErrorKind::Unsupported`] on platforms without kTLS or when the
+    ///   kernel refuses the TLS ULP / cipher option.
+    #[cfg(feature = "crypto")]
+    pub fn enable_ktls(
+        &mut self,
+        stream: Registered<'env, crate::resource::Sequential>,
+        direction: TlsDirection,
+        key: &TlsTrafficKey,
+    ) -> Result<KernelTls, Error> {
+        let id = stream.id();
+        self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        self.drivers.primary_mut().flush()?;
+        let Some(registered) = self.files.get_mut(id.index, id.generation) else {
+            return Err(Error::new(ErrorKind::BadDescriptor));
+        };
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let fd = std::os::fd::AsFd::as_fd(&registered.descriptor);
+            let tls = crate::sys::unix::tls::enable_ktls(fd, direction, key)?;
+            registered.tls = tls;
+            Ok(tls)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = (direction, key);
+            Err(Error::new(ErrorKind::Unsupported))
+        }
     }
 }
 
@@ -2863,7 +3421,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A staged operation reaches the kernel, which then takes its own
         // reference to the file, only when it is handed over. Hand it over
         // before the engine may close the descriptor.
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
@@ -2875,11 +3433,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // completion ports, which change no mode, so nothing restored ever
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
-        self.primary.unregister(registered.attachment, &registered.descriptor)?;
-        self.files
-            .remove(id.index, id.generation)
-            .and_then(|registered| Arc::into_inner(registered.descriptor))
-            .ok_or(Error::new(ErrorKind::Busy))
+        self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.unregister_file(&registered.descriptor, &mut registered.secondary);
+        let registered =
+            self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
+        #[cfg(target_os = "linux")]
+        self.uncount(&registered.load);
+        Arc::into_inner(registered.descriptor).ok_or(Error::new(ErrorKind::Busy))
     }
 
     /// Takes a registered descriptor out of this engine as a
@@ -2911,7 +3471,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let id = id.id();
         self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // As in `unregister`: staged operations reach the kernel first.
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
@@ -2919,7 +3479,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // engine's, so the count is what sees them.
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
-        self.primary.unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
         Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
@@ -2967,23 +3527,32 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mode = if carried {
             contents.mode
         } else {
-            match self.primary.adopt_mode(&contents.descriptor, kind, self.pcb) {
+            match self.drivers.primary().adopt_mode(&contents.descriptor, kind, self.pcb) {
                 Ok(mode) => mode,
                 Err(error) => return Err((error, contents)),
             }
         };
-        let attachment = match self.primary.register(vacant.key().0, &contents.descriptor) {
-            Ok(attachment) => attachment,
-            Err(error) => {
-                // Only what this adoption set is undone; a count the
-                // parcel carried goes back with it.
-                if !carried {
-                    mode.undo(&contents.descriptor, self.pcb).ok();
+        let attachment =
+            match self.drivers.primary_mut().register(vacant.key().0, &contents.descriptor) {
+                Ok(attachment) => attachment,
+                Err(error) => {
+                    // Only what this adoption set is undone; a count the
+                    // parcel carried goes back with it.
+                    if !carried {
+                        mode.undo(&contents.descriptor, self.pcb).ok();
+                    }
+                    return Err((error, contents));
                 }
-                return Err((error, contents));
-            }
-        };
-        let (index, generation) = vacant.insert(contents.into_registration(attachment, mode));
+            };
+        let mut secondary = RegistrationNamespace::empty();
+        self.drivers.register_file(
+            &contents.descriptor,
+            contents.direct,
+            attachment,
+            &mut secondary,
+        );
+        let (index, generation) =
+            vacant.insert(contents.into_registration(attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -2998,6 +3567,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the operation intact with [`ErrorKind::InvalidInput`] if
     /// it names a registered descriptor or a reservation's range.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_op(
         &self,
         op: SyscallOp<'env, 'static, S>,
@@ -3033,6 +3606,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Returns the operation and leaves the registration intact on
     /// rejection. Other registered descriptors and reservation ranges
     /// are refused. Descriptor and block checks are as for [`Self::detach`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_bundle<'p, K: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3098,6 +3675,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// registration keeps its ID on the pool route. On io_uring a failed
     /// fixed-file update can leave an earlier registration using its ordinary
     /// descriptor under the same ID.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_pair<'p, A: Kind, B: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3136,7 +3717,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         ids: [ResourceId<'env>; 2],
     ) -> Result<[parcel::Contents; 2], Error> {
         core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let [first, second] = ids.map(|id| -> Result<_, Error> {
             let file = self
                 .files
@@ -3154,7 +3735,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let Some(file) = self.files.get_mut(id.index, id.generation) else {
                 parcel_commit_lost();
             };
-            let Err(error) = self.primary.unregister(attachment, &file.descriptor) else {
+            let Err(error) = self.drivers.primary_mut().unregister(attachment, &file.descriptor)
+            else {
                 // io_uring can keep using this registration's ordinary descriptor
                 // if clearing the next fixed slot fails. Both IDs stay live until
                 // every native update succeeds.
@@ -3186,7 +3768,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         #[cfg(windows)]
         if attachment == Attachment::Associated
             && let Some(file) = self.files.get_mut(id.index, id.generation)
-            && let Ok(restored) = self.primary.register(id.index, &file.descriptor)
+            && let Ok(restored) = self.drivers.primary_mut().register(id.index, &file.descriptor)
         {
             file.attachment = restored;
         }
@@ -3195,9 +3777,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
-        let Some(file) = self.files.remove(id.index, id.generation) else {
+        let Some(mut file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        self.drivers.unregister_file(&file.descriptor, &mut file.secondary);
+        #[cfg(target_os = "linux")]
+        self.uncount(&file.load);
         let Some(descriptor) = Arc::into_inner(file.descriptor) else {
             parcel_commit_lost();
         };
@@ -3243,10 +3828,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let [first, second] =
             [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
+                let mut secondary = RegistrationNamespace::empty();
+                self.drivers.register_file(
+                    &contents.descriptor,
+                    contents.direct,
+                    attachment,
+                    &mut secondary,
+                );
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
                 let (index, generation) =
-                    vacant.insert(contents.into_registration(attachment, mode));
+                    vacant.insert(contents.into_registration(attachment, mode, secondary));
                 ResourceId::new(index, generation)
             });
         Ok(parcel::AdoptedPair {
@@ -3270,12 +3862,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             parcel_commit_lost();
         };
         if let Some(attachments) =
-            self.primary.associate_pair([&first.descriptor, &second.descriptor])?
+            self.drivers.primary().associate_pair([&first.descriptor, &second.descriptor])?
         {
             return Ok(attachments);
         }
         let prepare = |contents: &parcel::Contents, kind| {
-            contents.mode == ModeChange::Kept && self.primary.may_adopt_mode(kind)
+            contents.mode == ModeChange::Kept && self.drivers.primary().may_adopt_mode(kind)
         };
         let change = match (prepare(first, A::KIND), prepare(second, B::KIND)) {
             (false, false) => None,
@@ -3295,7 +3887,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         if let Some((contents, kind)) = change {
-            contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
+            contents.mode =
+                self.drivers.primary().adopt_mode(&contents.descriptor, kind, self.pcb)?;
         }
         Ok([Attachment::Plain; 2])
     }
@@ -3316,6 +3909,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// descriptor to spare for the duplicate a backend keeps
     /// ([`ErrorKind::LimitReached`]), or the chosen backend refuses it
     /// right now.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -3340,6 +3937,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// As for [`submit`](Self::submit).
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn queue(
         &mut self,
         op: SyscallOp<'env, 'static, S>,
@@ -3355,7 +3956,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// operations ([`ErrorKind::Busy`]). What it did not take stays staged
     /// and is retried with the next kernel entry.
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.primary.flush()
+        self.drivers.primary_mut().flush()
     }
 
     /// Starts `ops` as one linked chain: each starts only after the one
@@ -3395,8 +3996,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
         // A kernel link cannot wait for a retried signal read or for the
         // engine to apply connect setup after the connect completes.
-        if !self.primary.links()
-            || !ops.iter().all(|op| self.primary.supports(op.kind()))
+        if !self.drivers.primary().links()
+            || !ops.iter().all(|op| self.drivers.primary().supports(op.kind()))
             || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait || has_connect_setup(op))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3404,16 +4005,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(deadlines) = deadlines(&ops) else {
             return Err(RejectedChain { error: Error::new(ErrorKind::InvalidInput), ops });
         };
-        let requests =
-            match describe_all(&ops, &self.files, &self.reservations, &self.primary, self.pcb) {
-                Ok(requests) => requests,
-                Err(error) => return Err(RejectedChain { error, ops }),
-            };
+        let requests = match describe_all(
+            &ops,
+            &self.files,
+            &self.reservations,
+            self.drivers.primary(),
+            self.pcb,
+        ) {
+            Ok(requests) => requests,
+            Err(error) => return Err(RejectedChain { error, ops }),
+        };
         // A deadline the kernel would never arm is refused, not accepted
         // as a bound that does not hold.
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
-            *deadline == Deadline::Linked && !self.primary.bounds(request)
+            *deadline == Deadline::Linked && !self.drivers.primary().bounds(request)
         }) || requests.iter().any(|request| primary_refused(self.quirks, request))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3427,7 +4033,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
         }
         let backend = Backend::LinuxIoUring;
-        match self.primary.start_chain(cookies.iter().copied().zip(requests.iter())) {
+        match self.drivers.primary_mut().start_chain(cookies.iter().copied().zip(requests.iter())) {
             Start::Accepted => {}
             Start::Declined => {
                 return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3477,6 +4083,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if ops.iter().any(|op| op.kind() == SyscallOpKind::LinkTimeout) {
             return self.submit_chain(ops);
         }
+        #[allow(
+            clippy::result_large_err,
+            reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+        )]
         let Ok(graph) = OpGraph::build(|builder| {
             let mut previous = None;
             for op in ops {
@@ -3556,11 +4166,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(&graph);
         let vectored_cont = graph_vectored_mask(&graph, scatter_page());
+        let ktls = self.graph_ktls_masks(&graph);
         let planned = graph.shape().plan_for_engine(
             self.plan_caps(),
             pipe_nodes,
             splice_peers,
             vectored_cont,
+            ktls,
         );
         let descriptor = match graph_descriptor_plan(&graph, &planned) {
             Ok(descriptor) => descriptor,
@@ -3848,8 +4460,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<(PlannedGraph, heapless::Vec<u64, MAX_NODES>, PlanSources), Error> {
         let (pipe_nodes, splice_peers) = self.graph_splice_masks(graph);
         let vectored = graph_vectored_mask(graph, scatter_page());
-        let planned =
-            graph.shape().plan_for_engine(self.plan_caps(), pipe_nodes, splice_peers, vectored);
+        let planned = graph.shape().plan_for_engine(
+            self.plan_caps(),
+            pipe_nodes,
+            splice_peers,
+            vectored,
+            KtlsMask::NONE,
+        );
         let preds = planned.preds();
         let sources = planned_sources(&planned);
         let buffers = self.check_planned_graph(graph, &planned, &preds, &sources, claimant)?;
@@ -4246,6 +4863,39 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         (pipes, peers)
     }
 
+    fn graph_ktls_masks(&self, graph: &OpGraph<'env, S>) -> KtlsMask {
+        let can_tx = cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && self.drivers.primary().supports(SyscallOpKind::SendMsg);
+        let can_rx = cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && self.drivers.primary().supports(SyscallOpKind::RecvMsg);
+        if !can_tx && !can_rx {
+            return KtlsMask::NONE;
+        }
+        let mut tx = 0_u64;
+        let mut rx = 0_u64;
+        for (node, op) in graph.ops().iter().enumerate() {
+            let bit = steps::bit(node);
+            if let GraphOp::SendSequential { stream, .. } = op
+                && can_tx
+                && self
+                    .files
+                    .get(stream.id().index, stream.id().generation)
+                    .is_some_and(|r| r.tls.has_tx())
+            {
+                tx |= bit;
+            } else if let GraphOp::RecvSequential { stream, .. } = op
+                && can_rx
+                && self
+                    .files
+                    .get(stream.id().index, stream.id().generation)
+                    .is_some_and(|r| r.tls.has_rx())
+            {
+                rx |= bit;
+            }
+        }
+        KtlsMask { tx, rx }
+    }
+
     /// Whether every operation of `planned` could be accepted: a backend runs
     /// its kind, what it names is registered, and any unfused handoff buffer
     /// length fits [`Config::handoff_buffer_size`]. Returns how many
@@ -4279,7 +4929,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                         .ops()
                         .get(usize::from(*cons))
                         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-                    self.check_fused_node(p_node.op, prod_op, cons_op)?;
+                    self.check_fused_node(graph, p_node.op, prod_op, cons_op)?;
                 }
                 PlanSource::Vectored(members) => {
                     self.check_vectored_node(graph, p_node.op, members, pred, &mut buffers_needed)?;
@@ -4313,6 +4963,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | NodeOp::SendSequential { .. }
             | NodeOp::RecvSequential { .. }
             | NodeOp::AeadEncrypt { .. }
+            | NodeOp::AeadDecrypt { .. }
             | NodeOp::CpuTransform { .. }
             | NodeOp::Splice
             | NodeOp::CopyFileRange
@@ -4378,12 +5029,49 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
                 self.check_handoff_write(stream.id(), None, false, len)?;
             }
+            #[cfg(feature = "crypto")]
+            GraphOp::TlsEncrypt { input, .. } => {
+                self.ensure_routable(SyscallOpKind::AeadEncrypt)?;
+                let pt_len = match input {
+                    TlsEncryptInput::Buf(buf) => {
+                        let loads = matches!(buf.cpu_view(), CpuView::Read | CpuView::ReadWrite);
+                        loads.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        let (_, _, used) = buf.raw_parts();
+                        (used <= TLS_MAX_PLAINTEXT_LEN)
+                            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        u32::try_from(used).map_err(|_| Error::new(ErrorKind::InvalidInput))?
+                    }
+                    TlsEncryptInput::Handoff(source) => {
+                        let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
+                        (usize_from(len) <= TLS_MAX_PLAINTEXT_LEN)
+                            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        len
+                    }
+                };
+                let overhead = u32::try_from(TLS_RECORD_OVERHEAD)
+                    .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+                let wire_len = pt_len
+                    .checked_add(overhead)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+                if self.handoff_pool.total() > 0 && wire_len > self.handoff_pool.buffer_size() {
+                    return Err(Error::new(ErrorKind::InvalidInput));
+                }
+                *buffers_needed = buffers_needed.saturating_add(1);
+            }
+            #[cfg(feature = "crypto")]
+            GraphOp::TlsDecrypt { out, .. } => {
+                self.ensure_routable(SyscallOpKind::AeadDecrypt)?;
+                let stores = matches!(out.cpu_view(), CpuView::ReadWrite);
+                stores.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                raw(out, Flow::In)?;
+            }
         }
         Ok(())
     }
 
     fn check_fused_node(
         &self,
+        graph: &OpGraph<'env, S>,
         planned_op: NodeOp,
         prod: &GraphOp<'env, S>,
         cons: &GraphOp<'env, S>,
@@ -4418,6 +5106,51 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             resolve(&self.files, to.into())?;
             return Ok(());
         }
+        #[cfg(feature = "crypto")]
+        if matches!(planned_op, NodeOp::SendSequential { .. })
+            && let (GraphOp::TlsEncrypt { input, .. }, GraphOp::SendSequential { stream, .. }) =
+                (prod, cons)
+        {
+            if !cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || !self.drivers.primary().supports(SyscallOpKind::SendMsg)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let target = resolve(&self.files, (*stream).into())?;
+            let tx_ok = target.registered.is_some_and(|r| r.tls.has_tx());
+            tx_ok.ok_or(Error::new(ErrorKind::Unsupported))?;
+            match input {
+                TlsEncryptInput::Buf(buf) => {
+                    let raw_buf = raw(buf, Flow::Out)?;
+                    (usize_from(raw_buf.len) <= TLS_MAX_PLAINTEXT_LEN)
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                }
+                TlsEncryptInput::Handoff(source) => {
+                    let len = handoff_producer_len(graph, *source, self.stream_buffer_size);
+                    (usize_from(len) <= TLS_MAX_PLAINTEXT_LEN)
+                        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "crypto")]
+        if matches!(planned_op, NodeOp::RecvSequential { .. })
+            && let (GraphOp::RecvSequential { stream, .. }, GraphOp::TlsDecrypt { out, .. }) =
+                (prod, cons)
+        {
+            if !cfg!(any(target_os = "linux", target_os = "freebsd"))
+                || !self.drivers.primary().supports(SyscallOpKind::RecvMsg)
+            {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            let target = resolve(&self.files, (*stream).into())?;
+            let rx_ok = target.registered.is_some_and(|r| r.tls.has_rx());
+            rx_ok.ok_or(Error::new(ErrorKind::Unsupported))?;
+            raw(out, Flow::In)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "crypto"))]
+        let _ = graph;
         Err(Error::new(ErrorKind::InvalidInput))
     }
 
@@ -4440,7 +5173,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     .ok_or(Error::new(ErrorKind::BadDescriptor))?;
             }
             None => {
-                describe(op, &self.files, &self.reservations, &self.primary, self.pcb)?;
+                describe(op, &self.files, &self.reservations, self.drivers.primary(), self.pcb)?;
             }
         }
         Ok(())
@@ -4555,29 +5288,38 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
         let kind = end_op_kind(medium(target), seekable, flow);
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
-            Lane::Inline => {
-                self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
-                    && !seekable
-                    && target.registered.is_some_and(|registered| registered.inline)
-                    && len <= crate::inline::MAX_BYTES
-            }
-            Lane::Primary => {
-                if !self.primary.supports(kind) {
-                    return false;
+        let may_use_readiness = !seekable && !target.registered.is_some_and(|r| r.inline);
+        candidates(kind, self.active).any(|backend| {
+            match Lane::of(backend, self.drivers.has_secondary(backend)) {
+                Lane::Inline => {
+                    self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
+                        && !seekable
+                        && target.registered.is_some_and(|registered| registered.inline)
+                        && len <= crate::inline::MAX_BYTES
                 }
-                if backend.mask().intersects(BackendMask::ALL_READINESS) {
-                    !seekable && !target.registered.is_some_and(|registered| registered.inline)
-                } else {
-                    true
+                Lane::Primary => {
+                    self.drivers.primary().supports(kind)
+                        && (!backend.mask().intersects(BackendMask::ALL_READINESS)
+                            || may_use_readiness)
                 }
+                Lane::Secondary => {
+                    self.drivers.secondary(backend).is_some_and(|driver| driver.supports(kind))
+                        && !target.registered.is_some_and(|r| r.secondary.is_declined(backend))
+                        && (backend != Backend::LinuxEpoll || may_use_readiness)
+                }
+                Lane::Pool => {
+                    self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable
+                }
+                // A bounce's ends read or write a descriptor; rayon takes none.
+                Lane::Cpu => false,
             }
-            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
-            // A bounce's ends read or write a descriptor; rayon takes none.
-            Lane::Cpu => false,
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -4603,8 +5345,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return self.admit_bounce(op, plan, entry);
             }
         }
-        let request = match describe(&op, &self.files, &self.reservations, &self.primary, self.pcb)
-        {
+        let request = match describe(
+            &op,
+            &self.files,
+            &self.reservations,
+            self.drivers.primary(),
+            self.pcb,
+        ) {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
@@ -4621,15 +5368,23 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let cookie = CompletionCookie::for_slot(kind, slot, generation);
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
-                // Setup runs on the engine after the backend finishes connecting.
-                let hold = [has_connect_setup(&op).then(|| registration(&request)).flatten(), None];
+                // A secondary holds no reference of its own, so the flight
+                // holds every registered file the request names until
+                // terminal completion. Setup runs on the engine after the
+                // backend finishes connecting, so a connect holds its socket.
+                let hold = if self.drivers.has_secondary(backend) {
+                    registered_files(&request)
+                        .map(|file| file.map(|registered| Arc::clone(&registered.descriptor)))
+                } else {
+                    [has_connect_setup(&op).then(|| registration(&request)).flatten(), None]
+                };
                 begin_change(&self.reservations, &op);
                 let on = count_flights(&mut self.files, &op);
                 let phase = FlightPhase::Running(Held::submit(op));
@@ -4643,6 +5398,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit_bounce<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -4674,7 +5433,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -4769,10 +5528,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return;
             }
         };
-        match Lane::of(backend) {
+        match Lane::of(backend, self.drivers.has_secondary(backend)) {
             // An inline operation has finished already.
             Lane::Inline => {}
-            Lane::Primary => self.primary.cancel(cookie),
+            Lane::Primary => self.drivers.primary_mut().cancel(cookie),
+            Lane::Secondary => {
+                if let Some(driver) = self.drivers.secondary_mut(backend) {
+                    driver.cancel(cookie);
+                }
+            }
             Lane::Pool => {
                 if let Some(pool) = &mut self.pool {
                     pool.cancel(cookie);
@@ -4878,7 +5642,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         else {
             return;
         };
-        self.primary.cancel(cookie);
+        self.drivers.primary_mut().cancel(cookie);
         self.slots.update(index, generation, |flight| Flight {
             phase: match flight.phase {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
@@ -4897,13 +5661,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A repeater's sinks pass its order gate one by one: a kernel link
         // would start them past it.
         let repeated = self.graphs.get(key.0, key.1).is_some_and(|record| record.repeat.is_some());
-        if repeated || !self.primary.links() || self.primary.max_chain_len() < 2 {
+        if repeated || !self.drivers.primary().links() || self.drivers.primary().max_chain_len() < 2
+        {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
         let has_splice = self.supports(SyscallOpKind::Splice);
         let has_inline = self.inline.is_some();
-        let limit = self.primary.max_chain_len().min(MAX_NODES);
+        let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
         let mut chain_items: heapless::Vec<(CompletionCookie, Request<'_>, Expect), MAX_NODES> =
             heapless::Vec::new();
@@ -4917,7 +5682,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 &self.files,
                 &self.reservations,
                 &self.graphs,
-                &self.primary,
+                self.drivers.primary(),
                 self.pcb,
                 &self.slots,
                 has_inline,
@@ -4943,7 +5708,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.start_member(key, head);
         }
         let start = self
-            .primary
+            .drivers
+            .primary_mut()
             .start_chain(chain_items.iter().map(|(cookie, request, _)| (*cookie, request)));
         if !matches!(start, Start::Accepted) {
             drop(chain_items);
@@ -5000,7 +5766,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             match buf.memory {
                 GraphMemory::Heap(heap) => self.handoff_pool.give_back(heap),
                 GraphMemory::Stream { lease: Some(lease), .. } => {
-                    lease.release(self.stream_pool.as_ref(), &self.primary);
+                    lease.release(self.stream_pool.as_ref(), self.drivers.primary());
                 }
                 GraphMemory::Stream { lease: None, .. } => {}
             }
@@ -5103,7 +5869,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &self.files,
             &self.reservations,
             &self.graphs,
-            &self.primary,
+            self.drivers.primary(),
             self.pcb,
             has_copy,
             has_splice,
@@ -5113,7 +5879,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         )?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5126,8 +5892,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             begin_change(&self.reservations, sys_op);
         }
-        let keep_hold =
-            matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
+        // As in `submit`: a secondary and a connect's setup keep the hold.
+        let keep_hold = self.drivers.has_secondary(backend)
+            || matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
             hold: if keep_hold { flight.hold } else { [None, None] },
@@ -5173,7 +5940,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let request = bounce_read_request(&self.files, plan, raw)?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5318,7 +6085,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return result;
         }
         if let Some(lease) = lease {
-            lease.release(self.stream_pool.as_ref(), &self.primary);
+            lease.release(self.stream_pool.as_ref(), self.drivers.primary());
         }
         Err(Error::new(ErrorKind::InvalidInput))
     }
@@ -5348,7 +6115,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let Some(inline) = &mut self.inline {
             inline.poll(&mut self.incoming, Wait::No).ok();
         }
-        self.primary.poll(&mut self.incoming, Wait::No).ok();
+        self.drivers.primary_mut().poll(&mut self.incoming, Wait::No).ok();
+        self.drivers.poll_secondaries(&mut self.incoming);
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
         }
@@ -5391,8 +6159,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if let Some(completion) = self.reap() {
                 return Ok(Wakeup::Completion(completion));
             }
-            // Acquire pairs with the Release store in `Remote::wake`.
-            if self.remote.requested.swap(false, Ordering::Acquire) {
+            if self.take_remote_wakeup() {
                 return Ok(Wakeup::Remote);
             }
             let background = usize_from(self.active_streams).saturating_add(self.repeat_slots());
@@ -5412,14 +6179,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// and `CpuBound` and the wakeup channel. `false` if no backend could
     /// ever report anything.
     fn wait_any(&mut self) -> Result<bool, Error> {
+        self.drivers.check_wait()?;
         // Taken after the select, which borrows the pool's channel.
         let mut from_pool = None;
-        if self.primary.backend().is_some() {
-            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+        if self.drivers.primary().backend().is_some() {
+            self.drivers.primary_mut().poll(&mut self.incoming, Wait::Yes)?;
         } else {
             match (&mut self.pool, &mut self.cpu) {
                 (Some(pool), None) => pool.wait(&mut self.incoming, &self.wake)?,
-                (None, None) => return Ok(false),
+                (None, None) if !self.drivers.has_secondaries() => return Ok(false),
+                (None, None) => self.wake.recv().map_err(|_| Error::new(ErrorKind::Other))?,
                 (pool, Some(cpu)) => {
                     let never = crossbeam_channel::never();
                     let results = pool.as_ref().map_or(&never, |pool| pool.results());
@@ -5444,6 +6213,64 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         self.sort_incoming();
         Ok(true)
+    }
+
+    pub(crate) fn take_remote_wakeup(&self) -> bool {
+        // Acquire pairs with the Release swap in `Remote::wake`.
+        self.remote.requested.swap(false, Ordering::Acquire)
+    }
+
+    pub(crate) const fn has_task_waiter(&self) -> bool {
+        self.task_waiter.is_some()
+    }
+
+    pub(crate) fn start_task_waiter(&mut self) -> Result<Arc<atomic_waker::AtomicWaker>, Error> {
+        if self.has_task_waiter() {
+            return Err(Error::new(ErrorKind::Busy));
+        }
+        let source = self.drivers.primary().wait_source(&self.wake)?;
+        let waiter = crate::task::readiness::Waiter::new(source)?;
+        let waker = waiter.waker();
+        self.task_waiter = Some(waiter);
+        Ok(waker)
+    }
+
+    pub(crate) fn poll_task_waiter(&mut self) -> Poll<Result<bool, Error>> {
+        let waiter = self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?;
+        let Poll::Ready(notification) = waiter.poll() else {
+            return Poll::Pending;
+        };
+        let Some(notification) = notification? else {
+            return Poll::Ready(Ok(false));
+        };
+        notification.deliver(self);
+        Poll::Ready(Ok(true))
+    }
+
+    pub(crate) fn arm_task_waiter(&mut self) -> Result<(), Error> {
+        self.drivers.check_wait()?;
+        let timeout = self.drivers.primary_mut().readiness_timeout();
+        self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(timeout)
+    }
+
+    pub(crate) fn notify_task_waiter(&self) {
+        if self.has_task_waiter() {
+            self.remote.notify();
+        }
+    }
+
+    pub(crate) fn stop_task_waiter(&mut self) {
+        if let Some(waiter) = self.task_waiter.take()
+            && let Some(notification) = waiter.shutdown(|| self.remote.notify())
+        {
+            notification.deliver(self);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn receive_task_packet(&mut self, packet: &crate::sys::iocp::PortPacket) {
+        self.drivers.primary_mut().receive_packet(packet, &mut self.incoming);
+        self.sort_incoming();
     }
 
     /// A handle that wakes [`wait_or_wake`](Self::wait_or_wake) from any
@@ -5479,8 +6306,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         target: TargetDescriptor<'env, 'fd>,
         setup: Option<AcceptSetup>,
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
-        let try_native = self.primary.supports(SyscallOpKind::AcceptMultishot);
-        if !try_native && !self.primary.supports(SyscallOpKind::Accept) {
+        let try_native = self.drivers.primary().supports(SyscallOpKind::AcceptMultishot);
+        if !try_native && !self.drivers.primary().supports(SyscallOpKind::Accept) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         let resolved = resolve(&self.files, target)?;
@@ -5506,7 +6333,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if try_native {
             let cookie =
                 CompletionCookie::for_slot(SyscallOpKind::AcceptMultishot, slot, generation);
-            match self.primary.start(cookie, &Request::AcceptMultishot { target: stream_target }) {
+            match self
+                .drivers
+                .primary_mut()
+                .start(cookie, &Request::AcceptMultishot { target: stream_target })
+            {
                 Start::Accepted => mode = Some(StreamMode::NativeAccept),
                 Start::Declined => {}
                 Start::Rejected(error) => return Err(error),
@@ -5514,7 +6345,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         if mode.is_none() {
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
-            match self.primary.start(cookie, &Request::Accept { target: stream_target }) {
+            match self
+                .drivers
+                .primary_mut()
+                .start(cookie, &Request::Accept { target: stream_target })
+            {
                 Start::Accepted => mode = Some(StreamMode::FallbackAccept { in_flight: true }),
                 Start::Declined => return Err(Error::new(ErrorKind::Unsupported)),
                 Start::Rejected(error) => return Err(error),
@@ -5558,9 +6393,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         target: TargetDescriptor<'env, 'fd>,
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
-        let try_native = self.primary.supports(SyscallOpKind::RecvMultishot)
-            && self.primary.pbuf_bgid().is_some();
-        if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
+        let try_native = self.drivers.primary().supports(SyscallOpKind::RecvMultishot)
+            && self.drivers.primary().pbuf_bgid().is_some();
+        if !try_native && !self.drivers.primary().supports(SyscallOpKind::Recv) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
@@ -5584,12 +6419,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             TargetDescriptor::Borrowed(_) => None,
         };
         let mut mode = None;
-        if try_native && let Some(bgid) = self.primary.pbuf_bgid() {
+        if try_native && let Some(bgid) = self.drivers.primary().pbuf_bgid() {
             let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
             let stream_target = Target { descriptor: held.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
             match self
-                .primary
+                .drivers
+                .primary_mut()
                 .start(cookie, &Request::RecvMultishot { target: stream_target, bgid })
             {
                 Start::Accepted => mode = Some(StreamMode::NativeRecv),
@@ -5674,7 +6510,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             items_delivered: 0,
             pending_error: None,
         });
-        let backend = self.primary.backend();
+        let backend = self.drivers.primary().backend();
         vacant.insert(Flight { backend, phase, hold: [None, None], on, graph: None });
         self.active_streams = self.active_streams.saturating_add(1);
         Ok(StreamTicket::new(key.0, key.1, kind))
@@ -5700,7 +6536,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
         let stream_target = Target { descriptor: held.borrow(), registered };
         let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-        match self.primary.start(cookie, &Request::Recv { target: stream_target, buf: raw }) {
+        match self
+            .drivers
+            .primary_mut()
+            .start(cookie, &Request::Recv { target: stream_target, buf: raw })
+        {
             Start::Accepted => {
                 Ok(StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false })
             }
@@ -5727,10 +6567,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if !self.has_deliverable_stream_event() && !self.has_unclaimed_stream() {
                 return Ok(None);
             }
-            if self.primary.backend().is_none() {
+            if self.drivers.primary().backend().is_none() {
                 return Ok(None);
             }
-            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+            self.drivers.primary_mut().poll(&mut self.incoming, Wait::Yes)?;
             self.sort_incoming();
         }
     }
@@ -5816,7 +6656,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         match buffer {
             #[cfg(target_os = "linux")]
             ReceivedBuffer::Ring { buf_id, len }
-                if let Some(ring) = self.primary.pbuf_ring()
+                if let Some(ring) = self.drivers.primary().pbuf_ring()
                     // SAFETY: the kernel selected `buf_id` in this slot's CQE
                     // with `len` received bytes and has not received it back.
                     && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
@@ -5872,7 +6712,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if needs_synthetic_cancel {
             self.stream_ready.push_back(Event::canceled(cookie));
         } else {
-            self.primary.cancel(cookie);
+            self.drivers.primary_mut().cancel(cookie);
         }
     }
 
@@ -5924,7 +6764,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         match started {
             Start::Accepted
@@ -5970,7 +6810,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     )]
     fn recycle_ring_buf(&self, buf_id: u16) {
         #[cfg(target_os = "linux")]
-        if let Some(ring) = self.primary.pbuf_ring()
+        if let Some(ring) = self.drivers.primary().pbuf_ring()
             // SAFETY: `buf_id` arrived in an `io_uring` CQE with no data to
             // hand out; dropping the lease immediately returns `buf_id` to
             // the kernel ring.
@@ -6193,7 +7033,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return;
         };
         let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
-        let started = match self.primary.pbuf_bgid() {
+        let started = match self.drivers.primary().pbuf_bgid() {
             Some(bgid) => {
                 let Some(flight) = self.slots.get(index, generation) else {
                     return;
@@ -6204,7 +7044,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 let registered =
                     state.registered.and_then(|id| self.files.get(id.index, id.generation));
                 let target = Target { descriptor: state.target.borrow(), registered };
-                self.primary.start(cookie, &Request::RecvMultishot { target, bgid })
+                self.drivers.primary_mut().start(cookie, &Request::RecvMultishot { target, bgid })
             }
             None => Start::Declined,
         };
@@ -6290,7 +7130,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Accept { target })
+            self.drivers.primary_mut().start(cookie, &Request::Accept { target })
         };
         let in_flight = matches!(started, Start::Accepted);
         if let Some(flight) = self.slots.get_mut(index, generation)
@@ -6414,7 +7254,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         match started {
             Start::Accepted => {
@@ -6449,7 +7289,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
-            self.primary.start(cookie, &Request::Accept { target })
+            self.drivers.primary_mut().start(cookie, &Request::Accept { target })
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
@@ -6489,7 +7329,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
@@ -6618,9 +7458,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // successful `Socket`, `Accept` or `OpenAt` reports a descriptor it created
         // for this operation alone (the driver contract), adopted only here.
         let mut done = unsafe { flight.phase.complete(outcome, created) };
-        if let Done::RecvMsg { message, .. } = &mut done {
-            *message = event.message;
-        }
+        apply_event_payload(&mut done, outcome, &event);
         Self::apply_accept_setup(accept_setup, &mut done, &mut outcome);
         self.take_graph_descriptor(member, &mut done);
         self.end_change(change, outcome);
@@ -6643,7 +7481,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Some(Completion { cookie, outcome: carrier_outcome, done: carrier_done });
         }
         let reported_outcome = if let Some(partner) = fused_partner {
-            self.resolve_fused_partner(partner, outcome);
+            let partner_done = take_fused_partner_done(&mut done);
+            self.resolve_fused_partner(partner, outcome, partner_done);
             map_fused_outcome(outcome, FusedRole::Consumer)
         } else {
             outcome
@@ -6710,10 +7549,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
-    fn resolve_fused_partner(&mut self, partner: CompletionCookie, outcome: TerminalOutcome) {
+    fn resolve_fused_partner(
+        &mut self,
+        partner: CompletionCookie,
+        outcome: TerminalOutcome,
+        partner_done: Done<S>,
+    ) {
         let producer_outcome = map_fused_outcome(outcome, FusedRole::Producer);
         self.slots.update(partner.slot().value(), partner.generation(), |flight| Flight {
-            phase: FlightPhase::Resolved(producer_outcome, Done::Handoff),
+            phase: FlightPhase::Resolved(producer_outcome, partner_done),
             ..flight
         });
         self.ready.push_back(Event::new(partner, Ok(0)));
@@ -6734,6 +7578,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Done::WritevDirect(bufs) => (VectoredMode::DirectWrite, bufs),
             #[cfg(all(windows, charon_hazmat))]
             other @ Done::DeviceIoControl(_) => return (outcome, other),
+            #[cfg(feature = "crypto")]
+            other @ (Done::Buffer(_)
+            | Done::Aead { .. }
+            | Done::Hash { .. }
+            | Done::TlsRecord { .. }) => return (outcome, other),
             other @ (Done::Read(_)
             | Done::Write(_)
             | Done::ReadDirect(_)
@@ -6744,11 +7593,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::RecvMsg { .. }
             | Done::SendZeroCopy(_)
             | Done::SendMsgZeroCopy(_)
+            | Done::RecvZeroCopy(_)
             | Done::Socket(_)
             | Done::Accept(_)
             | Done::Connect
             | Done::Bind
             | Done::Listen
+            | Done::SetOption
             | Done::Shutdown
             | Done::WatchVnode(_)
             | Done::OpenAt { .. }
@@ -6851,7 +7702,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let request = bounce_write_request(&self.files, dest, written, sub_buf)?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -6907,7 +7758,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             // Only operations no cancel can end are left: wait for them no
             // longer than the user allowed.
-            let held = usize_from(self.primary.unreleased()) == self.slots.len();
+            let held = usize_from(self.drivers.primary().unreleased()) == self.slots.len();
             match deadline.filter(|_| held) {
                 Some(deadline) => self.wait_held(deadline)?,
                 // A completion drained is dropped; `None` means the table is
@@ -6946,7 +7797,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if left.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut));
         }
-        self.primary.poll_for(&mut self.incoming, left)?;
+        self.drivers.primary_mut().poll_for(&mut self.incoming, left)?;
         self.sort_incoming();
         Ok(())
     }
@@ -6983,7 +7834,7 @@ impl<S: KernelSource> Engine<'_, S> {
         if self.would_pin_dont_need(base, len) {
             return Err(Error::new(ErrorKind::Busy));
         }
-        let pinned = self.primary.pin(base, len);
+        let pinned = self.drivers.primary_mut().pin(base, len);
         // Pinning charges the pages to the locked-memory limit
         // (`RLIMIT_MEMLOCK`); `ENOMEM` is that limit, and nothing was
         // registered (`tests/process/portable/limits.rs`).
@@ -7004,7 +7855,7 @@ impl<S: KernelSource> Engine<'_, S> {
     /// io_uring pins.
     #[cfg(target_os = "linux")]
     fn would_pin_dont_need(&self, base: NonNull<u8>, len: usize) -> bool {
-        if !matches!(self.primary, Primary::Uring(_)) {
+        if !matches!(self.drivers.primary(), Primary::Uring(_)) {
             return false;
         }
         let start = base.as_ptr().addr();
@@ -7065,16 +7916,25 @@ impl<S: KernelSource> Engine<'_, S> {
 
 impl<S: KernelSource> Drop for Engine<'_, S> {
     fn drop(&mut self) {
+        self.stop_task_waiter();
         if self.drain().is_err() {
             // A backend may still write into these buffers; never free
             // them.
             self.slots.leak();
             self.graphs.leak();
+        } else {
+            // Nothing is in flight: release what the secondary registered,
+            // as `unregister` would.
+            for (_, _, registered) in self.files.iter() {
+                let mut namespace = registered.secondary;
+                self.drivers.unregister_file(&registered.descriptor, &mut namespace);
+            }
         }
         // Before any field drops: `CpuPool`'s and `Pool`'s `Drop` wait for
         // every copy rayon and every job the workers still run, whose
         // buffers (handoff ones included) must outlive them even when the
         // drain failed and leaked them.
+        self.drivers.stop_bridges();
         self.cpu = None;
         self.pool = None;
         // Duplicates the caller kept see the mode registration found.
@@ -7088,7 +7948,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
 /// The engine's drivers, borrowed for one offer.
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
-    primary: &'a mut Primary<'env>,
+    drivers: &'a mut Drivers<'env>,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
     quirks: Quirks,
@@ -7103,16 +7963,23 @@ impl Lanes<'_, '_> {
         request: &Request<'_>,
         entry: Entry,
     ) -> Start {
-        match Lane::of(backend) {
+        match Lane::of(backend, self.drivers.has_secondary(backend)) {
             Lane::Inline => self
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
-            Lane::Primary if primary_refused(self.quirks, request) => Start::Declined,
+            Lane::Primary | Lane::Secondary if primary_refused(self.quirks, request) => {
+                Start::Declined
+            }
             Lane::Primary => match entry {
-                Entry::Now => self.primary.start(cookie, request),
-                Entry::Staged => self.primary.stage(cookie, request),
+                Entry::Now => self.drivers.primary_mut().start(cookie, request),
+                Entry::Staged => self.drivers.primary_mut().stage(cookie, request),
             },
+            Lane::Secondary => {
+                self.drivers.secondary_mut(backend).map_or(Start::Declined, |driver| {
+                    driver.start(cookie, request, secondary_registration(request))
+                })
+            }
             Lane::Pool => {
                 self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
             }
@@ -7184,12 +8051,16 @@ enum Entry {
 enum Lane {
     Inline,
     Primary,
+    Secondary,
     Pool,
     Cpu,
 }
 
 impl Lane {
-    const fn of(backend: Backend) -> Self {
+    const fn of(backend: Backend, secondary: bool) -> Self {
+        if secondary {
+            return Self::Secondary;
+        }
         let bit = backend.mask();
         if bit.contains(BackendMask::INLINE) {
             Self::Inline
@@ -7289,7 +8160,7 @@ fn raw_bufs<S: KernelSource>(bufs: &[IoBuf<S, Unsubmitted>], flow: Flow) -> Resu
 /// parked.
 /// [`describe`] for every operation of a chain.
 fn describe_all<'a, S: KernelSource, const N: usize>(
-    ops: &[SyscallOp<'_, 'a, S>; N],
+    ops: &'a [SyscallOp<'_, 'a, S>; N],
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
@@ -7329,17 +8200,37 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
     }
 }
 
+/// The secondary registrations of every registered file a request names:
+/// a backend counts as registered only on all of them and as declined on
+/// any of them.
+const fn secondary_registration(request: &Request<'_>) -> RegistrationNamespace {
+    match registered_files(request) {
+        [Some(target), Some(input)] => target.secondary.both(input.secondary),
+        [Some(file), None] | [None, Some(file)] => file.secondary,
+        [None, None] => RegistrationNamespace::empty(),
+    }
+}
+
 /// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
+    let [target, _] = registered_files(request);
+    target.map(|registered| Arc::clone(&registered.descriptor))
+}
+
+/// The registered files a request names, if any: its target, and the input
+/// of a two-file request.
+const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a RegisteredFile>; 2] {
     match *request {
         #[cfg(any(unix, windows))]
         Request::SendHandles { target, .. } | Request::RecvHandles { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+            [target.registered, None]
         }
         #[cfg(all(windows, charon_hazmat))]
-        Request::DeviceIoControl { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        Request::DeviceIoControl { target, .. } => [target.registered, None],
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => [target.registered, None],
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => [None, None],
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -7360,20 +8251,19 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }
+        | Request::SetOption { target, .. }
         | Request::Shutdown { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
         | Request::RawUringCmd { target, .. }
-        | Request::Fallocate { target, .. }
-        // io_uring holds its own reference to the input.
-        | Request::Splice { to: target, .. }
-        | Request::Tee { to: target, .. }
-        // The pool holds its own references to both files.
-        | Request::CopyFileRange { to: target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        | Request::Fallocate { target, .. } => [target.registered, None],
+        // io_uring and the pool hold their own reference to the input; a
+        // secondary holds none.
+        Request::Splice { from, to, .. }
+        | Request::Tee { from, to, .. }
+        | Request::CopyFileRange { from, to, .. } => [to.registered, from.registered],
         // io_uring and the pool hold their own references to directories.
         Request::Socket { .. }
         | Request::OpenAt { .. }
@@ -7389,7 +8279,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => None,
+        | Request::ResolveDns { .. } => [None, None],
     }
 }
 
@@ -7433,7 +8323,7 @@ fn has_connect_setup<S: KernelSource>(op: &SyscallOp<'_, '_, S>) -> bool {
 
 #[expect(clippy::too_many_lines, reason = "one arm per operation, exhaustive")]
 fn describe<'a, S: KernelSource>(
-    op: &SyscallOp<'_, 'a, S>,
+    op: &'a SyscallOp<'_, 'a, S>,
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
     primary: &Primary<'_>,
@@ -7486,11 +8376,12 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
         },
-        SyscallOp::SendMsg { target, ref bufs, destination, packet_info }
-        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info } => {
+        SyscallOp::SendMsg { target, ref bufs, destination, packet_info, segmentation }
+        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info, segmentation } =>
+        {
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;
-            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info };
+            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info, segmentation };
             if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) {
                 Request::SendMsgZeroCopy { target, message }
             } else {
@@ -7520,6 +8411,9 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SendZeroCopy { target, ref buf } => {
             Request::SendZeroCopy { target: resolve(files, target)?, buf: raw(buf, Flow::Out)? }
         }
+        // Zero-copy receive never degrades silently to a copying receive;
+        // refused until an active driver implements a verified kernel primitive.
+        SyscallOp::RecvZeroCopy { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         SyscallOp::Socket { domain, kind, setup } => Request::Socket { domain, kind, setup },
         SyscallOp::Accept { target, .. } => Request::Accept { target: resolve(files, target)? },
         SyscallOp::Connect { target, address } => {
@@ -7535,6 +8429,11 @@ fn describe<'a, S: KernelSource>(
         }
         SyscallOp::Listen { target, backlog } => {
             Request::Listen { target: resolve(files, target)?, backlog }
+        }
+        SyscallOp::SetOption { target, option } => {
+            let target = resolve(files, target)?;
+            crate::options::validate_registered_tcp(target)?;
+            Request::SetOption { target, option }
         }
         SyscallOp::Shutdown { target, how } => {
             Request::Shutdown { target: resolve(files, target)?, how }
@@ -7597,7 +8496,18 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             cmd_op: cmd.cmd_op,
             cmd: cmd.cmd,
-            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+            buf: buf
+                .as_ref()
+                .map(|buf| {
+                    // The driver may read past `len` and its writes never
+                    // advance `initialized`, so only a fully initialised
+                    // buffer keeps stale heap bytes away from it.
+                    if buf.initialized() < buf.capacity() {
+                        return Err(Error::new(ErrorKind::InvalidInput));
+                    }
+                    raw(buf, Flow::In)
+                })
+                .transpose()?,
         },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.
@@ -7656,6 +8566,18 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::SignalWait { ref buf } => signal_wait(buf, pcb)?,
         SyscallOp::ResolveDns { ref host, port, family, ref buf } => {
             Request::ResolveDns { host: RawPath::new(host), port, family, out: buf.raw() }
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadSeal { ref key, nonce, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::aead_seal(key, nonce, aad.as_bytes(), src, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::AeadOpen { ref key, nonce, ref aad, ref src, ref dst } => {
+            Request::Crypto(CryptoRequest::aead_open(key, nonce, aad.as_bytes(), src, dst)?)
+        }
+        #[cfg(feature = "crypto")]
+        SyscallOp::Hash { algorithm, ref buf } => {
+            Request::Crypto(CryptoRequest::hash(algorithm, buf)?)
         }
     })
 }
@@ -7821,11 +8743,17 @@ fn transfer_end_to_end<'a, S: KernelSource>(
             let (from_t, to_t) = (resolve(files, (*from).into())?, resolve(files, (*to).into())?);
             reject_direct(from_t)?;
             reject_direct(to_t)?;
+            let from_ktls_rx =
+                files.get(from.id().index, from.id().generation).is_some_and(|r| r.tls.has_rx());
+            // Keep pipe-splice zero-copy TX-only for kTLS sockets: RX kTLS
+            // sockets carry TLS record-type control messages that splice cannot
+            // surface cleanly.
             let splice_ok = has_splice
-                && matches!(
-                    (medium(from_t), medium(to_t)),
-                    (Medium::Pipe, Medium::Pipe | Medium::Socket) | (Medium::Socket, Medium::Pipe)
-                );
+                && match (medium(from_t), medium(to_t)) {
+                    (Medium::Pipe, Medium::Pipe | Medium::Socket) => true,
+                    (Medium::Socket, Medium::Pipe) => !from_ktls_rx,
+                    _ => false,
+                };
             if splice_ok {
                 splice(from_t, None, to_t, None)
             } else {
@@ -7925,6 +8853,8 @@ fn vectored_member_meta<'e, S: KernelSource>(
             buf,
             offset,
         }) => vectored_write_meta(*id, buf, *offset, VectoredMode::DirectWrite),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::ReadOpened { .. }
         | GraphOp::ReadSeekable { .. }
@@ -8078,7 +9008,22 @@ fn node_splice_flags<S: KernelSource>(
 ) -> (bool, bool) {
     match op {
         GraphOp::ReadSeekable { .. } | GraphOp::WriteSeekable { .. } => (false, true),
-        GraphOp::RecvSequential { stream, .. } | GraphOp::SendSequential { stream, .. } => {
+        GraphOp::RecvSequential { stream, .. } => {
+            let Ok(target) = resolve(files, stream.id().into()) else {
+                return (false, false);
+            };
+            // Keep splice zero-copy TX-only on kTLS sockets: RX kTLS stays on
+            // recvmsg/FusedTlsRecv so non-application-data records are decoded.
+            let rx_ktls = files
+                .get(stream.id().index, stream.id().generation)
+                .is_some_and(|r| r.tls.has_rx());
+            match medium(target) {
+                Medium::Pipe => (true, true),
+                Medium::Socket if !rx_ktls => (false, true),
+                Medium::Socket | Medium::Other => (false, false),
+            }
+        }
+        GraphOp::SendSequential { stream, .. } => {
             let Ok(target) = resolve(files, stream.id().into()) else {
                 return (false, false);
             };
@@ -8088,6 +9033,8 @@ fn node_splice_flags<S: KernelSource>(
                 Medium::Other => (false, false),
             }
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => (false, false),
         GraphOp::ReadOpened { .. } | GraphOp::StreamItem { .. } | GraphOp::Syscall(_) => {
             (false, false)
         }
@@ -8202,10 +9149,26 @@ fn lease_graph_buffers<S: KernelSource>(
     let mut holders = [0_u64; MAX_NODES];
     let mut needs_buf = [false; MAX_NODES];
     for (node, slot) in planned_ops.iter().enumerate().take(planned_len) {
-        let Some(PlannedOp::Direct(op)) = slot else {
-            continue;
-        };
-        record_buffer_holder(files, op, node, has_copy, has_splice, &mut holders, &mut needs_buf);
+        match slot {
+            Some(PlannedOp::Direct(op)) => {
+                record_buffer_holder(
+                    files,
+                    op,
+                    node,
+                    has_copy,
+                    has_splice,
+                    &mut holders,
+                    &mut needs_buf,
+                );
+            }
+            #[cfg(feature = "crypto")]
+            Some(PlannedOp::FusedTlsSend { input: TlsEncryptInput::Handoff(source), .. })
+                if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+            {
+                *mask |= steps::bit(node);
+            }
+            _ => {}
+        }
     }
     let mut buffers: [Option<GraphBuf>; MAX_NODES] = [const { None }; MAX_NODES];
     for (node, (&need, &mask)) in needs_buf.iter().zip(holders.iter()).enumerate().take(planned_len)
@@ -8217,11 +9180,24 @@ fn lease_graph_buffers<S: KernelSource>(
                 memory: GraphMemory::Stream { source: *stream, lease: None },
                 len: 0,
                 holders: mask,
+                exact_send: false,
             });
         } else if need
             && let (Some(slot), Some(memory)) = (buffers.get_mut(node), handoff_pool.take())
         {
-            *slot = Some(GraphBuf { memory: GraphMemory::Heap(memory), len: 0, holders: mask });
+            #[cfg(feature = "crypto")]
+            let exact_send = matches!(
+                planned_ops.get(node),
+                Some(Some(PlannedOp::Direct(GraphOp::TlsEncrypt { .. })))
+            );
+            #[cfg(not(feature = "crypto"))]
+            let exact_send = false;
+            *slot = Some(GraphBuf {
+                memory: GraphMemory::Heap(memory),
+                len: 0,
+                holders: mask,
+                exact_send,
+            });
         }
     }
     buffers
@@ -8242,6 +9218,21 @@ fn record_buffer_holder<S: KernelSource>(
         | GraphOp::RecvSequential { .. } => {
             set_mask_and_need(holders, needs_buf, node);
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input, .. } => {
+            set_mask_and_need(holders, needs_buf, node);
+            if let TlsEncryptInput::Handoff(source) = input
+                && let Some(mask) = holders.get_mut(usize::from(*source))
+            {
+                *mask |= steps::bit(node);
+            }
+        }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsDecrypt { source, .. }
+            if let Some(mask) = holders.get_mut(usize::from(*source)) =>
+        {
+            *mask |= steps::bit(node);
+        }
         GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }
             if let Some(mask) = holders.get_mut(usize::from(*source)) =>
         {
@@ -8255,6 +9246,8 @@ fn record_buffer_holder<S: KernelSource>(
                 set_mask_and_need(holders, needs_buf, node);
             }
         }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsDecrypt { .. } => {}
         GraphOp::ReadOpened { .. }
         | GraphOp::WriteSeekable { .. }
         | GraphOp::SendSequential { .. }
@@ -8499,6 +9492,8 @@ const fn handoff_in_end<'e, S: KernelSource>(
     match *op {
         GraphOp::ReadSeekable { file, offset, len } => Some((file.id(), Some(offset), len)),
         GraphOp::RecvSequential { stream, len } => Some((stream.id(), None, len)),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -8513,6 +9508,8 @@ const fn handoff_out_end<'e, S: KernelSource>(
     match *op {
         GraphOp::WriteSeekable { file, offset, .. } => Some((file.id(), Some(offset))),
         GraphOp::SendSequential { stream, .. } => Some((stream.id(), None)),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { .. } | GraphOp::TlsDecrypt { .. } => None,
         GraphOp::StreamItem { .. }
         | GraphOp::Syscall(_)
         | GraphOp::ReadOpened { .. }
@@ -8550,7 +9547,7 @@ fn build_planned_ops<'env, S: KernelSource>(
             PlanSource::Fused(Some(prod), Some(cons)) => {
                 let prod_op = orig_slots.get_mut(usize::from(*prod)).and_then(Option::take);
                 let cons_op = orig_slots.get_mut(usize::from(*cons)).and_then(Option::take);
-                build_fused_op(p_node.op, prod_op.as_ref(), cons_op.as_ref(), placeholder)
+                build_fused_op(planned, p_node.op, prod_op, cons_op, placeholder)
             }
             PlanSource::Vectored(members) => build_vectored_op(p_node.op, &mut orig_slots, members),
             PlanSource::Unset | PlanSource::Fused(..) => None,
@@ -8604,6 +9601,10 @@ fn extract_vectored_member<'e, S: KernelSource>(
         }
         #[cfg(all(windows, charon_hazmat))]
         (_, SyscallOp::DeviceIoControl(_)) => None,
+        #[cfg(feature = "crypto")]
+        (_, SyscallOp::AeadSeal { .. } | SyscallOp::AeadOpen { .. } | SyscallOp::Hash { .. }) => {
+            None
+        }
         (
             _,
             SyscallOp::Read { .. }
@@ -8620,12 +9621,14 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::RecvMsg { .. }
             | SyscallOp::SendZeroCopy { .. }
             | SyscallOp::SendMsgZeroCopy { .. }
+            | SyscallOp::RecvZeroCopy { .. }
             | SyscallOp::Socket { .. }
             | SyscallOp::Accept { .. }
             | SyscallOp::Connect { .. }
             | SyscallOp::ConnectWithSetup { .. }
             | SyscallOp::Bind { .. }
             | SyscallOp::Listen { .. }
+            | SyscallOp::SetOption { .. }
             | SyscallOp::Shutdown { .. }
             | SyscallOp::WatchVnode { .. }
             | SyscallOp::OpenAt { .. }
@@ -8674,6 +9677,7 @@ fn build_vectored_op<'env, S: KernelSource>(
         | NodeOp::SendSequential { .. }
         | NodeOp::RecvSequential { .. }
         | NodeOp::AeadEncrypt { .. }
+        | NodeOp::AeadDecrypt { .. }
         | NodeOp::CpuTransform { .. }
         | NodeOp::Splice
         | NodeOp::CopyFileRange
@@ -8715,9 +9719,28 @@ fn build_vectored_op<'env, S: KernelSource>(
     })
 }
 
+const fn handoff_source_mut<'a, S: KernelSource>(
+    op: &'a mut GraphOp<'_, S>,
+) -> Option<&'a mut u16> {
+    match op {
+        GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. } => {
+            Some(source)
+        }
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input: TlsEncryptInput::Handoff(source), .. }
+        | GraphOp::TlsDecrypt { source, .. } => Some(source),
+        #[cfg(feature = "crypto")]
+        GraphOp::TlsEncrypt { input: TlsEncryptInput::Buf(_), .. } => None,
+        GraphOp::Syscall(_)
+        | GraphOp::StreamItem { .. }
+        | GraphOp::ReadOpened { .. }
+        | GraphOp::ReadSeekable { .. }
+        | GraphOp::RecvSequential { .. } => None,
+    }
+}
+
 fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphOp<'_, S>) {
-    let (GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. }) = op
-    else {
+    let Some(source) = handoff_source_mut(op) else {
         return;
     };
     if let Some(OutcomeTarget::Direct(prod_p)) = planned.outcome_target(usize::from(*source)) {
@@ -8725,10 +9748,11 @@ fn remap_handoff_source<S: KernelSource>(planned: &PlannedGraph, op: &mut GraphO
     }
 }
 
-const fn build_fused_op<'env, S: KernelSource>(
+fn build_fused_op<'env, S: KernelSource>(
+    planned: &PlannedGraph,
     node_op: NodeOp,
-    prod_op: Option<&GraphOp<'env, S>>,
-    cons_op: Option<&GraphOp<'env, S>>,
+    prod_op: Option<GraphOp<'env, S>>,
+    cons_op: Option<GraphOp<'env, S>>,
     partner: CompletionCookie,
 ) -> Option<PlannedOp<'env, S>> {
     let (Some(prod), Some(cons)) = (prod_op, cons_op) else {
@@ -8738,7 +9762,7 @@ const fn build_fused_op<'env, S: KernelSource>(
         && let (
             GraphOp::ReadSeekable { file: from, offset: from_offset, len },
             GraphOp::WriteSeekable { file: to, offset: to_offset, .. },
-        ) = (prod, cons)
+        ) = (&prod, &cons)
     {
         return Some(PlannedOp::FusedCopyFileRange {
             from: *from,
@@ -8751,10 +9775,36 @@ const fn build_fused_op<'env, S: KernelSource>(
     }
     if matches!(node_op, NodeOp::Splice)
         && let (Some((from, from_offset, len)), Some((to, to_offset))) =
-            (handoff_in_end(prod), handoff_out_end(cons))
+            (handoff_in_end(&prod), handoff_out_end(&cons))
     {
         return Some(PlannedOp::FusedSplice { from, from_offset, to, to_offset, len, partner });
     }
+    #[cfg(feature = "crypto")]
+    match (node_op, prod, cons) {
+        (
+            NodeOp::SendSequential { .. },
+            GraphOp::TlsEncrypt { mut input, content_type, .. },
+            GraphOp::SendSequential { stream, .. },
+        ) => {
+            if let TlsEncryptInput::Handoff(ref mut source) = input
+                && let Some(OutcomeTarget::Direct(prod_p)) =
+                    planned.outcome_target(usize::from(*source))
+            {
+                *source = prod_p;
+            }
+            return Some(PlannedOp::FusedTlsSend { stream, input, content_type, partner });
+        }
+        (
+            NodeOp::RecvSequential { .. },
+            GraphOp::RecvSequential { stream, len },
+            GraphOp::TlsDecrypt { out, .. },
+        ) => {
+            return Some(PlannedOp::FusedTlsRecv { stream, out, max_len: len, partner });
+        }
+        _ => {}
+    }
+    #[cfg(not(feature = "crypto"))]
+    let _ = planned;
     None
 }
 
@@ -8762,10 +9812,15 @@ const fn set_fused_partner<S: KernelSource>(
     op: &mut PlannedOp<'_, S>,
     new_partner: CompletionCookie,
 ) {
-    if let PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } =
-        op
-    {
-        *partner = new_partner;
+    match op {
+        PlannedOp::FusedCopyFileRange { partner, .. } | PlannedOp::FusedSplice { partner, .. } => {
+            *partner = new_partner;
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { partner, .. } | PlannedOp::FusedTlsRecv { partner, .. } => {
+            *partner = new_partner;
+        }
+        PlannedOp::Direct(_) | PlannedOp::Vectored { .. } => {}
     }
 }
 
@@ -8799,7 +9854,7 @@ fn chain_candidate<'a, S: KernelSource>(
     graphs: &'a Slots<GraphRecord>,
     primary: &Primary<'_>,
     pcb: &ProcessControlBlock,
-    slots: &Slots<Flight<'_, S>>,
+    slots: &'a Slots<Flight<'_, S>>,
     has_inline: bool,
     has_copy: bool,
     has_splice: bool,
@@ -8824,6 +9879,8 @@ fn chain_candidate<'a, S: KernelSource>(
         PlannedOp::Direct(
             GraphOp::WriteSeekable { source, .. } | GraphOp::SendSequential { source, .. },
         ) => pending_reads.get(usize::from(*source)).copied().flatten(),
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { .. } | PlannedOp::FusedTlsRecv { .. } => return None,
         PlannedOp::Direct(_)
         | PlannedOp::Vectored { .. }
         | PlannedOp::FusedCopyFileRange { .. }
@@ -8887,7 +9944,11 @@ fn planned_bounce_plan<S: KernelSource>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "disjoint engine borrows keep lanes free")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "disjoint engine borrows keep lanes free; one arm per planned graph node kind"
+)]
 fn start_node_request<'a, S: KernelSource>(
     files: &'a Slots<RegisteredFile>,
     reservations: &Slots<Registration>,
@@ -8896,7 +9957,7 @@ fn start_node_request<'a, S: KernelSource>(
     pcb: &ProcessControlBlock,
     has_copy: bool,
     has_splice: bool,
-    op: &PlannedOp<'_, S>,
+    op: &'a PlannedOp<'_, S>,
     member: Option<Member>,
     override_len: Option<u32>,
 ) -> Result<(Request<'a>, Expect), Error> {
@@ -8961,18 +10022,93 @@ fn start_node_request<'a, S: KernelSource>(
             Ok((request, expect))
         }
         PlannedOp::Direct(GraphOp::SendSequential { stream, source }) => {
-            let request = graph_write_request(
-                files,
-                graphs,
-                member,
-                stream.id(),
-                None,
-                false,
-                *source,
-                override_len,
-            )?;
-            let expect = Expect::of(&request);
+            let (request, exact_send, len) =
+                graph_send_request(files, graphs, member, stream.id(), *source, override_len)?;
+            let expect = if exact_send { Expect::Bytes(len) } else { Expect::of(&request) };
             Ok((request, expect))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input, cipher, content_type }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let record = graphs
+                .get(member.graph.0, member.graph.1)
+                .ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let dst_entry = record
+                .buffers
+                .get(member.node)
+                .and_then(Option::as_ref)
+                .ok_or(Error::new(ErrorKind::Busy))?;
+            let GraphMemory::Heap(dst_heap) = &dst_entry.memory else {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            };
+            let dst = RawBuf::new(dst_heap.as_ptr(), dst_heap.capacity());
+            let src = match input {
+                TlsEncryptInput::Buf(buf) => raw(buf, Flow::Out)?,
+                TlsEncryptInput::Handoff(source) => {
+                    graph_source_raw(graphs, member, *source, override_len)?
+                }
+            };
+            let wire_len = crate::crypto::tls13_wire_len(usize_from(src.len))?;
+            let wire_u32 =
+                u32::try_from(wire_len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            (usize_from(dst.len) >= wire_len).ok_or(Error::new(ErrorKind::InvalidInput))?;
+            Ok((
+                Request::Crypto(CryptoRequest::TlsSealRecord {
+                    cipher,
+                    content_type: *content_type,
+                    src,
+                    dst,
+                }),
+                Expect::Bytes(wire_u32),
+            ))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { source, cipher, out }) => {
+            let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+            let wire = graph_source_raw(graphs, member, *source, override_len)?;
+            let dst = raw(out, Flow::In)?;
+            Ok((
+                Request::Crypto(CryptoRequest::TlsOpenRecord { cipher, wire, dst }),
+                Expect::Success,
+            ))
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { stream, input, content_type, .. } => {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let target = resolve(files, (*stream).into())?;
+                let buf = match input {
+                    TlsEncryptInput::Buf(buf) => raw(buf, Flow::Out)?,
+                    TlsEncryptInput::Handoff(source) => {
+                        let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+                        graph_source_raw(graphs, member, *source, override_len)?
+                    }
+                };
+                Ok((
+                    Request::TlsSend { target, buf, content_type: *content_type },
+                    Expect::Bytes(buf.len),
+                ))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                let _ = (stream, input, content_type);
+                Err(Error::new(ErrorKind::Unsupported))
+            }
+        }
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsRecv { stream, out, max_len, .. } => {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let target = resolve(files, (*stream).into())?;
+                let raw_out = raw(out, Flow::In)?;
+                let buf = RawBuf { len: raw_out.len.min(*max_len), ..raw_out };
+                Ok((Request::TlsRecv { target, buf }, Expect::Success))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                let _ = (stream, out, max_len);
+                Err(Error::new(ErrorKind::Unsupported))
+            }
         }
         PlannedOp::FusedCopyFileRange { from, from_offset, to, to_offset, len, .. } => {
             let request = Request::CopyFileRange {
@@ -9037,19 +10173,53 @@ fn graph_write_request<'a>(
     override_len: Option<u32>,
 ) -> Result<Request<'a>, Error> {
     let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let raw = graph_source_raw(graphs, member, source, override_len)?;
+    end_request(files, id, offset, seekable, raw, Flow::Out)
+}
+
+fn graph_send_request<'a>(
+    files: &'a Slots<RegisteredFile>,
+    graphs: &Slots<GraphRecord>,
+    member: Option<Member>,
+    id: ResourceId<'_>,
+    source: u16,
+    override_len: Option<u32>,
+) -> Result<(Request<'a>, bool, u32), Error> {
+    let member = member.ok_or(Error::new(ErrorKind::InvalidInput))?;
     let buf = graphs
         .get(member.graph.0, member.graph.1)
         .and_then(|record| record.buffers.get(usize::from(source)))
         .and_then(Option::as_ref)
         .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let raw = match &buf.memory {
+    let exact_send = buf.exact_send;
+    let raw = graph_buf_raw(buf, override_len)?;
+    let len = raw.len;
+    let request = end_request(files, id, None, false, raw, Flow::Out)?;
+    Ok((request, exact_send, len))
+}
+
+fn graph_source_raw(
+    graphs: &Slots<GraphRecord>,
+    member: Member,
+    source: u16,
+    override_len: Option<u32>,
+) -> Result<RawBuf, Error> {
+    let buf = graphs
+        .get(member.graph.0, member.graph.1)
+        .and_then(|record| record.buffers.get(usize::from(source)))
+        .and_then(Option::as_ref)
+        .ok_or(Error::new(ErrorKind::InvalidInput))?;
+    graph_buf_raw(buf, override_len)
+}
+
+fn graph_buf_raw(buf: &GraphBuf, override_len: Option<u32>) -> Result<RawBuf, Error> {
+    match &buf.memory {
         GraphMemory::Heap(heap) => RawBuf::new(heap.as_ptr(), heap.capacity())
             .subrange(0, override_len.unwrap_or(buf.len))
-            .ok_or(Error::new(ErrorKind::InvalidInput))?,
-        GraphMemory::Stream { lease: Some(lease), .. } => lease.raw,
-        GraphMemory::Stream { lease: None, .. } => return Err(Error::new(ErrorKind::InvalidInput)),
-    };
-    end_request(files, id, offset, seekable, raw, Flow::Out)
+            .ok_or(Error::new(ErrorKind::InvalidInput)),
+        GraphMemory::Stream { lease: Some(lease), .. } => Ok(lease.raw),
+        GraphMemory::Stream { lease: None, .. } => Err(Error::new(ErrorKind::InvalidInput)),
+    }
 }
 
 fn end_request<'a>(
@@ -9121,6 +10291,25 @@ fn held_for_planned_op<S: KernelSource>(op: PlannedOp<'_, S>) -> Held<S, Running
         PlannedOp::Direct(GraphOp::SendSequential { .. }) => Held::HandoffSend,
         PlannedOp::FusedCopyFileRange { partner, .. } => Held::FusedCopyFileRange { partner },
         PlannedOp::FusedSplice { partner, .. } => Held::FusedSplice { partner },
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsEncrypt { input, .. }) => Held::TlsEncrypt(match input {
+            TlsEncryptInput::Buf(buf) => Some(buf.submit()),
+            TlsEncryptInput::Handoff(_) => None,
+        }),
+        #[cfg(feature = "crypto")]
+        PlannedOp::Direct(GraphOp::TlsDecrypt { out, .. }) => Held::TlsDecrypt(out.submit()),
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsSend { input, partner, .. } => Held::FusedTlsSend {
+            buf: match input {
+                TlsEncryptInput::Buf(buf) => Some(buf.submit()),
+                TlsEncryptInput::Handoff(_) => None,
+            },
+            partner,
+        },
+        #[cfg(feature = "crypto")]
+        PlannedOp::FusedTlsRecv { out, partner, .. } => {
+            Held::FusedTlsRecv { out: out.submit(), partner }
+        }
     }
 }
 
@@ -9132,6 +10321,19 @@ fn handoff_producer_len<S: KernelSource>(
     match graph.ops().get(usize::from(source)) {
         Some(GraphOp::ReadSeekable { len, .. } | GraphOp::RecvSequential { len, .. }) => *len,
         Some(GraphOp::StreamItem { .. }) => u32::try_from(stream_buffer_size).unwrap_or(u32::MAX),
+        #[cfg(feature = "crypto")]
+        Some(GraphOp::TlsEncrypt { input, .. }) => {
+            let pt = match input {
+                TlsEncryptInput::Buf(buf) => u32::try_from(buf.raw_parts().2).unwrap_or(u32::MAX),
+                TlsEncryptInput::Handoff(inner) => {
+                    handoff_producer_len(graph, *inner, stream_buffer_size)
+                }
+            };
+            let overhead = u32::try_from(TLS_RECORD_OVERHEAD).unwrap_or(u32::MAX);
+            pt.saturating_add(overhead)
+        }
+        #[cfg(feature = "crypto")]
+        Some(GraphOp::TlsDecrypt { .. }) => 0,
         Some(
             GraphOp::Syscall(_)
             | GraphOp::ReadOpened { .. }
@@ -9317,6 +10519,10 @@ fn map_request<'a>(
         reservations.get(index, generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
     let granules = registration.get();
     let (ptr, len) = granules.check_with(range.first, range.count, Change::Map, assurance)?;
+    #[cfg(kqueue)]
+    if !matches!(granules.backs(), Backs::AnyFile) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     // `off_t`, as for `Fallocate`.
     let end = u64::try_from(len)
         .ok()
@@ -9507,26 +10713,29 @@ const fn signal_info(buf: &SignalBuf, _outcome: TerminalOutcome) -> Option<Signa
     buf.unreachable()
 }
 
-/// The range `madvise` gets for `buf`: its whole capacity, which must
+/// The memory advice range for `buf`: its whole capacity, which must
 /// start on a page and span whole pages of the size mapping it (the kernel
 /// rounds a base-page range up, which would reach memory the buffer does
 /// not own, and a huge-page range down, which would advise less) and fit the 32-bit
 /// length io_uring takes. `DontNeed` on a pinned slab is refused: the
 /// kernel would map fresh pages for the buffer while fixed transfers go on
 /// using the pinned ones.
-#[cfg(any(target_os = "linux", kqueue))]
+#[cfg(any(target_os = "linux", kqueue, windows))]
 fn advised<S: KernelSource>(
     buf: &IoBuf<S, Unsubmitted>,
     advice: Advice,
-    #[cfg_attr(kqueue, expect(unused_variables, reason = "only io_uring pins slabs"))]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_variables, reason = "only io_uring pins slabs")
+    )]
     primary: &Primary<'_>,
 ) -> Result<RawBuf, Error> {
-    #[cfg(kqueue)]
+    #[cfg(any(kqueue, windows))]
     matches!(advice, Advice::WillNeed).ok_or(Error::new(ErrorKind::Unsupported))?;
     let invalid = || Error::new(ErrorKind::InvalidInput);
     let (address, capacity, _) = buf.raw_parts();
     let page = match buf.page_size() {
-        crate::slab::PageSize::Base => rustix::param::page_size(),
+        crate::slab::PageSize::Base => crate::sys::os::page_size(),
         huge @ crate::slab::PageSize::Huge => huge.bytes(),
     };
     let aligned = address.as_ptr().addr().is_multiple_of(page) && capacity.is_multiple_of(page);
@@ -9546,7 +10755,7 @@ fn advised<S: KernelSource>(
 }
 
 /// No backend advises memory on this target.
-#[cfg(not(any(target_os = "linux", kqueue)))]
+#[cfg(not(any(target_os = "linux", kqueue, windows)))]
 const fn advised<S: KernelSource>(
     _buf: &IoBuf<S, Unsubmitted>,
     _advice: Advice,
@@ -9554,6 +10763,10 @@ const fn advised<S: KernelSource>(
 ) -> Result<RawBuf, Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
+
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/support/portable/engine.rs"]
+mod portable_test_support;
 
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/support/unix/engine.rs"]
@@ -9581,6 +10794,9 @@ mod tests;
 #[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
 #[path = "../tests/kernel/portable/engine.rs"]
 mod shared_tests;
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/kernel/portable/task_readiness.rs"]
+mod task_readiness_tests;
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/kernel/unix/engine.rs"]
 mod unix_tests;

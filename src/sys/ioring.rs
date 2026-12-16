@@ -1,0 +1,674 @@
+//! Windows IoRing for positioned transfers on disk files registered with
+//! [`Engine::register_for_ioring`](crate::Engine::register_for_ioring).
+//!
+//! IoRing refuses a handle associated with a completion port
+//! (`E_INVALIDARG`), so it serves only files registered without that
+//! association. A flush runs to completion inside `SubmitIoRing`, so
+//! `FsSync` stays with the pool.
+//!
+//! The ring's completion event wakes the IOCP primary through a thread-pool
+//! wait whose callback posts the engine's ordinary wakeup packet; the engine
+//! thread then drains the ring in `poll`. The IoRing functions are resolved
+//! at startup: Windows before 11 lacks them, and a static import would stop
+//! the whole binary loading there.
+
+use alloc::collections::VecDeque;
+use core::ffi::c_void;
+use core::ptr;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+use windows_sys::Win32::Foundation::{FARPROC, HANDLE, HMODULE, IORING_E_SUBMISSION_QUEUE_FULL};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, HIORING, IORING_BUFFER_REF, IORING_BUFFER_REF_0,
+    IORING_CAPABILITIES, IORING_CQE, IORING_CREATE_ADVISORY_FLAGS_NONE, IORING_CREATE_FLAGS,
+    IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_FEATURE_SET_COMPLETION_EVENT, IORING_HANDLE_REF,
+    IORING_HANDLE_REF_0, IORING_OP_CANCEL, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE,
+    IORING_REF_RAW, IORING_SQE_FLAGS, IORING_VERSION, IOSQE_FLAGS_NONE,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows_sys::Win32::System::Threading::{
+    CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
+    SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+};
+use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+
+use super::secondary::RegistrationNamespace;
+use super::{
+    Attachment, Driver as DriverTrait, Event, HeldDescriptor, Notifier, RawBuf, Request, Start,
+    Wait,
+};
+use crate::backend::Backend;
+use crate::cookie::CompletionCookie;
+use crate::coverage::{self, KindSet, Os};
+use crate::error::{Error, ErrorKind};
+use crate::op::{OwnedDescriptor, SyscallOpKind};
+use crate::slots::BySlot;
+
+/// `S_FALSE` from `PopIoRingCompletion`: the completion queue is empty.
+const S_FALSE: HRESULT = 1;
+/// `FACILITY_WIN32` HRESULTs carry a Win32 code in their low 16 bits.
+const FACILITY_WIN32_MASK: u32 = 0xFFFF_0000;
+const FACILITY_WIN32_ERROR: u32 = 0x8007_0000;
+/// The internal cookie tag on cancel entries, whose completions only
+/// report whether the cancel was delivered.
+const CANCEL_TAG: u8 = 1;
+
+type CreateIoRingFn = unsafe extern "system" fn(
+    IORING_VERSION,
+    IORING_CREATE_FLAGS,
+    u32,
+    u32,
+    *mut HIORING,
+) -> HRESULT;
+type CloseIoRingFn = unsafe extern "system" fn(HIORING) -> HRESULT;
+type QueryCapabilitiesFn = unsafe extern "system" fn(*mut IORING_CAPABILITIES) -> HRESULT;
+type IsOpSupportedFn = unsafe extern "system" fn(HIORING, IORING_OP_CODE) -> BOOL;
+type SetCompletionEventFn = unsafe extern "system" fn(HIORING, HANDLE) -> HRESULT;
+type BuildReadFn = unsafe extern "system" fn(
+    HIORING,
+    IORING_HANDLE_REF,
+    IORING_BUFFER_REF,
+    u32,
+    u64,
+    usize,
+    IORING_SQE_FLAGS,
+) -> HRESULT;
+type BuildWriteFn = unsafe extern "system" fn(
+    HIORING,
+    IORING_HANDLE_REF,
+    IORING_BUFFER_REF,
+    u32,
+    u64,
+    FILE_WRITE_FLAGS,
+    usize,
+    IORING_SQE_FLAGS,
+) -> HRESULT;
+type BuildCancelFn = unsafe extern "system" fn(HIORING, IORING_HANDLE_REF, usize, usize) -> HRESULT;
+type SubmitFn = unsafe extern "system" fn(HIORING, u32, u32, *mut u32) -> HRESULT;
+type PopFn = unsafe extern "system" fn(HIORING, *mut IORING_CQE) -> HRESULT;
+
+/// The IoRing entry points this driver calls, resolved from the system.
+#[derive(Debug, Clone, Copy)]
+struct Api {
+    create: CreateIoRingFn,
+    close: CloseIoRingFn,
+    query_capabilities: QueryCapabilitiesFn,
+    is_op_supported: IsOpSupportedFn,
+    set_completion_event: SetCompletionEventFn,
+    build_read: BuildReadFn,
+    build_write: Option<BuildWriteFn>,
+    build_cancel: BuildCancelFn,
+    submit: SubmitFn,
+    pop: PopFn,
+}
+
+/// Looks `name` up in `primary`, then in `fallback`: the SDK places
+/// `BuildIoRingWriteFile` in `kernel32`, the
+/// rest in the IoRing API set.
+fn symbol(primary: HMODULE, fallback: HMODULE, name: &core::ffi::CStr) -> FARPROC {
+    // SAFETY: `primary` is a loaded module and `name` is NUL-terminated.
+    let found = unsafe { GetProcAddress(primary, name.as_ptr().cast()) };
+    if found.is_some() || fallback.is_null() {
+        return found;
+    }
+    // SAFETY: `fallback` is a loaded module and `name` is NUL-terminated.
+    unsafe { GetProcAddress(fallback, name.as_ptr().cast()) }
+}
+
+/// Converts a resolved address to the function type `$ty`, or returns
+/// `Unsupported` from the enclosing function when it is missing.
+macro_rules! required {
+    ($primary:expr, $fallback:expr, $name:literal, $ty:ty) => {{
+        let Some(found) = symbol($primary, $fallback, $name) else {
+            return Err(Error::new(ErrorKind::Unsupported));
+        };
+        // SAFETY: the export named `$name` has the signature `$ty` declares,
+        // as `ioringapi.h` and the `windows-sys` binding state.
+        unsafe { core::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(found) }
+    }};
+}
+
+/// As [`required!`], but a missing export yields `None`: writes arrived
+/// after the first IoRing release.
+macro_rules! optional {
+    ($primary:expr, $fallback:expr, $name:literal, $ty:ty) => {{
+        symbol($primary, $fallback, $name).map(|found| {
+            // SAFETY: as in `required!`.
+            unsafe { core::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(found) }
+        })
+    }};
+}
+
+impl Api {
+    /// Resolves the IoRing API from `library` in `System32`. The module
+    /// stays loaded for the life of the process.
+    fn load(library: PCWSTR) -> Result<Self, Error> {
+        // SAFETY: `library` is a NUL-terminated wide string; the search is
+        // confined to `System32`.
+        let module =
+            unsafe { LoadLibraryExW(library, ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        // SAFETY: `kernel32` is mapped in every Win32 process.
+        let kernel32 = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+        Ok(Self {
+            create: required!(module, kernel32, c"CreateIoRing", CreateIoRingFn),
+            close: required!(module, kernel32, c"CloseIoRing", CloseIoRingFn),
+            query_capabilities: required!(
+                module,
+                kernel32,
+                c"QueryIoRingCapabilities",
+                QueryCapabilitiesFn
+            ),
+            is_op_supported: required!(module, kernel32, c"IsIoRingOpSupported", IsOpSupportedFn),
+            set_completion_event: required!(
+                module,
+                kernel32,
+                c"SetIoRingCompletionEvent",
+                SetCompletionEventFn
+            ),
+            build_read: required!(module, kernel32, c"BuildIoRingReadFile", BuildReadFn),
+            build_write: optional!(module, kernel32, c"BuildIoRingWriteFile", BuildWriteFn),
+            build_cancel: required!(module, kernel32, c"BuildIoRingCancelRequest", BuildCancelFn),
+            submit: required!(module, kernel32, c"SubmitIoRing", SubmitFn),
+            pop: required!(module, kernel32, c"PopIoRingCompletion", PopFn),
+        })
+    }
+}
+
+/// Maps an IoRing `HRESULT` failure to the crate's error. `FACILITY_WIN32`
+/// codes classify as their Win32 error; others keep the raw `HRESULT`.
+pub(crate) fn hresult_error(code: HRESULT) -> Error {
+    let bits = code.cast_unsigned();
+    if bits & FACILITY_WIN32_MASK == FACILITY_WIN32_ERROR {
+        return Error::from_win32(bits & 0xFFFF);
+    }
+    Error::with_os_code(ErrorKind::Other, code)
+}
+
+/// `HRESULT_FROM_WIN32(code)` for a Win32 code below 0x10000.
+pub(crate) const fn hresult_from_win32(code: u32) -> HRESULT {
+    (FACILITY_WIN32_ERROR | (code & 0xFFFF)).cast_signed()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Read,
+    Write,
+}
+
+#[derive(Debug)]
+struct Pending {
+    _descriptor: HeldDescriptor,
+    handle: HANDLE,
+    len: u32,
+    op: Op,
+    canceling: bool,
+}
+
+/// What a completion reports for one transfer.
+pub(crate) fn completion_result(
+    code: HRESULT,
+    information: usize,
+    len: u32,
+    read: bool,
+) -> Result<u32, Error> {
+    if code < 0 {
+        if read && code == hresult_from_win32(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF) {
+            return Ok(0);
+        }
+        return Err(hresult_error(code));
+    }
+    match u32::try_from(information) {
+        Ok(bytes) if bytes <= len => Ok(bytes),
+        Ok(_) | Err(_) => Err(Error::new(ErrorKind::Other)),
+    }
+}
+
+/// Thread-pool wait callback: the completion event fired, so wake the
+/// engine's wait. `context` is the engine's `Notifier`.
+unsafe extern "system" fn on_completion(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    _wait: PTP_WAIT,
+    _result: u32,
+) {
+    // SAFETY: `context` is the `&'env Notifier` the driver registered; the
+    // driver waits for every callback before the borrow ends.
+    let notifier = unsafe { &*context.cast_const().cast::<Notifier>() };
+    notifier.notify();
+}
+
+/// Registered secondary driver. The IOCP primary owns the wait; a
+/// thread-pool wait forwards the ring's completion event to it.
+#[derive(Debug)]
+pub(crate) struct Driver<'env> {
+    api: Api,
+    ring: HIORING,
+    /// Leaked with the ring when teardown cannot establish quiescence.
+    event: core::mem::ManuallyDrop<OwnedHandle>,
+    wait: PTP_WAIT,
+    _notifier: &'env Notifier,
+    kinds: KindSet,
+    pending: BySlot<Pending>,
+    in_flight: usize,
+    limit: usize,
+    /// Entries built but not yet accepted by `SubmitIoRing`.
+    unsubmitted: bool,
+}
+
+impl<'env> Driver<'env> {
+    /// Creates a ring sized for `capacity` operations plus one cancel each,
+    /// or returns why the system cannot.
+    pub(crate) fn new(capacity: usize, notifier: &'env Notifier) -> Result<Self, Error> {
+        Self::with_library(capacity, notifier, windows_sys::w!("api-ms-win-core-ioring-l1-1-0.dll"))
+    }
+
+    fn with_library(
+        capacity: usize,
+        notifier: &'env Notifier,
+        library: PCWSTR,
+    ) -> Result<Self, Error> {
+        if capacity == 0 || usize::BITS < u64::BITS {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let api = Api::load(library)?;
+        let mut caps = IORING_CAPABILITIES::default();
+        // SAFETY: `caps` is writable for the call.
+        let probed = unsafe { (api.query_capabilities)(&raw mut caps) };
+        if probed < 0 {
+            return Err(hresult_error(probed));
+        }
+        if caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT == 0 {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let entries = capacity.checked_mul(2).ok_or(Error::new(ErrorKind::InvalidInput))?;
+        let sq = u32::try_from(entries).unwrap_or(u32::MAX).min(caps.MaxSubmissionQueueSize);
+        let cq = u32::try_from(entries).unwrap_or(u32::MAX).min(caps.MaxCompletionQueueSize);
+        let limit = crate::num::usize_from(sq.min(cq) / 2).min(capacity);
+        if limit == 0 {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let flags = IORING_CREATE_FLAGS {
+            Required: IORING_CREATE_REQUIRED_FLAGS_NONE,
+            Advisory: IORING_CREATE_ADVISORY_FLAGS_NONE,
+        };
+        let mut ring: HIORING = ptr::null_mut();
+        // SAFETY: `ring` is writable for the new handle; the sizes are
+        // within the probed maxima.
+        let created = unsafe { (api.create)(caps.MaxVersion, flags, sq, cq, &raw mut ring) };
+        if created < 0 {
+            return Err(hresult_error(created));
+        }
+        let mut driver = Self {
+            api,
+            ring,
+            event: core::mem::ManuallyDrop::new(
+                auto_reset_event().inspect_err(|_| close_ring(api, ring))?,
+            ),
+            wait: 0,
+            _notifier: notifier,
+            kinds: KindSet::of(&[]),
+            pending: BySlot::new(capacity),
+            in_flight: 0,
+            limit,
+            unsubmitted: false,
+        };
+        driver.kinds = driver.probe_kinds()?;
+        // SAFETY: the ring and event are live; the ring signals the event as
+        // completions arrive.
+        let bound =
+            unsafe { (api.set_completion_event)(ring, driver.event.as_raw_handle().cast()) };
+        if bound < 0 {
+            return Err(hresult_error(bound));
+        }
+        let context = ptr::from_ref(notifier).cast_mut().cast::<c_void>();
+        // SAFETY: `on_completion` reads `context` as `&Notifier`, which
+        // outlives the wait: `Drop` waits for callbacks before closing it.
+        driver.wait = unsafe { CreateThreadpoolWait(Some(on_completion), context, ptr::null()) };
+        if driver.wait == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(driver)
+    }
+
+    fn probe_kinds(&self) -> Result<KindSet, Error> {
+        let supported = |op| {
+            // SAFETY: the ring is live.
+            let supported = unsafe { (self.api.is_op_supported)(self.ring, op) };
+            supported != 0
+        };
+        if !supported(IORING_OP_READ) || !supported(IORING_OP_CANCEL) {
+            return Err(Error::new(ErrorKind::Unsupported));
+        }
+        let mut kinds = KindSet::of(&[
+            SyscallOpKind::Read,
+            SyscallOpKind::ReadDirect,
+            SyscallOpKind::AsyncCancel,
+        ]);
+        if self.api.build_write.is_some() && supported(IORING_OP_WRITE) {
+            kinds = kinds.union(KindSet::of(&[SyscallOpKind::Write, SyscallOpKind::WriteDirect]));
+        }
+        Ok(kinds)
+    }
+
+    /// Records overlapped disk files left unassociated with the port.
+    /// Synchronous handles are declined: IoRing finishes their transfers
+    /// inside `SubmitIoRing`, blocking the engine thread.
+    pub(crate) fn register_file(
+        descriptor: &OwnedDescriptor,
+        attachment: Attachment,
+        namespace: &mut RegistrationNamespace,
+    ) {
+        if Self::eligible(descriptor, attachment) {
+            namespace.record_registered(Backend::WinIoRing);
+        } else {
+            namespace.record_declined(Backend::WinIoRing);
+        }
+    }
+
+    /// Whether IoRing can serve `descriptor` with this attachment.
+    pub(crate) fn eligible(descriptor: &OwnedDescriptor, attachment: Attachment) -> bool {
+        let handle = descriptor.as_handle();
+        attachment == Attachment::Plain
+            && super::windows::is_synchronous(handle.as_raw_handle()) == Some(false)
+            && super::windows::is_disk(handle).unwrap_or(false)
+    }
+
+    pub(crate) fn unregister_file(namespace: &mut RegistrationNamespace) {
+        namespace.clear(Backend::WinIoRing);
+    }
+
+    /// Arms the thread-pool wait on the completion event. Setting it again
+    /// replaces the previous wait; an event set meanwhile fires at once.
+    fn arm(&self) {
+        // SAFETY: the wait and event are live until `Drop`.
+        unsafe { SetThreadpoolWait(self.wait, self.event.as_raw_handle().cast(), ptr::null()) };
+    }
+
+    /// Submits every built entry. A failure leaves them queued in the ring
+    /// for the next `poll`.
+    fn flush_submissions(&mut self) -> Result<(), Error> {
+        let mut submitted = 0;
+        // SAFETY: the ring is live; no wait is requested.
+        let code = unsafe { (self.api.submit)(self.ring, 0, 0, &raw mut submitted) };
+        self.unsubmitted = code < 0;
+        if code < 0 { Err(hresult_error(code)) } else { Ok(()) }
+    }
+
+    fn submit(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        buf: RawBuf,
+        offset: u64,
+        op: Op,
+    ) -> Start {
+        let Ok(user_data) = usize::try_from(cookie.raw_value()) else {
+            return Start::Declined;
+        };
+        let Some(in_flight) = self.in_flight.checked_add(1).filter(|n| *n <= self.limit) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        let descriptor = match target.persist() {
+            Ok(descriptor) => descriptor,
+            Err(error) => return Start::Rejected(error),
+        };
+        let handle: HANDLE = target.descriptor.as_raw_handle().cast();
+        let file = IORING_HANDLE_REF {
+            Kind: IORING_REF_RAW,
+            Handle: IORING_HANDLE_REF_0 { Handle: handle },
+        };
+        let len = buf.len;
+        let data = IORING_BUFFER_REF {
+            Kind: IORING_REF_RAW,
+            Buffer: IORING_BUFFER_REF_0 { Address: buf.ptr.as_ptr().cast() },
+        };
+        let pending = Pending { _descriptor: descriptor, handle, len, op, canceling: false };
+        if self.pending.insert(cookie, pending).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        let built = match op {
+            // SAFETY: the handle and buffer stay held by the engine slot
+            // until this entry's completion is popped.
+            Op::Read => unsafe {
+                (self.api.build_read)(
+                    self.ring,
+                    file,
+                    data,
+                    len,
+                    offset,
+                    user_data,
+                    IOSQE_FLAGS_NONE,
+                )
+            },
+            Op::Write => {
+                let Some(build) = self.api.build_write else {
+                    self.pending.remove(cookie);
+                    return Start::Declined;
+                };
+                // SAFETY: as for reads, with an initialized source buffer.
+                unsafe {
+                    build(
+                        self.ring,
+                        file,
+                        data,
+                        len,
+                        offset,
+                        FILE_WRITE_FLAGS_NONE,
+                        user_data,
+                        IOSQE_FLAGS_NONE,
+                    )
+                }
+            }
+        };
+        if built < 0 {
+            self.pending.remove(cookie);
+            return Start::Rejected(if built == IORING_E_SUBMISSION_QUEUE_FULL {
+                Error::with_os_code(ErrorKind::Busy, built)
+            } else {
+                hresult_error(built)
+            });
+        }
+        // Built entries run once submitted, so from here the operation is
+        // accepted; a failed submit is retried by `poll`.
+        self.in_flight = in_flight;
+        _ = self.flush_submissions();
+        if self.in_flight == 1 {
+            self.arm();
+        }
+        Start::Accepted
+    }
+
+    fn complete(&mut self, cqe: &IORING_CQE) -> Option<Event> {
+        let cookie = CompletionCookie::new_with_raw_value(u64::try_from(cqe.UserData).ok()?);
+        if cookie.is_internal() {
+            return None;
+        }
+        let pending = self.pending.remove(cookie)?;
+        self.in_flight = self.in_flight.checked_sub(1)?;
+        let result =
+            completion_result(cqe.ResultCode, cqe.Information, pending.len, pending.op == Op::Read);
+        Some(Event::new(cookie, result))
+    }
+
+    fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        loop {
+            let mut cqe = IORING_CQE::default();
+            // SAFETY: the ring is live and `cqe` is writable.
+            let code = unsafe { (self.api.pop)(self.ring, &raw mut cqe) };
+            if code == S_FALSE {
+                return Ok(());
+            }
+            if code < 0 {
+                return Err(hresult_error(code));
+            }
+            if let Some(event) = self.complete(&cqe) {
+                out.push_back(event);
+            }
+        }
+    }
+}
+
+fn auto_reset_event() -> Result<OwnedHandle, Error> {
+    // SAFETY: an unnamed auto-reset event, initially unsignaled.
+    let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `CreateEventW` returned a new handle this function owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.cast()) })
+}
+
+fn close_ring(api: Api, ring: HIORING) {
+    // SAFETY: `ring` came from `CreateIoRing` and has no entries in flight.
+    unsafe { (api.close)(ring) };
+}
+
+impl DriverTrait for Driver<'_> {
+    fn backend(&self) -> Backend {
+        Backend::WinIoRing
+    }
+
+    fn supports(&self, kind: SyscallOpKind) -> bool {
+        coverage::native(Backend::WinIoRing, Os::Windows).contains(kind)
+            && self.kinds.contains(kind)
+    }
+
+    fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        let (target, buf, offset, op) = match *request {
+            Request::Read { target, buf, offset: Some(offset) }
+            | Request::ReadDirect { target, buf, offset } => (target, buf, offset, Op::Read),
+            Request::Write { target, buf, offset: Some(offset) }
+            | Request::WriteDirect { target, buf, offset } => (target, buf, offset, Op::Write),
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => return Start::Declined,
+            Request::Read { offset: None, .. }
+            | Request::Write { offset: None, .. }
+            | Request::FsSync { .. }
+            | Request::Readv { .. }
+            | Request::Writev { .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. }
+            | Request::Recv { .. }
+            | Request::Send { .. }
+            | Request::SendMsg { .. }
+            | Request::RecvMsg { .. }
+            | Request::SendHandles { .. }
+            | Request::RecvHandles { .. }
+            | Request::SendZeroCopy { .. }
+            | Request::SendMsgZeroCopy { .. }
+            | Request::Socket { .. }
+            | Request::Accept { .. }
+            | Request::AcceptMultishot { .. }
+            | Request::RecvMultishot { .. }
+            | Request::Connect { .. }
+            | Request::Bind { .. }
+            | Request::Listen { .. }
+            | Request::SetOption { .. }
+            | Request::Shutdown { .. }
+            | Request::WatchVnode { .. }
+            | Request::OpenAt { .. }
+            | Request::Close { .. }
+            | Request::Statx { .. }
+            | Request::MkdirAt { .. }
+            | Request::UnlinkAt { .. }
+            | Request::RenameAt { .. }
+            | Request::RawFcntl { .. }
+            | Request::RawIoctl { .. }
+            | Request::RawUringCmd { .. }
+            | Request::Fallocate { .. }
+            | Request::Splice { .. }
+            | Request::Tee { .. }
+            | Request::CopyFileRange { .. }
+            | Request::MemCopy { .. }
+            | Request::MemAdvise { .. }
+            | Request::Vm { .. }
+            | Request::MemMap { .. }
+            | Request::Timeout { .. }
+            | Request::LinkTimeout { .. }
+            | Request::SignalWait { .. }
+            | Request::ResolveDns { .. } => return Start::Declined,
+        };
+        let Some(file) = target.registered else {
+            return Start::Declined;
+        };
+        // Rechecked here: IoRing fails every transfer on a port-associated handle.
+        if file.attachment != Attachment::Plain || !file.secondary.is_registered(Backend::WinIoRing)
+        {
+            return Start::Declined;
+        }
+        self.submit(cookie, target, buf, offset, op)
+    }
+
+    fn cancel(&mut self, cookie: CompletionCookie) {
+        let Some(pending) = self.pending.get_mut(cookie) else {
+            return;
+        };
+        if pending.canceling {
+            return;
+        }
+        let (Ok(victim), Ok(tag)) = (
+            usize::try_from(cookie.raw_value()),
+            usize::try_from(CompletionCookie::internal(CANCEL_TAG).raw_value()),
+        ) else {
+            return;
+        };
+        let file = IORING_HANDLE_REF {
+            Kind: IORING_REF_RAW,
+            Handle: IORING_HANDLE_REF_0 { Handle: pending.handle },
+        };
+        // SAFETY: the ring is live and `victim` names an entry in flight on
+        // `file`. The ring has room: it holds two entries per operation.
+        let built = unsafe { (self.api.build_cancel)(self.ring, file, victim, tag) };
+        if built < 0 {
+            // The operation still ends with its own completion.
+            return;
+        }
+        pending.canceling = true;
+        _ = self.flush_submissions();
+    }
+
+    fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {
+        let submitted = if self.unsubmitted { self.flush_submissions() } else { Ok(()) };
+        let drained = self.drain(out);
+        if self.in_flight > 0 {
+            self.arm();
+        }
+        drained.and(submitted)
+    }
+}
+
+impl Drop for Driver<'_> {
+    fn drop(&mut self) {
+        if self.wait != 0 {
+            // SAFETY: the wait is live. Disarm it, wait for any callback
+            // already running (which reads the notifier), then close it.
+            unsafe {
+                SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null());
+            }
+            // SAFETY: as above; `TRUE` cancels queued callbacks first.
+            unsafe { WaitForThreadpoolWaitCallbacks(self.wait, 1) };
+            // SAFETY: no callback runs or can be queued any more.
+            unsafe { CloseThreadpoolWait(self.wait) };
+        }
+        if self.in_flight > 0 {
+            // Engine teardown drains every operation first. If it could not,
+            // the kernel may still write through a buffer or handle: leak the
+            // ring, its event and the held descriptors.
+            self.pending.leak();
+            return;
+        }
+        close_ring(self.api, self.ring);
+        // SAFETY: the ring that signalled it is closed, and `event` is not
+        // used again.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.event) };
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/windows/sys/ioring.rs"]
+mod tests;

@@ -5,8 +5,12 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(all(feature = "quic", target_os = "macos"))]
+pub(crate) mod apple_crypto;
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 pub(crate) mod message;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) mod tls;
 
 use core::ffi::CStr;
 use core::ptr::NonNull;
@@ -27,6 +31,18 @@ use crate::op::{FileKind, Symlinks, Timestamp};
 use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
+
+/// The protection an inaccessible reservation maps with: none, and on
+/// NetBSD read and write as its `PaX` `MPROTECT` ceiling (`PROT_MPROTECT` in
+/// `sys/mman.h`), without which a later commit's `mprotect` fails `EACCES`.
+const fn reserved_protection() -> rustix::mm::ProtFlags {
+    core::cfg_select! {
+        target_os = "netbsd" => rustix::mm::ProtFlags::from_bits_retain(
+            (rustix::mm::ProtFlags::READ.bits() | rustix::mm::ProtFlags::WRITE.bits()) << 3,
+        ),
+        _ => rustix::mm::ProtFlags::empty(),
+    }
+}
 
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
 pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
@@ -74,14 +90,14 @@ pub(crate) fn populates() -> bool {
 /// strict overcommit, making it writable then charges the memory, so a
 /// commit fails up front (read from the kernel source, not tested; Q6).
 pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     // SAFETY: a new anonymous mapping at an address the kernel chooses
     // replaces nothing that exists.
     let address = unsafe {
         rustix::mm::mmap_anonymous(
             core::ptr::null_mut(),
             len,
-            ProtFlags::empty(),
+            reserved_protection(),
             MapFlags::PRIVATE,
         )
     }?;
@@ -297,9 +313,49 @@ pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
     Ok(0)
 }
 
+/// Replaces committed granules with an anonymous no-access mapping.
+///
+/// # Errors
+///
+/// A failed fixed replacement may have removed the old mapping.
+///
+/// # Safety
+///
+/// The caller owns the entire range, and its granules are marked
+/// changing. No references into the old mapping exist.
+#[cfg(kqueue)]
+pub(crate) unsafe fn decommit(range: RawRange) -> Result<u32, (Error, Moved)> {
+    // SAFETY: the caller owns the changing range exclusively.
+    unsafe { replace_with_reservation(range) }.map_err(|error| (error, Moved::Unknown))
+}
+
+/// As for `decommit`, for a range mapped from a file.
+#[cfg(kqueue)]
+pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
+    // SAFETY: the caller owns the changing range exclusively.
+    unsafe { replace_with_reservation(range) }
+}
+
+#[cfg(kqueue)]
+unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
+    use rustix::mm::MapFlags;
+
+    // SAFETY: the caller owns the aligned range exclusively while it changes.
+    unsafe {
+        rustix::mm::mmap_anonymous(
+            range.ptr.as_ptr().cast(),
+            range.len,
+            reserved_protection(),
+            MapFlags::FIXED | MapFlags::PRIVATE,
+        )
+    }
+    .map(|_| 0)
+    .map_err(Error::from)
+}
+
 /// What a failed [`map_file`] or [`unmap_file`] left where the granules
 /// are.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", kqueue))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Left {
     /// Reserved again, as [`reserve`] left it: no access, nothing else
@@ -395,6 +451,53 @@ pub(crate) unsafe fn map_file(
     Err((errno.into(), unsafe { reserve_again(range) }))
 }
 
+/// Checks the predictable refusals for a fixed shared file mapping.
+#[cfg(kqueue)]
+pub(crate) fn fixed_file_mapping(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    use rustix::fs::OFlags;
+    if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
+        return Ok(false);
+    }
+    let access = rustix::fs::fcntl_getfl(fd)? & OFlags::RWMODE;
+    if access != OFlags::RDWR {
+        return Err(Errno::ACCESS.into());
+    }
+    Ok(true)
+}
+
+/// Maps a regular file into a kernel-only range by fixed replacement.
+///
+/// # Safety
+///
+/// The caller owns the aligned reservation span while it changes. No
+/// references into the range exist. The checked offset and held
+/// descriptor remain valid throughout the call.
+#[cfg(kqueue)]
+pub(crate) unsafe fn map_file(
+    range: RawRange,
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    view: crate::vm::View,
+) -> Result<u32, (Error, Left)> {
+    use rustix::mm::{MapFlags, ProtFlags};
+    if !matches!(view, crate::vm::View::Kernel) {
+        return Err((Error::new(ErrorKind::Unsupported), Left::Reserved));
+    }
+    // SAFETY: the caller owns the entire span and no view into it is live.
+    unsafe {
+        rustix::mm::mmap(
+            range.ptr.as_ptr().cast(),
+            range.len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::FIXED | MapFlags::SHARED,
+            fd,
+            offset,
+        )
+    }
+    .map(|_| 0)
+    .map_err(|errno| (errno.into(), Left::Unknown))
+}
+
 /// The error of a change of mappings that changed nothing: `ENOMEM` as
 /// [`ErrorKind::LimitReached`], keeping the code.
 fn limited(errno: Errno) -> Error {
@@ -421,13 +524,13 @@ fn limited(errno: Errno) -> Error {
 /// mapped, and nothing refers to them.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
     let flags = MapFlags::PRIVATE | MapFlags::FIXED;
     // SAFETY: the caller's contract: the range is the reservation's own,
     // nothing refers to it, and only the file's mapping is replaced.
     // `MAP_FIXED` maps exactly there or fails.
-    let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, reserved_protection(), flags) };
     let Err(errno) = replaced else {
         // A new mapping, so named again. Unnamed, the granules still
         // work; a later map of them failing at the limit cannot tell
@@ -454,11 +557,11 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
 /// changing, so nothing refers to them.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn reserve_again(range: RawRange) -> Left {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
     let flags = MapFlags::PRIVATE | MapFlags::FIXED_NOREPLACE;
     // SAFETY: `MAP_FIXED_NOREPLACE` (or a hint) replaces nothing.
-    let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, reserved_protection(), flags) };
     let Ok(address) = mapped else { return Left::Unknown };
     if address == target {
         // As in `unmap_file`.
@@ -559,11 +662,13 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(matches!(file_type, FileType::RegularFile | FileType::BlockDevice))
 }
 
+#[cfg(not(target_os = "openbsd"))]
 fn valid_block_size(candidate: u64) -> Option<usize> {
     let size = usize::try_from(candidate).ok()?;
     (size >= 512 && size.is_power_of_two()).then_some(size)
 }
 
+#[cfg(not(target_os = "openbsd"))]
 fn fallback_direct_align(
     fd: BorrowedFd<'_>,
     stat: &rustix::fs::Stat,
@@ -619,8 +724,17 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
+/// See the other versions: OpenBSD has no direct I/O mode.
+#[cfg(target_os = "openbsd")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other versions")]
+pub(crate) const fn probe_direct(
+    _fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    Ok(None)
+}
+
 /// Reads the cache mode of this open file description.
-#[cfg(kqueue)]
+#[cfg(all(kqueue, not(target_os = "openbsd")))]
 pub(crate) fn probe_direct(
     fd: BorrowedFd<'_>,
 ) -> Result<Option<crate::direct::DirectAlign>, Error> {
@@ -730,9 +844,42 @@ pub(crate) fn zero_read(fd: BorrowedFd<'_>) -> super::ZeroRead {
 }
 
 /// Whether a socket listens (`SO_ACCEPTCONN`).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
 fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
+}
+
+/// DragonFly answers `SO_ACCEPTCONN` with `ENOPROTOOPT`; its
+/// `SO_ACCEPTFILTER` query fails with `EINVAL` unless the socket listens
+/// (`sys/kern/uipc_socket.c`; native DragonFly 6.4.2 probe: TCP and
+/// Unix-domain listeners succeed, unbound, bound, UDP and paired sockets
+/// refuse).
+#[cfg(target_os = "dragonfly")]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut arg = core::mem::MaybeUninit::<libc::accept_filter_arg>::uninit();
+    let Ok(mut len) = libc::socklen_t::try_from(size_of::<libc::accept_filter_arg>()) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    // SAFETY: `arg` is writable storage of `len` bytes; the kernel writes
+    // at most `len` and nothing reads it back.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTFILTER,
+            arg.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let code = std::io::Error::last_os_error().raw_os_error();
+    match Errno::from_raw_os_error(code.unwrap_or(libc::EIO)) {
+        Errno::INVAL => Ok(false),
+        errno => Err(errno.into()),
+    }
 }
 
 /// macOS exposes the kernel listener flag in its descriptor metadata.
@@ -866,6 +1013,12 @@ pub(crate) fn perform_blocking(
         }
         // Advice names memory, not a descriptor (`madvise`); a copy names
         // two buffers.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { .. } | Request::TlsRecv { .. } => {
+            return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Error::new(ErrorKind::InvalidInput)),
         Request::MemAdvise { .. }
         | Request::MemCopy { .. }
         | Request::Vm { .. }
@@ -892,6 +1045,7 @@ pub(crate) fn perform_blocking(
         // (`create_socket`, `mkdir_at` and the rest); timeouts never reach
         // it.
         Request::Timeout { .. }
+        | Request::SetOption { .. }
         | Request::RawUringCmd { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
@@ -1128,7 +1282,13 @@ const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "netbsd")]
+const fn direct_open_flag() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
+}
+
+// OpenBSD has no direct I/O; `open_at` refuses `CacheMode::Direct` instead.
+#[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
 const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::empty()
 }
@@ -1179,6 +1339,10 @@ pub(crate) fn open_at(
     disposition: Disposition,
     setup: crate::options::OpenSetup,
 ) -> Result<u32, Error> {
+    #[cfg(target_os = "openbsd")]
+    if matches!(setup.cache, crate::options::CacheMode::Direct) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     let fd =
         rustix::fs::openat(base(dir), path, open_flags(access, disposition, setup), open_mode())?;
     #[cfg(target_vendor = "apple")]
@@ -1302,7 +1466,11 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     let stat = unsafe { buf.read() };
     Some(Metadata {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
-        permissions: Some(stat.st_mode & 0o7777),
+        permissions: core::cfg_select! {
+            // `mode_t` is 32 bits on NetBSD and OpenBSD.
+            any(target_os = "netbsd", target_os = "openbsd") => u16::try_from(stat.st_mode & 0o7777).ok(),
+            _ => Some(stat.st_mode & 0o7777),
+        },
         size: u64::try_from(stat.st_size).ok(),
         links: core::cfg_select! {
             target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
@@ -1499,12 +1667,12 @@ pub(crate) fn ready_check<'m>(
         Attempt::Vectored { direction, .. } => {
             Ok(if allows(fd, direction)? { Readiness::Ready(None) } else { Readiness::Forbidden })
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
         Attempt::SendMsg(ref msg) => {
             message::check(fd, msg)?;
             Ok(Readiness::Ready(None))
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
         Attempt::RecvMsg(_) => {
             message::udp_family(fd)?;
             Ok(Readiness::Ready(None))
@@ -1513,6 +1681,18 @@ pub(crate) fn ready_check<'m>(
         Attempt::SendHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
         #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::RecvHandles(_) => rights::check(fd).map(|()| Readiness::Ready(None)),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsSend { .. } => Ok(if allows(fd, Direction::Write)? {
+            Readiness::Ready(None)
+        } else {
+            Readiness::Forbidden
+        }),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsRecv { .. } => Ok(if allows(fd, Direction::Read)? {
+            Readiness::Ready(None)
+        } else {
+            Readiness::Forbidden
+        }),
         Attempt::Accept | Attempt::Connect => hold_nonblocking(fd, modes).map(Readiness::Ready),
     }
 }
@@ -1750,10 +1930,7 @@ pub(crate) fn restore_blocking(
 /// # Errors
 ///
 /// None here; the signature is FreeBSD's and Apple's.
-#[cfg(any(
-    target_os = "linux",
-    all(kqueue, not(any(target_os = "freebsd", target_vendor = "apple")))
-))]
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
 #[expect(clippy::useless_conversion, reason = "`u64` on Linux; `dev_t` is `u32` on DragonFly")]
 #[expect(clippy::unnecessary_wraps, reason = "FreeBSD's and Apple's versions can fail")]
 fn socket_key(
@@ -1824,11 +2001,36 @@ fn socket_info(fd: BorrowedFd<'_>) -> Result<SocketFdinfo, Error> {
 ///
 /// Always [`ErrorKind::Unsupported`].
 #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-fn socket_key(
+const fn socket_key(
     _fd: BorrowedFd<'_>,
     _stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
     Err(Error::new(ErrorKind::Unsupported))
+}
+
+/// A socket's identity on NetBSD and OpenBSD: the device and inode of its
+/// `fstat`, which their `soo_stat` fills for Unix-domain sockets only
+/// (`unp_ino`, numbered per socket). Internet sockets report inode 0, so
+/// registering a blocking one fails. Native NetBSD 11.1 runs show distinct
+/// inodes per Unix-domain socket, a shared one per duplicate, and 0 for
+/// IPv4 sockets; OpenBSD follows its kernel source, unchecked.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for a socket with no inode.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+fn socket_key(
+    _fd: BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    (stat.st_ino != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(super::modes::SocketKey {
+        device: core::cfg_select! {
+            target_os = "openbsd" => u64::from(stat.st_dev.cast_unsigned()),
+            _ => stat.st_dev,
+        },
+        inode: stat.st_ino,
+    })
 }
 
 /// `PROC_PIDFDSOCKETINFO` in XNU's `sys/proc_info.h`, which `libc` lacks.
@@ -2009,9 +2211,9 @@ pub(crate) fn attempt_ready(
         Attempt::Vectored { direction, ref bufs, offset } => {
             perform_ready_vectored(fd, direction, bufs, offset, limit)
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
         Attempt::SendMsg(ref msg) => message::send(fd, msg),
-        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
         Attempt::RecvMsg(ref msg) => return message::receive(fd, msg),
         #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
         Attempt::SendHandles(ref rights) => {
@@ -2023,6 +2225,10 @@ pub(crate) fn attempt_ready(
             // SAFETY: the engine holds the output buffer through the terminal event.
             unsafe { rights::receive(fd, buf) }
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsSend { buf, content_type } => tls::send(fd, buf, content_type),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Attempt::TlsRecv { buf } => return tls::receive(fd, buf),
         Attempt::Accept => accept_nowait(fd),
         Attempt::Connect => finish_connect(fd),
     }?;
@@ -2260,6 +2466,10 @@ pub(crate) fn perform_ready(
         // estimate must never shorten a datagram on either side.
         Request::Recv { buf, .. } => recv_nowait(fd, buf)?,
         Request::Send { buf, .. } => send_nowait(fd, buf)?,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::TlsSend { .. } | Request::TlsRecv { .. } => return Err(Errno::INVAL),
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => return Err(Errno::INVAL),
         Request::FsSync { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
@@ -2294,6 +2504,7 @@ pub(crate) fn perform_ready(
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -2510,6 +2721,28 @@ mod socket_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../tests/unit/linux/sys/unix.rs"]
 mod tests;
+
+/// Probes direction-specific kTLS state on `fd` (Linux and FreeBSD only).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd")),
+    expect(clippy::missing_const_for_fn, reason = "calls getsockopt on Linux and FreeBSD")
+)]
+pub(crate) fn probe_descriptor_tls(fd: BorrowedFd<'_>) -> crate::graph::KernelTls {
+    core::cfg_select! {
+        any(target_os = "linux", target_os = "freebsd") => {
+            if cfg!(miri) {
+                let _ = fd;
+                crate::graph::KernelTls::Off
+            } else {
+                tls::probe_descriptor_tls(fd)
+            }
+        }
+        _ => {
+            let _ = fd;
+            crate::graph::KernelTls::Off
+        }
+    }
+}
 
 /// Whether the kernel attaches the upper-layer protocol `name` to a TCP
 /// socket of this process (`"tls"` for `HardwareCaps::KTLS`): `TCP_ULP` on a new,

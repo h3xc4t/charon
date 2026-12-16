@@ -104,9 +104,11 @@ fn by_slot_checks_the_whole_cookie() {
     assert_eq!(state.insert(first, 'a'), Ok(()));
     assert_eq!(state.insert(reused, 'b'), Err('b'), "slot still taken");
     assert_eq!(state.get(reused), None);
+    assert_eq!(state.get_mut(reused), None);
     assert_eq!(state.remove(reused), None);
     assert_eq!(state.get_slot(2), Some((first, &'a')));
-    assert_eq!(state.remove(first), Some('a'));
+    *state.get_mut(first).expect("current cookie") = 'z';
+    assert_eq!(state.remove(first), Some('z'));
     assert_eq!(state.remove_slot(2), None);
 
     let out_of_range = CompletionCookie::for_slot(SyscallOpKind::Read, u24::new(4), 0);

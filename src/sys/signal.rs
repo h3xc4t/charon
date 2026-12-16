@@ -49,6 +49,19 @@ pub(crate) fn ignore_file_size() -> Result<(), Error> {
     Ok(())
 }
 
+/// Sets `signo`'s disposition to `SIG_IGN`, whatever it was.
+#[cfg(target_os = "netbsd")]
+pub(crate) fn ignore(signo: libc::c_int) -> Result<(), Error> {
+    // SAFETY: all zero bytes are a valid `sigaction` with an empty mask.
+    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_IGN;
+    // SAFETY: `action` is initialised; no old action is asked for.
+    if unsafe { libc::sigaction(signo, &raw const action, core::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// The C library's number for a standard signal.
 const fn standard_number(signal: Signal) -> libc::c_int {
     match signal {

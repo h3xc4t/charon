@@ -8,7 +8,7 @@ use crate::buf::{IoBuf, KernelSource};
 use crate::cookie::CompletionCookie;
 use crate::error::{Error, ErrorKind};
 use crate::net::SocketAddress;
-use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketSetup};
+use crate::options::{AcceptSetup, ConnectSetup, OpenSetup, SocketOption, SocketSetup};
 use crate::path::{AddrBuf, KernelPath, MetadataBuf, SignalBuf};
 use crate::resource::{Directory, Kind, Registered, Resource, ResourceId, Seekable, Sequential};
 use crate::state::{Canceling, Completed, Phase, Running, Unsubmitted};
@@ -240,6 +240,14 @@ flat_enum! {
         /// Run an io_uring driver command on a descriptor
         /// (`IORING_OP_URING_CMD`, `charon::hazmat`).
         RawUringCmd,
+        /// Change a typed option on a registered socket.
+        SetOption,
+        /// Seal plaintext with an audited AEAD (`crypto` feature).
+        AeadEncrypt,
+        /// Authenticate and decrypt ciphertext with an audited AEAD (`crypto` feature).
+        AeadDecrypt,
+        /// Compute a SHA-2 digest over a buffer (`crypto` feature).
+        Hash,
     }
 }
 
@@ -284,7 +292,8 @@ pub enum SocketType {
 #[non_exhaustive]
 pub enum Advice {
     /// The memory will be used soon; start reading it in
-    /// (`MADV_WILLNEED`).
+    /// (`MADV_WILLNEED` on Unix, `PrefetchVirtualMemory` on Windows).
+    /// This is a hint and gives no residency guarantee.
     WillNeed,
     /// The contents are no longer needed: the kernel frees the pages, and
     /// private anonymous memory reads as zero afterwards (`MADV_DONTNEED`).
@@ -567,7 +576,8 @@ pub struct SignalInfo {
     /// The signal.
     pub signal: AnySignal,
     /// Who sent it and how, where the backend's kernel reports it: `None`
-    /// where it does not (the macOS opt-in route, Windows console events),
+    /// where it does not (the macOS opt-in route, Windows console events,
+    /// DragonFly `kill(2)`),
     /// so a missing sender never reads as a `kill(2)` from process zero.
     pub origin: Option<SignalOrigin>,
 }
@@ -951,7 +961,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         offset: Option<u64>,
     },
     /// Write the first `buf.len()` bytes. A write that crosses the
-    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit; one
+    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit
+    /// (FreeBSD ZFS, NetBSD FFS and DragonFly HAMMER2 may fail it whole, like
+    /// a write past it); one
     /// starting at or past it fails with [`ErrorKind::LimitReached`] and
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless
@@ -1075,7 +1087,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Receive one IPv4 or IPv6 UDP datagram into the buffers in order.
+    /// Receive one IPv4 or IPv6 UDP datagram, or one coalesced batch when
+    /// UDP receive coalescing is enabled, into the buffers in order.
+    /// [`ReceivedMessage::datagrams`](crate::net::ReceivedMessage::datagrams)
+    /// splits a batch back into its datagrams.
     /// A successful result counts the bytes copied, including zero for
     /// an empty datagram, and reports payload and control truncation separately.
     ///
@@ -1115,6 +1130,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
@@ -1185,6 +1202,25 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
+    },
+    /// Receive on a socket without copying out of kernel buffers using the
+    /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
+    ///
+    /// Zero-copy receive is strictly mechanism-specific: Charon never silently
+    /// degrades it to a copying [`Recv`](Self::Recv). When the active backend
+    /// has no implemented kernel primitive for the requested mode (all modes
+    /// until `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` or `WinRio` is
+    /// built), submission fails with [`ErrorKind::Unsupported`] and returns
+    /// the operation and buffer intact.
+    RecvZeroCopy {
+        /// The socket.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Destination buffer, returned intact on refusal or completion.
+        buf: IoBuf<S, Unsubmitted>,
+        /// Requested kernel zero-copy receive mechanism.
+        mode: crate::net::RecvZeroCopyMode,
     },
     /// Create a socket with the domain's default protocol. The socket is
     /// non-blocking and closed on `exec`, so every backend can connect and
@@ -1255,8 +1291,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     },
     /// Connect as in [`Self::Connect`] and apply setup before reporting success.
     ///
-    /// On Linux, nonempty setup requires a registered TCP socket and supports
-    /// `TCP_NODELAY` and keepalive. Other options are rejected before connect.
+    /// On Linux, Windows, FreeBSD, DragonFly and Apple systems, nonempty setup
+    /// requires a registered TCP stream socket and supports `TCP_NODELAY` and
+    /// keepalive. Other options are rejected before connect.
     /// If applying setup fails, the socket is connected and some options may
     /// have changed. The outcome is [`FailureEffect::Uncertain`].
     /// Nonempty setup cannot run in a directly submitted kernel chain.
@@ -1302,6 +1339,67 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         target: TargetDescriptor<'e, 'fd>,
         /// How many connections may wait to be accepted.
         backlog: u32,
+    },
+    /// Change one typed option on a registered IPv4 or IPv6 TCP stream.
+    /// Runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. It
+    /// does not wait for
+    /// unrelated in-flight operations. Use graph dependencies to order it.
+    SetOption {
+        /// The registered socket. Borrowed targets are rejected.
+        target: TargetDescriptor<'e, 'fd>,
+        /// The option to change.
+        option: SocketOption,
+    },
+    /// Encrypt `src` with `key`, `nonce` and `aad`, writing `ciphertext || tag`
+    /// (`src.len() + 16` bytes) into `dst`.
+    ///
+    /// Runs `Inline` up to the crypto threshold, on `CpuBound` (`rayon`
+    /// feature) above it, or on `BlockingPool`. Returns both buffers in
+    /// [`Done::Aead`].
+    #[cfg(feature = "crypto")]
+    AeadSeal {
+        /// Owned symmetric AEAD key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// Unique 96-bit nonce.
+        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Plaintext source buffer (must allow CPU reads).
+        src: IoBuf<S, Unsubmitted>,
+        /// Ciphertext+tag destination buffer (must allow CPU writes and hold
+        /// `src.len() + AEAD_TAG_LEN`).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Authenticate and decrypt `src` (`ciphertext || 16-byte tag`) with `key`,
+    /// `nonce` and `aad` into `dst`.
+    ///
+    /// On authentication failure the touched prefix of `dst` is wiped with
+    /// `zeroize` and the operation completes with
+    /// [`ErrorKind::InvalidData`] and
+    /// [`FailureEffect::NoEffect`].
+    #[cfg(feature = "crypto")]
+    AeadOpen {
+        /// Owned symmetric AEAD key shared via `Arc`.
+        key: alloc::sync::Arc<crate::crypto::AeadKey>,
+        /// 96-bit nonce used to seal the ciphertext.
+        nonce: [u8; crate::crypto::AEAD_NONCE_LEN],
+        /// Associated authenticated data.
+        aad: crate::crypto::AeadAad,
+        /// Ciphertext+tag source buffer (must allow CPU reads and hold at least
+        /// `AEAD_TAG_LEN` bytes).
+        src: IoBuf<S, Unsubmitted>,
+        /// Plaintext destination buffer (must allow CPU writes and hold
+        /// `src.len() - AEAD_TAG_LEN` bytes).
+        dst: IoBuf<S, Unsubmitted>,
+    },
+    /// Compute a SHA-2 digest over `buf`, returning the buffer and
+    /// [`Digest`](crate::crypto::Digest) in [`Done::Hash`].
+    #[cfg(feature = "crypto")]
+    Hash {
+        /// SHA-2 variant (`Sha256`, `Sha384`, or `Sha512`).
+        algorithm: crate::crypto::HashAlgorithm,
+        /// Input buffer (must allow CPU reads).
+        buf: IoBuf<S, Unsubmitted>,
     },
     /// Shut down the receiving side, the sending side or both of a
     /// connection. On Windows the completion port runs it at once on a
@@ -1485,8 +1583,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`] and returns the operation intact.
     ///
     /// `buf`, if any, goes in the entry's `addr` and `len`, which the
-    /// command may read and write; it must be writable
-    /// ([`ErrorKind::InvalidInput`] otherwise). The engine keeps it until
+    /// command may read and write across its whole capacity; it must be
+    /// writable and fully initialised (`initialized() == capacity()`, for
+    /// example from [`IoBuf::try_heap_zeroed`](crate::buf::IoBuf::try_heap_zeroed)
+    /// or after [`zero_init`](crate::buf::IoBuf::zero_init)), and
+    /// [`ErrorKind::InvalidInput`] otherwise. The engine keeps it until
     /// the terminal completion and hands it back with its `len` unchanged.
     /// The outcome's count is the command's result, as for
     /// [`RawFcntl`](Self::RawFcntl). A failure and a cancellation are
@@ -1654,6 +1755,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// effect is `Uncertain`; every other advice changes no byte. Linux uses
     /// io_uring or the blocking pool. On kqueue systems the pool supports
     /// [`Advice::WillNeed`]; other advice is rejected with [`ErrorKind::Unsupported`].
+    /// The Windows pool also accepts only `WillNeed`.
     MemAdvise {
         /// The memory; it comes back in [`Done::MemAdvise`].
         buf: IoBuf<S, Unsubmitted>,
@@ -1705,9 +1807,13 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// leaves them reserved, its effect uncertain. A cancelled one, which
     /// never started, leaves them committed. Linux appears to keep
     /// the commit charge until the reservation is dropped, though the
-    /// pages are freed (read from the kernel source, not tested; Q6). On the blocking pool of Linux and Windows; elsewhere
-    /// [`ErrorKind::Unsupported`] (planned), since `MADV_DONTNEED` there
-    /// may keep the pages.
+    /// pages are freed (Q6).
+    ///
+    /// Linux and Windows use the blocking pool. On kqueue systems,
+    /// [`Quirks::DECOMMIT_MAY_LOSE_GRANULES`](crate::quirks::Quirks::DECOMMIT_MAY_LOSE_GRANULES)
+    /// allows fixed anonymous replacement (Q15). A failed replacement
+    /// leaves the granules poisoned and reports [`FailureEffect::Uncertain`].
+    /// Without the opt-in, the operation is [`ErrorKind::Unsupported`].
     VmDecommit {
         /// The granules.
         range: VmRange<'e>,
@@ -1728,7 +1834,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// hands each granule out as a buffer the kernel transfers through;
     /// past the end of the file it reports [`ErrorKind::BadAddress`].
     ///
-    /// Into a [`ReadOnly`](crate::state::ReadOnly) reservation the
+    /// On Linux, into a [`ReadOnly`](crate::state::ReadOnly) reservation the
     /// mapping is shared and read-only, and `target` must be a `memfd`
     /// sealed against writing and shrinking (`F_SEAL_WRITE`,
     /// `F_SEAL_SHRINK`) that reaches past the whole range, checked at
@@ -1761,7 +1867,7 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// must all be reserved ([`ErrorKind::InvalidInput`] otherwise), and
     /// none may be changing ([`ErrorKind::Busy`]).
     ///
-    /// The file is mapped where the system chooses, then moved onto the
+    /// On Linux, the file is mapped where the system chooses, then moved onto the
     /// granules, so a file the system refuses to map
     /// (`EACCES` for one opened read-only) fails with no effect and leaves
     /// them reserved. A map that meets a system limit (the limit of
@@ -1778,8 +1884,16 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`Quirks::MAP_MAY_LOSE_GRANULES`](crate::quirks::Quirks::MAP_MAY_LOSE_GRANULES)
     /// (Q7), which maps without names and loses the granules where a
     /// move refused at the limit cannot be told from one that unmapped
-    /// them; elsewhere [`ErrorKind::Unsupported`] (planned). Cancelling
-    /// has an effect only before a worker starts it.
+    /// them.
+    ///
+    /// On macOS, FreeBSD and DragonFly BSD, Q7 enables a shared fixed
+    /// mapping of a regular file into a `KernelOnly` reservation. The
+    /// pool checks that the file is open for reading and writing before
+    /// replacing the reservation. CPU-visible views and the default
+    /// configuration refuse the operation with [`ErrorKind::Unsupported`].
+    /// A failed replacement is `Uncertain` and poisons the granules.
+    /// Other platforms return [`ErrorKind::Unsupported`]. Cancellation
+    /// takes effect only before a worker starts the operation.
     MemMap {
         /// The file.
         target: TargetDescriptor<'e, 'fd>,
@@ -1802,7 +1916,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`VmSlice`](crate::vm::VmSlice) ([`ErrorKind::Busy`]). A failure
     /// is `Uncertain` and poisons the granules, as for `MemMap`; a
     /// cancelled unmap, which never started, leaves the file mapped. On
-    /// the blocking pool of Linux.
+    /// the Linux blocking pool. On macOS, FreeBSD and DragonFly BSD, Q7
+    /// enables unmap by replacing the file mapping with inaccessible
+    /// anonymous pages. A failed replacement is `Uncertain` and poisons
+    /// the granules.
     MemUnmap {
         /// The granules.
         range: VmRange<'e>,
@@ -2194,17 +2311,35 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RecvMsg { target: t, bufs, control }
             }
-            Self::SendMsg { target, bufs, destination, packet_info } => {
+            Self::SendMsg { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsg { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsg {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsg { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsg { target: t, bufs, destination, packet_info, segmentation }
             }
-            Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
+            Self::SendMsgZeroCopy { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsgZeroCopy {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsgZeroCopy {
+                    target: t,
+                    bufs,
+                    destination,
+                    packet_info,
+                    segmentation,
+                }
             }
             #[cfg(any(unix, windows))]
             Self::SendHandles {
@@ -2257,6 +2392,12 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::SendZeroCopy { target: t, buf }
             }
+            Self::RecvZeroCopy { target, buf, mode } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::RecvZeroCopy { target, buf, mode });
+                };
+                SyscallOp::RecvZeroCopy { target: t, buf, mode }
+            }
             Self::Socket { domain, kind, setup } => SyscallOp::Socket { domain, kind, setup },
             Self::Accept { target, setup } => {
                 let Some(t) = mapped_target(target, &map) else {
@@ -2288,6 +2429,22 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::Listen { target: t, backlog }
             }
+            Self::SetOption { target, option } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SetOption { target, option });
+                };
+                SyscallOp::SetOption { target: t, option }
+            }
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { key, nonce, aad, src, dst } => {
+                SyscallOp::AeadSeal { key, nonce, aad, src, dst }
+            }
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { key, nonce, aad, src, dst } => {
+                SyscallOp::AeadOpen { key, nonce, aad, src, dst }
+            }
+            #[cfg(feature = "crypto")]
+            Self::Hash { algorithm, buf } => SyscallOp::Hash { algorithm, buf },
             Self::Shutdown { target, how } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::Shutdown { target, how });
@@ -2427,6 +2584,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::DeviceIoControl(_) => None,
             #[cfg(any(unix, windows))]
             Self::SendHandles { .. } | Self::RecvHandles { .. } => None,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
@@ -2448,12 +2607,14 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RecvMsg { .. }
             | Self::SendZeroCopy { .. }
             | Self::SendMsgZeroCopy { .. }
+            | Self::RecvZeroCopy { .. }
             | Self::Socket { .. }
             | Self::Accept { .. }
             | Self::Connect { .. }
             | Self::ConnectWithSetup { .. }
             | Self::Bind { .. }
             | Self::Listen { .. }
+            | Self::SetOption { .. }
             | Self::Shutdown { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
@@ -2506,11 +2667,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::RecvMsg { target, .. }
             | Self::SendZeroCopy { target, .. }
             | Self::SendMsgZeroCopy { target, .. }
+            | Self::RecvZeroCopy { target, .. }
             | Self::Accept { target, .. }
             | Self::Connect { target, .. }
             | Self::ConnectWithSetup { target, .. }
             | Self::Bind { target, .. }
             | Self::Listen { target, .. }
+            | Self::SetOption { target, .. }
             | Self::Shutdown { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
@@ -2542,6 +2705,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                     None => None,
                 },
             },
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } | Self::AeadOpen { .. } | Self::Hash { .. } => None,
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }
@@ -2574,6 +2739,7 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::SendMsg { .. } => SyscallOpKind::SendMsg,
             Self::SendZeroCopy { .. } => SyscallOpKind::SendZeroCopy,
             Self::SendMsgZeroCopy { .. } => SyscallOpKind::SendMsgZeroCopy,
+            Self::RecvZeroCopy { .. } => SyscallOpKind::RecvZeroCopy,
             #[cfg(any(unix, windows))]
             Self::SendHandles { .. } => SyscallOpKind::SendHandles,
             #[cfg(any(unix, windows))]
@@ -2583,6 +2749,13 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Connect { .. } | Self::ConnectWithSetup { .. } => SyscallOpKind::Connect,
             Self::Bind { .. } => SyscallOpKind::Bind,
             Self::Listen { .. } => SyscallOpKind::Listen,
+            Self::SetOption { .. } => SyscallOpKind::SetOption,
+            #[cfg(feature = "crypto")]
+            Self::AeadSeal { .. } => SyscallOpKind::AeadEncrypt,
+            #[cfg(feature = "crypto")]
+            Self::AeadOpen { .. } => SyscallOpKind::AeadDecrypt,
+            #[cfg(feature = "crypto")]
+            Self::Hash { .. } => SyscallOpKind::Hash,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
@@ -2685,6 +2858,8 @@ pub enum Done<S: KernelSource> {
     SendZeroCopy(IoBuf<S, Completed>),
     /// The source segments, returned unchanged after the kernel's release.
     SendMsgZeroCopy(heapless::Vec<IoBuf<S, Completed>, MAX_IOV>),
+    /// The receive buffer; its `len` is the number of bytes received.
+    RecvZeroCopy(IoBuf<S, Completed>),
     #[cfg(unix)]
     /// The descriptors transmitted by copy, returned on every outcome.
     SendHandles(HandleList),
@@ -2706,6 +2881,8 @@ pub enum Done<S: KernelSource> {
     Bind,
     /// Nothing to return.
     Listen,
+    /// Nothing to return.
+    SetOption,
     /// Nothing to return.
     Shutdown,
     /// The events that ended the watch, never empty, or `None` if it
@@ -2783,6 +2960,39 @@ pub enum Done<S: KernelSource> {
     /// A graph node whose buffer stayed inside the engine:
     /// nothing to return; `outcome` carries the bytes moved.
     Handoff,
+    /// A caller-supplied buffer returned unchanged after a graph TLS encrypt
+    /// or send stage completed.
+    #[cfg(feature = "crypto")]
+    Buffer(IoBuf<S, Completed>),
+    /// Both buffers of a standalone [`SyscallOp::AeadSeal`] or
+    /// [`SyscallOp::AeadOpen`]: `src` unchanged, `dst` filled on success and
+    /// zeroized (with `len == 0`) on authentication failure.
+    #[cfg(feature = "crypto")]
+    Aead {
+        /// Source buffer.
+        src: IoBuf<S, Completed>,
+        /// Destination buffer.
+        dst: IoBuf<S, Completed>,
+    },
+    /// Input buffer and computed digest from [`SyscallOp::Hash`].
+    #[cfg(feature = "crypto")]
+    Hash {
+        /// Input buffer, unchanged.
+        buf: IoBuf<S, Completed>,
+        /// Computed digest on success, or `None` on failure / cancellation.
+        digest: Option<crate::crypto::Digest>,
+    },
+    /// Decrypted TLS 1.3 record plaintext buffer and inner content type from
+    /// a graph TLS receive / decrypt route (kTLS RX or software fallback).
+    #[cfg(feature = "crypto")]
+    TlsRecord {
+        /// Plaintext buffer; `len` is the verified plaintext byte count (zero
+        /// on failure or cancellation).
+        buf: IoBuf<S, Completed>,
+        /// Authenticated TLS record content type on success, or `None` on
+        /// failure, EOF or cancellation.
+        content_type: Option<crate::net::TlsContentType>,
+    },
     /// The buffer, its `len` unchanged. After [`Advice::DontNeed`] its
     /// bytes may read as zero.
     MemAdvise(IoBuf<S, Completed>),

@@ -37,9 +37,43 @@ fn zero_capacity() {
 }
 
 #[test]
+#[should_panic(expected = "exceeds initialized")]
+fn set_len_is_bounded_by_initialized_prefix() {
+    IoBuf::new(Heap::new(2)).set_len(1);
+}
+
+#[test]
+#[should_panic(expected = "exceeds initialized")]
+fn set_len_cannot_exceed_partial_initialized_prefix() {
+    let mut buf = IoBuf::new(Heap::new(4));
+    buf.fill_from(b"ab");
+    buf.set_len(3);
+}
+
+#[test]
 #[should_panic(expected = "exceeds capacity")]
-fn set_len_is_bounded() {
-    IoBuf::new(Heap::new(2)).set_len(3);
+fn assume_init_to_is_bounded_by_capacity() {
+    let mut buf = IoBuf::new(Heap::new(4));
+    // SAFETY: deliberately out of bounds to test the panic guard.
+    unsafe { buf.assume_init_to(5) };
+}
+
+#[test]
+#[should_panic(expected = "exceeds remaining capacity")]
+fn advance_mut_is_bounded_by_remaining_capacity() {
+    let mut buf = IoBuf::new(Heap::new(4));
+    buf.fill_from(b"ab");
+    // SAFETY: deliberately out of bounds to test the panic guard.
+    unsafe { buf.advance_mut(3) };
+}
+
+#[test]
+#[should_panic(expected = "exceeds remaining capacity")]
+fn advance_mut_rejects_overflow() {
+    let mut buf = IoBuf::new(Heap::new(4));
+    buf.fill_from(b"a");
+    // SAFETY: deliberately overflowing to test the panic guard.
+    unsafe { buf.advance_mut(usize::MAX) };
 }
 
 /// Heap memory that says it is mapped by huge pages, to tell the
@@ -63,6 +97,10 @@ unsafe impl KernelSource for Huge {
 unsafe impl OpaqueSource for Huge {
     fn capacity(&self) -> usize {
         self.0.capacity()
+    }
+
+    fn initially_initialized(&self) -> usize {
+        self.0.initially_initialized()
     }
 }
 
@@ -97,6 +135,10 @@ unsafe impl KernelSource for Empty {
 // SAFETY: as for `KernelSource` above.
 unsafe impl OpaqueSource for Empty {
     fn capacity(&self) -> usize {
+        0
+    }
+
+    fn initially_initialized(&self) -> usize {
         0
     }
 }
@@ -155,10 +197,14 @@ fn narrowing_returns_the_member_or_the_set_unchanged() {
 #[derive(Debug)]
 struct Opaque(usize);
 
-// SAFETY: test-only; the value stands for memory it holds, and no
-// code reaches it.
+// SAFETY: test-only; the value stands for externally initialised memory it
+// holds, and no code reaches it.
 unsafe impl OpaqueSource for Opaque {
     fn capacity(&self) -> usize {
+        self.0
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.0
     }
 }
@@ -191,6 +237,138 @@ fn sets_keep_len_through_the_lifecycle() {
     let done = unsafe { buf.submit().complete_with_len(4) };
     let Ok(done) = done.narrow::<Heap, _>() else { panic!("a `Heap` is a `Heap`") };
     assert_eq!(done.as_slice(), b"char");
+    assert_eq!(done.initialized(), 6);
+    assert_eq!(done.initialized_slice(), b"charon");
+}
+
+#[test]
+fn uninit_heap_tracks_initialized_prefix() {
+    let mut buf = IoBuf::try_heap(10).expect("try_heap");
+    assert_eq!((buf.len(), buf.initialized(), buf.capacity()), (0, 0, 10));
+    assert_eq!(buf.as_slice(), b"");
+    assert_eq!(buf.initialized_slice(), b"");
+    assert_eq!(buf.spare_capacity_mut().len(), 10);
+
+    assert_eq!(buf.put_slice(b"abc"), 3);
+    assert_eq!((buf.len(), buf.initialized()), (3, 3));
+    assert_eq!(buf.as_slice(), b"abc");
+    assert_eq!(buf.spare_capacity_mut().len(), 7);
+
+    buf.spare_capacity_mut()[..2].write_copy_of_slice(b"de");
+    // SAFETY: two bytes were just written to `spare_capacity_mut()[..2]`.
+    unsafe { buf.advance_mut(2) };
+    assert_eq!((buf.len(), buf.initialized()), (5, 5));
+    assert_eq!(buf.as_slice(), b"abcde");
+
+    buf.clear();
+    assert_eq!((buf.len(), buf.initialized()), (0, 5));
+    assert_eq!(buf.initialized_slice(), b"abcde");
+    buf.initialized_mut()[0] = b'A';
+    buf.set_len(5);
+    assert_eq!(buf.as_slice(), b"Abcde");
+
+    buf.capacity_mut()[5..8].write_copy_of_slice(b"fgh");
+    // SAFETY: bytes `0..8` are now initialised.
+    unsafe { buf.assume_init_to(8) };
+    // Calling with a smaller value never shrinks `initialized`.
+    // SAFETY: bytes `0..2` are already initialised.
+    unsafe { buf.assume_init_to(2) };
+    assert_eq!(buf.initialized(), 8);
+    assert_eq!(buf.initialized_slice(), b"Abcdefgh");
+
+    // `put_slice` truncates cleanly at capacity.
+    buf.set_len(8);
+    assert_eq!(buf.put_slice(b"ijkl"), 2);
+    assert_eq!((buf.len(), buf.initialized()), (10, 10));
+    assert_eq!(buf.as_slice(), b"Abcdefghij");
+}
+
+#[test]
+fn zero_init_and_zero_fill_initialize_full_capacity() {
+    let mut heap = Heap::try_new(8).expect("uninit heap");
+    assert_eq!(heap.initially_initialized(), 0);
+    heap.zero_init();
+    assert_eq!(heap.initially_initialized(), 8);
+    let mut buf = IoBuf::new(heap);
+    assert_eq!((buf.len(), buf.initialized()), (0, 8));
+    assert_eq!(buf.initialized_slice(), &[0_u8; 8]);
+    buf.set_len(8);
+    assert_eq!(buf.as_slice(), &[0_u8; 8]);
+
+    let mut buf = IoBuf::try_heap(8).expect("try_heap");
+    buf.fill_from(b"hi");
+    buf.zero_init();
+    assert_eq!((buf.len(), buf.initialized()), (2, 8));
+    assert_eq!(buf.as_slice(), &[0, 0]);
+    assert_eq!(buf.initialized_slice(), &[0_u8; 8]);
+
+    let mut buf = IoBuf::try_heap(6).expect("try_heap");
+    buf.zero_fill();
+    assert_eq!((buf.len(), buf.initialized()), (6, 6));
+    assert_eq!(buf.as_slice(), &[0_u8; 6]);
+
+    let buf = IoBuf::try_heap_zeroed(4).expect("try_heap_zeroed");
+    assert_eq!((buf.len(), buf.initialized(), buf.capacity()), (0, 4, 4));
+    assert_eq!(buf.initialized_slice(), &[0_u8; 4]);
+
+    let buf = IoBuf::new(Heap::zeroed(4));
+    assert_eq!((buf.len(), buf.initialized()), (0, 4));
+    assert_eq!(buf.initialized_slice(), &[0_u8; 4]);
+
+    let mut empty = IoBuf::try_heap_zeroed(0).expect("empty zeroed");
+    empty.zero_init();
+    empty.zero_fill();
+    assert_eq!((empty.len(), empty.initialized(), empty.capacity()), (0, 0, 0));
+}
+
+#[test]
+fn fallible_heap_rejects_overflow_and_invalid_alignment() {
+    use crate::error::ErrorKind;
+
+    assert_eq!(Heap::try_new(usize::MAX).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+    assert_eq!(Heap::try_zeroed(usize::MAX).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+    assert_eq!(IoBuf::try_heap(usize::MAX).err().map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+    assert_eq!(
+        IoBuf::try_heap_zeroed(usize::MAX).err().map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        IoBuf::try_heap_aligned(64, 0).err().map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        IoBuf::try_heap_aligned_zeroed(64, 3).err().map(|e| e.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
+fn completion_advances_initialized_and_unread_preserves_it() {
+    let mut buf = IoBuf::try_heap(8).expect("try_heap");
+    buf.capacity_mut()[..5].write_copy_of_slice(b"hello");
+    let running = buf.submit();
+    // SAFETY: bytes `0..5` were written above; no kernel is involved.
+    let done = unsafe { running.complete_with_len(5) };
+    assert_eq!((done.len(), done.initialized()), (5, 5));
+    assert_eq!(done.as_slice(), b"hello");
+
+    let mut again = done.reset();
+    assert_eq!((again.len(), again.initialized()), (5, 5));
+    // A shorter subsequent completion keeps the high-water `initialized`.
+    again.capacity_mut()[..2].write_copy_of_slice(b"hi");
+    // SAFETY: bytes `0..2` were written above; no kernel is involved.
+    let shorter = unsafe { again.submit().complete_with_len(2) };
+    assert_eq!((shorter.len(), shorter.initialized()), (2, 5));
+    assert_eq!(shorter.as_slice(), b"hi");
+    assert_eq!(shorter.initialized_slice(), b"hillo");
+
+    // `unread` clears `len` without advancing `initialized`.
+    let fresh = IoBuf::try_heap(8).expect("fresh");
+    let unread = fresh.unread();
+    assert_eq!((unread.len(), unread.initialized()), (0, 0));
+
+    let prev_init = shorter.reset().unread();
+    assert_eq!((prev_init.len(), prev_init.initialized()), (0, 5));
 }
 
 #[cfg(unix)]

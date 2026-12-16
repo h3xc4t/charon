@@ -14,6 +14,7 @@ unsafe impl KernelSource for Pooled {
 // SAFETY: (sketch) as above.
 unsafe impl OpaqueSource for Pooled {
     fn capacity(&self) -> usize { self.0.capacity() }
+    fn initially_initialized(&self) -> usize { self.0.initially_initialized() }
 }
 // SAFETY: as above.
 unsafe impl MemorySource for Pooled {}

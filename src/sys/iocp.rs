@@ -42,6 +42,7 @@ use core::mem::offset_of;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
+use core::time::Duration;
 
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle,
@@ -104,8 +105,10 @@ const ENTRIES: u32 = 64;
 
 /// Creates the completion port.
 pub(crate) fn notifier() -> Result<OwnedHandle, Error> {
-    // SAFETY: creating a new port; no handle is associated.
-    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
+    // The owner's previous polls may still count against port concurrency
+    // while a readiness waiter dequeues on another thread.
+    // SAFETY: creating a new port; no handle is associated yet.
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 2) };
     if port.is_null() {
         return Err(Error::from_win32(last_error()));
     }
@@ -121,6 +124,69 @@ pub(crate) fn notify(port: &OwnedHandle) {
     // A failed post means the port itself is broken, and the waiting
     // thread's own call reports that.
     check(posted).ok();
+}
+
+/// A dequeued packet. Only the owner turns the address into a validated
+/// slot; the readiness waiter never accesses the target.
+#[derive(Debug)]
+pub(crate) struct PortPacket {
+    key: usize,
+    address: usize,
+    transferred: u32,
+}
+
+impl From<OVERLAPPED_ENTRY> for PortPacket {
+    fn from(entry: OVERLAPPED_ENTRY) -> Self {
+        Self {
+            key: entry.lpCompletionKey,
+            address: entry.lpOverlapped.addr(),
+            transferred: entry.dwNumberOfBytesTransferred,
+        }
+    }
+}
+
+fn timeout_millis(timeout: Option<Duration>) -> u32 {
+    timeout.map_or(INFINITE, |timeout| {
+        // Round up so a timer is never reported early.
+        let millis = timeout.as_nanos().div_ceil(1_000_000);
+        u32::try_from(millis).unwrap_or(INFINITE).min(INFINITE.saturating_sub(1))
+    })
+}
+
+fn dequeue(
+    port: BorrowedHandle<'_>,
+    entries: &mut [OVERLAPPED_ENTRY],
+    timeout: u32,
+) -> Result<usize, Error> {
+    let count = u32::try_from(entries.len()).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut removed = 0_u32;
+    // SAFETY: `entries` has room for `count` entries, and `removed` is writable.
+    let ok = unsafe {
+        GetQueuedCompletionStatusEx(
+            port.as_raw_handle(),
+            entries.as_mut_ptr(),
+            count,
+            &raw mut removed,
+            timeout,
+            0,
+        )
+    };
+    if ok == 0 {
+        let code = last_error();
+        (code == WAIT_TIMEOUT).ok_or_else(|| Error::from_win32(code))?;
+        return Ok(0);
+    }
+    Ok(usize_from(removed))
+}
+
+pub(crate) fn wait_packet(
+    port: &OwnedHandle,
+    timeout: Option<Duration>,
+) -> Result<Option<PortPacket>, Error> {
+    let mut entry = OVERLAPPED_ENTRY::default();
+    let removed =
+        dequeue(port.as_handle(), core::slice::from_mut(&mut entry), timeout_millis(timeout))?;
+    Ok((removed != 0).then(|| PortPacket::from(entry)))
 }
 
 /// One `T` per engine slot, allocated once: an `OVERLAPPED`, or a name
@@ -152,8 +218,8 @@ impl<T> RawArray<T> {
     }
 
     /// The slot whose entry `entry` points at, if it points into the array.
-    fn index_of(&self, entry: *mut T) -> Option<usize> {
-        crate::num::element_index(self.base.as_ptr().addr(), entry.addr(), size_of::<T>(), self.len)
+    fn index_of(&self, address: usize) -> Option<usize> {
+        crate::num::element_index(self.base.as_ptr().addr(), address, size_of::<T>(), self.len)
     }
 
     /// Frees the array.
@@ -837,7 +903,7 @@ impl<'env> Driver<'env> {
         let Some(domain) = message::udp_domain(target.descriptor) else {
             return Start::Declined;
         };
-        if let Err(error) = operation.check(domain) {
+        if let Err(error) = operation.check(target.descriptor, domain) {
             return Start::Rejected(error);
         }
         let index = usize_from(cookie.slot().value());
@@ -1073,7 +1139,7 @@ impl<'env> Driver<'env> {
         Start::Accepted
     }
 
-    fn start_timer(&mut self, cookie: CompletionCookie, duration: core::time::Duration) -> Start {
+    fn start_timer(&mut self, cookie: CompletionCookie, duration: Duration) -> Start {
         if self.timers.add(cookie, duration) {
             Start::Accepted
         } else {
@@ -1152,16 +1218,20 @@ impl<'env> Driver<'env> {
         }
     }
 
+    pub(crate) fn readiness_port(&self) -> Result<OwnedHandle, Error> {
+        Ok(self.port.try_clone_to_owned()?)
+    }
+
+    pub(crate) fn readiness_timeout(&mut self) -> Option<Duration> {
+        self.timers.next_timeout()
+    }
+
     /// The `poll` timeout in milliseconds.
     fn timeout(&mut self, wait: Wait, idle: bool) -> u32 {
         if wait == Wait::No || !idle {
             return 0;
         }
-        self.timers.next_timeout().map_or(INFINITE, |timeout| {
-            // Round up so a timer is never reported early.
-            let millis = timeout.as_nanos().div_ceil(1_000_000);
-            u32::try_from(millis).unwrap_or(INFINITE).min(INFINITE.saturating_sub(1))
-        })
+        timeout_millis(self.readiness_timeout())
     }
 
     /// Starts a name lookup through `GetAddrInfoExW`. One that ends at
@@ -1295,21 +1365,25 @@ impl<'env> Driver<'env> {
     }
 
     /// Turns one dequeued packet into an event, if it is one of ours.
-    fn on_packet(&mut self, entry: OVERLAPPED_ENTRY, out: &mut VecDeque<Event>) {
-        if entry.lpCompletionKey == RESOLVE_KEY {
+    pub(crate) fn receive_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
+        if packet.key == RESOLVE_KEY {
             // The routine passes Winsock's error as the byte count.
-            let index = self.lookups.index_of(entry.lpOverlapped.cast::<Lookup>());
+            let index = self.lookups.index_of(packet.address);
             if let Some(event) =
-                index.and_then(|index| self.finish_lookup(index, entry.dwNumberOfBytesTransferred))
+                index.and_then(|index| self.finish_lookup(index, packet.transferred))
             {
                 out.push_back(event);
             }
             return;
         }
-        if entry.lpCompletionKey != IO_KEY {
+        if packet.key != IO_KEY {
             return;
         }
-        let Some(index) = self.overlapped.index_of(entry.lpOverlapped) else {
+        let Some((index, overlapped)) = self
+            .overlapped
+            .index_of(packet.address)
+            .and_then(|index| self.overlapped.get(index).map(|entry| (index, entry)))
+        else {
             return;
         };
         let Some((cookie, handle)) = self.pending.remove_slot(index) else {
@@ -1317,7 +1391,7 @@ impl<'env> Driver<'env> {
         };
         // SAFETY: the packet ends the operation, so the kernel has finished
         // writing the entry, which lies inside the array.
-        let internal = unsafe { (*entry.lpOverlapped).Internal };
+        let internal = unsafe { (*overlapped).Internal };
         // The NTSTATUS sits in the low 32 bits of `Internal`.
         let status = u32::try_from(internal & 0xFFFF_FFFF).unwrap_or(u32::MAX).cast_signed();
         if let Some((_, call)) = self.socket_calls.remove_slot(index) {
@@ -1330,7 +1404,7 @@ impl<'env> Driver<'env> {
                 handle,
                 flight,
                 status,
-                entry.dwNumberOfBytesTransferred,
+                packet.transferred,
             ));
             return;
         }
@@ -1343,7 +1417,7 @@ impl<'env> Driver<'env> {
             });
             // SAFETY: this terminal packet returns ownership of the room.
             let room = unsafe { &*room };
-            let transferred = entry.dwNumberOfBytesTransferred;
+            let transferred = packet.transferred;
             let event = match room.received(transferred, error) {
                 Ok((bytes, message)) => {
                     Event { message: Some(message), ..Event::new(cookie, Ok(bytes)) }
@@ -1358,7 +1432,7 @@ impl<'env> Driver<'env> {
         }
         #[cfg(charon_hazmat)]
         if cookie.kind() == Some(SyscallOpKind::RawIoctl) {
-            let bytes = entry.dwNumberOfBytesTransferred;
+            let bytes = packet.transferred;
             let result = if status < 0 {
                 // SAFETY: a pure status conversion.
                 Err(Error::from_win32(unsafe { RtlNtStatusToDosError(status) }))
@@ -1371,14 +1445,13 @@ impl<'env> Driver<'env> {
             return;
         }
         let result = if status >= 0 {
-            Ok(entry.dwNumberOfBytesTransferred)
+            Ok(packet.transferred)
         } else {
             // SAFETY: a pure status conversion.
             eof_as_zero(unsafe { RtlNtStatusToDosError(status) })
         };
         // An aborted or failed transfer still reports what it moved.
-        let moved =
-            NonZeroU32::new(entry.dwNumberOfBytesTransferred).map_or(Moved::Nothing, Moved::Bytes);
+        let moved = NonZeroU32::new(packet.transferred).map_or(Moved::Nothing, Moved::Bytes);
         out.push_back(Event { moved, ..Event::new(cookie, result) });
     }
 }
@@ -1480,6 +1553,8 @@ impl DriverTrait for Driver<'_> {
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
                 self.start_connect(cookie, target, address)
             }
+            #[cfg(feature = "crypto")]
+            Request::Crypto(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
             // a Unix-domain connect has no route here.
             Request::FsSync { .. }
@@ -1501,6 +1576,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
+            | Request::SetOption { .. }
             | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
@@ -1550,27 +1626,11 @@ impl DriverTrait for Driver<'_> {
         self.timers.expire(out);
         let timeout = self.timeout(wait, out.is_empty());
 
-        let mut removed = 0_u32;
         // On the stack, so the handlers can borrow the driver mutably.
         let mut entries = [OVERLAPPED_ENTRY::default(); usize_from(ENTRIES)];
-        // SAFETY: `entries` has room for `ENTRIES` entries.
-        let ok = unsafe {
-            GetQueuedCompletionStatusEx(
-                self.port.as_raw_handle(),
-                entries.as_mut_ptr(),
-                ENTRIES,
-                &raw mut removed,
-                timeout,
-                0,
-            )
-        };
-        if ok == 0 {
-            let code = last_error();
-            (code == WAIT_TIMEOUT).ok_or_else(|| Error::from_win32(code))?;
-            removed = 0;
-        }
-        for &entry in entries.iter().take(usize_from(removed)) {
-            self.on_packet(entry, out);
+        let removed = dequeue(self.port, &mut entries, timeout)?;
+        for &entry in entries.iter().take(removed) {
+            self.receive_packet(&PortPacket::from(entry), out);
         }
         // The handler's packets only end the wait above: a signal that came
         // is in the pending set, checked whether or not a packet was seen.

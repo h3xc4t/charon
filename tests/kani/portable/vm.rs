@@ -24,6 +24,17 @@ fn any_change() -> Change {
     }
 }
 
+#[cfg(kqueue)]
+#[kani::proof]
+#[kani::unwind(3)]
+fn uncertain_fixed_decommit_cannot_release_or_reuse_granules() {
+    let granule = settle(Change::Decommit, Ended::Unknown);
+    assert_eq!(granule, Granule::Poisoned);
+    assert!(refusal(any_change(), granule).is_some());
+    let table = [granule];
+    assert!(releasable(&table).is_some_and(|mut runs| runs.next().is_none()));
+}
+
 fn any_backs() -> Backs {
     match kani::any::<u8>() {
         0 => Backs::Anonymous,
@@ -100,11 +111,12 @@ fn granules_change_only_as_allowed() {
     if refusal(change, state).is_none() {
         assert_eq!(settle(change, Ended::Undone), state);
     }
-    // Only a map or unmap poisons, and only when it ended unknown; a
-    // file's mapping comes only from a map, or an unmap undone.
+    // Only a replacement can poison. File backing comes from a map
+    // or an unmap that made no changes.
     let file = Granule::Backed(Backing::File);
     let maps = matches!(change, Change::Map | Change::Unmap);
-    assert_eq!(after == Granule::Poisoned, maps && ended == Ended::Unknown);
+    let replaces = maps || (cfg!(kqueue) && matches!(change, Change::Decommit));
+    assert_eq!(after == Granule::Poisoned, replaces && ended == Ended::Unknown);
     if after == file {
         assert!(maps);
     }

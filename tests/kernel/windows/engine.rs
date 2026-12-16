@@ -551,6 +551,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                         bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
                         destination,
                         packet_info: Some(info),
+                        segmentation: crate::net::SendSegmentation::Socket,
                     })
                     .expect("submit");
                 let done = only(engine);
@@ -570,6 +571,7 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
                     bufs: heapless::Vec::new(),
                     destination: None,
                     packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
                 })
                 .expect("submit empty");
             let done = only(engine);
@@ -577,6 +579,38 @@ fn iocp_sends_udp_messages_to_explicit_and_connected_peers() {
             core::assert_matches!(done.done, Done::SendMsg(bufs) if bufs.is_empty());
             assert_eq!(receiver.recv(&mut [0; 8]).expect("empty datagram"), 0);
             assert!(engine.reap().is_none());
+        });
+    }
+}
+
+/// `UDP_SEND_MSG_SIZE` splits one send into datagrams of the requested
+/// size, beside a packet-info record.
+#[test]
+fn iocp_offloaded_udp_message_splits_into_datagrams() {
+    let size = core::num::NonZeroU16::new(3).expect("nonzero");
+    for ip in LOOPBACKS {
+        each(&POLLERS, |engine| {
+            let receiver = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("receive timeout");
+            let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
+            let source = sender.local_addr().expect("source address");
+            let id = engine.register(sender).expect("register").id();
+            let _ticket = engine
+                .submit(SyscallOp::SendMsg {
+                    target: id.into(),
+                    bufs: [filled(b"abcd"), filled(b"efg")].into_iter().collect(),
+                    destination: Some(receiver.local_addr().expect("address")),
+                    packet_info: Some(crate::net::SendPacketInfo { source: ip, interface: None }),
+                    segmentation: crate::net::SendSegmentation::Offload(size),
+                })
+                .expect("submit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(7));
+            let mut bytes = [0_u8; 8];
+            for expected in [b"abc".as_slice(), b"def", b"g"] {
+                let (len, from) = receiver.recv_from(&mut bytes).expect("one segment");
+                assert_eq!(bytes.get(..len), Some(expected));
+                assert_eq!(from, source);
+            }
         });
     }
 }
@@ -600,6 +634,7 @@ fn iocp_refuses_wrong_udp_message_targets_intact() {
                     bufs: [filled(b"intact")].into_iter().collect(),
                     destination: Some(peer),
                     packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
                 })
                 .expect_err("wrong datagram target");
             assert_eq!(refused.error.kind(), error);
@@ -670,13 +705,15 @@ fn iocp_receives_udp_packet_info_and_truncated_payload() {
 
 #[test]
 fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
-    use crate::net::{ReceiveControl, ReceivedControl};
-    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTTL, IPPROTO_IP};
+    use crate::net::{ReceiveControl, ReceivedControl, ReceivedSegments};
+    use windows_sys::Win32::Networking::WinSock::{IP_PKTINFO, IP_RECVTOS, IP_RECVTTL, IPPROTO_IP};
     each(&POLLERS, |engine| {
         let ip = LOOPBACKS[0];
         let socket = std::net::UdpSocket::bind((ip, 0)).expect("receiver");
         set_udp_receive_option(&socket, IPPROTO_IP, IP_PKTINFO);
         set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTTL);
+        // The buffer fits packet info and a segment size, so TTL alone fits beside.
+        set_udp_receive_option(&socket, IPPROTO_IP, IP_RECVTOS);
         let target = socket.local_addr().expect("receiver address");
         let id = engine.register(socket).expect("register").id();
         let sender = std::net::UdpSocket::bind((ip, 0)).expect("sender");
@@ -701,6 +738,7 @@ fn iocp_reports_control_truncation_and_ignores_unrequested_control() {
             };
             assert_eq!(bufs.first().expect("buffer").as_slice(), payload);
             assert!(!message.payload_truncated);
+            assert_eq!(message.segments, ReceivedSegments::Unknown);
             match mode {
                 ReceiveControl::PacketInfo => {
                     core::assert_matches!(message.control, ReceivedControl::Truncated(_));
@@ -1246,16 +1284,10 @@ fn accept_and_connect_refuse_a_borrowed_socket() {
     });
 }
 
-/// An accept's setup reaches the accepted socket; a connect setup has no
-/// Windows route yet and comes back intact.
+/// An accept's setup reaches the accepted socket before completion.
 #[test]
-fn accept_setup_applies_and_connect_setup_is_refused() {
-    use crate::options::{AcceptFlags, AcceptSetup, ConnectFlags, ConnectSetup};
-    static NODELAY: ConnectSetup = {
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY;
-        setup
-    };
+fn accept_setup_applies_before_completion() {
+    use crate::options::{AcceptFlags, AcceptSetup};
     each(&POLLERS, |engine| {
         let listener = std::net::TcpListener::bind((LOOPBACKS[0], 0)).expect("bind");
         let address = listener.local_addr().expect("address");
@@ -1272,18 +1304,6 @@ fn accept_setup_applies_and_connect_setup_is_refused() {
             panic!("no socket")
         };
         assert!(std::net::TcpStream::from(socket).nodelay().expect("nodelay"));
-
-        let (stream, _peer) = tcp_pair(LOOPBACKS[0]);
-        let id = engine.register(stream).expect("register").id();
-        let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &NODELAY,
-            })
-            .expect_err("no connect setup route");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        core::assert_matches!(rejected.op, SyscallOp::ConnectWithSetup { .. });
     });
 }
 
@@ -1718,3 +1738,155 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
 
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
+#[path = "engine/ioring.rs"]
+mod ioring;
+#[path = "engine/tcp_setup.rs"]
+mod tcp_setup;
+
+/// Prefetch preserves bytes and checks the complete pages before submission.
+#[test]
+fn windows_prefetch_preserves_bytes_and_refuses_invalid_advice() {
+    for backends in ALL {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let rejected = engine.submit(SyscallOp::MemAdvise {
+                buf: filled(b"x"),
+                advice: Advice::WillNeed,
+            }).expect_err("partial page");
+            assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+            core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"x");
+
+            let page = crate::sys::os::page_size();
+            for advice in [
+                Advice::DontNeed,
+                Advice::Cold,
+                Advice::PageOut,
+                Advice::PopulateRead,
+                Advice::PopulateWrite,
+                Advice::HugePage,
+                Advice::NoHugePage,
+            ] {
+                let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+                buf.fill_from(b"keep");
+                let rejected = engine.submit(SyscallOp::MemAdvise { buf, advice })
+                    .expect_err("only prefetch advice is routed");
+                assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+                core::assert_matches!(rejected.op, SyscallOp::MemAdvise { buf, .. } if buf.as_slice() == b"keep");
+            }
+            let mut buf = IoBuf::new(Heap::aligned(page, page).expect("whole page"));
+            buf.fill_from(b"keep");
+            assert!(engine.reap().is_none());
+
+            let ticket = engine.submit(SyscallOp::MemAdvise { buf, advice: Advice::WillNeed })
+                .expect("prefetch");
+            let done = only(engine);
+            assert_eq!(done.cookie, ticket.cookie());
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            core::assert_matches!(done.done, Done::MemAdvise(buf) if buf.as_slice() == b"keep" && buf.capacity() == page);
+            assert!(engine.reap().is_none());
+        }).expect("engine");
+    }
+}
+
+/// The reservation sheds access on decommit and regains access on recommit.
+#[test]
+fn windows_reservation_access_tracks_commit_decommit_and_live_slice() {
+    use core::num::NonZeroU32;
+
+    use crate::slab::GranuleOrder;
+    use crate::vm::{Reservation, VmRange, VmSlice};
+
+    for backends in ALL {
+        let reservation =
+            Reservation::new(GranuleOrder::new(16).expect("granule order"), 2).expect("reserve");
+        assert!(reservation.take(0).is_none());
+        Engine::<VmSlice<'_>>::scope(&PCB, &config(backends), |engine| {
+            let region = engine.register_reservation(&reservation).expect("register");
+            let range = VmRange { region, first: 0, count: NonZeroU32::MIN };
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("commit");
+            core::assert_matches!(
+                only(engine),
+                Completion { outcome: TerminalOutcome::Completed(0), done: Done::VmCommit, .. }
+            );
+            assert!(reservation.take(1).is_none());
+            let mut live = IoBuf::new(reservation.take(0).expect("committed page"));
+            live.fill_from(b"initialized");
+            let refused =
+                engine.submit(SyscallOp::VmDecommit { range }).expect_err("page is leased");
+            assert_eq!(refused.error.kind(), ErrorKind::Busy);
+            assert_eq!(live.as_slice(), b"initialized");
+            drop(live);
+
+            let _ticket = engine.submit(refused.op).expect("retry decommit");
+            core::assert_matches!(
+                only(engine),
+                Completion { outcome: TerminalOutcome::Completed(0), done: Done::VmDecommit, .. }
+            );
+            assert!(reservation.take(0).is_none());
+            let _ticket = engine.submit(SyscallOp::VmCommit { range }).expect("recommit");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert!(reservation.take(0).is_some());
+        })
+        .expect("engine");
+    }
+}
+
+#[test]
+fn dropping_an_armed_readiness_registration_preserves_the_iocp_packet() {
+    staged_readiness_packet(false);
+}
+
+#[test]
+fn engine_teardown_recovers_an_iocp_packet_if_registration_is_forgotten() {
+    staged_readiness_packet(true);
+}
+
+#[expect(
+    clippy::mem_forget,
+    reason = "the regression bypasses guard drop to exercise engine teardown"
+)]
+fn staged_readiness_packet(forget_registration: bool) {
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::task::{Context, Waker};
+    use std::io::Write as _;
+    use std::thread::{self, Thread};
+    use std::time::Instant;
+
+    use crate::task::Driver;
+
+    struct Observe(AtomicBool, Thread);
+
+    impl Wake for Observe {
+        fn wake(self: Arc<Self>) {
+            // Release pairs with the Acquire in the waiting test thread.
+            self.0.store(true, Ordering::Release);
+            self.1.unpark();
+        }
+    }
+
+    each(&POLLERS, |engine| {
+        let (server, mut client) = pipe();
+        let id = engine.register(server).expect("register").id();
+        let driver = Driver::new(engine);
+        let read = driver.submit(read_op(id.into(), 16)).expect("submit");
+        let mut readiness = driver.readiness().expect("readiness");
+        let observe = Arc::new(Observe(AtomicBool::new(false), thread::current()));
+        let waker = Waker::from(Arc::clone(&observe));
+        assert!(readiness.poll_turn(&mut Context::from_waker(&waker)).is_pending());
+        client.write_all(b"obol").expect("write");
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).expect("deadline");
+        while !observe.0.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "IOCP packet was not staged");
+            thread::park_timeout(remaining);
+        }
+
+        if forget_registration {
+            core::mem::forget(readiness);
+            return;
+        }
+        drop(readiness);
+        let done = driver.block_on(read).expect("recover staged packet");
+        core::assert_matches!(done.done, Done::Read(ref buf) if buf.as_slice() == b"obol");
+    });
+}

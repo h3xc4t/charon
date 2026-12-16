@@ -148,6 +148,8 @@ fn named_opt_ins_are_classified() {
         at(K::MemAdvise, B::BlockingPool),
         Cell { route: Route::Native, opt_in: Some(planned(OptInTier::T2)) }
     );
+    assert_eq!(cell(K::MemAdvise, B::BlockingPool, Os::Windows).route, Route::Native);
+    assert_eq!(cell(K::MemAdvise, B::WinIocp, Os::Windows).route, Route::Absent);
     assert_eq!(
         cell(K::Fallocate, B::BlockingPool, Os::Bsd),
         Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
@@ -186,4 +188,7 @@ fn named_opt_ins_are_classified() {
         at(K::ResolveDns, B::BlockingPool),
         Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
     );
+    assert_eq!(at(K::ReadDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
+    assert_eq!(at(K::WriteDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
+    assert_eq!(at(K::AsyncCancel, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
 }

@@ -23,7 +23,7 @@ fn slices_are_disjoint_granules() {
 
     let mut buf = IoBuf::new(a);
     buf.fill_from(&[7; 4096]);
-    assert!(IoBuf::new(b).capacity_mut().iter().all(|&byte| byte == 0), "untouched");
+    assert!(IoBuf::new(b).initialized_slice().iter().all(|&byte| byte == 0), "untouched");
     assert_eq!(buf.as_slice(), [7; 4096]);
     assert_eq!(slab.available(), 1, "`b` was dropped with its buffer");
     drop((buf, c));
