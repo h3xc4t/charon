@@ -104,9 +104,9 @@ senders for the rest of the process; one stray signal only causes an
 extra scan, but a waiter could consume the wakeups. Without a claim the
 driver does not start, and file I/O stays on the pool. The shared
 `kernel_aio` tests pass on NetBSD 11.1 amd64 FFS in both profiles, and
-30 repeats in release. The kernel
-tests in `tests/kernel/freebsd/engine/kernel_aio.rs`, and every shared
-engine test on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
+30 repeats in release. The shared kernel AIO tests in
+`tests/kernel/kqueue/engine/kernel_aio.rs`, and every shared engine test
+on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
 `TMPDIR` on ZFS and on UFS, in both profiles.
 
 XNU reports completion differently. It consumes the job while reporting the event
@@ -121,7 +121,7 @@ On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
 `EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
 is requested and reports the normal outcome. The engine retains the buffer
 and descriptor until that event.
-`kern.aioprocmax` (16 by default) caps a process's requests, and
+`kern.aioprocmax` caps a process's requests, and
 `EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
 only; the same test file runs natively on macOS once the
 [native checklist](native-kernel-verification.md) item is done. See
