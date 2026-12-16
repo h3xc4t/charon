@@ -167,11 +167,14 @@ FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
 transfers, positioned writes to an `O_APPEND` descriptor, borrowed
 descriptors and other file types continue to the pool. `ReadvDirect` and
 `WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
-FreeBSD 15.1 amd64 on ZFS and UFS. NetBSD, OpenBSD and DragonFly keep file
-I/O on the pool: NetBSD's kernel AIO notifies by signal only (`sys_aio.c`
-accepts `SIGEV_NONE` through `SIGEV_SA`, and `kern_event.c` gives
-`EVFILT_AIO` no filter operations), OpenBSD has no POSIX AIO, and
-DragonFly's AIO system calls return `ENOSYS` (`sys/kern/vfs_aio.c`).
+FreeBSD 15.1 amd64 on ZFS and UFS. On NetBSD, which notifies by signal
+only (`sys_aio.c` accepts `SIGEV_NONE` through `SIGEV_SA`, and
+`kern_event.c` gives `EVFILT_AIO` no filter operations), `BsdKernelAio`
+runs the same kinds once the process claims a real-time signal (T2,
+[kernel AIO](quirks.md#kernel-aio)); native runs cover NetBSD 11.1 amd64
+on FFS. OpenBSD and DragonFly keep file I/O on the pool: OpenBSD has no
+POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
+(`sys/kern/vfs_aio.c`).
 `DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
 startup probe on earlier releases. It has cross-target checks only; the
 native run is pending.

@@ -1,5 +1,6 @@
 //! Kernel AIO (`BsdKernelAio`, `DarwinPosixAio`) on registered regular files
-//! of the file system `TMPDIR` names (UFS or ZFS on FreeBSD, APFS on macOS):
+//! of the file system `TMPDIR` names (UFS or ZFS on FreeBSD, FFS on NetBSD,
+//! APFS on macOS):
 //! positioned transfers, `fsync`, EOF, declines, cancellation and teardown
 //! with requests in flight.
 
@@ -25,9 +26,24 @@ fn binds_completions() -> bool {
     major >= 26
 }
 
+/// The signal NetBSD AIO completions raise in this test binary.
+#[cfg(target_os = "netbsd")]
+const AIO_SIGNAL: u8 = 8;
+
+/// Claims the NetBSD AIO signal for the whole test binary.
+#[cfg(target_os = "netbsd")]
+fn claim() {
+    let signal = crate::op::RealtimeSignal::new(AIO_SIGNAL).expect("offset");
+    // SAFETY: no test in this binary handles, waits for or sends
+    // `SIGRTMIN + 8`; NetBSD has no real-time `SignalWait` tests.
+    unsafe { PCB.claim_aio_signal(signal) }.expect("claim the AIO signal");
+}
+
 /// Runs `test` on a kqueue + AIO engine, or checks that the probe failed
 /// where the kernel cannot bind completions.
 fn with_aio(test: impl Fn(&mut Engine<'_, Heap>)) {
+    #[cfg(target_os = "netbsd")]
+    claim();
     Engine::scope(&PCB, &config(AIO), |engine| {
         if engine.active_backends() == AIO {
             test(engine);
@@ -197,6 +213,10 @@ fn kernel_aio_needs_the_kqueue_primary() {
 
 #[test]
 fn kernel_aio_activates_where_the_kernel_binds_completions() {
+    // A claim lasts for the process, so the unclaimed NetBSD case cannot
+    // follow another test's claim; every test here claims first.
+    #[cfg(target_os = "netbsd")]
+    claim();
     Engine::<Heap>::scope(&PCB, &config(AIO), |engine| {
         assert_eq!(engine.active_backends().contains(AIO_BACKEND.mask()), binds_completions());
     })
@@ -225,4 +245,18 @@ fn kernel_aio_reads_what_other_writers_wrote() {
         let Done::Read(buf) = done.done else { panic!("not a read") };
         assert_eq!(buf.as_slice(), b"outside");
     });
+}
+
+#[cfg(target_os = "netbsd")]
+#[test]
+fn the_aio_signal_is_claimed_once_and_in_range() {
+    use crate::op::RealtimeSignal;
+    claim();
+    // SAFETY: each call is refused before it changes any disposition.
+    let other = unsafe { PCB.claim_aio_signal(RealtimeSignal::new(9).expect("offset")) };
+    assert_eq!(other.expect_err("another signal").kind(), ErrorKind::Busy);
+    // SAFETY: as above.
+    let past = unsafe { PCB.claim_aio_signal(RealtimeSignal::new(31).expect("offset")) };
+    assert_eq!(past.expect_err("past SIGRTMAX").kind(), ErrorKind::InvalidInput);
+    claim();
 }

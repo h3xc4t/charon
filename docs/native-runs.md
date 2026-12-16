@@ -152,6 +152,7 @@ cargo --config $cfg test --locked --lib buffered_control_pending_slot
 
 | Rust source commit | Kernel and architecture | Filesystems | Results |
 | --- | --- | --- | --- |
+| `39a62e0` (#51), `706e85e` (#52) | macOS 27.3 (26C62), arm64, Rust 1.100.1 | APFS | Both commits passed 463 library, 12 integration, and 81 doc tests plus the standalone binaries in each profile. All seven AIO tests at #51 passed 20 runs per profile with the backend active. |
 | `9a829bc` | macOS 27.2.1 (26B131), arm64, Rust 1.100.0 | APFS | Debug and release each passed 353 library, 12 integration and 77 doc tests plus the standalone binaries. Focused raw-control and hazmat tests passed in both profiles. APFS forced-detach delivered `REVOKE` to the engine. |
 | `9a829bc` | FreeBSD 15.1-RELEASE-p7, arm64 (Lima/VZ), Rust 1.100.0, ZFS 2.4.2 | UFS, ZFS | Each filesystem passed 359 library, 12 integration and 77 doc tests, the standalone binaries, and focused hazmat tests in both profiles. Native Clippy passed. |
 | `0c40574` implementation | FreeBSD 15.1-RELEASE-p7, amd64 (KVM), ZFS 2.4.2 | UFS, ZFS | Debug and release each passed 358 library, 12 integration and 77 doc tests on both filesystems. Vnode tests passed 20 repeats on UFS. Forced unmount was probed on both filesystems. |

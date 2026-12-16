@@ -1,6 +1,7 @@
 //! Selects kqueue on targets with `EVFILT_USER`, names the BSDs whose UDP
 //! sends and receives carry the IPv4 address alone (`IP_SENDSRCADDR`,
-//! `IP_RECVDSTADDR`) as `bsd_dstaddr`, enables Darwin sends
+//! `IP_RECVDSTADDR`) as `bsd_dstaddr` and the systems with kernel AIO as
+//! `posix_aio`, enables Darwin sends
 //! where the macOS deployment ABI supplies `MSG_NOSIGNAL`, and compiles the
 //! CryptoKit shim of the macOS `quic` provider.
 
@@ -15,6 +16,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(kqueue)");
     println!("cargo::rustc-check-cfg=cfg(darwin_msg_nosignal)");
     println!("cargo::rustc-check-cfg=cfg(bsd_dstaddr)");
+    println!("cargo::rustc-check-cfg=cfg(posix_aio)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -29,6 +31,9 @@ fn main() {
     }
     if os == "freebsd" || os == "netbsd" || os == "openbsd" {
         println!("cargo::rustc-cfg=bsd_dstaddr");
+    }
+    if os == "freebsd" || os == "netbsd" || os == "macos" {
+        println!("cargo::rustc-cfg=posix_aio");
     }
     if os != "macos" {
         return;

@@ -25,8 +25,8 @@ the kernel interface.
 The first route ships as `DarwinPosixAio`: positioned reads and writes and
 `fsync` through `SIGEV_KEVENT` (see [quirks](quirks.md#kernel-aio)).
 Cancellation leaves an accepted request in flight until its normal event.
-It has only cross-target checks so far; the native macOS 26 run and the
-macOS 15 decline check are open in the
+Native macOS 27.3 arm64 verification passed in debug and release. The
+macOS 15 decline check remains open in the
 [native kernel checklist](native-kernel-verification.md). Planned:
 `aio_readv` and `aio_writev` for the vectored direct kinds, grouped
 `lio_listio` submission, and the older-macOS signal fallback below.
@@ -70,6 +70,6 @@ Unprivileged probes on macOS 27.2.1, Darwin 27.2.0, XNU
 fsync, a short read, a nested kqueue, grouped list I/O and coalesced
 `SIGEV_SIGNAL` notifications. These establish mechanism feasibility.
 `tests/kernel/kqueue/engine/kernel_aio.rs` covers admission, EOF,
-declines, cancellation, teardown and the macOS 15 decline; it still needs
-a native macOS 26 run, plus simultaneous engines. Test both states of any
+declines, cancellation, teardown and the macOS 15 decline. Simultaneous
+engines still need verification. Test both states of any
 signal opt-in, including late notifications and reservation collisions.

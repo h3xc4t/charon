@@ -19,6 +19,7 @@ pinning tests yet; until it lands, its route is refused as described.
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
 | `SignalWait` on Apple systems and OpenBSD, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| NetBSD kernel AIO through a claimed real-time signal (`BsdKernelAio`) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal`; without it the driver does not start. Verified natively on NetBSD 11.1 ([kernel AIO](#kernel-aio)) |
 | Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](darwin-file-io.md#posix-aio-completion-paths) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
@@ -90,9 +91,22 @@ so the slot keeps the control block, buffer and descriptor until then.
 stream-position transfers, are declined to the pool, which keeps the
 position semantics. `EAGAIN` at submission (`vfs.aio.max_aio_queue_per_proc`,
 256 by default and shared by every engine in the process) is `Busy`, and
-`EOPNOTSUPP` (a type needing `vfs.aio.enable_unsafe`) declines. The kernel
-tests in `tests/kernel/freebsd/engine/kernel_aio.rs`, and every shared
-engine test on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
+`EOPNOTSUPP` (a type needing `vfs.aio.enable_unsafe`) declines. NetBSD has no `SIGEV_KEVENT` and gives `EVFILT_AIO` no filter
+operations, so there each request raises the real-time signal claimed
+with the unsafe `ProcessControlBlock::claim_aio_signal` (T2), whose
+disposition becomes `SIG_IGN`. The driver's kqueue watches it with
+`EVFILT_SIGNAL`, which NetBSD 11.1 reports even for an ignored signal
+(native probe), plus an `EVFILT_USER` trigger fired after `aio_cancel`.
+Each drain empties that queue, then completes every request `aio_error`
+no longer reports in progress; a completion after the scan raises the
+signal again. The caller keeps the signal from handlers, waiters and
+senders for the rest of the process; one stray signal only causes an
+extra scan, but a waiter could consume the wakeups. Without a claim the
+driver does not start, and file I/O stays on the pool. The shared
+`kernel_aio` tests pass on NetBSD 11.1 amd64 FFS in both profiles, and
+30 repeats in release. The shared kernel AIO tests in
+`tests/kernel/kqueue/engine/kernel_aio.rs`, and every shared engine test
+on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
 `TMPDIR` on ZFS and on UFS, in both profiles.
 
 XNU reports completion differently. It consumes the job while reporting the event
@@ -107,7 +121,7 @@ On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
 `EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
 is requested and reports the normal outcome. The engine retains the buffer
 and descriptor until that event.
-`kern.aioprocmax` (16 by default) caps a process's requests, and
+`kern.aioprocmax` caps a process's requests, and
 `EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
 only; the same test file runs natively on macOS once the
 [native checklist](native-kernel-verification.md) item is done. See
