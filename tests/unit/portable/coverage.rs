@@ -188,4 +188,7 @@ fn named_opt_ins_are_classified() {
         at(K::ResolveDns, B::BlockingPool),
         Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
     );
+    assert_eq!(at(K::ReadDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
+    assert_eq!(at(K::WriteDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
+    assert_eq!(at(K::AsyncCancel, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
 }

@@ -67,10 +67,11 @@ registered regular files opened with `O_DIRECT`. It shares the active
 io_uring or epoll primary's eventfd and does not create a worker or wait
 thread. Block devices, vectored direct I/O, and buffered files are refused
 by this route; the router can use another active backend. A failed
-`io_setup` probe leaves native AIO inactive. The Linux kernel test
-`native_aio_runs_registered_direct_io_and_drains_on_cancel_and_drop`
-covers direct reads and writes, EOF, a cancellation race, borrowed-target
-fallback, and teardown.
+`io_setup` probe leaves native AIO inactive. The Linux kernel tests in
+`tests/kernel/linux/engine/libaio.rs` cover direct reads and writes, EOF,
+cancellation races, borrowed/buffered/pipe fallback, `detach`/`adopt`,
+`io_uring` coexistence, capacity clamping, multi-op batches, saturation, and
+teardown.
 
 ## Q1: a zero-copy send's buffer is released by the peer
 

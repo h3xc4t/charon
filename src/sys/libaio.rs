@@ -26,8 +26,14 @@ const IOCB_FLAG_RESFD: u32 = 1;
 #[expect(clippy::struct_field_names, reason = "field names must match the Linux AIO UAPI ABI")]
 struct IoCb {
     aio_data: u64,
+    #[cfg(target_endian = "little")]
     aio_key: u32,
+    #[cfg(target_endian = "little")]
     aio_rw_flags: u32,
+    #[cfg(target_endian = "big")]
+    aio_rw_flags: u32,
+    #[cfg(target_endian = "big")]
+    aio_key: u32,
     aio_lio_opcode: u16,
     aio_reqprio: i16,
     aio_fildes: u32,
@@ -52,6 +58,10 @@ struct IoEvent {
 const _: () = {
     assert!(size_of::<IoCb>() == 64);
     assert!(align_of::<IoCb>() == align_of::<u64>());
+    #[cfg(target_endian = "little")]
+    assert!(offset_of!(IoCb, aio_key) == 8);
+    #[cfg(target_endian = "big")]
+    assert!(offset_of!(IoCb, aio_key) == 12);
     assert!(offset_of!(IoCb, aio_flags) == 56);
     assert!(size_of::<IoEvent>() == 32);
 };
@@ -132,9 +142,6 @@ impl<'env> Driver<'env> {
         offset: u64,
         opcode: u16,
     ) -> Start {
-        let Some(_registered) = target.registered else {
-            return Start::Declined;
-        };
         let descriptor = match target.persist() {
             Ok(descriptor) => descriptor,
             Err(error) => return Start::Rejected(error),
@@ -244,9 +251,21 @@ impl<'env> Driver<'env> {
             if count == 0 {
                 return Ok(());
             }
+            let mut first_error = None;
             for index in 0..count {
-                let event = self.events.get(index).copied().ok_or(Error::new(ErrorKind::Other))?;
-                out.push_back(self.complete(event)?);
+                let result = self
+                    .events
+                    .get(index)
+                    .copied()
+                    .ok_or(Error::new(ErrorKind::Other))
+                    .and_then(|event| self.complete(event));
+                match result {
+                    Ok(event) => out.push_back(event),
+                    Err(error) => _ = first_error.get_or_insert(error),
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
     }
@@ -262,27 +281,11 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
-        match *request {
-            Request::ReadDirect { target, buf, offset } => {
-                let Some(file) = target.registered else {
-                    return Start::Declined;
-                };
-                if !file.secondary.is_registered(Backend::LinuxLibaio) {
-                    return Start::Declined;
-                }
-                self.submit(cookie, target, buf, offset, IOCB_CMD_PREAD)
-            }
-            Request::WriteDirect { target, buf, offset } => {
-                let Some(file) = target.registered else {
-                    return Start::Declined;
-                };
-                if !file.secondary.is_registered(Backend::LinuxLibaio) {
-                    return Start::Declined;
-                }
-                self.submit(cookie, target, buf, offset, IOCB_CMD_PWRITE)
-            }
+        let (target, buf, offset, opcode) = match *request {
+            Request::ReadDirect { target, buf, offset } => (target, buf, offset, IOCB_CMD_PREAD),
+            Request::WriteDirect { target, buf, offset } => (target, buf, offset, IOCB_CMD_PWRITE),
             #[cfg(feature = "crypto")]
-            Request::Crypto(_) => Start::Declined,
+            Request::Crypto(_) => return Start::Declined,
             Request::Read { .. }
             | Request::Write { .. }
             | Request::Readv { .. }
@@ -330,8 +333,15 @@ impl DriverTrait for Driver<'_> {
             | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
-            | Request::ResolveDns { .. } => Start::Declined,
+            | Request::ResolveDns { .. } => return Start::Declined,
+        };
+        let Some(file) = target.registered else {
+            return Start::Declined;
+        };
+        if !file.secondary.is_registered(Backend::LinuxLibaio) {
+            return Start::Declined;
         }
+        self.submit(cookie, target, buf, offset, opcode)
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
@@ -346,8 +356,14 @@ impl DriverTrait for Driver<'_> {
         };
         if canceled != 0 {
             let error = std::io::Error::last_os_error();
-            // A completion can win cancellation; keep its slot for io_getevents.
-            if !matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINVAL)) {
+            // A completion can win cancellation (`EAGAIN`), regular files have
+            // no `ki_cancel` (`EINVAL`), and Linux >= 3.10 returns `EINPROGRESS`
+            // for an accepted async cancel; in each case `io_getevents` delivers
+            // the terminal event.
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::EAGAIN | libc::EINVAL | libc::EINPROGRESS)
+            ) {
                 self.cancel_error = Some(error.into());
             }
             return;

@@ -158,9 +158,9 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
 Linux native AIO is an additional secondary route, not a primary column in
 this matrix: `LinuxLibaio` runs `ReadDirect` and `WriteDirect` on registered
-regular files opened with `O_DIRECT`. It activates only beside a working
-Linux primary and after `io_setup` succeeds; otherwise routing continues to
-the next available backend.
+regular files opened with `O_DIRECT` and forwards `AsyncCancel` through
+`io_cancel`. It activates only beside a working Linux primary and after
+`io_setup` succeeds; otherwise routing continues to the next available backend.
 
 The [Darwin file I/O plan](roadmap/darwin-file-io.md) records the native
 kqueue completion route and the planned signal fallback for older macOS.

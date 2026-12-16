@@ -645,6 +645,9 @@ impl<'env> Drivers<'env> {
         #[cfg(target_os = "linux")]
         let has_primary = primary.backend().is_some();
         #[cfg(target_os = "linux")]
+        let libaio_capacity =
+            primary.capacity().map_or(capacity, |cap| capacity.min(crate::num::usize_from(cap)));
+        #[cfg(target_os = "linux")]
         let epoll = primary.configure_linux_wake(config, capacity, pcb);
         let mut registered = heapless::Vec::new();
         registered
@@ -661,7 +664,7 @@ impl<'env> Drivers<'env> {
             && config.backends.contains(Backend::LinuxLibaio.mask())
             && let Notifier::EventFd(eventfd) = notifier
             && let Ok(driver) =
-                super::libaio::Driver::new(capacity, std::os::fd::AsFd::as_fd(eventfd))
+                super::libaio::Driver::new(libaio_capacity, std::os::fd::AsFd::as_fd(eventfd))
         {
             registered
                 .push(DriverEntry::Libaio(Box::new(driver)))
