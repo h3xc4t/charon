@@ -38,11 +38,14 @@ Missing backends are skipped without an error.
 | Platform | Primary | Also |
 |---|---|---|
 | Linux | io_uring, or epoll when io_uring is refused | `LinuxLibaio` (`O_DIRECT` files), blocking pool, `CpuBound` (`rayon`), `Inline` for proven never-blocking work |
-| macOS, FreeBSD, NetBSD (OpenBSD and DragonFly build the same driver, unchecked) | kqueue | Kernel AIO for registered files on FreeBSD and macOS 26, blocking pool, `CpuBound` (`rayon`), `Inline` |
+| macOS, FreeBSD, NetBSD, OpenBSD, DragonFly | kqueue | Kernel AIO for registered files on FreeBSD, macOS 26 and NetBSD (with a claimed signal), blocking pool, `CpuBound` (`rayon`), `Inline` |
+| illumos, Solaris | none yet (pool-only) | Blocking pool, `CpuBound` (`rayon`), `Inline`; pipes and sockets wait for a readiness driver |
 | Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 
 The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
-macOS, FreeBSD and NetBSD (kqueue and pool-only), and Windows (IOCP and pool-only).
+macOS, FreeBSD, NetBSD, OpenBSD and DragonFly (kqueue and pool-only), Windows
+(IOCP and pool-only), and illumos (pool-only library tests). OpenBSD and
+DragonFly ran on packaged Rust below the MSRV ([native runs](docs/native-runs.md)).
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
 whether it runs natively, needs an opt-in, is planned, or has no mechanism
 there. Socket operations cover IPv4/IPv6 and Unix-domain stream and datagram
