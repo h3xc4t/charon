@@ -5,7 +5,10 @@ use core::time::Duration;
 use std::time::Instant;
 
 use quinn_proto::crypto::{HandshakeTokenKey as _, HmacKey as _};
-use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event};
+use quinn_proto::{
+    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Event,
+    HashedConnectionIdGenerator,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 fn provider() -> CryptoProvider {
@@ -47,6 +50,7 @@ struct Fixture {
     now: Instant,
     client: Endpoint,
     server: Endpoint,
+    client_handle: ConnectionHandle,
     client_connection: Connection,
     server_connection: Option<(ConnectionHandle, Connection)>,
     client_address: SocketAddr,
@@ -68,6 +72,7 @@ impl Fixture {
         let mut endpoint =
             EndpointConfig::new(Arc::new(HmacKey::new(&provider, &[9; 32]).expect("reset key")));
         endpoint.supported_versions(vec![QUIC_V1]);
+        endpoint.cid_generator(|| Box::new(HashedConnectionIdGenerator::from_key(0)));
         let endpoint = Arc::new(endpoint);
         let server_config = quinn_proto::ServerConfig::new(
             Arc::new(ServerConfig::new(server_tls).expect("server TLS")),
@@ -85,12 +90,13 @@ impl Fixture {
         let client_config = quinn_proto::ClientConfig::new(Arc::new(
             ClientConfig::new(client_tls).expect("client TLS"),
         ));
-        let (_, client_connection) =
+        let (client_handle, client_connection) =
             client.connect(now, client_config, server_address, "localhost").expect("connect");
         Self {
             now,
             client,
             server,
+            client_handle,
             client_connection,
             server_connection: None,
             client_address: "127.0.0.1:5000".parse().expect("address"),
@@ -114,32 +120,50 @@ impl Fixture {
             if self.now < self.drop_until {
                 continue;
             }
-            let mut response = Vec::new();
-            match self.server.handle(
-                self.now,
-                self.client_address,
-                None,
-                None,
-                datagram,
-                &mut response,
-            ) {
-                Some(DatagramEvent::NewConnection(incoming)) if self.retry && !self.retried => {
-                    self.send_retry(incoming);
-                }
-                Some(DatagramEvent::NewConnection(incoming)) => {
-                    self.validated = incoming.remote_address_validated();
-                    let accepted = self.server.accept(incoming, self.now, &mut response, None);
-                    self.server_connection = Some(accepted.expect("accept"));
-                }
-                Some(DatagramEvent::ConnectionEvent(_, event)) => {
-                    self.server_connection
-                        .as_mut()
-                        .expect("server connection")
-                        .1
-                        .handle_event(event);
-                }
-                Some(DatagramEvent::Response(_)) | None => {}
+            self.deliver_to_server(datagram);
+        }
+    }
+
+    fn deliver_to_server(&mut self, datagram: BytesMut) {
+        let mut response = Vec::new();
+        match self.server.handle(self.now, self.client_address, None, None, datagram, &mut response)
+        {
+            Some(DatagramEvent::NewConnection(incoming)) if self.retry && !self.retried => {
+                self.send_retry(incoming);
             }
+            Some(DatagramEvent::NewConnection(incoming)) => {
+                self.validated = incoming.remote_address_validated();
+                let accepted = self.server.accept(incoming, self.now, &mut response, None);
+                self.server_connection = Some(accepted.expect("accept"));
+            }
+            Some(DatagramEvent::ConnectionEvent(_, event)) => {
+                self.server_connection.as_mut().expect("server connection").1.handle_event(event);
+            }
+            Some(DatagramEvent::Response(transmit)) => {
+                self.deliver_to_client(BytesMut::from(
+                    response.get(..transmit.size).expect("response fits"),
+                ));
+            }
+            None => {}
+        }
+    }
+
+    fn client_datagram(&mut self, payload: &'static [u8]) -> BytesMut {
+        let mut packet = Vec::new();
+        self.client_connection.datagrams().send(payload.into(), false).expect("queue datagram");
+        let transmit = self
+            .client_connection
+            .poll_transmit(self.now, 1, &mut packet)
+            .expect("datagram transmit");
+        BytesMut::from(packet.get(..transmit.size).expect("transmit fits"))
+    }
+
+    fn deliver_to_client(&mut self, datagram: BytesMut) {
+        let mut ignored = Vec::new();
+        if let Some(DatagramEvent::ConnectionEvent(_, event)) =
+            self.client.handle(self.now, self.server_address, None, None, datagram, &mut ignored)
+        {
+            self.client_connection.handle_event(event);
         }
     }
 
@@ -260,6 +284,66 @@ fn retry_validates_the_client_address() {
     fixture.connect();
     assert!(fixture.retried);
     assert!(fixture.validated, "the second Initial must carry a valid token");
+}
+
+#[test]
+fn reordered_packets_preserve_datagram_boundaries() {
+    let mut fixture = Fixture::new(false, false);
+    fixture.connect();
+    fixture.client_to_server();
+    fixture.server_to_client();
+
+    let first = fixture.client_datagram(b"first");
+    let second = fixture.client_datagram(b"second datagram");
+    fixture.deliver_to_server(second);
+    fixture.deliver_to_server(first);
+
+    let (_, server) = fixture.server_connection.as_mut().expect("server connection");
+    let mut datagrams = server.datagrams();
+    assert_eq!(datagrams.recv().as_deref(), Some(b"second datagram".as_slice()));
+    assert_eq!(datagrams.recv().as_deref(), Some(b"first".as_slice()));
+    assert_eq!(datagrams.recv(), None);
+}
+
+#[test]
+fn an_idle_connection_closes_on_its_timer() {
+    let mut fixture = Fixture::new(false, false);
+    fixture.connect();
+    fixture.client_to_server();
+    fixture.server_to_client();
+    let start = fixture.now;
+    for _ in 0..64 {
+        fixture.advance();
+        while let Some(event) = fixture.client_connection.poll() {
+            if let Event::ConnectionLost { reason } = event {
+                assert_eq!(reason, ConnectionError::TimedOut);
+                assert!(fixture.now.duration_since(start) >= Duration::from_secs(30));
+                return;
+            }
+        }
+    }
+    panic!("no idle timeout after 64 timer turns");
+}
+
+#[test]
+fn a_restarted_endpoint_resets_its_old_connection() {
+    let mut fixture = Fixture::new(false, false);
+    fixture.connect();
+    fixture.client_to_server();
+    fixture.server_to_client();
+    while let Some(event) = fixture.client_connection.poll_endpoint_events() {
+        if let Some(reply) = fixture.client.handle_event(fixture.client_handle, event) {
+            fixture.client_connection.handle_event(reply);
+        }
+    }
+    let endpoint = Arc::new(fixture.server.config().clone());
+    fixture.server = Endpoint::new(endpoint, None, false, Some([3; 32]));
+    let packet = fixture.client_datagram(b"sent after server restart");
+    fixture.deliver_to_server(packet);
+    assert!(
+        core::iter::from_fn(|| fixture.client_connection.poll())
+            .any(|event| matches!(event, Event::ConnectionLost { reason: ConnectionError::Reset }))
+    );
 }
 
 /// RFC 9001 Appendix A.4: the Retry for original destination connection

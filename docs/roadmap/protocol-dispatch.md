@@ -4,9 +4,10 @@ Define result-oriented NetOp lowering over typed sockets and graph execution. St
 
 ## Implementation and acceptance
 
-- [ ] Describe TCP and UDP operation contracts and distinguish requested mechanisms from result-oriented fallbacks. Probe UDP segmentation/coalescing per target and preserve datagram and truncation boundaries.
-- [ ] Design a QUIC adapter around an audited protocol library, UDP, timers and owned per-connection state. Keep batching bounded and make retries and cancellation explicit.
-- [ ] Test TCP and UDP loopback, mixed capability routing, short and empty datagrams, and QUIC loss and timer behavior on deterministic fixtures. Compare kernel and software routes by their documented guarantees.
+- [x] Document the existing UDP message, offload, coalescing and truncation contracts. See [sockets](../sockets.md) and [options](../options.md).
+- [x] Design the QUIC adapter around `quinn-proto`, UDP, timers and owned per-connection state.
+- [x] Exercise QUIC loss, reordering, idle expiry and stateless reset in deterministic fixtures.
+- [ ] Implement result-oriented TCP and UDP lowering and the QUIC engine adapter. Verify mixed capability routing and loopback on each applicable primary.
 
 ## QUIC adapter design (planned)
 
@@ -107,9 +108,10 @@ blocks, OpenSSL-made ECDH secrets (which pin the CNG byte order), RFC
 and P-384 with SHA-256, and RSA signatures
 (`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
-Windows and the macOS CI runners run them natively. The `macos-15-intel`
-job runs them again with `MACOSX_DEPLOYMENT_TARGET=10.15`, so the shim
-compiles against the oldest macOS it supports.
+Native verification covers macOS arm64, Windows Server x64 and Windows 11
+arm64. The Intel macOS test binary links with
+`MACOSX_DEPLOYMENT_TARGET=10.15`. Its native run is tracked in
+[PR #42](https://github.com/h3xc4t/charon/pull/42).
 
 ### Engine integration
 
@@ -143,12 +145,11 @@ Deterministic fixtures in `tests/unit/portable/quic/crypto.rs` run two
 endpoints in memory with a synthetic `Instant`. They cover the handshake,
 a lost first flight resent after the PTO, Retry with address validation,
 the RFC 9001 Retry tag vector, the RFC 9001 A.3 protected server
-Initial, reset HMACs, token sealing, and refused configurations. They
+Initial, reordered datagrams, idle timeout, reset after an endpoint restart,
+reset HMACs, token sealing and refused configurations. They
 load a fixed P-256 certificate chain from DER fixtures and call the OS
-crypto library through FFI, so Miri skips them. Planned: reordered
-datagrams, idle timers and stateless reset in the fixtures, and kernel
-tests that run the exchange over loopback through the engine on each
-primary backend.
+crypto library through FFI, so Miri skips them. The engine adapter needs
+kernel loopback tests on each applicable primary backend.
 
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
