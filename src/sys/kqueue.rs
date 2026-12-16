@@ -679,6 +679,7 @@ impl DriverTrait for Driver<'_> {
         };
         let pending = Pending { descriptor, attempt, max_transfer, hold };
         let filter = pending.filter();
+        let writes = matches!(filter, EventFilter::Write(_));
         if self.pending.insert(cookie, pending).is_err() {
             return Start::Rejected(Error::new(ErrorKind::Busy));
         }
@@ -692,6 +693,12 @@ impl DriverTrait for Driver<'_> {
                 self.pending.remove(cookie);
                 match errno {
                     Errno::INVAL | Errno::NODEV => Start::Declined,
+                    // NetBSD's `pipe_kqfilter` refuses a write filter on a
+                    // pipe whose reader is gone with `EBADF`; the descriptor
+                    // was just duplicated, so this is the broken pipe.
+                    Errno::BADF if cfg!(target_os = "netbsd") && writes => {
+                        Start::Rejected(Errno::PIPE.into())
+                    }
                     errno => Start::Rejected(errno.into()),
                 }
             }

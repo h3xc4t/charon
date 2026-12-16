@@ -32,6 +32,18 @@ use crate::path::MetadataBuf;
 use crate::resource::ResourceKind;
 use crate::slab::PageSize;
 
+/// The protection an inaccessible reservation maps with: none, and on
+/// NetBSD read and write as its `PaX` `MPROTECT` ceiling (`PROT_MPROTECT` in
+/// `sys/mman.h`), without which a later commit's `mprotect` fails `EACCES`.
+const fn reserved_protection() -> rustix::mm::ProtFlags {
+    core::cfg_select! {
+        target_os = "netbsd" => rustix::mm::ProtFlags::from_bits_retain(
+            (rustix::mm::ProtFlags::READ.bits() | rustix::mm::ProtFlags::WRITE.bits()) << 3,
+        ),
+        _ => rustix::mm::ProtFlags::empty(),
+    }
+}
+
 /// Maps `len` zeroed, private, readable and writable bytes for a slab.
 pub(crate) fn map_anonymous(len: usize, pages: PageSize) -> Result<NonNull<u8>, Error> {
     use rustix::mm::{MapFlags, ProtFlags};
@@ -78,14 +90,14 @@ pub(crate) fn populates() -> bool {
 /// strict overcommit, making it writable then charges the memory, so a
 /// commit fails up front (read from the kernel source, not tested; Q6).
 pub(crate) fn reserve(len: usize) -> Result<NonNull<u8>, Error> {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     // SAFETY: a new anonymous mapping at an address the kernel chooses
     // replaces nothing that exists.
     let address = unsafe {
         rustix::mm::mmap_anonymous(
             core::ptr::null_mut(),
             len,
-            ProtFlags::empty(),
+            reserved_protection(),
             MapFlags::PRIVATE,
         )
     }?;
@@ -326,14 +338,14 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
 
 #[cfg(kqueue)]
 unsafe fn replace_with_reservation(range: RawRange) -> Result<u32, Error> {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
 
     // SAFETY: the caller owns the aligned range exclusively while it changes.
     unsafe {
         rustix::mm::mmap_anonymous(
             range.ptr.as_ptr().cast(),
             range.len,
-            ProtFlags::empty(),
+            reserved_protection(),
             MapFlags::FIXED | MapFlags::PRIVATE,
         )
     }
@@ -512,13 +524,13 @@ fn limited(errno: Errno) -> Error {
 /// mapped, and nothing refers to them.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
     let flags = MapFlags::PRIVATE | MapFlags::FIXED;
     // SAFETY: the caller's contract: the range is the reservation's own,
     // nothing refers to it, and only the file's mapping is replaced.
     // `MAP_FIXED` maps exactly there or fails.
-    let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let replaced = unsafe { rustix::mm::mmap_anonymous(target, len, reserved_protection(), flags) };
     let Err(errno) = replaced else {
         // A new mapping, so named again. Unnamed, the granules still
         // work; a later map of them failing at the limit cannot tell
@@ -545,11 +557,11 @@ pub(crate) unsafe fn unmap_file(range: RawRange) -> Result<u32, Error> {
 /// changing, so nothing refers to them.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn reserve_again(range: RawRange) -> Left {
-    use rustix::mm::{MapFlags, ProtFlags};
+    use rustix::mm::MapFlags;
     let (target, len) = (range.ptr.as_ptr().cast(), range.len);
     let flags = MapFlags::PRIVATE | MapFlags::FIXED_NOREPLACE;
     // SAFETY: `MAP_FIXED_NOREPLACE` (or a hint) replaces nothing.
-    let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, ProtFlags::empty(), flags) };
+    let mapped = unsafe { rustix::mm::mmap_anonymous(target, len, reserved_protection(), flags) };
     let Ok(address) = mapped else { return Left::Unknown };
     if address == target {
         // As in `unmap_file`.
@@ -1948,24 +1960,44 @@ fn socket_info(fd: BorrowedFd<'_>) -> Result<SocketFdinfo, Error> {
 }
 
 /// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
-/// visionOS), NetBSD and OpenBSD: none. `libc` declares `proc_pidfdinfo`
-/// for macOS only, and XNU, NetBSD and OpenBSD `soo_stat` report no inode
-/// for internet sockets, so registering a blocking socket on kqueue fails
-/// there.
+/// visionOS): none, since `libc` declares `proc_pidfdinfo` for macOS only
+/// and `fstat` reports 0 for internet sockets, so registering a blocking
+/// socket on kqueue fails there.
 ///
 /// # Errors
 ///
 /// Always [`ErrorKind::Unsupported`].
-#[cfg(any(
-    all(target_vendor = "apple", not(target_os = "macos")),
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
 const fn socket_key(
     _fd: BorrowedFd<'_>,
     _stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
     Err(Error::new(ErrorKind::Unsupported))
+}
+
+/// A socket's identity on NetBSD and OpenBSD: the device and inode of its
+/// `fstat`, which their `soo_stat` fills for Unix-domain sockets only
+/// (`unp_ino`, numbered per socket). Internet sockets report inode 0, so
+/// registering a blocking one fails. Native NetBSD 11.1 runs show distinct
+/// inodes per Unix-domain socket, a shared one per duplicate, and 0 for
+/// IPv4 sockets; OpenBSD follows its kernel source, unchecked.
+///
+/// # Errors
+///
+/// [`ErrorKind::Unsupported`] for a socket with no inode.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+fn socket_key(
+    _fd: BorrowedFd<'_>,
+    stat: &rustix::fs::Stat,
+) -> Result<super::modes::SocketKey, Error> {
+    (stat.st_ino != 0).ok_or(Error::new(ErrorKind::Unsupported))?;
+    Ok(super::modes::SocketKey {
+        device: core::cfg_select! {
+            target_os = "openbsd" => u64::from(stat.st_dev.cast_unsigned()),
+            _ => stat.st_dev,
+        },
+        inode: stat.st_ino,
+    })
 }
 
 /// `PROC_PIDFDSOCKETINFO` in XNU's `sys/proc_info.h`, which `libc` lacks.

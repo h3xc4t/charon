@@ -1178,7 +1178,10 @@ impl Driver for Pool {
             return false;
         }
         (coverage::native(Backend::BlockingPool, Os::CURRENT).contains(kind)
-            && (kind != SyscallOpKind::MemMap || self.maps()))
+            && (kind != SyscallOpKind::MemMap || self.maps())
+            // `Os::Bsd` lists FreeBSD's; the other BSDs have no such call.
+            && (kind != SyscallOpKind::CopyFileRange
+                || cfg!(any(target_os = "linux", target_os = "freebsd"))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
             || (kind == SyscallOpKind::VmCommit && self.commit().is_some())

@@ -1187,9 +1187,35 @@ pub(super) fn nonblocking(fd: &OwnedFd) -> bool {
     rustix::fs::fcntl_getfl(fd).expect("flags").contains(rustix::fs::OFlags::NONBLOCK)
 }
 
+/// `fd`, made non-blocking on NetBSD and OpenBSD, which give an internet
+/// socket no identity and so refuse to register a blocking one.
+#[cfg_attr(
+    not(any(target_os = "netbsd", target_os = "openbsd")),
+    expect(clippy::missing_const_for_fn, reason = "sets the mode on NetBSD and OpenBSD")
+)]
+pub(super) fn adoptable<T: AsFd>(fd: T) -> T {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    rustix::io::ioctl_fionbio(&fd, true).expect("non-blocking");
+    fd
+}
+
 pub(super) fn stream_socket() -> OwnedFd {
     use rustix::net::{AddressFamily, SocketType};
     rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
+}
+
+/// NetBSD and OpenBSD give an internet socket no identity, so a blocking
+/// one is refused at registration and handed back still blocking.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+#[test]
+fn a_blocking_internet_socket_is_refused_intact() {
+    each(&POLLERS, |engine| {
+        let (error, socket) = engine.register(stream_socket()).expect_err("no identity");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(!nonblocking(&socket));
+        let socket = engine.register(adoptable(socket)).expect("non-blocking registers");
+        drop(engine.unregister(socket).expect("unregister"));
+    });
 }
 
 /// Registration sets the mode the primary needs and puts back the one
@@ -1198,6 +1224,10 @@ pub(super) fn stream_socket() -> OwnedFd {
 /// refused before; io_uring and the pool leave the mode alone.
 /// `unregister` and the end of the scope restore it, as a duplicate
 /// the caller kept shows.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn registration_sets_and_restores_the_blocking_mode() {
     use std::net::{TcpListener, TcpStream};
@@ -1265,6 +1295,10 @@ fn registration_sets_and_restores_the_blocking_mode() {
 /// engines on one block. It is restored only when the last of them
 /// lets go, by `unregister` or the end of a scope, and a mode charon did not set is never
 /// cleared.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
     for backends in ALL {
@@ -1327,6 +1361,10 @@ fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
 /// never runs on a blocking socket. (On the registered id, the
 /// accept keeps `unregister` `Busy` instead.) io_uring changes no
 /// mode at all.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn an_accept_in_flight_keeps_its_socket_non_blocking() {
     for backends in POLLERS {
@@ -1474,7 +1512,7 @@ fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
         assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
         assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
 
-        let id = engine.register(socket).expect("register TCP");
+        let id = engine.register(adoptable(socket)).expect("register TCP");
         for enabled in [true, false] {
             let ticket = engine
                 .submit(SyscallOp::SetOption {
@@ -1520,9 +1558,9 @@ fn set_option_checks_udp_before_running_any_graph_node() {
         let (_listener, address) = listener();
         let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
         let retained = socket.try_clone().expect("retain readback");
-        let tcp = engine.register(socket).expect("register TCP");
+        let tcp = engine.register(adoptable(socket)).expect("register TCP");
         let udp = std::net::UdpSocket::bind((core::net::Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
-        let udp = engine.register(udp).expect("register UDP");
+        let udp = engine.register(adoptable(udp)).expect("register UDP");
         let option = SocketOption::TcpNoDelay(true);
         let graph = OpGraph::build(|graph| {
             let tcp = graph.add(SyscallOp::SetOption { target: tcp.into(), option }, &[])?;
@@ -1573,7 +1611,7 @@ fn set_option_graph_orders_option_changes() {
         let (_listener, address) = listener();
         let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
         let retained = socket.try_clone().expect("retain readback");
-        let id = engine.register(socket).expect("register TCP");
+        let id = engine.register(adoptable(socket)).expect("register TCP");
         let graph = OpGraph::build(|graph| {
             let first = graph.add(
                 SyscallOp::SetOption { target: id.into(), option: SocketOption::TcpNoDelay(true) },
@@ -1645,7 +1683,7 @@ fn connect_setup_refuses_datagram_before_connect() {
     each(&POLLERS, |engine| {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
         let retained = socket.try_clone().expect("inspect socket");
-        let id = engine.register(OwnedFd::from(socket)).expect("register UDP");
+        let id = engine.register(adoptable(OwnedFd::from(socket))).expect("register UDP");
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer");
         let address = peer.local_addr().expect("peer address");
         let mut setup = ConnectSetup::new();
@@ -2008,6 +2046,10 @@ fn name_lookups_fill_the_buffer() {
 /// primary, keeps its kind, and works there; the blocking mode the
 /// sender set stays counted on the way and is restored by the
 /// receiver's last registration (Q8).
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn detached_descriptors_move_between_engines() {
     use crate::resource::Listener;
@@ -2474,6 +2516,10 @@ fn descriptor_pair_preserves_both_registrations_on_refusal() {
 
 /// Readiness adoption makes two distinct blocking sockets nonblocking and
 /// restores each when its registration lets go.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
     use crate::op::Endpoint;
@@ -2512,6 +2558,10 @@ fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
 
 /// Two registrations of one socket share its one flag change and hold
 /// separate mode counts until both descriptors are released.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_shares_one_socket_mode_change() {
     use crate::op::Endpoint;
@@ -2552,6 +2602,10 @@ fn descriptor_pair_shares_one_socket_mode_change() {
 
 /// A non-socket sequential descriptor needs no flag change, so it can
 /// travel with the blocking socket in the same pair.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_pipe_and_blocking_socket() {
     use crate::op::Endpoint;
@@ -2588,6 +2642,10 @@ fn descriptor_pair_adopts_pipe_and_blocking_socket() {
 
 /// A readiness destination can take one new mode claim as its final
 /// fallible step and keeps that count until its registration is released.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_one_new_mode_claim() {
     use crate::op::Endpoint;
@@ -2618,6 +2676,10 @@ fn descriptor_pair_adopts_one_new_mode_claim() {
 
 /// A refused adoption hands the parcel back intact, to be adopted
 /// later: from an engine on another block, or with a full table.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn a_refused_adoption_hands_the_parcel_back() {
     use crate::resource::Sequential;
@@ -2657,6 +2719,10 @@ fn a_refused_adoption_hands_the_parcel_back() {
 
 /// A parcel dropped unadopted lets go of its count, restoring the
 /// mode if no other registration needs it, and closes the descriptor.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn an_unadopted_parcel_restores_the_mode_and_closes() {
     use crate::resource::Sequential;
@@ -3354,7 +3420,7 @@ fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
         Engine::<Heap>::scope(&PCB, &cfg, |engine| {
             force_fallback(engine, SyscallOpKind::RecvMultishot, force_decline);
             let (mut tx, rx) = tcp_pair();
-            let rx_id = engine.register(rx).expect("register rx");
+            let rx_id = engine.register(adoptable(rx)).expect("register rx");
             let ticket = engine.submit_recv_stream(rx_id.into()).expect("recv stream");
             assert_eq!(ticket.kind(), StreamKind::Recv);
 
@@ -3946,6 +4012,8 @@ mod hazmat;
 mod kernel_aio;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
+// NetBSD and OpenBSD have no `fcntl` command table yet (`FcntlOs::Other`).
+#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
 #[path = "engine/raw_fcntl.rs"]
 mod raw_fcntl;
 #[path = "engine/repeaters.rs"]
@@ -4410,8 +4478,14 @@ fn registration_classifies_descriptors() {
             (reader.into(), ResourceKind::Sequential),
             (std::fs::File::open("/dev/null").expect("open null").into(), ResourceKind::Sequential),
             (stream.into(), ResourceKind::Sequential),
-            (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
-            (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
+            (
+                adoptable(UdpSocket::bind("127.0.0.1:0").expect("udp")).into(),
+                ResourceKind::Datagram,
+            ),
+            (
+                adoptable(TcpListener::bind("127.0.0.1:0").expect("tcp")).into(),
+                ResourceKind::Listener,
+            ),
             (
                 UnixListener::bind(scratch.path.join("socket")).expect("Unix listener").into(),
                 ResourceKind::Listener,
@@ -4678,7 +4752,7 @@ fn recv_zero_copy_rejects_every_mode_intact() {
             "no active backend implements zero-copy receive yet"
         );
         let (a, _b) = tcp_pair();
-        let reg = engine.register_as::<Sequential>(a).expect("register socket");
+        let reg = engine.register_as::<Sequential>(adoptable(a)).expect("register socket");
         for mode in modes {
             let rejected = engine
                 .submit(SyscallOp::RecvZeroCopy {

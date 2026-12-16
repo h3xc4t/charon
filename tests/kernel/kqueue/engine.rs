@@ -90,7 +90,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                     || (readiness && kind == K::RecvHandles && cfg!(target_os = "freebsd"))
                     || (readiness
                         && kind == K::SignalWait
-                        && (!cfg!(target_vendor = "apple")
+                        && (!cfg!(any(target_vendor = "apple", target_os = "openbsd"))
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
                     || (readiness
                         && kind == K::WatchVnode
