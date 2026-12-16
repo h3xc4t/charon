@@ -3104,6 +3104,38 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             .map(|(id, _)| Registered::new(id))
     }
 
+    /// Like [`register`](Self::register), for an overlapped disk file whose
+    /// positioned `Read`, `Write`, `ReadDirect` and `WriteDirect` should run
+    /// through IoRing ([`Backend::WinIoRing`]).
+    ///
+    /// IoRing refuses handles associated with a completion port, so when the
+    /// engine runs IoRing this leaves the file unassociated. IOCP then
+    /// declines every operation on it and the blocking pool serves what
+    /// IoRing does not: `FsSync`, the vectored kinds and the rest. Without
+    /// an active IoRing driver, or for any other handle, this is
+    /// [`register`](Self::register). A [`parcel`] adopted elsewhere is
+    /// associated again there.
+    ///
+    /// Whether the IoRing submission returns before the transfer completes
+    /// depends on the storage stack; charon has measured no speed-up.
+    ///
+    /// # Errors
+    ///
+    /// As for [`register`](Self::register).
+    #[cfg(windows)]
+    pub fn register_for_ioring(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        let descriptor = descriptor.into();
+        let unassociated = self.drivers.has_secondary(Backend::WinIoRing)
+            && crate::sys::ioring::Driver::eligible(&descriptor, Attachment::Plain);
+        let attach = |primary: &mut Primary<'env>, slot, descriptor: &OwnedDescriptor| {
+            if unassociated { Ok(Attachment::Plain) } else { primary.register(slot, descriptor) }
+        };
+        self.register_owned(descriptor, None, attach).map(|(id, kind)| Resource::new(id, kind))
+    }
+
     /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
     /// reuseport socket-array shard. The listener must already use
     /// `SO_REUSEPORT`. Configure the group's steering program separately.
@@ -3277,7 +3309,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let inline = RegisteredFile::classify(&descriptor);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
         let mut secondary = RegistrationNamespace::empty();
-        self.drivers.register_file(&descriptor, direct, &mut secondary);
+        self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
@@ -3513,7 +3545,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 }
             };
         let mut secondary = RegistrationNamespace::empty();
-        self.drivers.register_file(&contents.descriptor, contents.direct, &mut secondary);
+        self.drivers.register_file(
+            &contents.descriptor,
+            contents.direct,
+            attachment,
+            &mut secondary,
+        );
         let (index, generation) =
             vacant.insert(contents.into_registration(attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
@@ -3792,7 +3829,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let [first, second] =
             [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
                 let mut secondary = RegistrationNamespace::empty();
-                self.drivers.register_file(&contents.descriptor, contents.direct, &mut secondary);
+                self.drivers.register_file(
+                    &contents.descriptor,
+                    contents.direct,
+                    attachment,
+                    &mut secondary,
+                );
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
                 let (index, generation) =
@@ -10721,6 +10763,10 @@ const fn advised<S: KernelSource>(
 ) -> Result<RawBuf, Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
+
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/support/portable/engine.rs"]
+mod portable_test_support;
 
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/support/unix/engine.rs"]

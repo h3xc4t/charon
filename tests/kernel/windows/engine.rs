@@ -1738,6 +1738,8 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
 
 #[path = "engine/handle_messages.rs"]
 mod handle_messages;
+#[path = "engine/ioring.rs"]
+mod ioring;
 #[path = "engine/tcp_setup.rs"]
 mod tcp_setup;
 

@@ -113,6 +113,12 @@ flight until its normal completion because XNU can suppress the canceled
 event. On NetBSD the requests raise a real-time signal the process claimed
 (T2), which that kqueue watches with `EVFILT_SIGNAL`. The drain then asks
 `aio_error` about each request in flight.
+Windows IoRing is the IOCP counterpart for positioned transfers on files
+registered with `register_for_ioring`, which leaves them unassociated
+because IoRing refuses port-associated handles. Its completion event wakes
+a thread-pool wait, whose callback posts the primary's wakeup packet; the
+engine thread drains the ring. `FsSync` and every other kind on such a
+file go to the pool ([IoRing](quirks.md#windows-ioring)).
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -504,7 +510,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   [typed socket families](roadmap/typed-socket-families.md)).
 - Add remaining secondary and target backends: vectored and signal-based
   Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
-  (`SetIoRingCompletionEvent` bridged to IOCP), Linux `AF_XDP`, RDMA verbs,
+  registered buffers ([IoRing](roadmap/windows-ioring.md)), Linux `AF_XDP`, RDMA verbs,
   and illumos/Solaris readiness backends. Each new
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,

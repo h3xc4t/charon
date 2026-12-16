@@ -141,7 +141,6 @@ operation's admission and routing as shown in the matrix.
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
@@ -178,6 +177,18 @@ POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
 `DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
 startup probe on earlier releases. It has cross-target checks only; the
 native run is pending.
+
+Windows IoRing is a secondary beside the IOCP primary, for files the
+caller registers with `Engine::register_for_ioring`. `WinIoRing` runs
+`Read` and `Write` at an explicit offset, `ReadDirect` and `WriteDirect`,
+and forwards `AsyncCancel` through `BuildIoRingCancelRequest`. IoRing
+refuses a handle associated with a completion port, so such a file stays
+unassociated: IOCP declines it and the pool serves its other kinds,
+`FsSync` included, because an IoRing flush runs inside `SubmitIoRing`
+([IoRing](quirks.md#windows-ioring)). Ordinary registrations,
+synchronous handles, other file types and engines whose IoRing probe
+fails keep the IOCP routes. Native runs cover Windows Server 2025
+(build 26100, IoRing version 4).
 
 The [Darwin file I/O reference](darwin-file-io.md) records the planned
 vectored, grouped and signal-based routes for older macOS.
@@ -316,14 +327,14 @@ Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 `SO_UPDATE_CONNECT_CONTEXT`, then applies its
 [supported options](options.md#after-creation) before success.
 
-**IoRing** (`WinIoRing`, no driver yet), 7 operations:
+**IoRing** (`WinIoRing`), 7 operations:
 
 | Operation | Kind |
 |---|---|
 | `IORING_OP_NOP` | no kind yet |
 | `IORING_OP_READ` | `Read` |
 | `IORING_OP_WRITE` | `Write` |
-| `IORING_OP_FLUSH` | `FsSync` |
+| `IORING_OP_FLUSH` | none: blocks inside `SubmitIoRing`; `FsSync` uses the pool |
 | `IORING_OP_CANCEL` | `AsyncCancel` |
 | `IORING_OP_REGISTER_FILES` | no kind yet (registration) |
 | `IORING_OP_REGISTER_BUFFERS` | no kind yet (registration) |
