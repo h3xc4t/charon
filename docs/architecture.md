@@ -102,6 +102,12 @@ configuration. `active_backends` and `supports` expose the result. The
 [coverage matrix](coverage.md) records native, planned, refused and absent
 routes and their opt-in tiers.
 
+[Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
+and datagram resources. The lowered requests use ordinary engine routing
+and can be submitted directly or added as graph nodes. The optional
+[QUIC adapter](roadmap/protocol-dispatch.md) runs its protocol state machine
+on the engine thread and uses UDP message operations and an engine timer.
+
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the
 UDP socket before arming it. Each `sendmsg` attempt borrows stack-local
@@ -118,6 +124,9 @@ against the bytes reported by the kernel. It uses the ABI's control data
 offset and alignment for that platform. IOCP decodes the per-slot
 header after the terminal packet and bounds control data by the
 capacity supplied to Winsock.
+On Linux and Windows the control buffer is always supplied so a
+coalesced receive keeps its segment-size record; the decoder reports
+the batch layout in `ReceivedMessage::segments`.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.

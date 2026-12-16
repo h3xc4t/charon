@@ -5,6 +5,8 @@
     reason = "reads and writes in-flight memory for the pool and readiness drivers"
 )]
 
+#[cfg(all(feature = "quic", target_os = "macos"))]
+pub(crate) mod apple_crypto;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 pub(crate) mod message;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

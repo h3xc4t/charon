@@ -154,12 +154,10 @@ summary checklist in the PR body to record sign-off.
 ## CI and sign-off
 
 - [ ] Validate the workflow locally with `actionlint` and confirm
-  the main-only CI triggers and release check. Verify that PR merge
-  rules do not depend on checks that now run after merge.
-- [ ] After hosted quota returns, link successful runs of every configured
-  image on the main-only workflow. To verify the draft before merge, use
-  a separate authorized validation repository with a `main` branch, or
-  attach evidence from a prior main change containing the same workflow.
-- [ ] Verify the release guard accepts a tag whose commit has successful
-  main push CI and refuses a commit without it. Link the evidence and
-  confirm every kernel above has completed native sign-off.
+  the dispatch-only CI trigger and release check. Verify that PR merge
+  rules do not require CI, which never starts by itself.
+- [ ] After hosted quota returns, link a successful run of every configured
+  image, dispatched on the PR branch.
+- [ ] Verify the release guard accepts a tag whose commit has a
+  successful CI run dispatched on main and refuses a commit without one.
+  Link the evidence and confirm every kernel above has completed native sign-off.

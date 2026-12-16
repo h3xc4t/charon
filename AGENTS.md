@@ -94,7 +94,16 @@ and the MSRV check once more with `--features rayon`, `--features crypto`, and
 `MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks"`:
 crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
-threads never exit, which `-Zmiri-ignore-leaks` allows.
+threads never exit, which `-Zmiri-ignore-leaks` allows. Miri with
+`crypto` passes the `SOFT_CRYPTO` `--config` from the CI `miri` job:
+RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on Apple
+silicon, which Miri cannot run.
+
+With `quic`, which builds only on Linux and FreeBSD and needs the
+system OpenSSL headers, run `clippy --all-targets`, `test --lib` (both
+profiles), `doc` and the MSRV check once more with `--features quic`; CI
+does. `check-targets` cannot build `openssl-sys` for FreeBSD, so FreeBSD
+`quic` is verified natively.
 
 Run native `test --lib --features tokio,async-io -- task_readiness_tests`
 and the cross-target, docs and MSRV gates with all features when touching
@@ -125,8 +134,8 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  CI runs on pushes to main, with native Linux, macOS and Windows
-  runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
+  CI runs only when dispatched (`gh workflow run ci.yml --ref <branch>`),
+  with native Linux, macOS and Windows runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
   for pre-merge and BSD, illumos and Solaris verification.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at

@@ -26,6 +26,8 @@ use super::{RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
+#[cfg(feature = "quic")]
+pub(crate) mod cng;
 pub(crate) mod handles;
 pub(crate) mod message;
 use crate::slab::PageSize;
@@ -237,9 +239,9 @@ pub(crate) fn classify(
 /// stream. Only IP streams can be registered as listeners.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     use windows_sys::Win32::Networking::WinSock::{
-        SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, WSAENOTSOCK,
+        SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, SOL_SOCKET, WSAENOTSOCK,
     };
-    match socket_option(handle, SO_TYPE) {
+    match socket_option(handle, SOL_SOCKET, SO_TYPE) {
         Ok(SOCK_DGRAM) => {
             return message::udp_domain(handle)
                 .map(|_| ResourceKind::Datagram)
@@ -254,7 +256,7 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
             .map(|_| ResourceKind::Sequential)
             .map_err(|_| Error::new(ErrorKind::Unsupported));
     }
-    if socket_option(handle, SO_ACCEPTCONN)? != 0 {
+    if socket_option(handle, SOL_SOCKET, SO_ACCEPTCONN)? != 0 {
         return Ok(ResourceKind::Listener);
     }
     Ok(ResourceKind::Sequential)
@@ -266,8 +268,10 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
 /// not a socket or whose type cannot be read, reads zero bytes only at
 /// its end; that answer is the one that never loops.
 pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
-    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM};
-    match socket_option(handle, SO_TYPE) {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM, SOL_SOCKET,
+    };
+    match socket_option(handle, SOL_SOCKET, SO_TYPE) {
         Ok(kind) if kind == SOCK_DGRAM || kind == SOCK_RAW || kind == SOCK_RDM => {
             super::ZeroRead::EmptyMessage
         }
@@ -278,13 +282,13 @@ pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
 /// Whether `handle` is a socket, by whether it has a `SO_TYPE`. Winsock
 /// must have started, or every handle reads as not a socket.
 pub(crate) fn is_socket(handle: BorrowedHandle<'_>) -> bool {
-    use windows_sys::Win32::Networking::WinSock::SO_TYPE;
-    socket_option(handle, SO_TYPE).is_ok()
+    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOL_SOCKET};
+    socket_option(handle, SOL_SOCKET, SO_TYPE).is_ok()
 }
 
-/// `getsockopt(SOL_SOCKET, option)` for an integer option.
-fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> {
-    use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, WSAGetLastError, getsockopt};
+/// `getsockopt(level, option)` for an integer option.
+fn socket_option(handle: BorrowedHandle<'_>, level: i32, option: i32) -> Result<i32, Error> {
+    use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, getsockopt};
     let mut value: i32 = 0;
     let mut len = i32::try_from(size_of::<i32>()).unwrap_or(i32::MAX);
     // SAFETY: the handle is valid for the duration of the borrow; `value`
@@ -292,7 +296,7 @@ fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> 
     let result = unsafe {
         getsockopt(
             handle.as_raw_handle().addr(),
-            SOL_SOCKET,
+            level,
             option,
             (&raw mut value).cast(),
             &raw mut len,

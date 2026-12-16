@@ -539,6 +539,17 @@ it supports (`docs/sockets.md`):
   zero iovecs. `SendMsg` passes one zero-length iovec for an empty
   payload so it sends an empty datagram on Darwin and Linux.
   Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
+- **UDP send segmentation:** Linux before 4.18 skips `SOL_UDP` send
+  records in `ip_cmsg_send`, so a `UDP_SEGMENT` record would leave one
+  large datagram instead of a refusal. `SendSegmentation::Offload` probes
+  `getsockopt(SOL_UDP, UDP_SEGMENT)` before each send and refuses with
+  `Unsupported` without sending when the option is unknown. Windows
+  probes `getsockopt(IPPROTO_UDP, UDP_SEND_MSG_SIZE)` the same way.
+  FreeBSD and macOS have no per-send segment size and refuse.
+  Tests: `message::tests::offload_probe_refuses_without_the_option`,
+  `datagram_messages`, and `iocp_offloaded_udp_message_splits_into_datagrams`.
+  A Windows build without send offload is *unverified*.
+  [Linux `udp(7)`](https://man7.org/linux/man-pages/man7/udp.7.html)
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four

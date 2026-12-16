@@ -46,6 +46,11 @@ crypto = ["dep:aes-gcm", "dep:chacha20poly1305", "dep:sha2", "dep:zeroize"]
 # Local task executors. The runtime-neutral readiness contract is always available.
 tokio = ["dep:tokio"]
 async-io = ["dep:async-io"]
+# QUIC adapter and TLS provider: the system OpenSSL on Linux and
+# FreeBSD, CNG on Windows, and a CryptoKit shim, Security.framework (RSA)
+# and CommonCrypto (one AES block) on macOS, which needs `xcrun swiftc` and a deployment
+# target of 10.15 or later (docs/roadmap/protocol-dispatch.md).
+quic = ["dep:rustls-platform-verifier", "dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography", "dep:security-framework-sys", "dep:core-foundation-sys", "dep:pkcs8", "dep:sec1"]
 
 # docs.rs builds one page per target with a driver.
 [package.metadata.docs.rs]
@@ -95,7 +100,8 @@ sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"], o
 # Tokio Runtime::block_on for driving local futures.
 tokio = { version = "1.54.1", default-features = false, features = ["rt"], optional = true }
 # Volatile zeroisation of key material and unauthenticated buffers on drop
-# or authentication failure (`crypto` feature; AGENTS.md §12).
+# or authentication failure (`crypto` feature), and of QUIC provider key
+# bytes (`quic`, with `alloc`; AGENTS.md §12).
 zeroize = { version = "1.9.2", default-features = false, optional = true }
 
 # Model checking of the lock-free console state (AGENTS.md §11), only under
@@ -234,6 +240,39 @@ strip = "none"
 # GetSystemInfo), the console control handler (SignalWait),
 # GetAddrInfoExW (ResolveDns), and buffered DeviceIoControl with a check
 # of the handle's completion notification flags. No default features.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))'.dependencies]
+# QUIC state machine without I/O; no default features, so no ring, no
+# rustls-ring glue and no runtime (`quic`, AGENTS.md §12).
+quinn-proto = { version = "0.11.19", default-features = false, optional = true }
+# TLS 1.3 handshake for QUIC; no default features: every primitive comes
+# from the OS provider below.
+rustls = { version = "0.23.48", default-features = false, features = ["std"], optional = true }
+# Constant-time tag comparison; already a dependency of rustls.
+subtle = { version = "2.6.1", default-features = false, optional = true }
+# `BytesMut` in quinn-proto's crypto trait signatures; already a dependency
+# of quinn-proto.
+bytes = { version = "1", default-features = false, optional = true }
+# Verify QUIC peers with the system trust store and the selected OS provider.
+rustls-platform-verifier = { version = "0.7.1", default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# rustls CryptoProvider over the system OpenSSL, with QUIC keys for all
+# TLS 1.3 suites; not vendored, no TLS 1.2.
+rustls-openssl = { version = "0.4.2", default-features = false, optional = true }
+# OpenSSL AES-128-GCM for the QUIC Retry tag, which rustls cannot key from
+# outside; already a dependency of rustls-openssl.
+openssl = { version = "0.10.82", default-features = false, optional = true }
+
+# The macOS QUIC provider (`quic`): Security.framework key, signature and
+# random APIs, the CoreFoundation types they take, and PKCS#8/SEC1 decoding
+# to turn a private key into the X9.63 or PKCS#1 bytes Security imports.
+# No default features (AGENTS.md §12).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework-sys = { version = "2.17.0", default-features = false, optional = true }
+core-foundation-sys = { version = "0.8.7", default-features = false, optional = true }
+pkcs8 = { version = "0.11.0", default-features = false, optional = true }
+sec1 = { version = "0.8.1", default-features = false, features = ["der"], optional = true }
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Threading", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_Networking_WinSock", "Win32_System_Ioctl", "Win32_System_WindowsProgramming", "Wdk_System_SystemServices", "Win32_System_Pipes"] }
 

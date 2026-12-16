@@ -333,6 +333,7 @@ pub(crate) struct SendMsg {
     pub(crate) bufs: Option<RawBufs>,
     pub(crate) destination: Option<core::net::SocketAddr>,
     pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
+    pub(crate) segmentation: crate::net::SendSegmentation,
 }
 
 /// The buffers and control selection for a datagram receive.

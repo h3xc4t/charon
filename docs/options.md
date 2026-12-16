@@ -129,9 +129,16 @@ verified by the tests that come with each field.
 | UDP receive coalescing (GRO/URO) | `UDP_GRO` | not in libc | not in libc | not in libc | `UDP_RECV_MAX_COALESCED_SIZE` | libc, windows-sys |
 | `AF_UNIX` peer credentials (read-back) | `SO_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `LOCAL_PEERCRED` | `SIO_AF_UNIX_GETPEERPID` | *unverified* |
 
-The two UDP rows feed planned `NetOp` work (Build order 13), which needs
-the segment size in each completion, so they are tier 1 and engine
-features at once.
+The two UDP rows are tier 1 and engine features at once. `RecvMsg`
+reports the receive coalescing size in `ReceivedMessage::segments`
+([sockets](sockets.md)). `SendMsg` and `SendMsgZeroCopy` take
+`SendSegmentation::Offload(size)` to split one send into datagrams of
+`size` bytes: a `UDP_SEGMENT` record on Linux, `UDP_SEND_MSG_SIZE` on
+Windows. Before sending, the engine probes the socket for that option and
+refuses with `Unsupported`, keeping the raw code, when the kernel lacks it;
+FreeBSD and macOS always refuse ([quirks](quirks.md#socket-families-and-privileges)).
+The kernel fails the whole send, sending nothing, when the payload needs more
+segments than it allows (`tests/kernel/unix/engine/datagram_messages.rs`).
 
 ### Tier 2: Unix
 
@@ -403,3 +410,4 @@ does not promise it, so it is a copy route, not a clone.
 - **Verification.** Every *unverified* entry is checked against the
   system's headers or documentation before it becomes a field; existence
   says nothing of behaviour, which each field's tests pin.
+---

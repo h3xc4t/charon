@@ -342,3 +342,14 @@ fn portable_chain_cancels_pending_suffix() {
         assert!(engine.reap().is_none());
     });
 }
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows))]
+#[path = "net_ops.rs"]
+mod net_ops;
+
+#[cfg(all(
+    feature = "quic",
+    any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)
+))]
+#[path = "quic.rs"]
+mod quic;

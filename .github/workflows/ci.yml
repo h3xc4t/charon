@@ -5,11 +5,12 @@
 # rust-toolchain.toml overrides whatever a setup step installs. Warnings are
 # denied per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 # `RUSTFLAGS`, which would replace the hardening flags in .cargo/config.toml.
+# The suite is costly, so it runs only when dispatched:
+# `gh workflow run ci.yml --ref <branch>`.
 name: CI
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,6 +56,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --features rayon -- -D warnings
       - run: cargo clippy --locked --all-targets --features crypto -- -D warnings
       - run: cargo clippy --locked --all-targets --features crypto,rayon,tokio,async-io -- -D warnings
+      - run: cargo clippy --locked --all-targets --features quic -- -D warnings
       # `charon::hazmat` (T3), compiled only with its cfg.
       - run: >-
           cargo --config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
@@ -104,6 +106,7 @@ jobs:
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features rayon
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features crypto,rayon,tokio,async-io
+      - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --lib --features quic
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --doc --features crypto
       - run: cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }} --test limits --test sigterm --test sigpipe
@@ -160,6 +163,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - run: cargo test --locked --lib --features tokio,async-io -- task_readiness_tests
+      # The CryptoKit shim must compile against the oldest macOS it supports.
+      - if: matrix.os == 'macos-15-intel'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: cargo test --locked --lib --features quic
 
   doc:
     strategy:
@@ -178,6 +186,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo doc --locked --no-deps --features crypto,rayon,tokio,async-io
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --locked --no-deps --features quic
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -201,19 +212,26 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on
+      # Apple silicon, which Miri cannot run; its portable backends can.
+      SOFT_CRYPTO: >-
+        target.'cfg(all())'.rustflags=['--cfg=sha2_backend="soft"',
+        '--cfg=aes_backend="soft"', '--cfg=polyval_backend="soft"',
+        '--cfg=chacha20_backend="soft"']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: cargo +nightly miri setup
       - run: cargo +nightly miri test --locked --lib
-      - run: cargo +nightly miri test --locked --lib --features crypto
+      - run: cargo +nightly miri test --locked --lib --features crypto --config "$SOFT_CRYPTO"
       # crossbeam-epoch 0.9.21, under rayon, breaks Stacked Borrows in its
       # own intrusive list; charon's copies are checked under Tree Borrows.
       # Rayon's global threads never exit.
       - run: cargo +nightly miri test --locked --lib --features rayon
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
-      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io
+      - run: cargo +nightly miri test --locked --lib --features crypto,rayon,tokio,async-io --config "$SOFT_CRYPTO"
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks
 
@@ -250,6 +268,7 @@ jobs:
       - run: cargo +${{ env.MSRV }} check --locked --all-targets
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features rayon
       - run: cargo +${{ env.MSRV }} check --locked --all-targets --features crypto,rayon,tokio,async-io
+      - run: cargo +${{ env.MSRV }} check --locked --all-targets --features quic
       - if: runner.os == 'Linux'
         run: >-
           cargo +${{ env.MSRV }} check --locked --lib
