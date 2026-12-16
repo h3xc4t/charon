@@ -141,6 +141,9 @@ summary checklist in the PR body to record sign-off.
 - [x] Pin UDP packet information, source selection and truncation, then
   route `SendMsg` and `RecvMsg` (also on OpenBSD).
 - [x] Run the `fcntl` command table (`raw_fcntl`) natively.
+- [x] Run `test --lib -- kernel_aio` with a claimed signal in both
+  profiles: `BsdKernelAio` activates and passes transfers, EOF, declines,
+  cancellation and teardown.
 
 ## OpenBSD
 

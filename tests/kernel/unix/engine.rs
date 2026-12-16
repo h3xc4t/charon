@@ -4043,7 +4043,7 @@ mod handoffs;
 #[cfg(charon_hazmat)]
 #[path = "engine/hazmat.rs"]
 mod hazmat;
-#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+#[cfg(posix_aio)]
 #[path = "../kqueue/engine/kernel_aio.rs"]
 mod kernel_aio;
 #[path = "engine/process_pool.rs"]

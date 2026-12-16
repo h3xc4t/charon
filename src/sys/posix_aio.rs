@@ -20,6 +20,17 @@
 //! at the descriptor, so a request for descriptor -1 probes support at
 //! startup without queuing anything. Positioned writes to an `O_APPEND`
 //! descriptor and stream-position transfers are declined to the pool.
+//!
+//! NetBSD has no `SIGEV_KEVENT`. There each request raises the real-time
+//! signal the process claimed with
+//! [`ProcessControlBlock::claim_aio_signal`](crate::process::ProcessControlBlock::claim_aio_signal)
+//! (`SIGEV_SIGNAL`), whose disposition is `SIG_IGN`. The driver's own
+//! kqueue watches that signal with `EVFILT_SIGNAL`, which NetBSD reports
+//! even for an ignored signal, and an `EVFILT_USER` trigger that a
+//! cancellation fires. Each drain empties that queue, then asks
+//! `aio_error` about every request in flight and takes the result of each
+//! finished one with `aio_return`. Without a claimed signal the driver
+//! does not start.
 #![allow(unsafe_code, reason = "POSIX AIO and kevent system calls")]
 
 use alloc::collections::VecDeque;
@@ -52,10 +63,21 @@ const SIGEV_KEVENT: libc::c_int = libc::SIGEV_KEVENT;
 const SIGEV_KEVENT: libc::c_int = 4;
 
 /// The completion records this queue is read with.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 type AioEvent = libc::kevent;
 #[cfg(target_vendor = "apple")]
 type AioEvent = libc::kevent64_s;
+
+/// NetBSD's `SIGRTMIN` and `SIGRTMAX` (`sys/signal.h`).
+#[cfg(target_os = "netbsd")]
+const REALTIME: core::ops::RangeInclusive<libc::c_int> = 33..=63;
+
+/// The NetBSD signal number of `SIGRTMIN + signal`, if it exists.
+#[cfg(target_os = "netbsd")]
+pub(crate) fn realtime_number(signal: crate::op::RealtimeSignal) -> Option<libc::c_int> {
+    let signo = REALTIME.start().checked_add(libc::c_int::from(signal.offset()))?;
+    REALTIME.contains(&signo).then_some(signo)
+}
 
 /// Most completions taken from the AIO queue per `kevent`.
 const EVENTS: usize = 64;
@@ -95,17 +117,31 @@ pub(crate) struct Driver<'env> {
     kq: OwnedFd,
     _primary: BorrowedFd<'env>,
     pending: BySlot<Pending>,
+    /// The claimed signal each request raises.
+    #[cfg(target_os = "netbsd")]
+    signal: libc::c_int,
 }
 
 impl<'env> Driver<'env> {
     /// Creates the AIO queue and has the primary kqueue `primary` watch it.
-    pub(crate) fn new(capacity: usize, primary: BorrowedFd<'env>) -> Result<Self, Error> {
+    /// On NetBSD, `Unsupported` unless `pcb` holds a claimed signal.
+    pub(crate) fn new(
+        capacity: usize,
+        primary: BorrowedFd<'env>,
+        pcb: &crate::process::ProcessControlBlock,
+    ) -> Result<Self, Error> {
         if capacity == 0 {
             return Err(Error::new(ErrorKind::InvalidInput));
         }
+        #[cfg(target_os = "netbsd")]
+        let signal = pcb.aio_signal().ok_or(Error::new(ErrorKind::Unsupported))?;
+        #[cfg(not(target_os = "netbsd"))]
+        let _: &crate::process::ProcessControlBlock = pcb;
         let kq = kqueue()?;
         #[cfg(target_vendor = "apple")]
         probe(kq.as_fd())?;
+        #[cfg(target_os = "netbsd")]
+        watch_completions(kq.as_fd(), signal)?;
         let watch = KEvent::new(
             EventFilter::Read(kq.as_raw_fd()),
             EventFlags::ADD,
@@ -114,7 +150,13 @@ impl<'env> Driver<'env> {
         // SAFETY: the watched queue stays open while the primary exists:
         // closing it on drop removes the registration.
         unsafe { kevent::<_, &mut [KEvent; 0]>(primary, &[watch], &mut [], None) }?;
-        Ok(Self { kq, _primary: primary, pending: BySlot::new(capacity) })
+        Ok(Self {
+            kq,
+            _primary: primary,
+            pending: BySlot::new(capacity),
+            #[cfg(target_os = "netbsd")]
+            signal,
+        })
     }
 
     /// Records registered regular files.
@@ -167,8 +209,16 @@ impl<'env> Driver<'env> {
             cb.aio_buf = buf.ptr.as_ptr().cast();
             cb.aio_nbytes = usize_from(buf.len);
         }
-        cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
-        cb.aio_sigevent.sigev_signo = self.kq.as_raw_fd();
+        #[cfg(not(target_os = "netbsd"))]
+        {
+            cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
+            cb.aio_sigevent.sigev_signo = self.kq.as_raw_fd();
+        }
+        #[cfg(target_os = "netbsd")]
+        {
+            cb.aio_sigevent.sigev_notify = libc::SIGEV_SIGNAL;
+            cb.aio_sigevent.sigev_signo = self.signal;
+        }
         cb.aio_sigevent.sigev_value = libc::sigval {
             sival_ptr: ptr::without_provenance_mut(usize_from(cookie.slot().value())),
         };
@@ -223,7 +273,7 @@ impl<'env> Driver<'env> {
             ),
             // SAFETY: the event reports this request done; FreeBSD finds the
             // job by the control block's address, so it is read in its slot.
-            #[cfg(target_os = "freebsd")]
+            #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
             None => unsafe { take_result(cb) },
             #[cfg(target_vendor = "apple")]
             None => (Err(Error::new(ErrorKind::InvalidData)), None),
@@ -244,6 +294,7 @@ impl<'env> Driver<'env> {
     /// Takes up to `EVENTS` completions without waiting.
     fn fetch(&self, events: &mut [MaybeUninit<AioEvent>; EVENTS]) -> std::io::Result<usize> {
         let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        #[cfg(not(target_os = "netbsd"))]
         let capacity = libc::c_int::try_from(EVENTS).unwrap_or(libc::c_int::MAX);
         // SAFETY: the kernel writes at most `EVENTS` entries into `events`;
         // the zero timeout keeps this nonblocking.
@@ -255,6 +306,18 @@ impl<'env> Driver<'env> {
                 0,
                 events.as_mut_ptr().cast(),
                 capacity,
+                &raw const zero,
+            )
+        };
+        // SAFETY: as above; NetBSD counts records in `size_t`.
+        #[cfg(target_os = "netbsd")]
+        let received = unsafe {
+            libc::kevent(
+                self.kq.as_raw_fd(),
+                ptr::null(),
+                0,
+                events.as_mut_ptr().cast(),
+                EVENTS,
                 &raw const zero,
             )
         };
@@ -279,6 +342,7 @@ impl<'env> Driver<'env> {
     }
 
     /// The terminal event an `EVFILT_AIO` completion reports.
+    #[cfg(not(target_os = "netbsd"))]
     fn on_event(&mut self, event: &AioEvent) -> Result<Event, Error> {
         if event.filter != libc::EVFILT_AIO {
             return Err(Error::new(ErrorKind::InvalidData));
@@ -298,6 +362,7 @@ impl<'env> Driver<'env> {
         self.complete(index, ident, reported)
     }
 
+    #[cfg(not(target_os = "netbsd"))]
     fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
         let mut first_error = None;
         let mut events = [const { MaybeUninit::<AioEvent>::uninit() }; EVENTS];
@@ -319,15 +384,80 @@ impl<'env> Driver<'env> {
             }
         }
     }
+
+    /// Empties the signal and trigger queue, then completes every request
+    /// `aio_error` no longer reports in progress. A completion after the
+    /// scan raises the signal again, so it wakes a later drain.
+    #[cfg(target_os = "netbsd")]
+    fn drain(&mut self, out: &mut VecDeque<Event>) -> Result<(), Error> {
+        let mut events = [const { MaybeUninit::<AioEvent>::uninit() }; EVENTS];
+        loop {
+            match self.fetch(&mut events) {
+                Ok(count) if count < EVENTS => break,
+                Ok(_) => {}
+                Err(error) if error.raw_os_error() == Some(libc::EINTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut first_error = None;
+        for index in 0..self.pending.capacity() {
+            let Some((_, pending)) = self.pending.get_slot(index) else {
+                continue;
+            };
+            // SAFETY: the control block was submitted and stays in its slot
+            // until its result is taken below.
+            if unsafe { libc::aio_error(&raw const pending.cb) } == libc::EINPROGRESS {
+                continue;
+            }
+            let ident = u64::try_from((&raw const pending.cb).addr()).unwrap_or(u64::MAX);
+            match self.complete(index, ident, None) {
+                Ok(event) => out.push_back(event),
+                Err(error) => _ = first_error.get_or_insert(error),
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
-/// Reads a FreeBSD request's status and result, consuming the job.
+/// Watches `signal` and the cancellation trigger on the driver's queue.
+#[cfg(target_os = "netbsd")]
+fn watch_completions(kq: BorrowedFd<'_>, signal: libc::c_int) -> Result<(), Error> {
+    let ident = usize::try_from(signal).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let changes = [
+        kevent_change(ident, libc::EVFILT_SIGNAL, libc::EV_ADD | libc::EV_CLEAR, 0),
+        kevent_change(0, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0),
+    ];
+    submit_changes(kq, &changes)
+}
+
+/// One kqueue change record.
+#[cfg(target_os = "netbsd")]
+const fn kevent_change(ident: usize, filter: u32, flags: u32, note: u32) -> libc::kevent {
+    libc::kevent { ident, filter, flags, fflags: note, data: 0, udata: ptr::null_mut() }
+}
+
+/// Applies `changes` to `kq` without collecting events.
+#[cfg(target_os = "netbsd")]
+fn submit_changes(kq: BorrowedFd<'_>, changes: &[libc::kevent]) -> Result<(), Error> {
+    let count = libc::size_t::try_from(changes.len()).unwrap_or(0);
+    // SAFETY: `changes` holds `count` initialised records; no event buffer
+    // is passed, so the kernel writes nothing.
+    let rc = unsafe {
+        libc::kevent(kq.as_raw_fd(), changes.as_ptr(), count, ptr::null_mut(), 0, ptr::null())
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Reads a FreeBSD or NetBSD request's status and result, consuming the job.
 ///
 /// # Safety
 ///
 /// `cb` must be the address of a control block whose request has posted its
 /// terminal event and whose result has not been taken yet.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
 unsafe fn take_result(cb: *mut libc::aiocb) -> (Result<i32, Error>, Option<u32>) {
     // SAFETY: the caller upholds the contract above.
     let status = match unsafe { libc::aio_error(cb) } {
@@ -463,16 +593,24 @@ impl DriverTrait for Driver<'_> {
         self.submit(cookie, target, buf, offset, op)
     }
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
     fn cancel(&mut self, cookie: CompletionCookie) {
         let Some(pending) = self.pending.get_mut(cookie) else {
             return;
         };
         let fd = pending.cb.aio_fildes;
-        // SAFETY: this is the control block submitted for `cookie`. Whatever
-        // `aio_cancel` answers, the kernel posts the request's terminal event
-        // (with `ECANCELED` if it was canceled), which `drain` collects.
+        // SAFETY: this is the control block submitted for `cookie`.
+        // The driver retains it and the buffer until drain confirms completion.
         unsafe { libc::aio_cancel(fd, &raw mut pending.cb) };
+        // A canceled NetBSD request need not raise the signal, so trigger a
+        // drain. Should the trigger fail, the next signal drains it.
+        #[cfg(target_os = "netbsd")]
+        {
+            _ = submit_changes(
+                self.kq.as_fd(),
+                &[kevent_change(0, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)],
+            );
+        }
     }
 
     #[cfg(target_vendor = "apple")]

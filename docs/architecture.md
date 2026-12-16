@@ -110,7 +110,9 @@ positioned transfers and `fsync` on registered regular files post
 `EVFILT_AIO` to the driver's own kqueue, which the kqueue primary watches,
 so it also adds no thread. On Darwin, cancellation leaves the request in
 flight until its normal completion because XNU can suppress the canceled
-event.
+event. On NetBSD the requests raise a real-time signal the process claimed
+(T2), which that kqueue watches with `EVFILT_SIGNAL`. The drain then asks
+`aio_error` about each request in flight.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -305,9 +307,9 @@ and rejects with `Unsupported` intact until an engine driver implements a
 verified kernel primitive.
 
 Apple and BSD use kqueue for readiness and the blocking pool for filesystem
-work, apart from the kernel AIO secondary above. NetBSD, OpenBSD and
-DragonFly have no kqueue AIO completion and keep file I/O on the pool
-([coverage](coverage.md#kqueue)). NetBSD and OpenBSD wake the kqueue
+work, apart from the kernel AIO secondary above (on NetBSD only after a
+signal claim). OpenBSD and DragonFly have no usable AIO and keep file I/O
+on the pool ([coverage](coverage.md#kqueue)). NetBSD and OpenBSD wake the kqueue
 through `libc` `EVFILT_USER` and cannot identify internet sockets, so a
 blocking one is refused at registration. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
 (macOS 11 or later). The socket's `SO_NOSIGPIPE` and process disposition stay
