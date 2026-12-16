@@ -138,8 +138,8 @@ summary checklist in the PR body to record sign-off.
 - [x] Run kqueue and pool-only tests for pipes and sockets, timer and
   signal wakeups, cancellation, stale events and teardown, in both
   profiles.
-- [ ] Pin UDP packet information, source selection and truncation, then
-  route `SendMsg` and `RecvMsg`.
+- [x] Pin UDP packet information, source selection and truncation, then
+  route `SendMsg` and `RecvMsg` (also on OpenBSD).
 - [x] Run the `fcntl` command table (`raw_fcntl`) natively.
 
 ## OpenBSD
@@ -153,8 +153,9 @@ summary checklist in the PR body to record sign-off.
 
 - [x] Provision native access and run kqueue and pool-only, in both
   profiles, with packaged Rust below the MSRV.
-- [ ] Capture the outcome of the rare release `kqueue_file_mapping_round_trip`
-  failure, and repeat at the MSRV once DragonFly packages it.
+- [ ] Find the cause of the intermittent single-test failures (about one
+  full library run in five, a different test each time), and repeat at the
+  MSRV once DragonFly packages it.
 
 ## illumos
 

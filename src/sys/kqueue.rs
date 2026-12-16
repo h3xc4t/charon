@@ -610,7 +610,7 @@ impl DriverTrait for Driver<'_> {
             return false;
         }
         if matches!(kind, SyscallOpKind::SendMsg | SyscallOpKind::RecvMsg)
-            && !cfg!(any(target_os = "macos", target_os = "freebsd"))
+            && !cfg!(any(target_os = "macos", bsd_dstaddr))
         {
             return false;
         }

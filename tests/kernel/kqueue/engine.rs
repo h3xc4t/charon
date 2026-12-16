@@ -80,10 +80,10 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
                     || (readiness
                         && kind == K::SendMsg
-                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                        && cfg!(any(bsd_dstaddr, darwin_msg_nosignal)))
                     || (readiness
                         && kind == K::RecvMsg
-                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
+                        && cfg!(any(bsd_dstaddr, target_os = "macos")))
                     || (readiness
                         && kind == K::SendHandles
                         && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))

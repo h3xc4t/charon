@@ -2032,7 +2032,9 @@ mod os {
         target_os = "linux",
         target_vendor = "apple",
         target_os = "freebsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
     ))]
     fn socket_ip_family(fd: BorrowedFd<'_>) -> Result<IpFamily, Error> {
         let addr = rustix::net::getsockname(fd).map_err(map_sockopt_errno)?;
@@ -2050,7 +2052,9 @@ mod os {
         target_os = "linux",
         target_vendor = "apple",
         target_os = "freebsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
     ))]
     #[derive(Clone, Copy)]
     enum IpFamily {
@@ -2585,10 +2589,6 @@ mod os {
         }
     }
 
-    #[cfg_attr(
-        any(target_os = "netbsd", target_os = "openbsd"),
-        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
-    )]
     fn apply_pktinfo(fd: BorrowedFd<'_>) -> Result<(), Error> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
@@ -2597,7 +2597,12 @@ mod os {
                 IpFamily::V6 => setsockopt_cint(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1),
             }
         }
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
         {
             match socket_ip_family(fd)? {
                 IpFamily::V4 => setsockopt_cint(fd, libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1),
@@ -2608,7 +2613,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         )))]
         {
             let _ = fd;

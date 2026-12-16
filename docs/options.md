@@ -139,7 +139,8 @@ verified by the tests that come with each field.
 NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
 linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
 `IPV6_TCLASS`, `SO_RCVLOWAT` and `TCP_MAXSEG`. NetBSD also sets the TCP
-keepalive parameters. Fast open, packet information and the other
+keepalive parameters. Packet information uses `IP_RECVDSTADDR` and
+`IPV6_RECVPKTINFO`. Fast open and the other
 system-specific rows, including `SharedPort`, are `Unsupported` there. Native NetBSD 11.1 and OpenBSD
 8.0 snapshot runs cover the connect-setup, keepalive and `SetOption` tests.
 

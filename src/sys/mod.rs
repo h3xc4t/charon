@@ -37,7 +37,7 @@ pub(crate) use crate::path::{RawMetadata, RawPath};
 
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
-#[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr))]
 mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -263,7 +263,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")),
+    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr)),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -275,10 +275,10 @@ pub(crate) enum Attempt {
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Send a UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
     SendMsg(SendMsg),
     /// Receive one UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
     RecvMsg(RecvMsg),
     /// Send owned descriptors over a Unix socket.
     #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -319,9 +319,9 @@ impl Attempt {
             Self::TlsRecv { .. } => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
             Self::SendMsg(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
             Self::RecvMsg(_) => Direction::Read,
         }
     }
@@ -330,7 +330,7 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)),
+    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, windows)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
@@ -345,7 +345,7 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)),
+        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, windows)),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
@@ -1139,13 +1139,13 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal)))]
             Self::SendMsg { .. } => return None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::TlsSend { target, buf, content_type } => {

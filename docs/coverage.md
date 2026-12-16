@@ -392,8 +392,9 @@ NetBSD and OpenBSD share the BSD cells with these limits:
 - The wakeup is `EVFILT_USER` through `libc`, since `rustix` 1.1.6 has no
   user filter there. On a kernel without the filter, engine startup fails
   with the `kevent` error unless the configuration excludes kqueue.
-- `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles` and `WatchVnode`
-  decline to the pool, as on DragonFly. `CopyFileRange` is refused (no
+- `SendMsg` and `RecvMsg` use kqueue readiness as on FreeBSD, verified
+  natively. `SendHandles`, `RecvHandles` and `WatchVnode` decline to the
+  pool, as on DragonFly. `CopyFileRange` is refused (no
   system call). `RawFcntl` uses each system's closed command table
   (`src/sys/fcntl.rs`), verified natively.
 - Registering a blocking internet socket fails with `Unsupported`: `fstat`
