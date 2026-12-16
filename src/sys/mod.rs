@@ -57,6 +57,8 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
+#[cfg(target_os = "freebsd")]
+pub(crate) mod posix_aio;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
 pub(crate) mod secondary;
@@ -1639,6 +1641,16 @@ impl<'env> Primary<'env> {
             Notifier::EventFd(eventfd) => {
                 use std::os::fd::AsFd as _;
                 Self::open_linux(config, capacity, eventfd.as_fd(), pcb.modes())
+            }
+            // A kernel AIO secondary alone also creates the kqueue.
+            #[cfg(kqueue)]
+            Notifier::Kqueue(_)
+                if !config.backends.intersects(
+                    crate::backend::BackendMask::DARWIN_KQUEUE
+                        | crate::backend::BackendMask::BSD_KQUEUE,
+                ) =>
+            {
+                Self::None
             }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {

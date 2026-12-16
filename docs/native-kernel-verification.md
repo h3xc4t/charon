@@ -120,9 +120,10 @@ summary checklist in the PR body to record sign-off.
   duplicate and cancellation behavior, and thread-directed and queued
   real-time signal delivery.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
-- [ ] Verify kernel AIO capacity, alignment, cancel, notification and
-  teardown. Check native close-on-exec and descriptor cleanup for handle
-  receipt. [AIO](https://github.com/h3xc4t/charon/pull/34) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+- [x] Verify kernel AIO capacity, cancel, notification and teardown on
+  amd64, ZFS and UFS. [AIO](https://github.com/h3xc4t/charon/pull/34)
+- [ ] Repeat kernel AIO on arm64. Check native close-on-exec and
+  descriptor cleanup for handle receipt. [Handles](https://github.com/h3xc4t/charon/pull/24)
 
 ## NetBSD
 

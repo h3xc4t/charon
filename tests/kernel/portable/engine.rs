@@ -36,8 +36,11 @@ pub(super) const KQUEUE: BackendMask = if cfg!(target_vendor = "apple") {
 };
 #[cfg(kqueue)]
 pub(super) const POLLERS: [BackendMask; 1] = [KQUEUE];
-#[cfg(kqueue)]
+#[cfg(all(kqueue, not(target_os = "freebsd")))]
 pub(super) const ALL: [BackendMask; 2] = [KQUEUE, POOL];
+/// FreeBSD also runs every shared test with kernel AIO taking registered files.
+#[cfg(target_os = "freebsd")]
+pub(super) const ALL: [BackendMask; 3] = [KQUEUE, KQUEUE.union(BackendMask::BSD_KERNEL_AIO), POOL];
 
 #[cfg(windows)]
 pub(super) const IOCP: BackendMask = BackendMask::WIN_IOCP.union(POOL);

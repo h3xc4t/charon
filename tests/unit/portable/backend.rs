@@ -55,6 +55,8 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
             primaries,
             BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL | BackendMask::LINUX_LIBAIO
         );
+    } else if cfg!(target_os = "freebsd") {
+        assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
     } else {
         assert!(primaries.bits().count_ones() <= 1);
     }

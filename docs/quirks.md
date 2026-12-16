@@ -73,6 +73,27 @@ cancellation races, borrowed/buffered/pipe fallback, `detach`/`adopt`,
 `io_uring` coexistence, capacity clamping, multi-op batches, saturation, and
 teardown.
 
+## FreeBSD kernel AIO
+
+The `BsdKernelAio` secondary submits `aio_read`, `aio_write` and
+`aio_fsync` with `SIGEV_KEVENT` naming its own kqueue, and the kqueue
+primary watches that queue with a level `EVFILT_READ`. The kernel's
+one-shot `EVFILT_AIO` event carries the `aiocb` address as its identifier
+and the engine slot as `udata`; both are checked before the slot is
+released. FreeBSD finds a job by its `aiocb` address, so `aio_error` and
+`aio_return` run on the control block in its slot, and `aio_return` runs
+exactly once. A canceled request still posts its event, with `ECANCELED`,
+so the slot keeps the control block, buffer and descriptor until then.
+
+`pwrite` ignores the offset on an `O_APPEND` descriptor; such writes, and
+stream-position transfers, are declined to the pool, which keeps the
+position semantics. `EAGAIN` at submission (`vfs.aio.max_aio_queue_per_proc`,
+256 by default and shared by every engine in the process) is `Busy`, and
+`EOPNOTSUPP` (a type needing `vfs.aio.enable_unsafe`) declines. The kernel
+tests in `tests/kernel/freebsd/engine/kernel_aio.rs`, and every shared
+engine test on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
+`TMPDIR` on ZFS and on UFS, in both profiles.
+
 ## Q1: a zero-copy send's buffer is released by the peer
 
 The io_uring result may precede the notification that releases the buffer.
