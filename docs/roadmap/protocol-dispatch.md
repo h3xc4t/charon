@@ -24,7 +24,7 @@ from the operating system's crypto library through a rustls
 |---|---|---|---|
 | Linux, FreeBSD | system OpenSSL through `rustls-openssl` (default features off, not vendored) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | TLS glue shipped, adapter planned |
 | Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | TLS glue shipped and run natively, adapter planned |
-| macOS | CommonCrypto and Security.framework through a Charon provider; AES-GCM uses the exported but private `CCCryptorGCMOneshot*` functions (`CommonCryptorSPI.h`), which Apple does not promise to keep | AES-128-GCM, AES-256-GCM | TLS glue shipped, cross-checked only; native run planned |
+| macOS | CryptoKit through a Swift shim, Security.framework for RSA and CommonCrypto for one AES block, through a Charon provider | AES-128-GCM, AES-256-GCM | TLS glue shipped and run natively, adapter planned |
 
 `rustls-platform-verifier` will check peer certificates against the OS
 trust store, using the same provider; it joins with the adapter's API. On Linux and FreeBSD it reads the system
@@ -69,13 +69,13 @@ below 10.15, the first release with CryptoKit.
 
 | Primitive | Windows | macOS |
 |---|---|---|
-| SHA-256, SHA-384 (incremental, forkable) | `BCryptCreateHash`, `BCryptDuplicateHash` | `CC_SHA256_*`, `CC_SHA384_*` (context copied to fork) |
-| HMAC | `BCryptHash` with a key, `BCRYPT_HMAC_*` pseudo-handles | `CCHmac` |
-| AES-128/256-GCM seal and open | `BCryptEncrypt`/`BCryptDecrypt` with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, nonce copied per call | `CCCryptorGCMOneshotEncrypt`/`Decrypt`; decrypt checks the tag inside corecrypto and zeroes the output on mismatch |
+| SHA-256, SHA-384 (incremental, forkable) | `BCryptCreateHash`, `BCryptDuplicateHash` | CryptoKit `SHA256`, `SHA384` in a shim handle; the value is copied to fork |
+| HMAC | `BCryptHash` with a key, `BCRYPT_HMAC_*` pseudo-handles | CryptoKit `HMAC` over the parts in one call |
+| AES-128/256-GCM seal and open | `BCryptEncrypt`/`BCryptDecrypt` with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, nonce copied per call | CryptoKit `AES.GCM.seal`/`open` with the key bytes per call; CryptoKit allocates the output, which the shim copies back; the Rust side zeroes the buffer when open fails |
 | one AES block (header protection) | `BCryptEncrypt` on an ECB key, no IV | `CCCrypt` with `kCCOptionECBMode`, no padding |
-| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is byte-reversed for every group and is reversed back; X25519 through an `ECDH` handle opened with `BCRYPT_ECC_CURVE_25519`, whose blobs hold the RFC 7748 little-endian u-coordinate and accept only a clamped scalar | `SecKeyCopyKeyExchangeResult` with `kSecKeyAlgorithmECDHKeyExchangeStandard` (raw secret, no KDF); X25519 through CryptoKit `Curve25519.KeyAgreement`, with the scalar drawn and held on the Rust side |
-| signature verify | `BCryptVerifySignature`; RSA keys through `CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB)`, ECDSA DER signatures through `CryptDecodeObjectEx(X509_ECC_SIGNATURE)` | `SecKeyVerifySignature`; RSA keys are PKCS#1 and EC keys X9.63 as rustls supplies them; ECDSA `X962` algorithms take DER |
-| signing (server key) | `NCryptImportKey(NCRYPT_PKCS8_PRIVATE_KEY_BLOB)`, `NCryptSignHash`, ECDSA re-encoded to DER with `CryptEncodeObjectEx` | `SecKeyCreateWithData` and `SecKeyCreateSignature`; PKCS#8 unwrapped with the `pkcs8` and `sec1` crates, and an EC key must carry its public point |
+| key exchange | `BCryptSecretAgreement` + `BCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)`, whose output is byte-reversed for every group and is reversed back; X25519 through an `ECDH` handle opened with `BCRYPT_ECC_CURVE_25519`, whose blobs hold the RFC 7748 little-endian u-coordinate and accept only a clamped scalar | CryptoKit `P256`, `P384` and `Curve25519` `KeyAgreement` (raw secret, no KDF); CryptoKit generates the key, and the Rust side holds its raw scalar and checks the point form or masks the X25519 top bit first |
+| signature verify | `BCryptVerifySignature`; RSA keys through `CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB)`, ECDSA DER signatures through `CryptDecodeObjectEx(X509_ECC_SIGNATURE)` | ECDSA through CryptoKit `isValidSignature` with X9.63 keys and DER signatures, hashing in the shim; RSA through `SecKeyVerifySignature` with PKCS#1 keys as rustls supplies them |
+| signing (server key) | `NCryptImportKey(NCRYPT_PKCS8_PRIVATE_KEY_BLOB)`, `NCryptSignHash`, ECDSA re-encoded to DER with `CryptEncodeObjectEx` | PKCS#8 unwrapped with the `pkcs8` and `sec1` crates; ECDSA through CryptoKit from the raw SEC1 scalar, returned as DER; RSA through `SecKeyCreateWithData` and `SecKeyCreateSignature` |
 | random | `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)` | `SecRandomCopyBytes` |
 
 Surface: TLS 1.3 only, QUIC version 1.
@@ -84,17 +84,17 @@ Surface: TLS 1.3 only, QUIC version 1.
 |---|---|---|
 | suites | `TLS13_AES_128_GCM_SHA256`, `TLS13_AES_256_GCM_SHA384` | same |
 | key exchange | X25519, secp256r1, secp384r1 | same |
-| verify | ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
+| verify | ECDSA P-256 and P-384, each with SHA-256 or SHA-384; RSA-PSS SHA-256/384/512, RSA PKCS#1 SHA-256/384/512 | same |
 | sign | ECDSA P-256, P-384; RSA-PSS | same |
 
 ChaCha20-Poly1305 is left out: QUIC header protection needs the raw
-ChaCha20 stream cipher, which neither CNG nor CommonCrypto exposes.
+ChaCha20 stream cipher, which neither CNG nor the macOS libraries expose.
 
 **Concurrency:** rustls requires `Send + Sync` QUIC keys. Microsoft
-documents no concurrency guarantee for one CNG key handle, and a
-CommonCrypto cryptor is stateful, so each handle sits behind a
-`std::sync::Mutex`. With one engine per thread it is uncontended. The
-macOS one-shot GCM and ECB calls take raw key bytes and need no handle.
+documents no concurrency guarantee for one CNG key handle, so each
+handle sits behind a `std::sync::Mutex`, as does a macOS RSA `SecKey`.
+With one engine per thread they are uncontended. The macOS GCM, ECB,
+ECDH and ECDSA calls take raw key bytes and keep no handle.
 
 Private keys load from unencrypted PKCS#8 only.
 
@@ -103,13 +103,13 @@ Private keys load from unencrypted PKCS#8 only.
 independent implementation: FIPS 180-4 hashes, RFC 4231 HMAC, RFC 5869
 HKDF, McGrew–Viega GCM cases for AES-128 and AES-256, FIPS-197 AES
 blocks, OpenSSL-made ECDH secrets (which pin the CNG byte order), RFC
-7748 X25519 vectors, and ECDSA and RSA signatures
+7748 X25519 vectors, and ECDSA signatures, including P-256 with SHA-384
+and P-384 with SHA-256, and RSA signatures
 (`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
-Windows runs them natively. On macOS only cross-target Clippy runs here;
-it does not link, so the CommonCrypto externs (`CommonCryptorSPI`
-included), the Security.framework calls and every macOS
-vector stay unchecked until a native macOS run.
+Windows and the macOS CI runners run them natively. The `macos-15-intel`
+job runs them again with `MACOSX_DEPLOYMENT_TARGET=10.15`, so the shim
+compiles against the oldest macOS it supports.
 
 ### Engine integration
 

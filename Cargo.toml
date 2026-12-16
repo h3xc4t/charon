@@ -47,8 +47,8 @@ crypto = ["dep:aes-gcm", "dep:chacha20poly1305", "dep:sha2", "dep:zeroize"]
 tokio = ["dep:tokio"]
 async-io = ["dep:async-io"]
 # TLS glue for the planned QUIC adapter: the system OpenSSL on Linux and
-# FreeBSD, CNG on Windows, and Security.framework, CommonCrypto and a
-# CryptoKit shim on macOS, which needs `xcrun swiftc` and a deployment
+# FreeBSD, CNG on Windows, and a CryptoKit shim, Security.framework (RSA)
+# and CommonCrypto (one AES block) on macOS, which needs `xcrun swiftc` and a deployment
 # target of 10.15 or later (docs/roadmap/protocol-dispatch.md).
 quic = ["dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography", "dep:security-framework-sys", "dep:core-foundation-sys", "dep:pkcs8", "dep:sec1"]
 

@@ -21,6 +21,9 @@ for name, key, h in (("p256", p256, hashes.SHA256()), ("p384", p384, hashes.SHA3
     w(f"{name}.d", key.private_numbers().private_value.to_bytes(size, "big"))
     w(f"{name}.peer", raw_pub(peer))
     w(f"{name}.shared", key.exchange(ec.ECDH(), peer.public_key()))
+# Cross pairs: the digest size differs from the curve size.
+w("p256-sha384.sig", p256.sign(MSG, ec.ECDSA(hashes.SHA384())))
+w("p384-sha256.sig", p384.sign(MSG, ec.ECDSA(hashes.SHA256())))
 
 r = rsa.generate_private_key(65537, 2048)
 w("rsa.key.der", pkcs8(r))

@@ -1,20 +1,24 @@
-//! `CommonCrypto`, `Security.framework` and CryptoKit primitives for the
+//! CryptoKit, `CommonCrypto` and `Security.framework` primitives for the
 //! QUIC rustls provider (`quic` feature, macOS).
 //!
 //! FFI only: [`crate::quic::provider`] assembles the provider from these
-//! calls. CryptoKit has no C interface, so X25519 goes through the Swift
-//! shim `cryptokit.swift`, which build.rs compiles and links.
-//! Security.framework comes through `security-framework-sys` and
-//! `core-foundation-sys`; `CommonCrypto` has no maintained bindings, so its
-//! few functions are declared here from `CommonDigest.h`, `CommonHMAC.h`,
-//! `CommonCryptor.h` and the exported but private `CommonCryptorSPI.h`
-//! (`CCCryptorGCMOneshot*`, macOS 10.13 and later). Cross-target Clippy
-//! does not link, so these declarations are checked only by a native
-//! macOS build.
+//! calls. CryptoKit has no C interface, so SHA-2, HMAC, AES-GCM, ECDH
+//! (P-256, P-384, X25519) and ECDSA go through the Swift shim
+//! `cryptokit.swift`, which build.rs compiles and links. RSA comes from
+//! Security.framework through `security-framework-sys` and
+//! `core-foundation-sys`. The AES block for header protection is `CCCrypt`
+//! from `CommonCryptor.h`, declared here because `CommonCrypto` has no
+//! maintained bindings. Cross-target Clippy does not link, so these
+//! declarations are checked only by a native macOS build.
+//!
+//! CryptoKit returns AES-GCM output, shared secrets and generated scalars as
+//! `Data` it allocates on each call, so sealing or opening a packet
+//! allocates inside CryptoKit. It does not zero those buffers; charon
+//! zeroes its own copies of keys and secrets.
 
 use alloc::vec::Vec;
-use core::ffi::{c_int, c_void};
-use core::ptr;
+use core::ffi::c_void;
+use core::ptr::{self, NonNull};
 use std::sync::{Mutex, PoisonError};
 
 use core_foundation_sys::base::{CFIndex, CFRelease, CFTypeRef};
@@ -29,15 +33,11 @@ use core_foundation_sys::number::{
 };
 use security_framework_sys::item::{
     kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyClassPublic, kSecAttrKeySizeInBits,
-    kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyTypeRSA,
+    kSecAttrKeyType, kSecAttrKeyTypeRSA,
 };
 use security_framework_sys::key::{
-    SecKeyAlgorithm, SecKeyCopyAttributes, SecKeyCopyExternalRepresentation,
-    SecKeyCopyKeyExchangeResult, SecKeyCopyPublicKey, SecKeyCreateRandomKey, SecKeyCreateSignature,
-    SecKeyCreateWithData, SecKeyVerifySignature, kSecKeyAlgorithmECDHKeyExchangeStandard,
-    kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
-    kSecKeyAlgorithmECDSASignatureMessageX962SHA384,
-    kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256,
+    SecKeyAlgorithm, SecKeyCopyAttributes, SecKeyCreateSignature, SecKeyCreateWithData,
+    SecKeyVerifySignature, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256,
     kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384,
     kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512,
     kSecKeyAlgorithmRSASignatureMessagePSSSHA256, kSecKeyAlgorithmRSASignatureMessagePSSSHA384,
@@ -48,52 +48,12 @@ use zeroize::Zeroizing;
 
 use crate::quic::provider::{Curve, Digest, Group, OsFailure, SignKind, VerifyKind};
 
-/// `CC_SHA256_CTX` (`CommonDigest.h`): `CC_LONG count[2], hash[8], wbuf[16]`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Sha256Ctx([u32; 26]);
-
-/// `CC_SHA512_CTX` (`CommonDigest.h`): `CC_LONG64 count[2], hash[8], wbuf[16]`;
-/// also the SHA-384 state.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Sha512Ctx([u64; 26]);
-
-/// `CCHmacContext` (`CommonHMAC.h`): `uint32_t ctx[CC_HMAC_CONTEXT_SIZE]`,
-/// with `CC_HMAC_CONTEXT_SIZE` 96.
-#[repr(C)]
-struct HmacCtx([u32; 96]);
-
-const _: () = assert!(size_of::<Sha256Ctx>() == 104);
-const _: () = assert!(size_of::<Sha512Ctx>() == 208);
-const _: () = assert!(size_of::<HmacCtx>() == 384);
-
-/// `kCCHmacAlgSHA256`, `kCCHmacAlgSHA384`, `kCCHmacAlgSHA512` (`CommonHMAC.h`).
-const HMAC_SHA256: u32 = 2;
-const HMAC_SHA384: u32 = 3;
-const HMAC_SHA512: u32 = 4;
-/// `kCCEncrypt`, `kCCAlgorithmAES`, `kCCOptionECBMode`, `kCCSuccess`
-/// (`CommonCryptor.h`).
+/// `kCCEncrypt`, `kCCAlgorithmAES`, `kCCOptionECBMode` (`CommonCryptor.h`).
 const CC_ENCRYPT: u32 = 0;
 const CC_AES: u32 = 0;
 const CC_ECB_MODE: u32 = 2;
-const CC_SUCCESS: i32 = 0;
 
 unsafe extern "C" {
-    fn CC_SHA256_Init(ctx: *mut Sha256Ctx) -> c_int;
-    fn CC_SHA256_Update(ctx: *mut Sha256Ctx, data: *const c_void, len: u32) -> c_int;
-    fn CC_SHA256_Final(md: *mut u8, ctx: *mut Sha256Ctx) -> c_int;
-    fn CC_SHA384_Init(ctx: *mut Sha512Ctx) -> c_int;
-    fn CC_SHA384_Update(ctx: *mut Sha512Ctx, data: *const c_void, len: u32) -> c_int;
-    fn CC_SHA384_Final(md: *mut u8, ctx: *mut Sha512Ctx) -> c_int;
-    fn CC_SHA512_Init(ctx: *mut Sha512Ctx) -> c_int;
-    fn CC_SHA512_Update(ctx: *mut Sha512Ctx, data: *const c_void, len: u32) -> c_int;
-    fn CC_SHA512_Final(md: *mut u8, ctx: *mut Sha512Ctx) -> c_int;
-
-    fn CCHmacInit(ctx: *mut HmacCtx, algorithm: u32, key: *const c_void, key_len: usize);
-    fn CCHmacUpdate(ctx: *mut HmacCtx, data: *const c_void, len: usize);
-    fn CCHmacFinal(ctx: *mut HmacCtx, mac: *mut c_void);
-
     fn CCCrypt(
         op: u32,
         alg: u32,
@@ -107,126 +67,163 @@ unsafe extern "C" {
         data_out_available: usize,
         data_out_moved: *mut usize,
     ) -> i32;
+}
 
-    fn CCCryptorGCMOneshotEncrypt(
-        alg: u32,
-        key: *const c_void,
+// The CryptoKit shim (`cryptokit.swift`), linked by build.rs on a macOS
+// host. Every pointer is non-null and covers its paired length (an empty
+// slice passes its dangling pointer); the shim keeps no pointer past its
+// return and returns 0 on success. Codes are those of `digest_code`,
+// `curve_code` and `group_code`.
+unsafe extern "C" {
+    fn charon_hash_new(digest: i32) -> *mut c_void;
+    fn charon_hash_update(handle: *mut c_void, data: *const u8, len: usize);
+    fn charon_hash_copy(handle: *mut c_void) -> *mut c_void;
+    fn charon_hash_finish(handle: *mut c_void, out: *mut u8, len: usize) -> i32;
+    fn charon_hash_free(handle: *mut c_void);
+    fn charon_hmac(
+        digest: i32,
+        key: *const u8,
         key_len: usize,
-        iv: *const c_void,
-        iv_len: usize,
-        aad: *const c_void,
-        aad_len: usize,
-        data_in: *const c_void,
-        data_in_len: usize,
-        cipher_out: *mut c_void,
-        tag_out: *mut c_void,
-        tag_len: usize,
+        parts: *const *const u8,
+        lens: *const usize,
+        count: usize,
+        out: *mut u8,
+        out_len: usize,
     ) -> i32;
-
-    fn CCCryptorGCMOneshotDecrypt(
-        alg: u32,
-        key: *const c_void,
+    fn charon_gcm_seal(
+        key: *const u8,
         key_len: usize,
-        iv: *const c_void,
-        iv_len: usize,
-        aad: *const c_void,
+        nonce: *const u8,
+        aad: *const u8,
         aad_len: usize,
-        data_in: *const c_void,
-        data_in_len: usize,
-        data_out: *mut c_void,
-        tag_in: *const c_void,
-        tag_len: usize,
+        buf: *mut u8,
+        len: usize,
+        tag: *mut u8,
+    ) -> i32;
+    fn charon_gcm_open(
+        key: *const u8,
+        key_len: usize,
+        nonce: *const u8,
+        aad: *const u8,
+        aad_len: usize,
+        buf: *mut u8,
+        len: usize,
+        tag: *const u8,
+    ) -> i32;
+    fn charon_ecdh_generate(
+        group: i32,
+        scalar: *mut u8,
+        scalar_len: usize,
+        share: *mut u8,
+        share_len: usize,
+    ) -> i32;
+    fn charon_ecdh_agree(
+        group: i32,
+        scalar: *const u8,
+        scalar_len: usize,
+        peer: *const u8,
+        peer_len: usize,
+        secret: *mut u8,
+        secret_len: usize,
+    ) -> i32;
+    fn charon_ecdsa_verify(
+        curve: i32,
+        digest: i32,
+        point: *const u8,
+        point_len: usize,
+        message: *const u8,
+        message_len: usize,
+        signature: *const u8,
+        signature_len: usize,
+    ) -> i32;
+    fn charon_ecdsa_check(curve: i32, scalar: *const u8, scalar_len: usize) -> i32;
+    fn charon_ecdsa_sign(
+        curve: i32,
+        digest: i32,
+        scalar: *const u8,
+        scalar_len: usize,
+        message: *const u8,
+        message_len: usize,
+        signature: *mut u8,
+        capacity: usize,
+        written: *mut usize,
     ) -> i32;
 }
 
-/// Largest input one `CC_SHA*_Update` call takes (`CC_LONG`).
-const CHUNK: usize = 1 << 30;
+const fn digest_code(digest: Digest) -> i32 {
+    match digest {
+        Digest::Sha256 => 0,
+        Digest::Sha384 => 1,
+        Digest::Sha512 => 2,
+    }
+}
+
+const fn curve_code(curve: Curve) -> i32 {
+    match curve {
+        Curve::P256 => 0,
+        Curve::P384 => 1,
+    }
+}
+
+const fn group_code(group: Group) -> i32 {
+    match group {
+        Group::P256 => 0,
+        Group::P384 => 1,
+        Group::X25519 => 2,
+    }
+}
+
 /// AES block and GCM tag bytes.
 const BLOCK: usize = 16;
 
-const fn cc(step: &'static str, code: i32) -> Result<(), OsFailure> {
-    if code == CC_SUCCESS { Ok(()) } else { Err(OsFailure { step, code }) }
+/// `CCCrypt` and the shim both return 0 on success.
+const fn status(step: &'static str, code: i32) -> Result<(), OsFailure> {
+    if code == 0 { Ok(()) } else { Err(OsFailure { step, code }) }
 }
 
-fn len32(step: &'static str, len: usize) -> Result<u32, OsFailure> {
-    u32::try_from(len).map_err(|_| OsFailure { step, code: 0 })
-}
+/// An incremental SHA-2 computation: a shim handle, freed on drop.
+pub(crate) struct HashState(NonNull<c_void>);
 
-/// An incremental SHA-2 computation; forking copies the context.
-#[derive(Clone)]
-pub(crate) enum HashState {
-    Sha256(Sha256Ctx),
-    Sha384(Sha512Ctx),
-    Sha512(Sha512Ctx),
-}
+// SAFETY: this value alone owns the handle. `update` takes `&mut self`;
+// `fork` and `finish` only read the Swift digest value, which concurrent
+// readers may share, and Swift reference counting is atomic.
+unsafe impl Send for HashState {}
+// SAFETY: as above.
+unsafe impl Sync for HashState {}
 
 impl HashState {
-    #[expect(clippy::unnecessary_wraps, reason = "the CNG backend's signature, which can fail")]
     pub(crate) fn new(digest: Digest) -> Result<Self, OsFailure> {
-        Ok(match digest {
-            Digest::Sha256 => {
-                let mut ctx = Sha256Ctx([0; 26]);
-                // SAFETY: `ctx` has the header's layout and is writable.
-                let _one = unsafe { CC_SHA256_Init(&raw mut ctx) };
-                Self::Sha256(ctx)
-            }
-            Digest::Sha384 => {
-                let mut ctx = Sha512Ctx([0; 26]);
-                // SAFETY: as above.
-                let _one = unsafe { CC_SHA384_Init(&raw mut ctx) };
-                Self::Sha384(ctx)
-            }
-            Digest::Sha512 => {
-                let mut ctx = Sha512Ctx([0; 26]);
-                // SAFETY: as above.
-                let _one = unsafe { CC_SHA512_Init(&raw mut ctx) };
-                Self::Sha512(ctx)
-            }
-        })
+        // SAFETY: no pointer arguments; the result is an owned handle or null.
+        let handle = unsafe { charon_hash_new(digest_code(digest)) };
+        NonNull::new(handle).map(Self).ok_or(OsFailure { step: "SHA-2 start", code: 0 })
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the CNG backend's signature, which can fail")]
     pub(crate) fn update(&mut self, data: &[u8]) -> Result<(), OsFailure> {
-        for chunk in data.chunks(CHUNK) {
-            let len = len32("CC_SHA_Update", chunk.len())?;
-            let input = chunk.as_ptr().cast::<c_void>();
-            let _one = match self {
-                // SAFETY: each context is initialised; CommonCrypto reads
-                // `len` bytes of input.
-                Self::Sha256(ctx) => unsafe { CC_SHA256_Update(ctx, input, len) },
-                // SAFETY: as above.
-                Self::Sha384(ctx) => unsafe { CC_SHA384_Update(ctx, input, len) },
-                // SAFETY: as above.
-                Self::Sha512(ctx) => unsafe { CC_SHA512_Update(ctx, input, len) },
-            };
-        }
+        // SAFETY: the handle is live; the shim reads `data.len()` bytes.
+        unsafe { charon_hash_update(self.0.as_ptr(), data.as_ptr(), data.len()) };
         Ok(())
     }
 
-    #[expect(clippy::unnecessary_wraps, reason = "the CNG backend's signature, which can fail")]
     pub(crate) fn fork(&self) -> Result<Self, OsFailure> {
-        Ok(self.clone())
+        // SAFETY: the handle is live; the result is a new owned handle.
+        let copy = unsafe { charon_hash_copy(self.0.as_ptr()) };
+        NonNull::new(copy).map(Self).ok_or(OsFailure { step: "SHA-2 copy", code: 0 })
     }
 
     /// Write the digest into `out`, which must be the digest's length.
-    pub(crate) fn finish(mut self, out: &mut [u8]) -> Result<(), OsFailure> {
-        let want = match self {
-            Self::Sha256(_) => 32,
-            Self::Sha384(_) => 48,
-            Self::Sha512(_) => 64,
-        };
-        if out.len() != want {
-            return Err(OsFailure { step: "CC_SHA_Final length", code: 0 });
-        }
-        let _one = match &mut self {
-            // SAFETY: each context is initialised; `out` holds the digest
-            // length.
-            Self::Sha256(ctx) => unsafe { CC_SHA256_Final(out.as_mut_ptr(), ctx) },
-            // SAFETY: as above.
-            Self::Sha384(ctx) => unsafe { CC_SHA384_Final(out.as_mut_ptr(), ctx) },
-            // SAFETY: as above.
-            Self::Sha512(ctx) => unsafe { CC_SHA512_Final(out.as_mut_ptr(), ctx) },
-        };
-        Ok(())
+    pub(crate) fn finish(self, out: &mut [u8]) -> Result<(), OsFailure> {
+        // SAFETY: the handle is live; the shim writes `out.len()` bytes and
+        // fails unless that is the digest length.
+        let code = unsafe { charon_hash_finish(self.0.as_ptr(), out.as_mut_ptr(), out.len()) };
+        status("SHA-2 finish", code)
+    }
+}
+
+impl Drop for HashState {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and freed once, here.
+        unsafe { charon_hash_free(self.0.as_ptr()) };
     }
 }
 
@@ -237,33 +234,33 @@ pub(crate) fn digest(digest: Digest, data: &[u8], out: &mut [u8]) -> Result<(), 
     state.finish(out)
 }
 
-/// HMAC of the concatenated `parts` into `out`.
+/// HMAC of the concatenated `parts` into `out`, which must be the digest's
+/// length.
 pub(crate) fn hmac(
     digest: Digest,
     key: &[u8],
     parts: &[&[u8]],
     out: &mut [u8],
 ) -> Result<(), OsFailure> {
-    if out.len() != digest.len() {
-        return Err(OsFailure { step: "CCHmacFinal length", code: 0 });
-    }
-    let alg = match digest {
-        Digest::Sha256 => HMAC_SHA256,
-        Digest::Sha384 => HMAC_SHA384,
-        Digest::Sha512 => HMAC_SHA512,
+    // HMAC runs only for HKDF during the handshake and key updates, so these
+    // two small vectors are not per-packet allocations.
+    let starts: Vec<*const u8> = parts.iter().map(|part| part.as_ptr()).collect();
+    let lens: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+    // SAFETY: the key and `out` cover their lengths; both arrays hold
+    // `parts.len()` entries, each start covering its length.
+    let code = unsafe {
+        charon_hmac(
+            digest_code(digest),
+            key.as_ptr(),
+            key.len(),
+            starts.as_ptr(),
+            lens.as_ptr(),
+            parts.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
     };
-    let mut ctx = Zeroizing::new([0_u32; 96]);
-    let ctx = ctx.as_mut_ptr().cast::<HmacCtx>();
-    // SAFETY: `ctx` is 384 writable bytes, `CCHmacContext`'s size; the key
-    // is read for `key.len()` bytes.
-    unsafe { CCHmacInit(ctx, alg, key.as_ptr().cast(), key.len()) };
-    for part in parts {
-        // SAFETY: the context is initialised; the part is read in full.
-        unsafe { CCHmacUpdate(ctx, part.as_ptr().cast(), part.len()) };
-    }
-    // SAFETY: `out` holds the digest length, checked above.
-    unsafe { CCHmacFinal(ctx, out.as_mut_ptr().cast()) };
-    Ok(())
+    status("HMAC", code)
 }
 
 const fn aes_key_len(step: &'static str, key: &[u8]) -> Result<(), OsFailure> {
@@ -273,7 +270,7 @@ const fn aes_key_len(step: &'static str, key: &[u8]) -> Result<(), OsFailure> {
     }
 }
 
-/// An AES-128-GCM or AES-256-GCM key; the one-shot calls keep no state.
+/// An AES-128-GCM or AES-256-GCM key; the shim keeps no state between calls.
 pub(crate) struct GcmKey(Zeroizing<Vec<u8>>);
 
 impl GcmKey {
@@ -290,33 +287,25 @@ impl GcmKey {
         buf: &mut [u8],
         tag: &mut [u8; BLOCK],
     ) -> Result<(), OsFailure> {
-        // shortcut: copies the plaintext because the SPI does not document
-        // in-place use; drop the copy once a native test shows aliasing works.
-        let plain = Zeroizing::new(buf.to_vec());
-        // SAFETY: every pointer covers its stated length; output and input
-        // do not alias.
+        // SAFETY: every pointer covers its paired length (the nonce 12 bytes,
+        // the tag 16); the shim reads all of `buf` before writing it back.
         let code = unsafe {
-            CCCryptorGCMOneshotEncrypt(
-                CC_AES,
-                self.0.as_ptr().cast(),
+            charon_gcm_seal(
+                self.0.as_ptr(),
                 self.0.len(),
-                nonce.as_ptr().cast(),
-                nonce.len(),
-                aad.as_ptr().cast(),
+                nonce.as_ptr(),
+                aad.as_ptr(),
                 aad.len(),
-                plain.as_ptr().cast(),
-                plain.len(),
-                buf.as_mut_ptr().cast(),
-                tag.as_mut_ptr().cast(),
-                BLOCK,
+                buf.as_mut_ptr(),
+                buf.len(),
+                tag.as_mut_ptr(),
             )
         };
-        cc("CCCryptorGCMOneshotEncrypt", code)
+        status("AES-GCM seal", code)
     }
 
     /// Decrypt `buf` in place after checking `tag`. On failure `buf` is
-    /// zeroed. The SPI compares the tag inside corecrypto and clears its
-    /// output on mismatch (`CommonCryptorGCM.c`).
+    /// zeroed; CryptoKit returns no plaintext unless the tag matches.
     pub(crate) fn open(
         &self,
         nonce: &[u8; 12],
@@ -324,26 +313,20 @@ impl GcmKey {
         buf: &mut [u8],
         tag: &[u8; BLOCK],
     ) -> Result<(), OsFailure> {
-        let sealed = buf.to_vec();
-        // SAFETY: every pointer covers its stated length; output and input
-        // do not alias.
+        // SAFETY: as in `seal`.
         let code = unsafe {
-            CCCryptorGCMOneshotDecrypt(
-                CC_AES,
-                self.0.as_ptr().cast(),
+            charon_gcm_open(
+                self.0.as_ptr(),
                 self.0.len(),
-                nonce.as_ptr().cast(),
-                nonce.len(),
-                aad.as_ptr().cast(),
+                nonce.as_ptr(),
+                aad.as_ptr(),
                 aad.len(),
-                sealed.as_ptr().cast(),
-                sealed.len(),
-                buf.as_mut_ptr().cast(),
-                tag.as_ptr().cast(),
-                BLOCK,
+                buf.as_mut_ptr(),
+                buf.len(),
+                tag.as_ptr(),
             )
         };
-        let result = cc("CCCryptorGCMOneshotDecrypt", code);
+        let result = status("AES-GCM open", code);
         if result.is_err() {
             buf.fill(0);
         }
@@ -380,7 +363,7 @@ impl BlockKey {
                 &raw mut moved,
             )
         };
-        cc("CCCrypt ECB", code)?;
+        status("CCCrypt ECB", code)?;
         if moved != BLOCK {
             return Err(OsFailure { step: "CCCrypt ECB length", code: 0 });
         }
@@ -440,15 +423,12 @@ impl Cf {
     }
 }
 
-/// Key attributes: type, class and size.
-fn attributes(rsa: bool, private: bool, bits: i32) -> Result<Cf, OsFailure> {
+/// RSA key attributes: type, class and size. The size is required by the
+/// API but ignored for imported keys; [`key_bits`] reads the real size.
+fn rsa_attributes(private: bool) -> Result<Cf, OsFailure> {
     // SAFETY: reading Security.framework's constant CFString statics.
-    let (key_type, class) = unsafe {
-        (
-            if rsa { kSecAttrKeyTypeRSA } else { kSecAttrKeyTypeECSECPrimeRandom },
-            if private { kSecAttrKeyClassPrivate } else { kSecAttrKeyClassPublic },
-        )
-    };
+    let class = unsafe { if private { kSecAttrKeyClassPrivate } else { kSecAttrKeyClassPublic } };
+    let bits = 2048_i32;
     // SAFETY: CFNumberCreate copies the 32-bit value.
     let size =
         unsafe { CFNumberCreate(ptr::null(), kCFNumberSInt32Type, ptr::from_ref(&bits).cast()) };
@@ -456,6 +436,8 @@ fn attributes(rsa: bool, private: bool, bits: i32) -> Result<Cf, OsFailure> {
     // SAFETY: reading Security.framework's constant CFString statics.
     let keys: [CFTypeRef; 3] =
         unsafe { [kSecAttrKeyType.cast(), kSecAttrKeyClass.cast(), kSecAttrKeySizeInBits.cast()] };
+    // SAFETY: as above.
+    let key_type = unsafe { kSecAttrKeyTypeRSA };
     let values: [CFTypeRef; 3] = [key_type.cast(), class.cast(), size.0];
     // SAFETY: three keys and values, retained by the dictionary with the
     // CFType callbacks.
@@ -472,21 +454,21 @@ fn attributes(rsa: bool, private: bool, bits: i32) -> Result<Cf, OsFailure> {
     Cf::owned("CFDictionaryCreate", dict.cast(), ptr::null_mut())
 }
 
-/// A `SecKey` from its external representation (X9.63 for EC, PKCS#1 for
-/// RSA).
-fn key_from_data(bytes: &[u8], rsa: bool, private: bool, bits: i32) -> Result<Cf, OsFailure> {
-    let data = Cf::data(bytes)?;
-    let attrs = attributes(rsa, private, bits)?;
+/// An RSA `SecKey` from its PKCS#1 encoding.
+fn rsa_key(der: &[u8], private: bool) -> Result<Cf, OsFailure> {
+    let data = Cf::data(der)?;
+    let attrs = rsa_attributes(private)?;
     let mut error: CFErrorRef = ptr::null_mut();
     // SAFETY: data and attributes are live; the result is a Create result.
     let key = unsafe { SecKeyCreateWithData(data.0.cast(), attrs.0.cast(), &raw mut error) };
     Cf::owned("SecKeyCreateWithData", key.cast(), error)
 }
 
-const fn curve_bits(curve: Curve) -> i32 {
+/// Field and scalar bytes.
+const fn field_len(curve: Curve) -> usize {
     match curve {
-        Curve::P256 => 256,
-        Curve::P384 => 384,
+        Curve::P256 => 32,
+        Curve::P384 => 48,
     }
 }
 
@@ -506,135 +488,103 @@ fn check_point(curve: Curve, point: &[u8]) -> Result<(), OsFailure> {
     }
 }
 
-// The CryptoKit shim (`cryptokit.swift`), linked by build.rs on a macOS
-// host. Each call reads and writes exactly 32 bytes at each pointer, keeps
-// no pointer past its return and returns 0 on success.
-unsafe extern "C" {
-    fn charon_x25519_public(scalar: *const u8, share: *mut u8) -> i32;
-    fn charon_x25519_agree(scalar: *const u8, peer: *const u8, secret: *mut u8) -> i32;
+/// Scalar and shared-secret bytes.
+const fn scalar_len(group: Group) -> usize {
+    match group {
+        Group::P256 => field_len(Curve::P256),
+        Group::P384 => field_len(Curve::P384),
+        Group::X25519 => 32,
+    }
 }
 
-/// An ephemeral ECDH private key.
-pub(crate) struct EcdhKey(Ecdh);
+/// Public share bytes.
+const fn share_len(group: Group) -> usize {
+    match group {
+        Group::P256 => point_len(Curve::P256),
+        Group::P384 => point_len(Curve::P384),
+        Group::X25519 => 32,
+    }
+}
 
-enum Ecdh {
-    /// A Security.framework key on a NIST curve.
-    Nist { key: Mutex<Cf>, curve: Curve },
-    /// An X25519 scalar for CryptoKit.
-    X25519(Zeroizing<[u8; 32]>),
+/// An ephemeral key-exchange private key: the raw scalar CryptoKit takes.
+pub(crate) struct EcdhKey {
+    group: Group,
+    scalar: Zeroizing<Vec<u8>>,
 }
 
 impl EcdhKey {
     /// A fresh key pair and its public share: `04 || X || Y` on a NIST curve,
     /// the RFC 7748 u-coordinate for X25519.
     pub(crate) fn generate(group: Group) -> Result<(Self, Vec<u8>), OsFailure> {
-        let curve = match group {
-            Group::P256 => Curve::P256,
-            Group::P384 => Curve::P384,
-            Group::X25519 => {
-                let mut scalar = Zeroizing::new([0_u8; 32]);
-                fill_random(scalar.as_mut_slice())?;
-                let mut share = [0_u8; 32];
-                // SAFETY: both buffers hold 32 bytes; CryptoKit clamps the scalar.
-                let code = unsafe { charon_x25519_public(scalar.as_ptr(), share.as_mut_ptr()) };
-                if code != 0 {
-                    return Err(OsFailure { step: "X25519 public key", code });
-                }
-                return Ok((Self(Ecdh::X25519(scalar)), share.to_vec()));
-            }
+        let mut scalar = Zeroizing::new(alloc::vec![0_u8; scalar_len(group)]);
+        let mut share = alloc::vec![0_u8; share_len(group)];
+        // SAFETY: both buffers cover their lengths.
+        let code = unsafe {
+            charon_ecdh_generate(
+                group_code(group),
+                scalar.as_mut_ptr(),
+                scalar.len(),
+                share.as_mut_ptr(),
+                share.len(),
+            )
         };
-        let attrs = attributes(false, true, curve_bits(curve))?;
-        let mut error: CFErrorRef = ptr::null_mut();
-        // SAFETY: the attributes are live; the result is a Create result.
-        let key = unsafe { SecKeyCreateRandomKey(attrs.0.cast(), &raw mut error) };
-        let key = Cf::owned("SecKeyCreateRandomKey", key.cast(), error)?;
-        // SAFETY: `key` is a live private key; the result is a Copy result.
-        let public = unsafe { SecKeyCopyPublicKey(key.0.cast_mut().cast()) };
-        let public = Cf::owned("SecKeyCopyPublicKey", public.cast(), ptr::null_mut())?;
-        let mut error: CFErrorRef = ptr::null_mut();
-        // SAFETY: `public` is a live key; the result is a Copy result.
-        let data =
-            unsafe { SecKeyCopyExternalRepresentation(public.0.cast_mut().cast(), &raw mut error) };
-        let point = Cf::owned("SecKeyCopyExternalRepresentation", data.cast(), error)?.bytes();
-        check_point(curve, &point)?;
-        Ok((Self(Ecdh::Nist { key: Mutex::new(key), curve }), point))
+        status("ECDH key generation", code)?;
+        Ok((Self { group, scalar }, share))
     }
 
     /// The raw shared secret with `peer`: the x-coordinate, big-endian, on a
-    /// NIST curve; the RFC 7748 output for X25519.
+    /// NIST curve; the RFC 7748 output for X25519, whose all-zero result the
+    /// caller refuses.
     pub(crate) fn agree(self, peer: &[u8]) -> Result<Vec<u8>, OsFailure> {
-        let (key, curve) = match self.0 {
-            Ecdh::Nist { key, curve } => (key, curve),
-            Ecdh::X25519(scalar) => return x25519_agree(&scalar, peer),
+        let masked: [u8; 32];
+        let peer = match self.group {
+            Group::P256 => {
+                check_point(Curve::P256, peer)?;
+                peer
+            }
+            Group::P384 => {
+                check_point(Curve::P384, peer)?;
+                peer
+            }
+            Group::X25519 => {
+                let mut share: [u8; 32] = peer
+                    .try_into()
+                    .map_err(|_| OsFailure { step: "X25519 share length", code: 0 })?;
+                // RFC 7748 §5: the receiver masks the top bit of the u-coordinate.
+                share[31] &= 0x7f;
+                masked = share;
+                &masked[..]
+            }
         };
-        check_point(curve, peer)?;
-        let own = key.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let peer = key_from_data(peer, false, false, curve_bits(curve))?;
-        let params = empty_dictionary()?;
-        let mut error: CFErrorRef = ptr::null_mut();
-        // SAFETY: both keys and the parameters are live; the result is a Copy
-        // result.
-        let secret = unsafe {
-            SecKeyCopyKeyExchangeResult(
-                own.0.cast_mut().cast(),
-                kSecKeyAlgorithmECDHKeyExchangeStandard,
-                peer.0.cast_mut().cast(),
-                params.0.cast(),
-                &raw mut error,
+        let mut secret = Zeroizing::new(alloc::vec![0_u8; scalar_len(self.group)]);
+        // SAFETY: the scalar, peer share and secret buffer cover their
+        // lengths.
+        let code = unsafe {
+            charon_ecdh_agree(
+                group_code(self.group),
+                self.scalar.as_ptr(),
+                self.scalar.len(),
+                peer.as_ptr(),
+                peer.len(),
+                secret.as_mut_ptr(),
+                secret.len(),
             )
         };
-        Ok(Cf::owned("SecKeyCopyKeyExchangeResult", secret.cast(), error)?.bytes())
+        status("ECDH agreement", code)?;
+        Ok(secret.to_vec())
     }
-}
-
-/// X25519 through CryptoKit; the caller refuses an all-zero result.
-fn x25519_agree(scalar: &[u8; 32], peer: &[u8]) -> Result<Vec<u8>, OsFailure> {
-    let mut share: [u8; 32] =
-        peer.try_into().map_err(|_| OsFailure { step: "X25519 share length", code: 0 })?;
-    // RFC 7748 §5: the receiver masks the top bit of the u-coordinate.
-    share[31] &= 0x7f;
-    let mut secret = Zeroizing::new([0_u8; 32]);
-    // SAFETY: all three buffers hold 32 bytes.
-    let code = unsafe { charon_x25519_agree(scalar.as_ptr(), share.as_ptr(), secret.as_mut_ptr()) };
-    if code != 0 {
-        return Err(OsFailure { step: "X25519 agreement", code });
-    }
-    Ok(secret.to_vec())
 }
 
 #[cfg(test)]
 impl EcdhKey {
-    /// A fixed key pair, for known-answer tests: scalar `d` and its share.
-    pub(crate) fn from_private(group: Group, d: &[u8], point: &[u8]) -> Result<Self, OsFailure> {
-        let curve = match group {
-            Group::P256 => Curve::P256,
-            Group::P384 => Curve::P384,
-            Group::X25519 => {
-                let scalar =
-                    d.try_into().map_err(|_| OsFailure { step: "X25519 scalar", code: 0 })?;
-                return Ok(Self(Ecdh::X25519(Zeroizing::new(scalar))));
-            }
-        };
-        let mut bytes = Zeroizing::new(point.to_vec());
-        bytes.extend_from_slice(d);
-        let key = key_from_data(&bytes, false, true, curve_bits(curve))?;
-        Ok(Self(Ecdh::Nist { key: Mutex::new(key), curve }))
+    /// A fixed key, for known-answer tests: scalar `d`. CryptoKit derives the
+    /// public share itself, so `_share` is unused here.
+    pub(crate) fn from_private(group: Group, d: &[u8], _share: &[u8]) -> Result<Self, OsFailure> {
+        if d.len() != scalar_len(group) {
+            return Err(OsFailure { step: "ECDH scalar length", code: 0 });
+        }
+        Ok(Self { group, scalar: Zeroizing::new(d.to_vec()) })
     }
-}
-
-fn empty_dictionary() -> Result<Cf, OsFailure> {
-    // SAFETY: an empty dictionary with the CFType callbacks.
-    let dict = unsafe {
-        CFDictionaryCreate(
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            &raw const kCFTypeDictionaryKeyCallBacks,
-            &raw const kCFTypeDictionaryValueCallBacks,
-        )
-    };
-    Cf::owned("CFDictionaryCreate", dict.cast(), ptr::null_mut())
 }
 
 /// Accepted RSA modulus sizes for verification, in bits.
@@ -655,14 +605,11 @@ fn key_bits(key: &Cf) -> Result<i32, OsFailure> {
     if ok { Ok(bits) } else { Err(OsFailure { step: "key size attribute", code: 0 }) }
 }
 
-fn sec_algorithm(kind: VerifyKind) -> SecKeyAlgorithm {
+fn rsa_algorithm(kind: VerifyKind) -> Result<SecKeyAlgorithm, OsFailure> {
     // SAFETY: reading Security.framework's constant algorithm statics.
-    unsafe {
+    let algorithm = unsafe {
         match kind {
-            VerifyKind::Ecdsa(_, Digest::Sha256) => kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
-            VerifyKind::Ecdsa(_, Digest::Sha384 | Digest::Sha512) => {
-                kSecKeyAlgorithmECDSASignatureMessageX962SHA384
-            }
+            VerifyKind::Ecdsa(..) => return Err(OsFailure { step: "RSA algorithm", code: 0 }),
             VerifyKind::RsaPss(Digest::Sha256) => kSecKeyAlgorithmRSASignatureMessagePSSSHA256,
             VerifyKind::RsaPss(Digest::Sha384) => kSecKeyAlgorithmRSASignatureMessagePSSSHA384,
             VerifyKind::RsaPss(Digest::Sha512) => kSecKeyAlgorithmRSASignatureMessagePSSSHA512,
@@ -676,35 +623,57 @@ fn sec_algorithm(kind: VerifyKind) -> SecKeyAlgorithm {
                 kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512
             }
         }
-    }
+    };
+    Ok(algorithm)
 }
 
 /// Check `signature` over `message` with `public_key` as rustls supplies it
-/// (an uncompressed point for ECDSA, a PKCS#1 `RSAPublicKey` for RSA).
+/// (an uncompressed point and a DER signature for ECDSA, a PKCS#1
+/// `RSAPublicKey` for RSA). ECDSA with SHA-512 is refused: no ECDSA scheme
+/// the provider offers uses it.
 pub(crate) fn verify(
     kind: VerifyKind,
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), OsFailure> {
-    if matches!(kind, VerifyKind::Ecdsa(_, Digest::Sha512)) {
-        return Err(OsFailure { step: "ECDSA digest", code: 0 });
-    }
-    let key = match kind {
-        VerifyKind::Ecdsa(curve, _) => {
-            check_point(curve, public_key)?;
-            key_from_data(public_key, false, false, curve_bits(curve))?
+    let (curve, digest) = match kind {
+        VerifyKind::Ecdsa(_, Digest::Sha512) => {
+            return Err(OsFailure { step: "ECDSA digest", code: 0 });
         }
+        VerifyKind::Ecdsa(curve, digest) => (curve, digest),
         VerifyKind::RsaPss(_) | VerifyKind::RsaPkcs1(_) => {
-            // The size attribute is required by the API but ignored for
-            // imported RSA keys; the real size is read back below.
-            let key = key_from_data(public_key, true, false, 2048)?;
-            if !RSA_BITS.contains(&key_bits(&key)?) {
-                return Err(OsFailure { step: "RSA modulus size", code: 0 });
-            }
-            key
+            return rsa_verify(kind, public_key, message, signature);
         }
     };
+    check_point(curve, public_key)?;
+    // SAFETY: the point, message and signature cover their lengths.
+    let code = unsafe {
+        charon_ecdsa_verify(
+            curve_code(curve),
+            digest_code(digest),
+            public_key.as_ptr(),
+            public_key.len(),
+            message.as_ptr(),
+            message.len(),
+            signature.as_ptr(),
+            signature.len(),
+        )
+    };
+    status("ECDSA verify", code)
+}
+
+fn rsa_verify(
+    kind: VerifyKind,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), OsFailure> {
+    let algorithm = rsa_algorithm(kind)?;
+    let key = rsa_key(public_key, false)?;
+    if !RSA_BITS.contains(&key_bits(&key)?) {
+        return Err(OsFailure { step: "RSA modulus size", code: 0 });
+    }
     let message = Cf::data(message)?;
     let signature = Cf::data(signature)?;
     let mut error: CFErrorRef = ptr::null_mut();
@@ -712,7 +681,7 @@ pub(crate) fn verify(
     let ok = unsafe {
         SecKeyVerifySignature(
             key.0.cast_mut().cast(),
-            sec_algorithm(kind),
+            algorithm,
             message.0.cast(),
             signature.0.cast(),
             &raw mut error,
@@ -734,7 +703,17 @@ pub(crate) enum KeyFamily {
 }
 
 /// An imported private signing key.
-pub(crate) struct SignKey(Mutex<Cf>);
+pub(crate) struct SignKey(Signer);
+
+enum Signer {
+    /// A raw P-256 or P-384 scalar for CryptoKit.
+    Ecdsa { curve: Curve, scalar: Zeroizing<Vec<u8>> },
+    /// A Security.framework RSA key.
+    Rsa(Mutex<Cf>),
+}
+
+/// The largest DER ECDSA signature: P-384, two 49-byte integers.
+const ECDSA_DER_MAX: usize = 104;
 
 const OID_EC_PUBLIC_KEY: pkcs8::ObjectIdentifier =
     pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -749,8 +728,9 @@ fn der_failure(step: &'static str) -> impl FnOnce(pkcs8::der::Error) -> OsFailur
 }
 
 impl SignKey {
-    /// Import an unencrypted PKCS#8 `PrivateKeyInfo`. An EC key must carry
-    /// its public point: Security.framework imports `04 || X || Y || K`.
+    /// Import an unencrypted PKCS#8 `PrivateKeyInfo`. An EC key is kept as
+    /// its SEC1 scalar, which CryptoKit checks here; an embedded public point
+    /// is ignored.
     pub(crate) fn from_pkcs8(der: &[u8]) -> Result<(Self, KeyFamily), OsFailure> {
         use pkcs8::der::Decode as _;
 
@@ -759,8 +739,8 @@ impl SignKey {
         let oid = info.algorithm.oid;
         if oid == OID_RSA_ENCRYPTION {
             // The PKCS#8 payload is the PKCS#1 `RSAPrivateKey` Security wants.
-            let key = key_from_data(private, true, true, 2048)?;
-            return Ok((Self(Mutex::new(key)), KeyFamily::Rsa));
+            let key = rsa_key(private, true)?;
+            return Ok((Self(Signer::Rsa(Mutex::new(key))), KeyFamily::Rsa));
         }
         if oid != OID_EC_PUBLIC_KEY {
             return Err(OsFailure { step: "PKCS#8 algorithm", code: 0 });
@@ -780,34 +760,68 @@ impl SignKey {
             OID_P384 => Curve::P384,
             _ => return Err(OsFailure { step: "EC curve", code: 0 }),
         };
-        let point = ec.public_key.ok_or(OsFailure { step: "EC public point", code: 0 })?;
-        check_point(curve, point)?;
-        let mut bytes = Zeroizing::new(point.to_vec());
-        bytes.extend_from_slice(ec.private_key);
-        let key = key_from_data(&bytes, false, true, curve_bits(curve))?;
-        Ok((Self(Mutex::new(key)), KeyFamily::Ecdsa(curve)))
+        // SAFETY: the scalar covers its length.
+        let code = unsafe {
+            charon_ecdsa_check(curve_code(curve), ec.private_key.as_ptr(), ec.private_key.len())
+        };
+        status("EC private key", code)?;
+        let scalar = Zeroizing::new(ec.private_key.to_vec());
+        Ok((Self(Signer::Ecdsa { curve, scalar }), KeyFamily::Ecdsa(curve)))
     }
 
     /// Sign `message`; ECDSA signatures are returned as DER.
     pub(crate) fn sign(&self, kind: SignKind, message: &[u8]) -> Result<Vec<u8>, OsFailure> {
-        let algorithm = match kind {
-            SignKind::Ecdsa(digest) => sec_algorithm(VerifyKind::Ecdsa(Curve::P256, digest)),
-            SignKind::RsaPss(digest) => sec_algorithm(VerifyKind::RsaPss(digest)),
-        };
-        let message = Cf::data(message)?;
-        let key = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut error: CFErrorRef = ptr::null_mut();
-        // SAFETY: the key and message are live; the result is a Create result.
-        let signature = unsafe {
-            SecKeyCreateSignature(
-                key.0.cast_mut().cast(),
-                algorithm,
-                message.0.cast(),
-                &raw mut error,
-            )
-        };
-        Ok(Cf::owned("SecKeyCreateSignature", signature.cast(), error)?.bytes())
+        match (&self.0, kind) {
+            (Signer::Ecdsa { curve, scalar }, SignKind::Ecdsa(digest)) => {
+                ecdsa_sign(*curve, scalar, digest, message)
+            }
+            (Signer::Rsa(key), SignKind::RsaPss(digest)) => rsa_sign(key, digest, message),
+            (Signer::Ecdsa { .. }, SignKind::RsaPss(_)) | (Signer::Rsa(_), SignKind::Ecdsa(_)) => {
+                Err(OsFailure { step: "signature kind", code: 0 })
+            }
+        }
     }
+}
+
+fn ecdsa_sign(
+    curve: Curve,
+    scalar: &[u8],
+    digest: Digest,
+    message: &[u8],
+) -> Result<Vec<u8>, OsFailure> {
+    let mut der = [0_u8; ECDSA_DER_MAX];
+    let mut written = 0_usize;
+    // SAFETY: the scalar, message and signature buffer cover their lengths;
+    // the shim writes at most `der.len()` bytes and their count.
+    let code = unsafe {
+        charon_ecdsa_sign(
+            curve_code(curve),
+            digest_code(digest),
+            scalar.as_ptr(),
+            scalar.len(),
+            message.as_ptr(),
+            message.len(),
+            der.as_mut_ptr(),
+            der.len(),
+            &raw mut written,
+        )
+    };
+    status("ECDSA sign", code)?;
+    der.get(..written)
+        .map(<[u8]>::to_vec)
+        .ok_or(OsFailure { step: "ECDSA signature length", code: 0 })
+}
+
+fn rsa_sign(key: &Mutex<Cf>, digest: Digest, message: &[u8]) -> Result<Vec<u8>, OsFailure> {
+    let algorithm = rsa_algorithm(VerifyKind::RsaPss(digest))?;
+    let message = Cf::data(message)?;
+    let key = key.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut error: CFErrorRef = ptr::null_mut();
+    // SAFETY: the key and message are live; the result is a Create result.
+    let signature = unsafe {
+        SecKeyCreateSignature(key.0.cast_mut().cast(), algorithm, message.0.cast(), &raw mut error)
+    };
+    Ok(Cf::owned("SecKeyCreateSignature", signature.cast(), error)?.bytes())
 }
 
 /// Fill `buf` from the system random source.

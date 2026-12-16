@@ -1,6 +1,6 @@
 //! A rustls [`CryptoProvider`] assembled from the operating system's crypto
 //! primitives on targets without a maintained provider crate (Windows CNG,
-//! macOS `CommonCrypto` and `Security.framework`).
+//! macOS CryptoKit, `CommonCrypto` and `Security.framework`).
 //!
 //! This module holds every piece that is not an OS call: suites, QUIC
 //! packet and header keys, key-exchange groups, signature tables and the

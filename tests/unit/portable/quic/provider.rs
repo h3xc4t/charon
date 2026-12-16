@@ -260,6 +260,16 @@ fn verify_matches_openssl() {
             &include_bytes!("fixtures/p384.sig")[..],
         ),
         (
+            VerifyKind::Ecdsa(Curve::P256, Digest::Sha384),
+            &include_bytes!("fixtures/p256.pub")[..],
+            &include_bytes!("fixtures/p256-sha384.sig")[..],
+        ),
+        (
+            VerifyKind::Ecdsa(Curve::P384, Digest::Sha256),
+            &include_bytes!("fixtures/p384.pub")[..],
+            &include_bytes!("fixtures/p384-sha256.sig")[..],
+        ),
+        (
             VerifyKind::RsaPss(Digest::Sha256),
             &include_bytes!("fixtures/rsa.pub")[..],
             &include_bytes!("fixtures/rsa-pss-sha256.sig")[..],

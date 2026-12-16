@@ -163,6 +163,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - run: cargo test --locked --lib --features tokio,async-io -- task_readiness_tests
+      # The CryptoKit shim must compile against the oldest macOS it supports.
+      - if: matrix.os == 'macos-15-intel'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+        run: cargo test --locked --lib --features quic
 
   doc:
     strategy:
