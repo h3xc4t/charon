@@ -1745,7 +1745,7 @@ fn map_sockopt_errno(errno: rustix::io::Errno) -> Error {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", kqueue))]
 fn map_last_os_error() -> Error {
     let err = std::io::Error::last_os_error();
     if let Some(code) = err.raw_os_error() {
@@ -1960,14 +1960,17 @@ pub(crate) fn apply_connect(fd: BorrowedDescriptor<'_>, setup: &ConnectSetup) ->
 mod os {
     use core::num::NonZeroU32;
     use core::time::Duration;
-    use std::os::fd::{AsRawFd as _, BorrowedFd};
+    #[cfg(any(target_os = "linux", kqueue))]
+    use std::os::fd::AsRawFd as _;
+    use std::os::fd::BorrowedFd;
 
     use rustix::net::sockopt;
 
+    #[cfg(any(target_os = "linux", kqueue))]
+    use super::map_last_os_error;
     use super::{
         AcceptFlags, CommonAcceptSetup, CommonConnectSetup, CommonSocketSetup, ConnectFlags,
-        KeepAlive, Linger, MulticastMembership, ReuseMode, SocketFlags, map_last_os_error,
-        map_sockopt_errno, unix,
+        KeepAlive, Linger, MulticastMembership, ReuseMode, SocketFlags, map_sockopt_errno, unix,
     };
     use crate::error::{Error, ErrorKind};
     use crate::num::usize_from;
@@ -2147,6 +2150,10 @@ mod os {
         target_os = "openbsd",
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_keepalive(fd: BorrowedFd<'_>, ka: KeepAlive) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
@@ -2180,6 +2187,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_ip_tos(fd: BorrowedFd<'_>, tos: u8) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
@@ -2206,6 +2217,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_ipv6_tclass(fd: BorrowedFd<'_>, tc: u8) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
@@ -2234,6 +2249,10 @@ mod os {
 
     #[cfg_attr(
         any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
         expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
     )]
     fn apply_fastopen(fd: BorrowedFd<'_>, is_connect: bool) -> Result<(), Error> {
@@ -2445,6 +2464,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_rcvlowat(fd: BorrowedFd<'_>, bytes: NonZeroU32) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
@@ -2473,6 +2496,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_maxseg(fd: BorrowedFd<'_>, mss: NonZeroU32) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
@@ -2589,6 +2616,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue)),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_pktinfo(fd: BorrowedFd<'_>) -> Result<(), Error> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
