@@ -146,7 +146,10 @@ fn kernel_aio_declines_position_appends_and_unregistered_files() {
         // Reads on the append descriptor still use AIO.
         let ticket = engine.submit(read_at(file.into(), 8, 0)).expect("submit");
         assert!(on_aio(engine, &ticket));
-        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(4));
+        // The pool's positioned write honors the offset on Darwin and
+        // appends on FreeBSD.
+        let len = if cfg!(target_vendor = "apple") { 3 } else { 4 };
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(len));
     });
 }
 

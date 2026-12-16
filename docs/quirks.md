@@ -95,14 +95,18 @@ tests in `tests/kernel/freebsd/engine/kernel_aio.rs`, and every shared
 engine test on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
 `TMPDIR` on ZFS and on UFS, in both profiles.
 
-XNU differs in three ways. It consumes the job while reporting the event
+XNU reports completion differently. It consumes the job while reporting the event
 and puts the errno and result in `ext[0]` and `ext[1]`, so the AIO queue
 is drained only with `kevent64` and `aio_return` is never called. A
 kqueue's event ABI is fixed by its first use, which is why the AIO queue
 is separate from the primary. XNU before macOS 26 refuses `SIGEV_KEVENT`
 with `EINVAL`, and it checks the sigevent before the descriptor, so the
-driver submits a read on descriptor -1 at startup: `EBADF` activates it
-and `EINVAL` leaves file I/O on the pool, with nothing queued either way.
+driver probes with descriptor -1 and a nonnull buffer. `EBADF` activates it
+and `EINVAL` leaves file I/O on the pool. Neither result queues a request.
+On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
+`EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
+is requested and reports the normal outcome. The engine retains the buffer
+and descriptor until that event.
 `kern.aioprocmax` (16 by default) caps a process's requests, and
 `EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
 only; the same test file runs natively on macOS once the

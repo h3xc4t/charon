@@ -347,14 +347,17 @@ unsafe fn take_result(cb: *mut libc::aiocb) -> (Result<i32, Error>, Option<u32>)
 #[cfg(target_vendor = "apple")]
 fn probe(kq: BorrowedFd<'_>) -> Result<(), Error> {
     // SAFETY: all zero bytes are the empty `aiocb`.
-    let mut cb: Box<libc::aiocb> = Box::new(unsafe { core::mem::zeroed() });
+    let mut request: Box<(libc::aiocb, u8)> = Box::new((unsafe { core::mem::zeroed() }, 0));
+    let (cb, byte) = &mut *request;
     cb.aio_fildes = -1;
+    // XNU rejects a null buffer before checking the descriptor, even at length zero.
+    cb.aio_buf = (&raw mut *byte).cast();
     cb.aio_sigevent.sigev_notify = SIGEV_KEVENT;
     cb.aio_sigevent.sigev_signo = kq.as_raw_fd();
-    // SAFETY: the control block is valid; if the kernel ever queued it, it
-    // is leaked below so its address stays valid.
+    // SAFETY: the request owns the control block and buffer at stable
+    // addresses. Both are leaked below if the kernel unexpectedly queues it.
     if unsafe { libc::aio_read(&raw mut *cb) } == 0 {
-        let _queued = core::mem::ManuallyDrop::new(cb);
+        let _queued = core::mem::ManuallyDrop::new(request);
         return Err(Error::new(ErrorKind::Other));
     }
     match std::io::Error::last_os_error().raw_os_error() {
@@ -460,6 +463,7 @@ impl DriverTrait for Driver<'_> {
         self.submit(cookie, target, buf, offset, op)
     }
 
+    #[cfg(target_os = "freebsd")]
     fn cancel(&mut self, cookie: CompletionCookie) {
         let Some(pending) = self.pending.get_mut(cookie) else {
             return;
@@ -469,6 +473,12 @@ impl DriverTrait for Driver<'_> {
         // `aio_cancel` answers, the kernel posts the request's terminal event
         // (with `ECANCELED` if it was canceled), which `drain` collects.
         unsafe { libc::aio_cancel(fd, &raw mut pending.cb) };
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn cancel(&mut self, _cookie: CompletionCookie) {
+        // XNU can return AIO_CANCELED without posting EVFILT_AIO. Let the
+        // request finish so its event releases the slot and buffer.
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, _wait: Wait) -> Result<(), Error> {

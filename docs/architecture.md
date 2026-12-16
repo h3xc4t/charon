@@ -108,7 +108,9 @@ notify that same primary. It activates only when a Linux primary and
 Kernel AIO is the kqueue counterpart on FreeBSD and macOS 26 and later:
 positioned transfers and `fsync` on registered regular files post
 `EVFILT_AIO` to the driver's own kqueue, which the kqueue primary watches,
-so it also adds no thread.
+so it also adds no thread. On Darwin, cancellation leaves the request in
+flight until its normal completion because XNU can suppress the canceled
+event.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The

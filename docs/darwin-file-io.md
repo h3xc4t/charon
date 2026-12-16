@@ -24,6 +24,7 @@ the kernel interface.
 
 The first route ships as `DarwinPosixAio`: positioned reads and writes and
 `fsync` through `SIGEV_KEVENT` (see [quirks](quirks.md#kernel-aio)).
+Cancellation leaves an accepted request in flight until its normal event.
 It has only cross-target checks so far; the native macOS 26 run and the
 macOS 15 decline check are open in the
 [native kernel checklist](native-kernel-verification.md). Planned:
