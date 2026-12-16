@@ -5,7 +5,7 @@ Start with a probed storage-only read/write slice on registered files with expli
 ## Completion integration and quirks
 
 - **No native IOCP binding:** `SetIoRingCompletionEvent` binds a Win32 Event handle rather than posting directly to an I/O completion port.
-- **Coexistence with IOCP:** Bridge the completion event using documented Win32 `CreateThreadpoolWait` / `SetThreadpoolWait` posting a coalesced sentinel packet via `PostQueuedCompletionStatus` (avoiding undocumented `NtAssociateWaitCompletionPacket` per `AGENTS.md` §9). Pin the reset/drain/rearm order from [backend completion integration](backend-completion-integration.md): clear armed flag -> `ResetEvent` -> drain `PopIoRingCompletion` -> rearm `SetThreadpoolWait` -> re-drain `PopIoRingCompletion` once to close the rearm gap.
+- **Coexistence with IOCP:** Bridge the completion event using documented Win32 `CreateThreadpoolWait` / `SetThreadpoolWait` posting a coalesced sentinel packet via `PostQueuedCompletionStatus` (avoiding undocumented `NtAssociateWaitCompletionPacket` per `AGENTS.md` §9). Pin the reset/drain/rearm order from [engine and routing](../architecture.md#engine-and-routing): clear armed flag -> `ResetEvent` -> drain `PopIoRingCompletion` -> rearm `SetThreadpoolWait` -> re-drain `PopIoRingCompletion` once to close the rearm gap.
 - **Teardown:** Disarm with `SetThreadpoolWait(wait, NULL, NULL)`, wait via `WaitForThreadpoolWaitCallbacks(wait, TRUE)`, and close the wait before closing the `HIORING`.
 - **Standalone primary option:** Storage-only engines without IOCP can wait directly on the `SetIoRingCompletionEvent` handle.
 
@@ -18,6 +18,6 @@ Start with a probed storage-only read/write slice on registered files with expli
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
 
-[Architecture](../architecture.md) · [Coverage](../coverage.md) · [Backend integration](backend-completion-integration.md)
+[Architecture](../architecture.md) · [Coverage](../coverage.md) · [Secondary backends](../architecture.md#engine-and-routing)
 
 [Windows IoRing API](https://learn.microsoft.com/windows/win32/api/ioringapi/)
