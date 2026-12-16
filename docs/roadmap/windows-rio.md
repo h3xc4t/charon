@@ -5,7 +5,7 @@ Start with registered buffer sends and receives on one verified socket kind. Use
 ## Completion integration and quirks
 
 - **Native IOCP integration (`RIO_IOCP_COMPLETION`):** Configure `RIOCreateCompletionQueue` with `RIO_NOTIFICATION_COMPLETION { Type: RIO_IOCP_COMPLETION }` targeting the primary IOCP handle with a dedicated sentinel completion key and engine-owned `OVERLAPPED`.
-- **Reset/drain/rearm order:** Pin the one-shot notification protocol from [backend completion integration](backend-completion-integration.md):
+- **Reset/drain/rearm order:** Pin the one-shot notification protocol from [engine and routing](../architecture.md#engine-and-routing):
   1. Arm with `RIONotify(cq)` only when `rio_in_flight > 0` and `!notify_armed`.
   2. When IOCP delivers the RIO sentinel key, clear `notify_armed = false` before draining.
   3. Drain `RIODequeueCompletion` in a loop until it returns 0.
@@ -23,6 +23,6 @@ Start with registered buffer sends and receives on one verified socket kind. Use
 Update the affected architecture, coverage and quirks alongside the route.
 Record native execution separately from cross-target checks.
 
-[Architecture](../architecture.md) · [Sockets](../sockets.md) · [Backend integration](backend-completion-integration.md)
+[Architecture](../architecture.md) · [Sockets](../sockets.md) · [Secondary backends](../architecture.md#engine-and-routing)
 
 [RIOSend buffer lifetime](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riosend) · [RIO completion queues](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riocreatecompletionqueue)
