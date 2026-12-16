@@ -465,7 +465,7 @@ pub enum TlsDirection {
 }
 
 /// Kernel zero-copy receive mechanism requested for
-/// [`SyscallOp::RecvZeroCopy`](crate::op::SyscallOp::RecvZeroCopy).
+/// [`SyscallOp::RecvZeroCopy`].
 ///
 /// Models receive-side zero-copy primitives in current kernels without silently
 /// degrading to a copying receive. Submitting a mode whose kernel primitive
