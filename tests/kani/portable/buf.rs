@@ -67,6 +67,10 @@ unsafe impl OpaqueSource for OtherSource {
     fn capacity(&self) -> usize {
         0
     }
+
+    fn initially_initialized(&self) -> usize {
+        0
+    }
 }
 
 /// From any valid `IoBuf` state (`0 <= len <= initialized <= capacity`), every

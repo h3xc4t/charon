@@ -8454,7 +8454,18 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             cmd_op: cmd.cmd_op,
             cmd: cmd.cmd,
-            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+            buf: buf
+                .as_ref()
+                .map(|buf| {
+                    // The driver may read past `len` and its writes never
+                    // advance `initialized`, so only a fully initialised
+                    // buffer keeps stale heap bytes away from it.
+                    if buf.initialized() < buf.capacity() {
+                        return Err(Error::new(ErrorKind::InvalidInput));
+                    }
+                    raw(buf, Flow::In)
+                })
+                .transpose()?,
         },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.

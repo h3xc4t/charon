@@ -203,9 +203,10 @@ it only when cancellation established that close never started.
 `IoBuf<S, St>` separates source and ownership state and tracks both readable
 length and an initialised high-water mark (`0 <= len <= initialized <= capacity`).
 In-flight buffers stay private. `OpaqueSource` permits backing without a CPU
-address and reports its `initially_initialized` prefix (defaulting to `0`;
-anonymous `SlabSlice`, committed/mapped `VmSlice` and zeroed `Heap` return
-`capacity`). `Heap` backs allocations with a raw `NonNull<MaybeUninit<u8>>` and
+address and must report its `initially_initialized` prefix, which bounds
+`set_len` (uninitialised `Heap` returns `0`; anonymous `SlabSlice`,
+committed/mapped `VmSlice`, zeroed `Heap` and memory the CPU never reads
+through the buffer return `capacity`). `Heap` backs allocations with a raw `NonNull<MaybeUninit<u8>>` and
 length (never `Box`, keeping kernel pointers valid across moves), offers fallible uninitialised
 and zero-initialised constructors (`try_new`, `try_zeroed`, `try_aligned`,
 `try_aligned_zeroed`, and matching `IoBuf::try_heap*` helpers) plus in-place

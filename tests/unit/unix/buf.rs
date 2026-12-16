@@ -12,6 +12,10 @@ unsafe impl OpaqueSource for Window<'_> {
     fn capacity(&self) -> usize {
         self.2
     }
+
+    fn initially_initialized(&self) -> usize {
+        self.2
+    }
 }
 
 // SAFETY: as above.
@@ -36,6 +40,10 @@ struct Other<'fd>(Window<'fd>);
 unsafe impl OpaqueSource for Other<'_> {
     fn capacity(&self) -> usize {
         self.0.capacity()
+    }
+
+    fn initially_initialized(&self) -> usize {
+        self.0.initially_initialized()
     }
 }
 

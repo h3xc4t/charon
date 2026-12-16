@@ -4465,6 +4465,10 @@ fn vectored_validation_rejects_read_only_and_oversized_ranges() {
         fn capacity(&self) -> usize {
             self.cap
         }
+
+        fn initially_initialized(&self) -> usize {
+            self.cap
+        }
     }
 
     Engine::<FakeSource>::scope(&PCB, &config(URING), |engine| {

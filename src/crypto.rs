@@ -809,15 +809,7 @@ pub fn aead_seal(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    (plaintext.len() <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let total =
-        plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let Some(dst) = out.get_mut(..total) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
-    let Some((ct_dst, tag_dst)) = dst.split_at_mut_checked(plaintext.len()) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
+    let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
     let buf = InOutBuf::new(plaintext, ct_dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     let tag = seal_inout(key, nonce, aad, buf)?;
     tag_dst.copy_from_slice(&tag);
@@ -833,15 +825,7 @@ pub(crate) fn aead_seal_uninit(
     plaintext: &[u8],
     out: &mut [MaybeUninit<u8>],
 ) -> Result<usize, Error> {
-    (plaintext.len() <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let total =
-        plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let Some(dst) = out.get_mut(..total) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
-    let Some((ct_dst, tag_dst)) = dst.split_at_mut_checked(plaintext.len()) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
+    let (ct_dst, tag_dst, total) = seal_parts(plaintext, out)?;
     let ct_init = ct_dst.write_copy_of_slice(plaintext);
     let tag = aead_seal_in_place(key, nonce, aad, ct_init)?;
     tag_dst.write_copy_of_slice(&tag);
@@ -866,19 +850,8 @@ pub fn aead_open(
     ciphertext_and_tag: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    let pt_len = ciphertext_and_tag
-        .len()
-        .checked_sub(AEAD_TAG_LEN)
-        .ok_or(Error::new(ErrorKind::InvalidInput))?;
-    (pt_len <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
-    let Some((ct, tag_slice)) = ciphertext_and_tag.split_at_checked(pt_len) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
-    let tag: [u8; AEAD_TAG_LEN] =
-        tag_slice.try_into().map_err(|_| Error::new(ErrorKind::InvalidInput))?;
-    let Some(dst) = out.get_mut(..pt_len) else {
-        return Err(Error::new(ErrorKind::InvalidInput));
-    };
+    let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
+    let pt_len = ct.len();
     let buf = InOutBuf::new(ct, dst).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     if let Err(err) = open_inout(key, nonce, aad, buf, &tag) {
         dst.zeroize();
@@ -899,6 +872,40 @@ pub(crate) fn aead_open_uninit(
     ciphertext_and_tag: &[u8],
     out: &mut [MaybeUninit<u8>],
 ) -> Result<usize, Error> {
+    let (ct, tag, dst) = open_parts(ciphertext_and_tag, out)?;
+    let pt_len = ct.len();
+    let dst_init = dst.write_copy_of_slice(ct);
+    aead_open_in_place(key, nonce, aad, dst_init, &tag)?;
+    Ok(pt_len)
+}
+
+/// Checks the lengths for sealing `plaintext` into `out` and splits
+/// `out` into the ciphertext and tag destinations, returning the total.
+fn seal_parts<'o, T>(
+    plaintext: &[u8],
+    out: &'o mut [T],
+) -> Result<(&'o mut [T], &'o mut [T], usize), Error> {
+    (plaintext.len() <= AEAD_MAX_PLAINTEXT_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let total =
+        plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let Some(dst) = out.get_mut(..total) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    let Some((ct_dst, tag_dst)) = dst.split_at_mut_checked(plaintext.len()) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    Ok((ct_dst, tag_dst, total))
+}
+
+/// Ciphertext, tag and plaintext destination of an AEAD open.
+type OpenParts<'c, 'o, T> = (&'c [u8], [u8; AEAD_TAG_LEN], &'o mut [T]);
+
+/// Checks the lengths for opening `ciphertext_and_tag` into `out`,
+/// returning the ciphertext, the tag and the plaintext destination.
+fn open_parts<'c, 'o, T>(
+    ciphertext_and_tag: &'c [u8],
+    out: &'o mut [T],
+) -> Result<OpenParts<'c, 'o, T>, Error> {
     let pt_len = ciphertext_and_tag
         .len()
         .checked_sub(AEAD_TAG_LEN)
@@ -912,9 +919,7 @@ pub(crate) fn aead_open_uninit(
     let Some(dst) = out.get_mut(..pt_len) else {
         return Err(Error::new(ErrorKind::InvalidInput));
     };
-    let dst_init = dst.write_copy_of_slice(ct);
-    aead_open_in_place(key, nonce, aad, dst_init, &tag)?;
-    Ok(pt_len)
+    Ok((ct, tag, dst))
 }
 
 fn aead_seal_in_place(

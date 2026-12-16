@@ -49,7 +49,7 @@ async-io = ["dep:async-io"]
 # QUIC adapter and TLS provider: the system OpenSSL on Linux and
 # FreeBSD, CNG on Windows, and a CryptoKit shim, Security.framework (RSA)
 # and CommonCrypto (one AES block) on macOS, which needs `xcrun swiftc` and a deployment
-# target of 10.15 or later (docs/roadmap/protocol-dispatch.md).
+# target of 10.15 or later (docs/quic.md).
 quic = ["dep:rustls-platform-verifier", "dep:quinn-proto", "dep:rustls", "dep:rustls-openssl", "dep:openssl", "dep:subtle", "dep:bytes", "dep:zeroize", "zeroize/alloc", "windows-sys/Win32_Security_Cryptography", "dep:security-framework-sys", "dep:core-foundation-sys", "dep:pkcs8", "dep:sec1"]
 
 # docs.rs builds one page per target with a driver.

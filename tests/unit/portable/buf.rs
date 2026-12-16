@@ -137,6 +137,10 @@ unsafe impl OpaqueSource for Empty {
     fn capacity(&self) -> usize {
         0
     }
+
+    fn initially_initialized(&self) -> usize {
+        0
+    }
 }
 
 // SAFETY: zero bytes are trivially mapped, initialised and exclusive.

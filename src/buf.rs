@@ -123,16 +123,16 @@ pub unsafe trait OpaqueSource {
     fn capacity(&self) -> usize;
 
     /// Number of leading bytes guaranteed to be initialized when wrapped in a
-    /// fresh [`IoBuf`].
+    /// fresh [`IoBuf`], which bounds [`IoBuf::set_len`].
     ///
-    /// Defaults to `0` so custom sources never accidentally expose
-    /// uninitialized bytes. Sources whose backing starts initialized (such as
-    /// [`SlabSlice`], [`VmSlice`](crate::vm::VmSlice), zeroed [`Heap`], or
-    /// already-populated external memory) override this to return their
-    /// initialized prefix length (at most [`capacity`](Self::capacity)).
-    fn initially_initialized(&self) -> usize {
-        0
-    }
+    /// Required, so no implementor exposes uninitialized bytes or loses
+    /// `set_len` by default. A [`MemorySource`] returns its initialized
+    /// prefix: `0` for fresh allocations, `capacity` for zeroed or
+    /// populated memory ([`SlabSlice`], [`VmSlice`](crate::vm::VmSlice),
+    /// zeroed [`Heap`]). Memory the CPU never reads through the buffer
+    /// (device memory, file ranges, handles) returns
+    /// [`capacity`](Self::capacity).
+    fn initially_initialized(&self) -> usize;
 }
 
 /// Memory the kernel may transfer into or out of through an address: what

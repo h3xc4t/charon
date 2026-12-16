@@ -105,6 +105,10 @@ fn sends_a_typed_handle_range_with_caller_framing() {
         fn capacity(&self) -> usize {
             4
         }
+
+        fn initially_initialized(&self) -> usize {
+            4
+        }
     }
 
     // SAFETY: the source owns the file, which covers bytes 2 through 5.
