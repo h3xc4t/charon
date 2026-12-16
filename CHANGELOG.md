@@ -16,10 +16,15 @@ pushed (docs/releasing.md).
 - The engine: a completion-based syscall router with typestated buffers,
   one completion per accepted operation, cancellation, staged and linked
   submission, registered descriptors, and a `Future` layer.
-- Drivers: io_uring and epoll on Linux, kqueue on macOS and FreeBSD
-  (DragonFly compiles it but is not checked), I/O completion ports on Windows, a blocking pool of scoped
-  threads, and `Inline` for proven never-blocking devices. Only the Linux
-  drivers are tested; kqueue and IOCP are type-checked.
+- Drivers: io_uring and epoll on Linux, kqueue on macOS, FreeBSD, NetBSD,
+  OpenBSD and DragonFly, I/O completion ports on Windows, a blocking pool of
+  scoped threads, and `Inline` for proven never-blocking devices. Each runs
+  its suite natively (docs/native-runs.md). illumos and Solaris build the
+  pool-only engine.
+- Kernel AIO secondaries for registered files: `LinuxLibaio` for `O_DIRECT`
+  files, `BsdKernelAio` on FreeBSD (`SIGEV_KEVENT`) and on NetBSD through a
+  signal claimed with `ProcessControlBlock::claim_aio_signal`, and
+  `DarwinPosixAio` on macOS 26 and later.
 - Operations for files, sockets, memory (slabs, reservations, mappings),
   signals, timers, name lookups and `Transfer` between endpoints; the
   per-backend coverage is in docs/coverage.md.
@@ -53,6 +58,7 @@ pushed (docs/releasing.md).
   `F_NOCACHE`, `FILE_FLAG_NO_BUFFERING`), registration alignment probes
   (`Engine::direct_align`), strict cached/direct mutual exclusion, and
   `io_uring` fixed-slab lowering.
+  OpenBSD, illumos and Solaris refuse `CacheMode::Direct`.
 - Vectored I/O (`Readv`, `Writev`, `ReadvFixed`, `WritevFixed`,
   `ReadvDirect`, `WritevDirect`), multi-slab buffer-set registration
   (`Includes`, `Engine::register_slab` over `SlabSlice` buffer sets), and
@@ -78,7 +84,7 @@ pushed (docs/releasing.md).
   `uring_cmd` for `SyscallOp::RawUringCmd` (`IORING_OP_URING_CMD`,
   io_uring only), whose buffer the engine holds until the terminal
   completion.
-- Kani proofs of the bookkeeping (61 harnesses), Miri for code without
+- Kani proofs of the bookkeeping (99 harnesses), Miri for code without
   system calls, and loom models of the console signal state.
 - Style: allow and adopt stable `if let` match guards (`Rust >= 1.95`)
   across `AGENTS.md`, `docs/rust-guidelines.md`, and `src/`.
