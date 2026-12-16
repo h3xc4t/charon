@@ -3,9 +3,11 @@
 //! and the standard library's lock in every build, `loom`'s under
 //! `--cfg loom`, which replace them to explore every interleaving.
 
+#[cfg(all(not(loom), any(windows, test, kani)))]
+pub(crate) use portable_atomic::AtomicUsize;
 #[cfg(not(loom))]
-pub(crate) use portable_atomic::{AtomicU32, AtomicUsize, Ordering};
-#[cfg(not(loom))]
+pub(crate) use portable_atomic::{AtomicU32, Ordering};
+#[cfg(all(not(loom), any(windows, test, kani)))]
 pub(crate) use std::sync::RwLock;
 
 #[cfg(loom)]

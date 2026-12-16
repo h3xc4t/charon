@@ -21,30 +21,60 @@ family/type pair is valid, so no compile-time pairing is needed yet.
 Windows `AF_UNIX` and all other families and socket types below are
 planned.
 
-`SendMsg` sends one IPv4 or IPv6 UDP datagram through Linux io_uring,
-Linux epoll, FreeBSD kqueue, macOS kqueue on a macOS 11 or newer
-deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
+`SendMsg` sends one IPv4 or IPv6 UDP datagram, or one batch split by
+`SendSegmentation::Offload` ([options](options.md#tier-1-most-systems)), through Linux io_uring,
+Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue on a macOS
+11 or newer deployment, or Windows IOCP. It accepts up to `MAX_IOV` payload segments,
 an explicit destination or connected peer, and optional source address
 and interface packet info. An empty list
 sends a zero-byte datagram. The engine checks socket family, type and
 protocol before submission, and returns source buffers unchanged at
-completion. FreeBSD IPv4 accepts an explicit source address only on a
-wildcard-bound socket and refuses an interface selection before sending.
+completion. FreeBSD, NetBSD and OpenBSD IPv4 send the source with
+`IP_SENDSRCADDR`: it applies only on a wildcard-bound socket, and an
+interface selection is refused before sending. NetBSD has no
+`SO_PROTOCOL` and rustix reads it on neither, so there any internet
+datagram socket counts as UDP, the only datagram protocol both kernels
+offer in those families.
 Windows requires a registered overlapped UDP socket.
 
-`RecvMsg` receives one IPv4 or IPv6 UDP datagram through Linux io_uring,
-Linux epoll, FreeBSD kqueue, macOS kqueue or Windows IOCP. It returns
+`NetOp::lower` preserves stream byte counts and datagram boundaries in
+the engine's ordinary completions. It also accepts registered listeners
+for `Accept` and IP peers for `Connect`. Use the lowered operation
+directly or add it to an operation graph. A requested UDP offload keeps
+its native-only contract.
+
+`RecvMsg` receives one IPv4 or IPv6 UDP datagram, or one coalesced batch
+(below), through Linux io_uring,
+Linux epoll, FreeBSD, NetBSD or OpenBSD kqueue, macOS kqueue or Windows
+IOCP. It returns
 the source address, the copied bytes across the supplied writable
 segments, and a payload-truncation flag. Select
 `ReceiveControl::PacketInfo` to collect destination and interface info.
-The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD) for IPv4 or
-`IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on Windows) for IPv6. FreeBSD IPv4
-reports the destination only. Windows requires a registered overlapped
+The caller enables `IP_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD, NetBSD and
+OpenBSD) for IPv4 or `IPV6_RECVPKTINFO` (`IPV6_PKTINFO` on Windows) for
+IPv6, or sets the `PKTINFO` setup flag. FreeBSD, NetBSD and OpenBSD IPv4
+report the destination only. Native NetBSD 11.1 and OpenBSD 8.0 snapshot
+runs pass the datagram message tests. Windows requires a registered overlapped
 UDP socket.
 Control truncation is independent of payload truncation. The bounded
-control buffer can hold one packet-info record. Other controls may fill
-it and cause truncation. The engine rejects Unix datagram sockets
-before reading, so it cannot install queued descriptor rights.
+control buffer holds one packet-info record and, on Linux and Windows,
+one segment-size record. Other controls may fill it and cause truncation.
+The engine rejects Unix datagram sockets before reading, so it cannot
+install queued descriptor rights.
+
+With receive coalescing enabled (`SocketFlags::UDP_GRO` or
+`ConnectFlags::UDP_GRO`: `UDP_GRO` on Linux, `UDP_RECV_MAX_COALESCED_SIZE`
+on Windows), one completion can carry several datagrams of one flow.
+`ReceivedMessage::segments` reports `Single`, `Coalesced(size)` from the
+`UDP_GRO` or `UDP_COALESCED_INFO` record, or `Unknown` when truncated or
+malformed control data may have dropped that record. Linux and Windows
+always supply the control buffer, whatever `ReceiveControl` says, so the
+size is not lost. `ReceivedMessage::datagrams` splits the received bytes
+into datagram ranges, including one empty range for an empty datagram.
+A coalesced receive larger than the buffers sets `payload_truncated`: the
+last range is cut short and later datagrams are discarded, as one
+terminal outcome. Size the buffers for the coalescing limit to avoid it.
+Other systems never coalesce and report `Single`.
 
 `SendMsgZeroCopy` uses Linux io_uring's `SENDMSG_ZC` opcode and returns
 the payload segments after the release notification. The kernel can
@@ -226,6 +256,18 @@ process after an interrupted transfer.
     `u64` values for caller framing. Windows uses
     `SyscallOp::send_handle_range_to_process` with the explicit process
     handle. The peer must validate the extent before mapping.
+  - On UDP `RecvMsg` control truncation (`MSG_CTRUNC`), Linux shortens
+    `cmsg_len` to the bytes written while Darwin keeps the full length (which
+    can exceed `msg_controllen`), and Windows `WSARecvMsg` completes with
+    `ERROR_MORE_DATA` while reporting the required control size; Charon
+    always bounds decoding by the supplied control capacity, publishes packet
+    info only from complete records, and preserves the copied payload with
+    independent payload/control truncation flags.
+  - On Windows `SendHandles`/`RecvHandles`, the sender verifies the peer PID
+    via `SIO_AF_UNIX_GETPEERPID` (zero-initialized `ULONG` output) before
+    duplicating, and refuses handles still associated with an IOCP (detach
+    first via `Engine::detach`, since a receiver's `CreateIoCompletionPort`
+    fails with `ERROR_INVALID_PARAMETER` on an already-associated handle).
   - `RecvHandles` places adopted `OwnedDescriptor`s into a reusable,
     preallocated `HandleBuf` (sized like `AddrBuf`, with no per-operation
     heap allocation). To view a received memory handle's bytes, the

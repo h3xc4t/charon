@@ -23,6 +23,18 @@ fn uring_commands_reach_the_driver() {
         let done = only(engine);
         assert_eq!(done.outcome, TerminalOutcome::Completed(4));
         core::assert_matches!(done.done, Done::RawUringCmd(Some(ref buf)) if buf.as_slice() == b"obol");
+        // An uninitialised tail would reach the driver: refused intact.
+        let mut partial = IoBuf::new(Heap::new(8));
+        partial.fill_from(b"obol");
+        // SAFETY: as above.
+        let cmd = unsafe { hazmat::uring_cmd(SIOCINQ, [0; 16]) };
+        let op = SyscallOp::RawUringCmd { target: socket.as_fd().into(), cmd, buf: Some(partial) };
+        let rejected = engine.submit(op).expect_err("partly initialised");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        core::assert_matches!(
+            rejected.op,
+            SyscallOp::RawUringCmd { buf: Some(ref buf), .. } if buf.as_slice() == b"obol"
+        );
     });
     each(&[EPOLL, POOL], |engine| {
         assert!(!engine.supports(SyscallOpKind::RawUringCmd));
@@ -52,7 +64,7 @@ fn uring_mixed_width_commands_keep_their_own_completions() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         socket.send_to(b"styx", socket.local_addr().expect("address")).expect("send");
         let id = engine.register(socket).expect("register");
-        let supports_wide = matches!(&engine.primary, Primary::Uring(driver) if driver.wide_commands());
+        let supports_wide = matches!(engine.drivers.primary(), Primary::Uring(driver) if driver.wide_commands());
         // Repeatedly mix widths so an extended entry needs padding at ring wrap.
         for turn in 0..12 {
             // SAFETY: SOCKET_URING_OP_SIOCINQ names no memory.

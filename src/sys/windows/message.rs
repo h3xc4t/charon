@@ -9,16 +9,18 @@ use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, CMSGHDR, IN_PKTINFO, IN6_PKTINFO, IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6,
     IPPROTO_UDP, IPV6_PKTINFO, LPFN_WSARECVMSG, LPFN_WSASENDMSG, MSG_CTRUNC, MSG_TRUNC, SOCK_DGRAM,
-    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, WSA_IO_PENDING, WSABUF, WSAGetLastError,
-    WSAID_WSARECVMSG, WSAID_WSASENDMSG, WSAMSG,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, UDP_COALESCED_INFO, UDP_SEND_MSG_SIZE,
+    WSA_IO_PENDING, WSABUF, WSAGetLastError, WSAID_WSARECVMSG, WSAID_WSASENDMSG, WSAMSG,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::error::{Error, ErrorKind};
 use crate::net::{
-    ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, SendPacketInfo,
+    ReceiveControl, ReceivedControl, ReceivedMessage, ReceivedPacketInfo, ReceivedSegments,
+    SendPacketInfo, SendSegmentation,
 };
 use crate::op::{MAX_IOV, SocketDomain};
+use crate::sys::control::Record;
 use crate::sys::{RawBufs, RecvMsg, SendMsg};
 
 const HEADER: usize = size_of::<CMSGHDR>();
@@ -29,6 +31,14 @@ const V4_ADDRESS_END: usize = HEADER + 4;
 const V6_ADDRESS_END: usize = HEADER + 16;
 const V4_SPACE: usize = V4_LEN.next_multiple_of(ALIGN);
 const V6_SPACE: usize = V6_LEN.next_multiple_of(ALIGN);
+/// `UDP_COALESCED_INFO` and `UDP_SEND_MSG_SIZE` records carry a `DWORD`
+/// segment size.
+const SEGMENT_LEN: usize = HEADER + size_of::<u32>();
+const SEGMENT_SPACE: usize = SEGMENT_LEN.next_multiple_of(ALIGN);
+/// Packet info and the segment size: every receive supplies it, so the
+/// segment size of a coalesced receive is never lost. A send writes the
+/// same two records.
+const CONTROL_SPACE: usize = V6_SPACE + SEGMENT_SPACE;
 const LEVEL: usize = offset_of!(CMSGHDR, cmsg_level);
 const KIND: usize = offset_of!(CMSGHDR, cmsg_type);
 const I32_BYTES: usize = size_of::<i32>();
@@ -36,12 +46,12 @@ const I32_BYTES: usize = size_of::<i32>();
 #[repr(C)]
 struct Control {
     alignment: [usize; 0],
-    bytes: [u8; V6_SPACE],
+    bytes: [u8; CONTROL_SPACE],
 }
 
 impl Default for Control {
     fn default() -> Self {
-        Self { alignment: [], bytes: [0; V6_SPACE] }
+        Self { alignment: [], bytes: [0; CONTROL_SPACE] }
     }
 }
 
@@ -54,7 +64,20 @@ const _: () = {
 };
 
 impl Control {
-    fn packet_info(&mut self, info: SendPacketInfo) -> u32 {
+    /// Writes a send's records and returns the bytes they occupy.
+    /// `CONTROL_SPACE` holds both records, so `None` is unreachable.
+    fn send(&mut self, message: &SendMsg) -> Option<usize> {
+        let used = message.packet_info.map_or(0, |info| self.packet_info(info));
+        let SendSegmentation::Offload(size) = message.segmentation else {
+            return Some(used);
+        };
+        let (head, data) = self.bytes.get_mut(used..)?.split_first_chunk_mut::<HEADER>()?;
+        data.first_chunk_mut::<4>()?.copy_from_slice(&u32::from(size.get()).to_ne_bytes());
+        header(head, SEGMENT_LEN, IPPROTO_UDP, UDP_SEND_MSG_SIZE);
+        used.checked_add(SEGMENT_SPACE)
+    }
+
+    fn packet_info(&mut self, info: SendPacketInfo) -> usize {
         let index = info.interface.map_or(0, NonZeroU32::get).to_ne_bytes();
         let (level, kind, len, space) = match info.source {
             IpAddr::V4(source) => {
@@ -68,36 +91,47 @@ impl Control {
                 (IPPROTO_IPV6, IPV6_PKTINFO, V6_LEN, V6_SPACE)
             }
         };
-        self.bytes[..LEVEL].copy_from_slice(&len.to_ne_bytes());
-        self.bytes[LEVEL..KIND].copy_from_slice(&level.to_ne_bytes());
-        self.bytes[KIND..HEADER].copy_from_slice(&kind.to_ne_bytes());
-        u32::try_from(space).unwrap_or(u32::MAX)
+        if let Some(head) = self.bytes.first_chunk_mut() {
+            header(head, len, level, kind);
+        }
+        space
     }
 
-    fn received(&self, reported: u32, truncated: bool) -> ReceivedControl {
+    fn received(&self, reported: u32, truncated: bool) -> (ReceivedControl, ReceivedSegments) {
         let reported = crate::num::usize_from(reported);
-        if reported > V6_SPACE && !truncated {
-            return ReceivedControl::Malformed;
+        if reported > CONTROL_SPACE && !truncated {
+            return (ReceivedControl::Malformed, ReceivedSegments::Unknown);
         }
         crate::sys::control::decode(
             self.bytes.get(..reported).unwrap_or(&self.bytes),
             truncated,
+            true,
             record,
         )
     }
 }
 
-fn record(bytes: &[u8]) -> Option<(usize, Option<ReceivedPacketInfo>)> {
+/// Writes a record header at the start of `record`.
+fn header(record: &mut [u8; HEADER], len: usize, level: i32, kind: i32) {
+    record[..LEVEL].copy_from_slice(&len.to_ne_bytes());
+    record[LEVEL..KIND].copy_from_slice(&level.to_ne_bytes());
+    record[KIND..HEADER].copy_from_slice(&kind.to_ne_bytes());
+}
+
+fn record(bytes: &[u8]) -> Option<(usize, Record)> {
     let len = usize::from_ne_bytes(*bytes.first_chunk()?);
     let (data, next) = crate::sys::control::extent(bytes, HEADER, len, ALIGN)?;
     let level = i32::from_ne_bytes(*bytes.get(LEVEL..)?.first_chunk::<I32_BYTES>()?);
     let kind = i32::from_ne_bytes(*bytes.get(KIND..)?.first_chunk::<I32_BYTES>()?);
-    let info = match (level, kind) {
-        (IPPROTO_IP, IP_PKTINFO) => Some(packet_info::<4>(data)?),
-        (IPPROTO_IPV6, IPV6_PKTINFO) => Some(packet_info::<16>(data)?),
-        _ => None,
+    let found = match (level, kind) {
+        (IPPROTO_IP, IP_PKTINFO) => Record::PacketInfo(packet_info::<4>(data)?),
+        (IPPROTO_IPV6, IPV6_PKTINFO) => Record::PacketInfo(packet_info::<16>(data)?),
+        (IPPROTO_UDP, kind) if kind.cast_unsigned() == UDP_COALESCED_INFO => {
+            crate::sys::control::segment(data)?
+        }
+        _ => Record::Other,
     };
-    Some((next, info))
+    Some((next, found))
 }
 
 fn packet_info<const N: usize>(data: &[u8]) -> Option<ReceivedPacketInfo>
@@ -143,13 +177,22 @@ pub(crate) enum Operation<'a> {
 
 impl Operation<'_> {
     /// Check family agreement before Winsock can modify the socket.
-    pub(crate) fn check(&self, domain: SocketDomain) -> Result<(), Error> {
+    pub(crate) fn check(
+        &self,
+        socket: BorrowedHandle<'_>,
+        domain: SocketDomain,
+    ) -> Result<(), Error> {
         let Self::Send(message) = self else { return Ok(()) };
         let v4 = domain == SocketDomain::Ipv4;
         if message.destination.is_some_and(|address| address.is_ipv4() != v4)
             || message.packet_info.is_some_and(|info| info.source.is_ipv4() != v4)
         {
             return Err(Error::new(ErrorKind::InvalidInput));
+        }
+        // Probe by attempt: a Winsock without send offload has no such option.
+        if let SendSegmentation::Offload(_) = message.segmentation {
+            super::socket_option(socket, IPPROTO_UDP, UDP_SEND_MSG_SIZE)
+                .map_err(|error| Error::with_os_code(ErrorKind::Unsupported, error.os_code()))?;
         }
         Ok(())
     }
@@ -206,10 +249,13 @@ unsafe fn send(
             room.address = raw;
             ((&raw mut room.address).cast(), len)
         });
-    let control = message.packet_info.map_or_else(WSABUF::default, |info| WSABUF {
-        len: room.control.packet_info(info),
-        buf: (&raw mut room.control).cast(),
-    });
+    let control = match room.control.send(message).ok_or(Error::new(ErrorKind::Other))? {
+        0 => WSABUF::default(),
+        len => WSABUF {
+            len: u32::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+            buf: (&raw mut room.control).cast(),
+        },
+    };
     room.header.name = name;
     room.header.namelen = namelen;
     room.header.Control = control;
@@ -241,12 +287,10 @@ unsafe fn receive(
     room.wants_control = message.control == ReceiveControl::PacketInfo;
     room.header.name = (&raw mut room.address).cast();
     room.header.namelen = i32::try_from(size_of::<SOCKADDR_INET>()).unwrap_or(i32::MAX);
-    if room.wants_control {
-        room.header.Control = WSABUF {
-            len: u32::try_from(V6_SPACE).unwrap_or(u32::MAX),
-            buf: room.control.bytes.as_mut_ptr(),
-        };
-    }
+    room.header.Control = WSABUF {
+        len: u32::try_from(CONTROL_SPACE).unwrap_or(u32::MAX),
+        buf: room.control.bytes.as_mut_ptr(),
+    };
     // SAFETY: the driver retains the receive buffers and associated socket
     // until this entry's terminal completion packet.
     let result = unsafe {
@@ -278,17 +322,15 @@ impl Room {
         {
             return Err(Error::from_win32(error));
         }
-        let control = if self.wants_control {
-            self.control.received(self.header.Control.len, control_truncated)
-        } else {
-            ReceivedControl::NotRequested
-        };
+        let (decoded, segments) = self.control.received(self.header.Control.len, control_truncated);
+        let control = if self.wants_control { decoded } else { ReceivedControl::NotRequested };
         Ok((
             bytes.min(self.receive_capacity),
             ReceivedMessage {
                 source: source(self.address, self.header.namelen),
                 payload_truncated,
                 control,
+                segments,
             },
         ))
     }

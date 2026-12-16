@@ -185,15 +185,26 @@ pub const fn native(backend: Backend, os: Os) -> KindSet {
 }
 
 /// The kinds `backend`'s driver itself runs when built for `os`.
+#[expect(clippy::too_many_lines, reason = "exhaustive backend/OS coverage table")]
 pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
     use SyscallOpKind as K;
     match (backend, os) {
         (Backend::Inline, _) => {
-            let set = KindSet::of(&[K::Read, K::Write, K::MemCopy, K::Timeout]);
+            let set = KindSet::of(&[
+                K::Read,
+                K::Write,
+                K::MemCopy,
+                K::AeadEncrypt,
+                K::AeadDecrypt,
+                K::Hash,
+                K::Timeout,
+            ]);
             // A socket, `bind` and `listen` on IP sockets (and on Unix a
             // socket with a setup, Unix-domain sockets, and `fcntl(2)`
             // commands that cannot wait).
             let set = set.union(KindSet::of(&[K::Socket, K::Bind, K::Listen]));
+            let typed = matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows);
+            let set = if typed { set.union(KindSet::of(&[K::SetOption])) } else { set };
             if os.is_unix() { set.union(KindSet::of(&[K::RawFcntl])) } else { set }
         }
         (Backend::LinuxIoUring, Os::Linux) => KindSet::of(&[
@@ -244,6 +255,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvHandles,
             K::SignalWait,
         ])),
+        (Backend::LinuxLibaio, Os::Linux) => {
+            KindSet::of(&[K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        }
         // FreeBSD supplies the datagram and vnode routes.
         // The driver gates them on other BSD targets.
         (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
@@ -255,6 +269,17 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SignalWait,
             K::WatchVnode,
         ])),
+        // FreeBSD and macOS 26 and later: positioned transfers and `fsync`
+        // on registered regular files. Other BSD and Apple builds have no
+        // driver, and older macOS fails its probe.
+        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::FsSync,
+            K::AsyncCancel,
+        ]),
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -287,7 +312,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::AsyncCancel,
         ]),
         // Rayon's threads exist on every system (`rayon` feature).
-        (Backend::CpuBound, _) => KindSet::of(&[K::MemCopy]),
+        (Backend::CpuBound, _) => {
+            KindSet::of(&[K::MemCopy, K::AeadEncrypt, K::AeadDecrypt, K::Hash])
+        }
         (Backend::BlockingPool, _) => lowered_pool(os),
         _ => KindSet::EMPTY,
     }
@@ -304,15 +331,20 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::WritevDirect,
         K::FsSync,
         K::MemCopy,
+        K::AeadEncrypt,
+        K::AeadDecrypt,
+        K::Hash,
         K::AsyncCancel,
     ]);
-    // Commits that fail up front: populated on Linux, charged on
-    // Windows. Decommits that free the pages.
+    // Default commits and decommits on the blocking pool.
     if matches!(os, Os::Linux | Os::Windows) {
         set = set.union(KindSet::of(&[K::VmCommit, K::VmDecommit]));
     }
     if matches!(os, Os::Linux | Os::Apple | Os::Bsd) {
-        set = set.union(KindSet::of(&[K::Statx, K::MemAdvise]));
+        set = set.union(KindSet::of(&[K::Statx]));
+    }
+    if matches!(os, Os::Linux | Os::Apple | Os::Bsd | Os::Windows) {
+        set = set.union(KindSet::of(&[K::MemAdvise]));
     }
     if matches!(os, Os::Linux) {
         set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
@@ -362,9 +394,12 @@ const READINESS: KindSet = KindSet::of(&[
 pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_IO_URING)
     .union(BackendMask::LINUX_EPOLL)
+    .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::DARWIN_KQUEUE)
+    .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)
+    .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 
@@ -397,8 +432,14 @@ const fn refused_by_default(kind: SyscallOpKind, backend: Backend, os: Os) -> bo
         (SyscallOpKind::SignalWait | SyscallOpKind::RecvHandles, Backend::DarwinKqueue)
             | (SyscallOpKind::ResolveDns | SyscallOpKind::RawIoctl, Backend::BlockingPool)
     ) || matches!((kind, backend, os), (SyscallOpKind::RawIoctl, Backend::WinIocp, Os::Windows))
-        || (matches!((kind, backend), (SyscallOpKind::VmCommit, Backend::BlockingPool))
-            && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::VmCommit | SyscallOpKind::VmDecommit, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
+        || (matches!(
+            (kind, backend),
+            (SyscallOpKind::MemMap | SyscallOpKind::MemUnmap, Backend::BlockingPool)
+        ) && matches!(os, Os::Apple | Os::Bsd))
         || matches!((kind, backend, os), (SyscallOpKind::Fallocate, Backend::BlockingPool, Os::Bsd))
 }
 
@@ -475,6 +516,9 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::ResolveDns | K::VmCommit, B::BlockingPool) if os.is_unix() => {
             Some(built(OptInTier::T1))
         }
+        (K::VmDecommit, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         // Q9 and Q10: FreeBSD can modify a file before hitting a limit (P10).
         (K::OpenAt | K::Fallocate, B::BlockingPool) if matches!(os, Os::Bsd) => {
             Some(built(OptInTier::T1))
@@ -505,6 +549,14 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         // (`vm::Vouch`, T2): built on Linux, where the pool
         // maps, planned elsewhere; granules poisoned at the map-count
         // limit where the reservation cannot be named (Q7: T1, P10), built.
+        // A CPU-visible view wired with `mlock(2)` on the caller's word
+        // (T2), planned.
+        (K::MemMap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(planned(OptInTier::T2))
+        }
+        (K::MemUnmap, B::BlockingPool) if matches!(os, Os::Apple | Os::Bsd) => {
+            Some(built(OptInTier::T1))
+        }
         (K::MemMap, B::BlockingPool) if matches!(os, Os::Linux) => Some(built(OptInTier::T2)),
         // An `fcntl(2)` command from the table whose argument memory the
         // caller keeps valid (`FcntlCall::pointer`, T2); on the pool, one
@@ -520,6 +572,11 @@ const fn opt_in(kind: SyscallOpKind, backend: Backend, os: Os) -> Option<OptIn> 
         (K::RawUringCmd, B::LinuxIoUring) => Some(built(OptInTier::T3)),
         // `DontNeed` beyond the buffer or on a pinned slab (T2); other
         // advice beyond the buffer, or on part of a huge page, is T1.
+        // Windows has no T2 case: `DontNeed` through `DiscardVirtualMemory`
+        // and `Populate*` through `PrefetchVirtualMemory` are T1.
+        (K::MemAdvise, B::BlockingPool) if matches!(os, Os::Windows) => {
+            Some(planned(OptInTier::T1))
+        }
         (K::MemAdvise, B::LinuxIoUring | B::BlockingPool) | (K::MemMap, B::BlockingPool) => {
             Some(planned(OptInTier::T2))
         }

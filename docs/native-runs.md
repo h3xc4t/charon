@@ -69,6 +69,64 @@ with Bash. Add the prefix's `bin` to `PATH` and confirm `rustc -vV`
 reports a FreeBSD host.
 [Official Rust distributions](https://static.rust-lang.org/dist/channel-rust-1.100.0.toml)
 
+## NetBSD VM
+
+Needs `qemu-system-x86_64` with KVM and an SSH client. Keep the VM outside
+the repository.
+
+1. Download `NetBSD-<version>-amd64-live.img.gz` and its `SHA512` from
+   `https://cdn.netbsd.org/pub/NetBSD/images/<version>/`, verify it,
+   convert it to qcow2 and grow it by 2 GiB; the root file system grows to
+   fill the disk on first boot. Add an empty 40 GiB qcow2 work disk.
+2. Boot with both disks on virtio, user networking forwarding a local
+   port to 22, and the serial port on a Unix socket. The boot menu shows on
+   VGA: choose "Drop to boot prompt", type `consdev com0`, then `boot` on
+   the serial console. Log in as root (no password on the live image).
+3. Install an SSH key for root; `sshd` already runs. Partition the work
+   disk (`gpt create ld1`, `gpt add -t ffs ld1`), `newfs -O2` its wedge and
+   mount it with `log` at `/work`.
+4. Install Rust with `rustup-init` for `x86_64-unknown-netbsd`, fetched
+   with `ftp`, into `/work` (`RUSTUP_HOME`, `CARGO_HOME`,
+   `CARGO_TARGET_DIR`), at the MSRV.
+5. Copy the tracked tree (`git ls-files -z | tar --null -T - -cz`) and run
+   `cargo test --locked` and `cargo test --locked --release`. The engine
+   tests run each case on kqueue with the pool and on pool-only.
+
+## OpenBSD VM
+
+OpenBSD packages Rust below the MSRV (1.99.1 in snapshots), so this run
+checks the code, not the declared `rust-version`.
+
+1. Download `install<NN>.img` and `SHA256` from
+   `https://cdn.openbsd.org/pub/OpenBSD/snapshots/amd64/`, verify it, and
+   boot it beside an empty 60 GiB qcow2 root disk with the serial port on
+   a Unix socket. At the `boot>` prompt type `set tty com0`, then `boot`.
+2. Install to the qcow2 disk with the auto layout, sets from the install
+   image, `sshd` on and root login allowed. Boot the installed system and
+   add an SSH key for root over the serial console.
+3. `pkg_add rust git`, copy the tracked tree to `/home` (the largest
+   partition) and run `cargo test --locked --ignore-rust-version` in both
+   profiles with `CARGO_HOME` and `TMPDIR` under `/home`.
+
+## DragonFly BSD VM
+
+DragonFly packages Rust 1.98.1, which lacks the stable
+`box_vec_non_null` API; the run enables it with `RUSTC_BOOTSTRAP=1` and a
+`RUSTC_WRAPPER` that adds `-Zcrate-attr=feature(box_vec_non_null)` to
+charon's own crates only. It checks the code, not the MSRV.
+
+1. Download `dfly-x86_64-<version>_REL.img.bz2`, check it against
+   `md5.txt`, and boot it (snapshot) beside an empty qcow2 work disk.
+2. Log in as root on the VGA console, run `dhclient vtnet0`, add an SSH
+   key and start `sshd`. The live root shell is `csh`; wrap commands in
+   `sh -c`.
+3. `newfs_hammer2 -L WORK` the work disk, mount it at `/work`, copy
+   `/usr/local` there and null-mount it back, then
+   `pkg install rust git openssl` and `pkg upgrade -f curl libssh2`.
+4. Copy the tracked tree and run `cargo test --locked
+   --ignore-rust-version` in both profiles with `CARGO_HOME` and `TMPDIR`
+   under `/work`.
+
 ## macOS
 
 Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
@@ -77,11 +135,30 @@ check revocation, arm an `ATTRIB` watch on a file in a disposable APFS
 disk image and force-detach that image after the watch is accepted. The
 watch should complete once with `REVOKE`.
 
+## Windows
+
+Run on Windows with writable NTFS and FAT scratch directories for buffered
+device control (`FSCTL_GET_COMPRESSION`), setting `CHARON_TEST_NTFS_DIR` and
+`CHARON_TEST_NO_COMPRESSION_DIR`, in both debug and release:
+
+```powershell
+$cfg = "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+cargo --config $cfg test --locked --test windows_device_control
+cargo --config $cfg test --locked --test windows_device_control -- --ignored
+cargo --config $cfg test --locked --lib buffered_control_pending_slot
+```
+
 ## Recorded runs
 
 | Rust source commit | Kernel and architecture | Filesystems | Results |
 | --- | --- | --- | --- |
+| `39a62e0` (#51), `706e85e` (#52) | macOS 27.3 (26C62), arm64, Rust 1.100.1 | APFS | Both commits passed 463 library, 12 integration, and 81 doc tests plus the standalone binaries in each profile. All seven AIO tests at #51 passed 20 runs per profile with the backend active. |
 | `9a829bc` | macOS 27.2.1 (26B131), arm64, Rust 1.100.0 | APFS | Debug and release each passed 353 library, 12 integration and 77 doc tests plus the standalone binaries. Focused raw-control and hazmat tests passed in both profiles. APFS forced-detach delivered `REVOKE` to the engine. |
 | `9a829bc` | FreeBSD 15.1-RELEASE-p7, arm64 (Lima/VZ), Rust 1.100.0, ZFS 2.4.2 | UFS, ZFS | Each filesystem passed 359 library, 12 integration and 77 doc tests, the standalone binaries, and focused hazmat tests in both profiles. Native Clippy passed. |
 | `0c40574` implementation | FreeBSD 15.1-RELEASE-p7, amd64 (KVM), ZFS 2.4.2 | UFS, ZFS | Debug and release each passed 358 library, 12 integration and 77 doc tests on both filesystems. Vnode tests passed 20 repeats on UFS. Forced unmount was probed on both filesystems. |
 | `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |
+| PR #23 / #44 baseline | Windows Server 2025 Standard Evaluation 10.0.26100 x64, Rust 1.100.0 MSVC | NTFS, FAT32 | Debug and release each passed 237 library tests (1 resolver fixture ignored), `windows_device_control`, TCP/UDP setup and IOCP baseline, and native Clippy. |
+| PR #23 / #25 baseline | Windows 11 Pro ARM64 build 26200, Rust 1.100.0 MSVC | NTFS | Debug and release each passed 237 library tests (1 storage fixture ignored), IOCP `WSASendMsg`/`WSARecvMsg`, and IOCP pair port-move/rollback tests. |
+| PR #39 head | OpenBSD 8.0 snapshot (GENERIC.MP #191), amd64 (KVM), Rust 1.99.1 with `--ignore-rust-version` | FFS | Debug and release each passed 412 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries, including the UDP message tests. |
+| PR #39 head | DragonFly 6.4.2-RELEASE, amd64 (KVM), Rust 1.98.1 with `box_vec_non_null` enabled | HAMMER2 | Debug and release each passed 417 library, 12 integration and 81 doc tests plus the standalone binaries; descriptor-limit tests skip (lowered `RLIMIT_NOFILE` is not applied). About one library run in five fails one test, a different one each time (`kqueue_file_mapping_round_trip`, `a_refused_connect_fails`, `a_cancelled_close_hands_the_descriptor_back`); each passes on rerun. |
+| PR #39 head | NetBSD 11.1 (GENERIC), amd64 (KVM), Rust 1.100.1 | FFS (WAPBL) | Debug and release each passed 418 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries. |

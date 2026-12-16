@@ -16,6 +16,8 @@ fn a_split_copy_lands_whole() {
     assert_eq!((head.len(), tail.len()), (5, len - 5));
     run_parallel(copy);
     let mut to = to;
+    // SAFETY: `run_parallel(copy)` wrote all `bytes.len()` bytes into `to`.
+    unsafe { to.assume_init_to(bytes.len()) };
     to.set_len(bytes.len());
     assert_eq!(to.as_slice(), bytes.as_slice());
 }

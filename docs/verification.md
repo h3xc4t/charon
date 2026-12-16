@@ -27,6 +27,18 @@ to private implementation details. Include doctest Markdown at its Rustdoc
 item with `#[doc = include_str!(...)]` so the example renders there and runs
 with the documented platform and error-code requirements.
 
+## Executor readiness
+
+Run `cargo test --lib --features tokio,async-io -- task_readiness_tests`
+on Linux, macOS, FreeBSD and Windows. The portable fixture exercises each
+applicable primary, slot reuse, remote wakes around registration, earlier
+deadlines, dropped futures, pool completions and coexistence with a foreign
+future. On Linux the fixture also checks io_uring wake replacement after a
+registration is dropped. On Unix, run `cargo test --lib -- readiness_delivers_a_native_pipe_completion`
+to verify native I/O wakes. On Windows, run `cargo test --lib -- readiness_registration` and
+`cargo test --lib -- registration_is_forgotten` to check recovery of a staged
+IOCP packet at release and scope teardown.
+
 ## What charon needs from it
 
 Charon's soundness rests on three kinds of claim, and each needs a
@@ -131,6 +143,9 @@ The module column names the implementation under proof. Run
 
 | Module | Harness | Property |
 |---|---|---|
+| `buf.rs` | `iobuf_new_establishes_initialized_invariant` | Wrapping any source with arbitrary `usize` capacity and `initially_initialized` establishes `0 == len <= initialized <= capacity`, clamping `initialized` to `capacity` |
+| | `iobuf_transitions_preserve_initialized_invariant` | From any valid `IoBuf` (`0 <= len <= initialized <= capacity`, unbounded `usize`), every length, initialisation, lifecycle (`submit`, `cancel`, `complete`, `complete_with_len`, `unsent`, `unread`, `reset`) and buffer-set (`widen`/`narrow`) transition preserves the invariant without overflow and never shrinks `initialized`. Negative control: omitting `initialized` advancement in `IoBuf::complete_with_len` |
+| | `iobuf_cpu_writable_ops_preserve_initialized_invariant` | For `Heap` buffers up to 4 bytes (`try_heap` and `try_heap_zeroed`), `fill_from`, `put_slice`, `zero_init` and `zero_fill` stay within allocation bounds and preserve `0 <= len <= initialized <= capacity` |
 | `cookie.rs` | `user_cookies_round_trip` | Every kind, slot and generation comes back unchanged |
 | | `user_cookies_are_injective` | Equal cookies mean equal kind, slot and generation |
 | | `internal_cookies_are_disjoint` | No internal cookie equals a user cookie |
@@ -161,15 +176,27 @@ The module column names the implementation under proof. Run
 | `slab.rs` | `granules_are_powers_of_two` | Granule sizes are non-zero powers of two |
 | | `granules_fit_the_mapping` | Every granule `take` can hand out lies inside the mapping, and no two overlap |
 | `vm.rs` | `spans_are_exactly_the_ranges_inside` | For any granule order, reservation size and range, `span` returns the range's offset and length exactly when the range lies inside the reservation (and the reservation's length fits a `usize`), and what it returns ends inside it |
-| | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts; only a map or unmap that ended unknown poisons, and a file's mapping comes only from a map (or an unmap undone) |
+| | `granules_change_only_as_allowed` | For every change, granule state and ending: a change starts only from its own state and is `Busy` exactly on a changing or taken granule, nothing starts on a poisoned one, no ending leaves a granule changing or taken, and an undone change leaves it where it starts again, a done one where its inverse starts; only an uncertain replacement poisons, and a file's mapping comes only from a map (or an unmap undone) |
 | | `granules_are_backed_only_as_their_access_allows` | For every access rule (`Backs`), caller's word (`Assurance`), starting granule, change and ending: a change `admits`, starting where `refusal` lets it, leaves a granule backed only as the rule allows, so anonymous memory never lies in a sealed file's reservation, and a file comes to lie in an anonymous one only by a map on the caller's word (`vm::Vouch`, T2) or an unmap that left a file already there; by induction, every file in an anonymous reservation was mapped on a word. Negative control: `admits` ignoring the word |
 | | `releases_exactly_the_unpoisoned_runs` | For every table of up to four granules: a dropped reservation releases nothing while one is changing or taken, and otherwise releases ordered, disjoint, maximal runs that cover exactly the granules that are not poisoned |
-| `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it |
+| `vm.rs` | `uncertain_fixed_decommit_cannot_release_or_reuse_granules` | An uncertain fixed decommit refuses every future change, and teardown skips the granule. Negative control: treating the granule as reserved. |
+| `vm/sparse.rs` | `sparse_reads_require_current_initialized_bytes` | Host reads require a host-visible mapping and current initialized bytes. Device reads require data visible to both sides. |
+| | `sparse_range_admission_and_completion_are_atomic` | For two granules and every initial stable state and operation, admission preserves the table on refusal. A stale terminal event leaves it intact. A matching event commits both granules, restores both, or poisons both. |
+| | `sparse_pending_and_poisoned_granules_refuse_every_operation` | A pending granule refuses every operation as `Busy`, and a poisoned one as `InvalidInput`, whatever its states and owner. Negative control: admitting on a pending granule. |
+| `graph.rs` | `rewrite_preserves_caller_observed_outputs` | For every graph of up to three nodes and four edges (any node kind, `Syscall` included, any port and edge kind with `src < dst`) and any capabilities: a node whose buffer the caller observes is never fused into one that drops it (only `FusedCpuTransform` and kTLS-RX `RecvSequential` keep a buffer output) |
 | | `fused_outcomes_map_one_to_one` | Every original node maps to one planned node, every planned node comes from one or two original nodes, and outcomes resolve back one to one |
 | | `vectored_outcomes_conserve_bytes_and_bounds` | For merged vectored chains up to `MAX_IOV` segments, per-member outcomes conserve transferred bytes without overflow or negative/out-of-bounds splits |
 | | `plan_preserves_topological_order` | Every planned edge satisfies `src < dst`; no stream-order dependency is reversed or dropped |
-| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS (`Tx`) descriptor, and it has one |
+| | `encryption_is_dropped_only_on_a_ktls_descriptor` | An `AeadEncrypt` is fused into a send only if every sequential input of that send comes from a kTLS TX (`Tx` or `TxRx`) descriptor, and it has one |
+| | `decryption_is_dropped_only_on_a_ktls_rx_descriptor` | An `AeadDecrypt` is fused into a receive only if every sequential input of that receive comes from a kTLS RX (`Rx` or `TxRx`) descriptor, and it has one. Negative control: accepting `KernelTls::Tx` in `RequiredCap::KtlsRxSource` |
 | | `splice_fusion_requires_eligible_endpoints` | Every fusion into `NodeOp::Splice` requires `caps.has_splice`, at least one pipe endpoint (`pipe_nodes`), and splice-eligible peers on both endpoints (`splice_peers`). Negative control: dropping the `pipe_nodes` check in `SpliceMask::allows` |
+| `crypto.rs` | `tls13_sequence_never_wraps_or_exceeds_limit` | For every `(next_seq, records_used, record_limit)` in `u64`, `tls13_next_sequence` admits iff `records_used < record_limit` and `next_seq < u64::MAX`, advancing both by one without overflow and reporting `LimitReached` otherwise. Negative control: allowing `next_seq == u64::MAX` |
+| | `tls13_nonce_is_injective_per_sequence` | For any 12-byte static IV and two distinct 64-bit sequence numbers, RFC 8446 §5.3 XOR nonces are distinct. Negative control: truncating the sequence XOR to 32 bits |
+| | `tls13_header_round_trips_within_limits` | For any plaintext length up to `TLS_MAX_PLAINTEXT_LEN + 64`, `tls13_record_header` and `tls13_parse_header` accept iff `len <= TLS_MAX_PLAINTEXT_LEN` and round-trip the exact body length (`len + 17`). Negative control: admitting `TLS_MAX_PLAINTEXT_LEN + 1` |
+| | `tls13_strip_inner_plaintext_accepts_only_valid_content_type` | For any bounded inner plaintext buffer up to 16 bytes, `tls13_strip_inner_plaintext` strips trailing zeroes, rejects all-zero or unknown content types with `InvalidData`, and accepts only valid `TlsContentType` bytes. Negative control: accepting byte `0` as valid |
+| `sys/unix/tls.rs` | `tls_rx_control_decoder_validates_bounds_and_discriminant` | For arbitrary control-message lengths and payload bytes on Linux (`TLS_GET_RECORD_TYPE`) and FreeBSD (`struct tls_get_record`), `decode_rx_control` validates exact payload bounds and `TlsContentType` discriminant without out-of-bounds reads or invalid enum values. Negative control: accepting truncated payload length |
+| `sys/secondary.rs` | `secondary_registry_rejects_duplicates_and_stale_generations` | `ActiveRegistry` enforces bounded capacity (`Busy` without mutation), rejects duplicate admissions, delivers each cookie at most once, and rejects stale generations after slot reuse. Negative control: dropping generation match on completion |
+| `sys/secondary.rs` | `drain_gate_transitions_preserve_wakeup_invariant` | Every `DrainGate` transition sequence rings the notifier iff moving `Armed -> Notified`, a notify in `Idle` changes nothing, `arm` moves only `Idle -> Armed`, and `finish_drain` never sleeps while `DrainingDirty` is set. Negative control: allowing `finish_drain` to transition `DrainingDirty -> Armed` |
 | `stream.rs` | `pbuf_book_never_double_leases_or_overwrites` | For a 4-buffer `PbufBook` across any initial wrapping `u16` `ring_tail` and any sequence of `acquire`, `acquire_next`, and `release_slot` calls, buffers are never double-leased, slots never overwrite kernel-owned entries, and `ring_tail` wraps mod `u16` matching free-queue counts |
 | | `stream_cq_headroom_preserves_single_shot_budget` | For every `(single_shot, reserve, cq_entries)` triple in `u32`, `stream_cq_headroom` matches exact `u64` `single_shot * 3 + reserve + 2 <= cq_entries` without overflow and agrees with `max_single_shot_with_reserve` |
 | `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
@@ -214,6 +241,13 @@ allocation).
 `sys::unix::message`. An accepted record fits the reported control
 bytes and advances by its aligned length, even if the final record lacks
 padding.
+
+`datagrams_partition_the_received_bytes` covers `net::Datagrams`. For
+received lengths up to 8 bytes and every segment size, the ranges start
+at zero, are contiguous and end at the received length. Each coalesced
+range has the segment size, except a shorter, nonempty last one. A single
+datagram is exactly one range, including an empty one. Its negative
+control drops the clamp to the segment size.
 
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.

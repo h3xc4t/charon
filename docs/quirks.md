@@ -18,7 +18,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | Opt-in | Tier | Gives up | Status |
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
-| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| `SignalWait` on Apple systems and OpenBSD, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| NetBSD kernel AIO through a claimed real-time signal (`BsdKernelAio`) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal`; without it the driver does not start. Verified natively on NetBSD 11.1 ([kernel AIO](#kernel-aio)) |
+| Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](darwin-file-io.md#posix-aio-completion-paths) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
@@ -37,16 +39,20 @@ pinning tests yet; until it lands, its route is refused as described.
 | `CopyFileRange` across file systems, copied through user space | T1 | P10 (a copy the operation does not name) | Planned |
 | `MemAdvise` that keeps the bytes on a buffer that is not whole pages | T1 | P10 (advice reaches the neighbouring pages) | Planned |
 | `MemAdvise` on part of a huge page | T1 | P10 (the kernel advises nothing) | Planned |
+| Windows `MemAdvise(DontNeed)` through `DiscardVirtualMemory` | T1 | P10 (the pages read back as their old bytes or as zero, not as zero) | Planned |
+| Windows `MemAdvise(PopulateRead)` and `MemAdvise(PopulateWrite)` through `PrefetchVirtualMemory` | T1 | P10 (a hint that can fail in whole or in part without a report, so later accesses can still fault) | Planned |
+| `VmDecommit` by fixed replacement on kqueue systems (Q15) | T1 | P10 (failed replacement can lose the mapping) | `Quirks::DECOMMIT_MAY_LOSE_GRANULES`; the uncertain range is poisoned |
 | `MemMap` into a reservation the CPU loads from and stores to | T2 | P1 (another mapping may write the file's pages under a live reference, a truncation take them away: `SIGBUS` on a load; the caller vouches neither happens, and for a writable view that nothing else reads them) | `vm::Vouch` (an `unsafe fn`) on `SyscallOp::MemMap`, into a `ReadWrite` reservation (readable and writable) or a `ReadOnly` one (read-only, no seals asked); the file must be a regular file reaching the range; populated for reading only (holes stay holes, so a store into one on a full filesystem raises `SIGBUS`, which the word does not cover); without it, `InvalidInput` as before. Built on Linux (pool), tested on every Linux primary; obligation proven sufficient for the granule table by `granules_are_backed_only_as_their_access_allows` |
-| `MemMap` where the reservation's mapping cannot be named (no `CONFIG_ANON_VMA_NAME`): granules poisoned when the move is refused at the map-count limit (Q7) | T1 | P10 (a failure at a limit leaves the granules lost, `Uncertain`, instead of refused with no effect) | `Quirks::MAP_MAY_LOSE_GRANULES`; built; both sides tested on Linux 7.3 without names (`maps_need_names_or_q7`); the named path untested here |
+| `MemMap` into a CPU-visible reservation on kqueue systems, every page wired with `mlock(2)` until unmap | T2 | P1 (as the Linux `vm::Vouch` row: the caller vouches no other mapping writes the pages and no truncation takes them away) | Planned; a wiring shortage would report `LimitReached` and leave the reservation as it was |
+| File map or unmap with ambiguous replacement failure ([Q7](#q7-file-map-or-unmap-may-lose-granules)) | T1 | P10 (a failed replacement can lose the mapping) | `Quirks::MAP_MAY_LOSE_GRANULES`. The uncertain range is poisoned |
 | `MemAdvise(DontNeed)` on a buffer that is not whole pages | T2 | P1 (empties memory beside the buffer; the caller vouches it is theirs) | Planned |
 | `MemAdvise(DontNeed)` on a pinned slab, and `register_slab` while one is in flight | T2 | P10 and the slab's pinned state (fixed transfers use the old pages, not what the buffer shows; the caller vouches it no longer needs them) | Planned |
 | `RawFcntl` with a command in charon's per-system table | T2 | P1 (memory a pointer argument names is the caller's to keep valid until the terminal completion; direction and size checked against the table at submit) | `FcntlCall::pointer` (an `unsafe fn`; void and integer arguments are safe) on `SyscallOp::RawFcntl`; commands that change engine state refused with `InvalidInput`. Built on Unix: `Inline` on any target, the pool on registered targets only; tested on every Linux primary (`raw_fcntl`); the table check proven by `admitted_calls_fit_the_table` |
 | `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q11) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
 | `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q11, on a registered target; tested on every Linux primary (`hazmat`) |
 | `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | `charon::hazmat::ioctl` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawIoctl`; pool only behind Q11, on a registered target; built on Unix, tested on every Linux primary (`hazmat`) |
-| `DeviceIoControl` on an IOCP-associated overlapped disk handle | T3 | P1, unverified: the driver obeys the buffered control and terminal IOCP contracts, and aliases leave completion mode and the outstanding request alone | `charon::hazmat::device_io_control` (`unsafe`, `--cfg charon_hazmat`), `FSCTL_GET_COMPRESSION` only. See [admission and verification](windows-raw-ioctl-plan.md). |
-| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` or `uring_cmd128` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: 16 or 80 command bytes, plus an optional writable buffer held until terminal completion. Wide commands require probed mixed-width io_uring support. Both are exercised by native `SOCKET_URING_OP_SIOCINQ` test fixtures. |
+| `DeviceIoControl` on an IOCP-associated overlapped disk handle | T3 | P1, unverified: the driver obeys the buffered control and terminal IOCP contracts, and aliases leave completion mode and the outstanding request alone | `charon::hazmat::device_io_control` (`unsafe`, `--cfg charon_hazmat`), `FSCTL_GET_COMPRESSION` only. See [raw controls](options.md#raw-controls) and [native runs](native-runs.md). |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` or `uring_cmd128` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: 16 or 80 command bytes, plus an optional writable, fully initialised buffer held until terminal completion. Wide commands require probed mixed-width io_uring support. Both are exercised by native `SOCKET_URING_OP_SIOCINQ` test fixtures. |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
 does not own, which may be a live Rust value. The pinned-slab case is T2
@@ -54,6 +60,72 @@ as well, although no memory is freed early: pinning says the pages are
 needed, and `DontNeed` says they are not, so the request contradicts a
 state the caller set up through the type system, and only the caller can
 say which one holds.
+
+## Linux native AIO
+
+The `LinuxLibaio` secondary runs only `ReadDirect` and `WriteDirect` on
+registered regular files opened with `O_DIRECT`. It shares the active
+io_uring or epoll primary's eventfd and does not create a worker or wait
+thread. Block devices, vectored direct I/O, and buffered files are refused
+by this route; the router can use another active backend. A failed
+`io_setup` probe leaves native AIO inactive. The Linux kernel tests in
+`tests/kernel/linux/engine/libaio.rs` cover direct reads and writes, EOF,
+cancellation races, borrowed/buffered/pipe fallback, `detach`/`adopt`,
+`io_uring` coexistence, capacity clamping, multi-op batches, saturation, and
+teardown.
+
+## Kernel AIO
+
+The `BsdKernelAio` (FreeBSD) and `DarwinPosixAio` (macOS 26 and later)
+secondaries share one driver. On FreeBSD it submits `aio_read`, `aio_write` and
+`aio_fsync` with `SIGEV_KEVENT` naming its own kqueue, and the kqueue
+primary watches that queue with a level `EVFILT_READ`. The kernel's
+one-shot `EVFILT_AIO` event carries the `aiocb` address as its identifier
+and the engine slot as `udata`; both are checked before the slot is
+released. FreeBSD finds a job by its `aiocb` address, so `aio_error` and
+`aio_return` run on the control block in its slot, and `aio_return` runs
+exactly once. A canceled request still posts its event, with `ECANCELED`,
+so the slot keeps the control block, buffer and descriptor until then.
+
+`pwrite` ignores the offset on an `O_APPEND` descriptor; such writes, and
+stream-position transfers, are declined to the pool, which keeps the
+position semantics. `EAGAIN` at submission (`vfs.aio.max_aio_queue_per_proc`,
+256 by default and shared by every engine in the process) is `Busy`, and
+`EOPNOTSUPP` (a type needing `vfs.aio.enable_unsafe`) declines. NetBSD has no `SIGEV_KEVENT` and gives `EVFILT_AIO` no filter
+operations, so there each request raises the real-time signal claimed
+with the unsafe `ProcessControlBlock::claim_aio_signal` (T2), whose
+disposition becomes `SIG_IGN`. The driver's kqueue watches it with
+`EVFILT_SIGNAL`, which NetBSD 11.1 reports even for an ignored signal
+(native probe), plus an `EVFILT_USER` trigger fired after `aio_cancel`.
+Each drain empties that queue, then completes every request `aio_error`
+no longer reports in progress; a completion after the scan raises the
+signal again. The caller keeps the signal from handlers, waiters and
+senders for the rest of the process; one stray signal only causes an
+extra scan, but a waiter could consume the wakeups. Without a claim the
+driver does not start, and file I/O stays on the pool. The shared
+`kernel_aio` tests pass on NetBSD 11.1 amd64 FFS in both profiles, and
+30 repeats in release. The shared kernel AIO tests in
+`tests/kernel/kqueue/engine/kernel_aio.rs`, and every shared engine test
+on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
+`TMPDIR` on ZFS and on UFS, in both profiles.
+
+XNU reports completion differently. It consumes the job while reporting the event
+and puts the errno and result in `ext[0]` and `ext[1]`, so the AIO queue
+is drained only with `kevent64` and `aio_return` is never called. A
+kqueue's event ABI is fixed by its first use, which is why the AIO queue
+is separate from the primary. XNU before macOS 26 refuses `SIGEV_KEVENT`
+with `EINVAL`, and it checks the sigevent before the descriptor, so the
+driver probes with descriptor -1 and a nonnull buffer. `EBADF` activates it
+and `EINVAL` leaves file I/O on the pool. Neither result queues a request.
+On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
+`EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
+is requested and reports the normal outcome. The engine retains the buffer
+and descriptor until that event.
+`kern.aioprocmax` caps a process's requests, and
+`EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
+only; the same test file runs natively on macOS once the
+[native checklist](native-kernel-verification.md) item is done. See
+[XNU `kern_aio.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_aio.c).
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -78,14 +150,21 @@ Apple kqueue reports signal delivery without consuming it. A competing
 waiter can consume a pending signal between `sigpending` and `sigwait`,
 blocking the engine. Assign one waiter per signal when opting in.
 
+OpenBSD has no `sigtimedwait`, so its kqueue driver takes signals the same
+way behind the same opt-in and refuses `SignalWait` without it. The 10 ms
+recheck answers an Apple gap (`pthread_kill` does not wake kqueue) and is
+not applied there. OpenBSD's route passes the native signal tests on an
+OpenBSD 8.0 snapshot.
+
 | Choice | Behaviour | Cost |
 |---|---|---|
 | Refuse (default) | `SignalWait` on Apple systems is `Unsupported` (the coverage matrix shows `R T1`) | No signal waits there |
-| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active it caps the time spent in `kevent` at 10 ms to check for thread-directed signals. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
+| `Quirks::SIGNAL_WAIT_MAY_BLOCK` | The kqueue driver takes the first pending signal of the set with `sigwait`. While waits are active the driver rechecks pending signals every 10 ms during direct waits and executor readiness waits. | Periodic wakeups while an opted-in wait is pending. Another thread taking the signal can make `sigwait` block. No sender reported. |
 
 Native macOS tests cover rejection, process-directed delivery without sender
 information (`tests/process/unix/sigterm.rs`), and thread-directed wakeups
-(`a_thread_directed_signal_completes_a_blocking_wait`).
+(`a_thread_directed_signal_completes_a_blocking_wait`,
+`readiness_rechecks_thread_directed_signals`).
 
 ## Q3: console close, log-off and shutdown on Windows
 
@@ -160,9 +239,9 @@ the commit through `MEM_COMMIT`.
 
 Linux decommit first removes access, then discards pages. Partial ranges
 can increase the mapping count. Strict overcommit may retain charge until
-unmap. Kqueue systems refuse decommit because their discard hint can retain
-data. Tests cover Linux residency and advice probing, and lazy commitment,
-refused decommit and buffer transfers on supported targets. Memory exhaustion
+unmap. Kqueue systems refuse decommit by default because their discard
+hint can retain data. Q15 covers decommit by replacement. Tests cover Linux
+residency and advice probing, lazy commitment, and buffer transfers. Memory exhaustion
 and strict-overcommit accounting remain unverified.
 
 ## Limits
@@ -218,7 +297,8 @@ the raw errno, since it can also indicate allocation failure.
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
 `Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
 can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
-refuse the whole write with `EFBIG`. A transfer starting at or past
+refuse the whole write with `EFBIG`, and NetBSD FFS and DragonFly HAMMER2
+do (native NetBSD 11.1 and DragonFly 6.4.2 `tests/process/unix/limits.rs`). A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
 `NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
@@ -340,48 +420,56 @@ its bytes and the test fails), and
 check the slab is pinned, and a fixed write was seen to send the old
 bytes).
 
+Windows routes only `WillNeed`, to
+[`PrefetchVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory).
+It is a hint that can fail in whole or in part, and access never depends
+on it. Other advice is refused with `Unsupported`:
+
+| Advice | Windows candidate | Why it is not routed | Status |
+|---|---|---|---|
+| `DontNeed` | [`DiscardVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-discardvirtualmemory), [`OfferVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-offervirtualmemory) | Discarded contents are undefined, not zero; `VmDecommit` gives zeroed pages | Refused; planned T1 opt-in |
+| `PageOut` | [`VirtualUnlock`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock) on unlocked pages | Releases them from the working set with their contents, but reports failure (`ERROR_NOT_LOCKED`) | Planned |
+| `Cold` | — | No call | Absent |
+| `PopulateRead`, `PopulateWrite` | `PrefetchVirtualMemory` | A hint, not a mapping that reports a shortage | Refused; planned T1 opt-in |
+| `HugePage`, `NoHugePage` | `MEM_LARGE_PAGES` | [Large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support) are reserved and committed in one call, never applied to an existing range | Absent |
+
 ### Files mapped into a reservation
 
-`MemMap` maps only regular files and block devices: mapping a socket or
-a character device calls its driver, which may wait, so the pool
-declines them and no backend takes the operation (`Unsupported`). It
-maps only into a `KernelOnly` reservation, whose slices the CPU never
-loads from: another mapping may write a file's pages and a truncation
-may take them away (`SIGBUS` on a load, `EFAULT` for the kernel). A
-read-only CPU view of a memfd sealed against writing and shrinking is
-Native: a `ReadOnly` reservation maps it `PROT_READ` after checking the
-seals and size at submit (pinned by
-`sealed_memfds_refuse_writes_and_shrinking`, refusals by
-`read_only_views_refuse_unsealed_files`). A CPU view of any other file
-is planned behind T2; a `ReadWrite` reservation refuses a file with
-`InvalidInput`.
+Linux maps regular files and block devices through the pool. A
+`KernelOnly` reservation exposes the mapping to kernel transfers.
+On Linux, a read-only mapping of a memfd sealed against writing and
+shrinking can also expose populated pages to the CPU. Other CPU-visible
+mappings require the caller's unsafe `Vouch` and a file large enough for
+the whole range. Truncation can cause `SIGBUS` on CPU access or `EFAULT`
+on a kernel transfer.
 
-A failed `mmap(2)` with `MAP_FIXED` can leave a hole where the old
-mapping was (seen for a socket on Linux 7.3), and a hole in a
-reservation could be filled by any other mapping of the process. So
-`MemMap` maps where the kernel chooses first and moves the mapping onto
-the granules; if the move fails, or `MemUnmap`'s `MAP_FIXED` fails, the
-range is reserved again with `MAP_FIXED_NOREPLACE`, which replaces
-nothing. When even that fails, something charon does not own may lie
-there: the granules are poisoned, never changed again, and left mapped
-when the reservation is dropped. Today it fails also when the move was
-refused before touching the granules (the map-count limit,
-`vm.max_map_count`, is checked before the destination is unmapped): the
-reservation's own mapping is still there, and from outside it looks
-like anyone's. So the reservation's mapping carries a unique name, checked on `ENOMEM`: a refusal at the limit fails with
-`LimitReached` and `NoEffect` and the granules stay reserved. Without
-names `MemMap` is `Unsupported` unless the caller sets Q7 and accepts
-the poisoning. A residual: a mapping remade over granules
-(`MemUnmap`) is named again, and if that naming fails, those granules
-are poisoned by a later refusal at the limit, as without names. The cost is their address space, until
-the process ends; no opt-in trades it back, since replacing what lies
-there could unmap another owner's memory. Pinned by
-`refused_files_leave_granules_reserved` (a read-only file is refused
-before anything moves), `reserving_again_replaces_nothing` (a hole is
-reserved again; a range with anything mapped in it, the reservation's
-own mapping included, is refused and left as it was) and
-`poisoned_granules_stay_behind`. **Not pinned:** a failed
-move itself, which no test can provoke.
+Linux stages the file mapping at a temporary address before moving it.
+If the move or unmap fails, Charon checks ownership or attempts to
+reserve the address with `MAP_FIXED_NOREPLACE`. On kqueue systems, Q7
+enables fixed replacement of regular files in `KernelOnly` reservations.
+See [Q7](#q7-file-map-or-unmap-may-lose-granules) for the failure contract.
+
+kqueue systems refuse CPU-visible file mappings with `Unsupported`. A CPU
+view needs every page mapped while the map can still fail. Planned: a
+vouched view wires every page with
+[`mlock(2)`](https://man.freebsd.org/cgi/man.cgi?query=mlock&sektion=2)
+after mapping and keeps it wired until unmap. `mlock` reports a shortage
+at the call, so the route can unmap and return `LimitReached`. Wiring
+counts against `RLIMIT_MEMLOCK` and `vm.max_user_wired`, and can be
+disabled for unprivileged users. FreeBSD's `MAP_PREFAULT_READ` maps
+only pages already resident, for read access; other pages and first writes
+still fault later
+([`mmap(2)`](https://man.freebsd.org/cgi/man.cgi?query=mmap&sektion=2)).
+A shortage would then surface at a later load or store instead of at the map.
+
+Windows has no file route yet (planned). Reservations come from
+`VirtualAlloc` without placeholders. [`MapViewOfFile3`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile3)
+with `MEM_REPLACE_PLACEHOLDER` (Windows 10 1803) replaces only a
+placeholder whose address and size match the view exactly.
+[`UnmapViewOfFile2`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile2)
+with `MEM_PRESERVE_PLACEHOLDER` restores the placeholder. A route needs
+placeholder reservations split to granules, and native tests of failed
+replacement.
 
 ### Link timeouts on worker-only operations
 
@@ -525,6 +613,17 @@ it supports (`docs/sockets.md`):
   zero iovecs. `SendMsg` passes one zero-length iovec for an empty
   payload so it sends an empty datagram on Darwin and Linux.
   Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
+- **UDP send segmentation:** Linux before 4.18 skips `SOL_UDP` send
+  records in `ip_cmsg_send`, so a `UDP_SEGMENT` record would leave one
+  large datagram instead of a refusal. `SendSegmentation::Offload` probes
+  `getsockopt(SOL_UDP, UDP_SEGMENT)` before each send and refuses with
+  `Unsupported` without sending when the option is unknown. Windows
+  probes `getsockopt(IPPROTO_UDP, UDP_SEND_MSG_SIZE)` the same way.
+  FreeBSD and macOS have no per-send segment size and refuse.
+  Tests: `message::tests::offload_probe_refuses_without_the_option`,
+  `datagram_messages`, and `iocp_offloaded_udp_message_splits_into_datagrams`.
+  A Windows build without send offload is *unverified*.
+  [Linux `udp(7)`](https://man7.org/linux/man-pages/man7/udp.7.html)
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four
@@ -562,6 +661,17 @@ it supports (`docs/sockets.md`):
   `AF_NETLINK` and `AF_ALG` *unverified* until built) and returns
   `Unsupported` rather than falling back to a copying send unless the
   planned T1 opt-in is set.
+- **`RecvZeroCopy` kernel primitives:** `SyscallOp::RecvZeroCopy` models
+  modern RX zero-copy mechanisms via `RecvZeroCopyMode` (`IoUringIfq` for
+  Linux 6.15+ `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` /
+  `IORING_REGISTER_ZCRX_CTRL` requiring NIC header-data split and flow
+  steering, `DevmemTcp` for Linux 6.12+ `MSG_SOCK_DEVMEM` / `SCM_DEVMEM_DMABUF`,
+  `TcpMmap` for legacy synchronous `TCP_ZEROCOPY_RECEIVE`, and `WinRio` for
+  Windows `RIOReceive`). Linux `ZCRX_REG_NODEV` always copies in software and
+  is excluded. Because no active driver implements an RX zero-copy kernel
+  primitive yet, `Engine::supports(SyscallOpKind::RecvZeroCopy)` returns
+  `false` and every submission returns `Unsupported` intact without degrading
+  to a copying `Recv` (P10).
 
 ### Cross-process handle and buffer transfers
 
@@ -659,35 +769,34 @@ Tested on Windows Server 2025 over IPv4 and IPv6 loopback
 `a_socket_registers_again_after_unregister`,
 `a_detached_socket_moves_between_engines`).
 
-## Q7: a map refused at the limit may lose its granules
+## Q7: file map or unmap may lose granules
 
-**Behaviour.** `mremap(2)` refuses a move at the limit of mappings
-(`vm.max_map_count`) before it unmaps the destination, but its `ENOMEM`
-also stands for a failure after. Charon tells the two apart by the name
-it gives each reservation's mapping (`PR_SET_VMA_ANON_NAME`, Linux 5.17),
-read back from `/proc/self/maps`. A kernel built without
-`CONFIG_ANON_VMA_NAME` (as the 7.3.4 kernel this was built on) names
-nothing.
+Linux `mremap(2)` can return `ENOMEM` before or after unmapping the
+destination. With `CONFIG_ANON_VMA_NAME`, Charon uses each reservation's
+`PR_SET_VMA_ANON_NAME` name in `/proc/self/maps` to recognize an intact
+reservation and return `LimitReached` with `NoEffect`. Without names,
+file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 
-**Threatened promise.** P10 requires a refusal without damage at a limit. Without names, a move refused at the limit leaves the
-reservation's own mapping in place, indistinguishable from someone
-else's, so the granules would be poisoned (`Uncertain`, lost).
+On macOS, FreeBSD, DragonFly BSD, NetBSD and OpenBSD, both `MemMap` and
+`MemUnmap` require the flag. OpenBSD has no unified buffer cache: `read(2)`
+on the file sees bytes written through the mapping only after `MemUnmap`
+(probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
+reading and writing before mapping it into a `KernelOnly` reservation.
+It restores anonymous, inaccessible pages on unmap. Fixed replacement can
+remove the old mapping before returning an error. See the
+[XNU VM implementation](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_map.c)
+and [FreeBSD VM implementation](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/vm/vm_map.c).
 
-**Options.** Refuse `MemMap` where the kernel cannot name (default:
-`Unsupported`, at submit, the operation handed back); or map anyway and
-accept the loss at the limit (`Quirks::MAP_MAY_LOSE_GRANULES`). No effect
-where names work.
+P10 requires refusal without damage at a limit. Where Q7 is required,
+the default is `Unsupported` at submit with ownership returned. On an
+ambiguous failure after admission, the result is `Uncertain`. Charon
+poisons the range and leaves its address space alone on teardown.
 
-**Default and why.** Refused: the default keeps every promise, and a
-lost granule is damage the caller cannot undo.
-
-**Pinned by** `maps_need_names_or_q7` (both sides, each primary;
-branches on the probe), `reservations_are_named_where_the_kernel_can`,
-`tests/process/portable/limits.rs` (`LimitReached` at the address-space limit, the
-limit of descriptors and the data limit on each primary, and the
-locked-memory limit on io_uring; the map-count test skips where names or a reachable
-`vm.max_map_count` are missing, as on this host) and the proof
-`intact_means_every_address_is_ours`.
+Linux tests exercise the name probe, safe recovery and poisoning.
+`kqueue_file_mapping_round_trip` covers the default, opt-in and use of a
+live slice. `kqueue_file_mapping_poisoned_on_freebsd_address_limit`
+exercises native map and unmap failures. Other native coverage is
+tracked in the [kernel checklist](native-kernel-verification.md).
 
 ## Q8: a socket's blocking mode is shared by its duplicates
 
@@ -709,6 +818,7 @@ before registration retain their original mode.
 | FreeBSD | `fcntl(F_KINFO)` supplies `kf_sock_pcb`. Missing or forbidden lookup prevents changing a blocking socket. |
 | macOS | `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` supplies a salted 64-bit hash in `soi_so`. A hash collision could restore a live socket's mode prematurely. Sandbox restrictions can prevent lookup. |
 | Other Apple targets | Registering a blocking socket on kqueue is `Unsupported`. |
+| NetBSD, OpenBSD | Device and inode from `fstat`, which numbers Unix-domain sockets only (`unp_ino`). Registering a blocking internet socket is `Unsupported`. Native NetBSD 11.1 runs show distinct Unix socket inodes, a shared inode per duplicate and inode 0 for IPv4; OpenBSD is unverified. |
 
 Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and
@@ -830,3 +940,39 @@ Both settings run in the Windows ARM64 two-process fixture
 `iocp_socket_transfer_requires_q14_and_preserves_mixed_order`. It checks
 intact refusal, source ordering, clearing inheritance at adoption and
 datagram delivery through the received socket.
+
+## Kernel TLS (Linux and FreeBSD)
+
+Direction-specific kTLS preserves P1–P10 without an opt-in; when a kernel
+refuses TX, RX or both, the graph planner falls back independently per
+direction to the software TLS 1.3 AEAD route.
+
+| Aspect | Linux | FreeBSD |
+|---|---|---|
+| Host availability probe (`HardwareCaps::KTLS`) | Attaching `TCP_ULP` `"tls"` on a probe TCP socket (requires `tls` kernel module loaded) | `sysctl kern.ipc.tls.enable != 0` |
+| Per-descriptor TX/RX probe (`Engine::descriptor_tls`) | `getsockopt(SOL_TLS, TLS_TX / TLS_RX)` with 4-byte `struct tls_crypto_info` header (never copies key bytes out of the kernel) | `getsockopt(IPPROTO_TCP, TCP_TXTLS_MODE / TCP_RXTLS_MODE) != TCP_TLS_MODE_NONE` |
+| Enabling a direction (`Engine::enable_ktls`) | `TCP_ULP "tls"` then `SOL_TLS` `TLS_TX` / `TLS_RX` (AES-GCM splits the 12-byte RFC 8446 IV into 4-byte `salt` + 8-byte `iv`; ChaCha20-Poly1305 puts all 12 bytes in `iv`) | `IPPROTO_TCP` `TCP_TXTLS_ENABLE` / `TCP_RXTLS_ENABLE` with `struct tls_enable` |
+| TX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_SET_RECORD_TYPE`, 1-byte `u8` |
+| RX record-type ancillary message | `cmsg_level = SOL_TLS`, `cmsg_type = TLS_GET_RECORD_TYPE`, 1-byte `u8` | `cmsg_level = IPPROTO_TCP`, `cmsg_type = TLS_GET_RECORD`, 6-byte `struct tls_get_record` (`tls_type` at byte 0, big-endian `tls_length` at bytes 4..6) |
+| Authentication failure error | `EBADMSG` normalized to `ErrorKind::InvalidData`; engine wipes output buffer and returns `len == 0` | `EBADMSG` normalized to `ErrorKind::InvalidData`; engine wipes output buffer and returns `len == 0` |
+
+Refusal of `enable_ktls` (for example `ENOENT` when `tls.ko` is not loaded on
+Linux, or `ENOPROTOOPT` / `EOPNOTSUPP` when `kern.ipc.tls.enable == 0` on
+FreeBSD) leaves the descriptor's `KernelTls` state unchanged so the software
+AEAD route handles that direction. TX zero-copy and pipe-splice optimizations
+remain TX-only: descriptors with RX kTLS active never fuse into RX `Splice`
+(`transfer_end_to_end` and `node_splice_flags` keep them on `Recv`/`FusedTlsRecv`
+so control records are never lost). On a short TLS record send (partial TX I/O),
+the graph enforces `Expect::Bytes(expected_len)` so dependent nodes are
+cancelled with `CancelEffect::NoEffect` instead of corrupting record framing.
+
+## Q15: fixed decommit may lose its granules
+
+On kqueue systems `DECOMMIT_MAY_LOSE_GRANULES` replaces the committed span
+with a private anonymous no-access mapping. Recommit restores access at
+the same address with fresh zeroed pages. A failed fixed replacement may
+have removed the old mapping. The engine reports `Uncertain`, poisons the
+span and excludes it from future use and teardown unmaps. The default
+returns `Unsupported` before changing the reservation.
+[XNU VM map](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_map.c) ·
+[FreeBSD VM map](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/vm/vm_map.c)

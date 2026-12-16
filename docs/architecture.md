@@ -79,15 +79,51 @@ results before notifying, and the engine resets the notifier before draining.
 
 `OP_BACKEND_TABLE` intersects the operation's candidate mask with the enabled,
 implemented, successfully probed backends. Visit bits in priority order.
-Inline handles bounded work during submission. It binds and listens on IP and
+Inline handles bounded work during submission. On Linux, Windows, FreeBSD,
+DragonFly and Apple systems, it can update `TCP_NODELAY` on a registered TCP
+stream. A graph applies that update when its node starts after its
+dependencies succeed. An independent submission does not serialize with other
+in-flight operations on the socket. Inline also binds and listens on IP and
 Unix-domain sockets, but a bind to a Unix-domain path creates a file and runs
-on the pool; the primary connects to a path only with Q12, since the lookup runs
-on the engine thread ([sockets](sockets.md)). One primary owns the wait
-(io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). Optional
-Rayon handles large memory copies ahead of the blocking pool. A failed
-environmental probe permits the next route. Reject an impossible configuration.
-`active_backends` and `supports` expose the result. The [coverage matrix](coverage.md)
-records native, planned, refused and absent routes and their opt-in tiers.
+on the pool; the primary connects to a path only with Q12, since the lookup
+runs on the engine thread ([sockets](sockets.md)). One primary owns the wait
+(io_uring or epoll on Linux, kqueue on Apple/BSD, IOCP on Windows). The engine
+eagerly builds two fixed-capacity `heapless::Vec` groups, each sized for the
+largest platform's kernel backend set. Index zero of the registered group is
+the primary wait target. A compatible backend binds its wakeup to that target
+through a kernel mechanism. Linux io_uring polls epoll's readiness fd when both
+are active. A backend that needs an independent wait uses a scoped bridge
+thread from the second group. The engine thread drains each backend's
+completions after processing the primary wakeup. Secondary drivers track
+per-backend registrations in `RegistrationNamespace`, filter duplicate/stale
+cookies in `ActiveRegistry`, and coalesce software wakeups through
+`DrainGate` (arm before submit, publish before notify, consume wake before
+drain, loop on `DrainingDirty`). `Flight::backend` names the sole cancellation
+target, and secondary flights retain every registered descriptor until
+terminal completion.
+Linux native AIO is another secondary: `ReadDirect` and `WriteDirect` on
+registered regular files opened with `O_DIRECT` use `IOCB_FLAG_RESFD` to
+notify that same primary. It activates only when a Linux primary and
+`io_setup` probe succeed; it never owns a blocking wait or starts a worker.
+Kernel AIO is the kqueue counterpart on FreeBSD and macOS 26 and later:
+positioned transfers and `fsync` on registered regular files post
+`EVFILT_AIO` to the driver's own kqueue, which the kqueue primary watches,
+so it also adds no thread. On Darwin, cancellation leaves the request in
+flight until its normal completion because XNU can suppress the canceled
+event. On NetBSD the requests raise a real-time signal the process claimed
+(T2), which that kqueue watches with `EVFILT_SIGNAL`. The drain then asks
+`aio_error` about each request in flight.
+Optional Rayon handles large memory copies ahead of the blocking pool. A failed
+environmental probe permits the next route. Reject an impossible
+configuration. `active_backends` and `supports` expose the result. The
+[coverage matrix](coverage.md) records native, planned, refused and absent
+routes and their opt-in tiers.
+
+[Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
+and datagram resources. The lowered requests use ordinary engine routing
+and can be submitted directly or added as graph nodes. The optional
+[QUIC adapter](quic.md) runs its protocol state machine
+on the engine thread and uses UDP message operations and an engine timer.
 
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the
@@ -105,6 +141,9 @@ against the bytes reported by the kernel. It uses the ABI's control data
 offset and alignment for that platform. IOCP decodes the per-slot
 header after the terminal packet and bounds control data by the
 capacity supplied to Winsock.
+On Linux and Windows the control buffer is always supplied so a
+coalesced receive keeps its segment-size record; the decoder reports
+the batch layout in `ReceivedMessage::segments`.
 
 io_uring reuses its per-slot address and iovec tables for messages.
 Each slot also holds the native header and bounded control storage.
@@ -169,20 +208,38 @@ memory and descriptor references until completion. A driver that acts after
 submission persists the descriptor. `Close` consumes its descriptor, returning
 it only when cancellation established that close never started.
 
-`IoBuf<S, St>` separates source and ownership state. In-flight buffers stay
-private. `OpaqueSource` permits backing without a CPU address. `KernelSource`
-provides a kernel address and protection. `HandleSource` names an object
-range by descriptor. CPU reads require initialized memory with no concurrent
-writer. CPU writes require exclusive writable access. Pass kernel-only ranges
-as raw addresses. Buffer sets use a closed enum-like type list. Fixed-buffer
-registration and fixed-file indices are internal lowerings.
+`IoBuf<S, St>` separates source and ownership state and tracks both readable
+length and an initialised high-water mark (`0 <= len <= initialized <= capacity`).
+In-flight buffers stay private. `OpaqueSource` permits backing without a CPU
+address and must report its `initially_initialized` prefix, which bounds
+`set_len` (uninitialised `Heap` returns `0`; anonymous `SlabSlice`,
+committed/mapped `VmSlice`, zeroed `Heap` and memory the CPU never reads
+through the buffer return `capacity`). `Heap` backs allocations with a raw `NonNull<MaybeUninit<u8>>` and
+length (never `Box`, keeping kernel pointers valid across moves), offers fallible uninitialised
+and zero-initialised constructors (`try_new`, `try_zeroed`, `try_aligned`,
+`try_aligned_zeroed`, and matching `IoBuf::try_heap*` helpers) plus in-place
+`zero_init` / `zero_fill`, and starts uninitialised by default. `KernelSource`
+provides a kernel address and protection. `HandleSource` names an object range
+by descriptor. Outbound operations read only `0..len` (always within
+`0..initialized`); inbound operations may write into uninitialised bytes up to
+`capacity` and advance `initialized` on terminal completion (`complete_with_len`),
+while failed or cancelled unread completions reset `len` without advancing
+`initialized`. CPU reads (`as_slice`, `initialized_slice`) require initialised
+memory with no concurrent writer; CPU writes expose writable `MaybeUninit<u8>`
+slices (`capacity_mut`, `spare_capacity_mut`) alongside safe writers (`fill_from`,
+`put_slice`, `zero_init`, `zero_fill`) and `unsafe` prefix-advancement methods
+(`assume_init_to`, `advance_mut`). Pass kernel-only ranges as raw addresses and
+never form `&[u8]`/`&mut [u8]` over uninitialised bytes. Buffer sets use a closed
+enum-like type list that preserves `len` and `initialized` across `widen`/`narrow`.
+Fixed-buffer registration and fixed-file indices are internal lowerings.
 [Handoff buffer allocation](buffer-allocation.md) covers the engine's
 intermediate buffers and their reuse.
 
 A slab owns its allocation and free-list metadata. A `Reservation<A>` owns
 address space and tracks the mapping state of each granule. Operations on a
 registered range reserve the granules before submission and settle them on
-completion. Align commit, decommit and advice to the affected granules. Restrict
+completion. Align commit, decommit and advice to the affected granules.
+Windows `WillNeed` is a pool prefetch hint. It leaves bytes and access intact. Restrict
 CPU views according to the reservation's access type and backing. Mapping an
 arbitrary file for CPU access requires the caller's unsafe `Vouch` guarantee.
 Keep pinning, failed replacement and neighbouring-page effects explicit in
@@ -193,7 +250,15 @@ Commit populates by default. On Linux, validate a file mapping at a temporary
 address before moving it onto the reservation. After a failed move, establish
 whether the original reservation survived or reserve again without replacing
 another mapping. Poison granules whose ownership remains uncertain and
-exclude them from reuse or release.
+exclude them from reuse or release. On kqueue systems, fixed replacement
+for decommit requires the [Q15 opt-in](quirks.md#q15-fixed-decommit-may-lose-its-granules).
+Mapping and unmapping regular files in `KernelOnly` reservations on kqueue
+systems use fixed replacement under [Q7](quirks.md#q7-file-map-or-unmap-may-lose-granules).
+
+Planned: `vm::sparse` models sparse binding, flush and invalidate, but no
+driver routes it. A driver connects to it once its native bindings and
+visibility guarantees can be verified. It must hold each span through
+cancellation and teardown, including failed or partial native updates.
 
 Registered resources carry an engine brand, a generation and a sealed kind
 (seekable, sequential, datagram, listener or directory). Registration records
@@ -234,10 +299,19 @@ Direct I/O validates address, file offset, length and transfer limits using
 `DirectAlign`. Vectored requests support up to `MAX_IOV` segments. Fixed
 vectors require compatible pinned storage. Windows scatter/gather uses the
 system's page-list constraints. Mechanism-specific operations such as
-`SendZeroCopy`, `Splice` and `Tee` can only use their named mechanism.
+`SendZeroCopy`, `RecvZeroCopy`, `Splice` and `Tee` can only use their named
+mechanism. `RecvZeroCopy` models current kernel RX zero-copy primitives
+(`RecvZeroCopyMode`: Linux `io_uring` `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ`,
+Linux `MSG_SOCK_DEVMEM`, legacy `TCP_ZEROCOPY_RECEIVE`, and Windows `WinRio`)
+and rejects with `Unsupported` intact until an engine driver implements a
+verified kernel primitive.
 
 Apple and BSD use kqueue for readiness and the blocking pool for filesystem
-work. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
+work, apart from the kernel AIO secondary above (on NetBSD only after a
+signal claim). OpenBSD and DragonFly have no usable AIO and keep file I/O
+on the pool ([coverage](coverage.md#kqueue)). NetBSD and OpenBSD wake the kqueue
+through `libc` `EVFILT_USER` and cannot identify internet sockets, so a
+blocking one is refused at registration. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
 (macOS 11 or later). The socket's `SO_NOSIGPIPE` and process disposition stay
 under caller control. Nonblocking datagram transfers use the caller's length,
 independent of kqueue's readiness byte estimate. FreeBSD blocking pipe writes
@@ -265,8 +339,23 @@ partial allocation. See [FreeBSD reservation limits](quirks.md#file-size).
 
 Setup on objects the engine creates uses typed portable, family-specific and
 OS-specific options. Applying setup to an accepted socket precedes completion.
-Close it on setup failure. Descriptor configuration outside engine ownership
-belongs to the caller. See [setup options](options.md) and [sockets](sockets.md).
+Close it on setup failure. On Linux, Windows, FreeBSD, DragonFly and Apple
+systems, configured TCP connect checks the registered socket before connecting
+and applies options before completion. If setup fails, the socket stays
+connected and the result is uncertain. Descriptor configuration outside engine
+ownership belongs to the caller. See [setup options](options.md) and
+[sockets](sockets.md).
+
+On Linux, `Engine::register_reuseport_listener` publishes a caller-chosen
+shard as the last fallible registration step. Socket-array membership is part
+of the socket's routing configuration and follows the socket through
+unregister and transfer until its final close. The driver uses the ordinary
+descriptor to avoid a fallible fixed-file update after publication. With a
+load map, the listener's registration owns the shard's mapped counter slot.
+`Engine::register_connection` links a connection's registration to the
+listener's slot and generation, and the count follows those registrations
+(`RegisteredFile::load`). Dropping the listener's record publishes 0 before
+the slot is unmapped.
 
 ## Signals and name lookups
 
@@ -319,13 +408,82 @@ records for its bounded in-flight lanes. Preserve item order at each shared
 sink. Keep gated sends out of kernel links that could start them early. Stop
 and drain active lanes before delivering the terminal event.
 
+## Crypto and direction-specific kTLS
+
+The additive `crypto` Cargo feature (off by default) provides standalone
+`SyscallOp::AeadSeal`, `SyscallOp::AeadOpen` and `SyscallOp::Hash` plus a
+graph-level TLS 1.3 record route (`OpBuilder::tls_encrypt_buf`,
+`OpBuilder::tls_encrypt_handoff`, `OpBuilder::tls_decrypt`) built on audited
+pure-Rust primitives (`aes-gcm`, `chacha20poly1305`, `sha2`, `zeroize`).
+Secret key material is owned in `AeadKey` and `TlsTrafficKey`, never `Copy` or
+`Clone`, shared across operations via `Arc`, redacted in `Debug`, and wiped on
+drop. Payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
+`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`; larger workloads dispatch to
+`CpuBound` (`rayon` feature) or `BlockingPool`.
+
+Authentication failures return `ErrorKind::InvalidData` with
+`FailureEffect::NoEffect`, wipe any touched output or private scratch buffer,
+leave the caller's plaintext buffer empty (`len == 0`) and preserve TLS
+sequence state. Sequence exhaustion fails with `ErrorKind::LimitReached` before
+nonce reuse or network writes.
+
+On Linux and FreeBSD, descriptor registration probes TX and RX kTLS state
+independently (`RegisteredFile::tls: KernelTls`, exposed by
+`Engine::descriptor_tls`), and `Engine::enable_ktls` installs one direction at
+a time when no operation is in flight on the socket. During `submit_graph`,
+`AeadEncrypt -> SendSequential` lowers to `FusedTlsSend` (`sendmsg` with
+`TLS_SET_RECORD_TYPE`) only when the descriptor has TX kTLS, and
+`RecvSequential -> AeadDecrypt` lowers to `FusedTlsRecv` (`recvmsg` decoding
+`TLS_GET_RECORD_TYPE` on Linux or `struct tls_get_record` on FreeBSD) only
+when the descriptor has RX kTLS. Either direction falls back independently to
+the software AEAD route without altering graph ticket ownership or outcomes.
+Zero-copy TX and pipe-splice optimizations (`SendZeroCopy`, `SendMsgZeroCopy`,
+and pipe-to-socket TX `Splice`) stay TX-only: RX kTLS descriptors never lower
+to RX `Splice`, keeping non-application-data records on `FusedTlsRecv`.
+
+Measured on Linux 7.3.5 x86_64 (baseline CPU, `--release --features crypto,rayon`,
+16-op batches over 64 rounds via `measure_crypto_dispatch_thresholds`): AEAD
+and TLS 1.3 records stay `Inline` up to `INLINE_AEAD_MAX` (4 KiB, ~0.2–3.5 µs/op)
+and offload at 8 KiB+ where `CpuBound`/`BlockingPool` overtakes dispatch cost;
+SHA-2 crosses over above `INLINE_HASH_MAX` (1 KiB, 2.2x–5.0x speedup on
+`CpuBound` at 2–64 KiB). Live Linux kTLS (`tls` ULP) is verified across all
+three TLS 1.3 ciphers (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`),
+independent TX/RX offload and fallback, and kernel RX `EBADMSG` -> `InvalidData`
+normalization; FreeBSD kTLS socket options (`TCP_TXTLS_ENABLE`,
+`TCP_RXTLS_ENABLE`, `TLS_GET_RECORD`) are cross-checked against FreeBSD 15.1
+headers pending a native FreeBSD run.
+
 ## Layers and verification
 
-The engine owns submission, cancellation, completion and teardown. The
-optional future layer translates events to wakes on the engine's thread.
-Polling is nonblocking. Executor adapters must preserve eager submission and
-use the engine's readiness and wakeup facilities. Keep optional runtimes and
-audited crypto/protocol dependencies behind additive features.
+The engine owns submission, cancellation, completion and teardown.
+`task::Driver::submit` starts work eagerly. The operation future observes its
+own result after the engine frees its slot, so a completed future can be
+polled after the slot has been reused. Dropping an unfinished future requests
+cancellation, with the engine retaining kernel-visible resources until
+terminal completion.
+
+`Driver::readiness` attaches one registration across all clones of a driver.
+The owner first drains completions and registers the executor's waker, then
+arms one native wait. At the next poll it takes the wait result before
+draining again. A new submission or cancellation interrupts an armed wait
+so the owner can collect immediate events and recalculate deadlines. During
+registration, use `Readiness::poll_turn` for reactor integration or
+`Readiness::run` to drive a local future. Both poll without waiting for the
+kernel. `Driver::turn` and `Driver::block_on` return `Busy` while the
+registration owns the wait.
+
+Each registration uses one helper thread and one result slot. On Unix the
+helper observes readiness on a duplicated descriptor. On Windows it can
+dequeue one IOCP packet and stage its key, slot address and byte count for
+validation and processing by the owner. The engine interrupts and joins the
+helper at release or scope teardown, then accounts for any staged packet.
+Construct and release the registration outside the executor's poll loop.
+See [native wait sources](coverage.md#executor-readiness).
+
+The `tokio` feature exposes `Driver::block_on_tokio` with a caller-supplied
+runtime. `Driver::block_on_async_io` uses the `async-io` feature.
+`Readiness::run` also works inside an existing Tokio or Smol local executor.
+The driver and operation futures stay on the engine owner thread.
 
 Prove pure state transitions and arithmetic with Kani. Exercise kernel claims
 with native tests and distinguish execution from cross-target type checking.
@@ -334,24 +492,24 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
-The [backend follow-up](backend-follow-up.md) records the macOS and FreeBSD
-routes and links to the remaining native verification.
-The [Linux and Windows verification plan](core-linux-windows-plan.md)
-covers typed connect setup, IOCP DNS cancellation and mixed-width io_uring
-commands.
+[Native runs](native-runs.md) records completed platform runs and
+[native kernel verification](native-kernel-verification.md) tracks remaining
+native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
+Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
-- Extend typed socket families, ancillary messages and cross-process handle
-  transfer. Resolve Bluetooth and VM address portability, non-IP IOCP extension
-  support, move-on-success ownership, Windows handle adoption and truncated
-  ancillary data. Verify kqueue identity keys for non-IP families beyond the
-  tested Unix-domain sockets.
-- Complete bundled operation/resource
-  handoff, portable chaining and registered memory on additional systems.
-  Candidate drivers include FreeBSD kernel AIO, Linux AIO, Windows RIO and
-  IoRing. Each new route must meet the same admission and completion contract.
-- Extend protocol routing, kTLS direction-specific lowering, crypto/compute
-  graph rewrites, executor adapters and additional native drivers. Probe each
-  hardware or kernel service and preserve the operation's guarantees.
-- Implement remaining setup hooks, descriptor-producing graph ports and
-  operation routes as their platform contracts become verifiable. The
-  [coverage matrix](coverage.md) and [option catalogue](options.md) track status.
+- Extend typed socket families beyond IPv4/IPv6 and Unix-domain sockets,
+  resolve Bluetooth and VM address portability, non-IP IOCP extension
+  support, move-on-success ownership, and kqueue identity keys for non-IP
+  families beyond Unix-domain sockets (see
+  [typed socket families](roadmap/typed-socket-families.md)).
+- Add remaining secondary and target backends: vectored and signal-based
+  Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
+  (`SetIoRingCompletionEvent` bridged to IOCP), Linux `AF_XDP`, RDMA verbs,
+  and illumos/Solaris readiness backends. Each new
+  route must meet the same admission and completion contract.
+- Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
+  and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.
+- Implement remaining setup hooks, descriptor-producing graph ports, sparse
+  memory driver bindings (`vm::sparse`) and operation routes as their
+  platform contracts become verifiable. The [coverage matrix](coverage.md)
+  and [option catalogue](options.md) track status.

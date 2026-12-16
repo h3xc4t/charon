@@ -46,6 +46,19 @@ fn any_splice_mask() -> SpliceMask {
     SpliceMask { pipes: u64::from(kani::any::<u8>()), peers: u64::from(kani::any::<u8>()) }
 }
 
+fn any_ktls_mask() -> KtlsMask {
+    KtlsMask { tx: u64::from(kani::any::<u8>()), rx: u64::from(kani::any::<u8>()) }
+}
+
+fn any_kernel_tls() -> KernelTls {
+    match kani::any::<u8>() {
+        0 => KernelTls::Off,
+        1 => KernelTls::Tx,
+        2 => KernelTls::Rx,
+        _ => KernelTls::TxRx,
+    }
+}
+
 fn any_error() -> Error {
     let kind = match kani::any::<u8>() {
         0 => ErrorKind::BrokenPipe,
@@ -84,19 +97,18 @@ fn any_non_fused_op() -> NodeOp {
     let ownership = any_ownership();
     match kani::any::<u8>() {
         0 => NodeOp::SeekableSource,
-        1 => NodeOp::SequentialSource {
-            tls: if kani::any() { KernelTls::Tx } else { KernelTls::Off },
-        },
+        1 => NodeOp::SequentialSource { tls: any_kernel_tls() },
         2 => NodeOp::BufferSource { ownership },
         3 => NodeOp::ReadSeekable { ownership },
         4 => NodeOp::WriteSeekable { ownership },
         5 => NodeOp::SendSequential { ownership },
         6 => NodeOp::RecvSequential { ownership },
         7 => NodeOp::AeadEncrypt { ownership },
-        8 => NodeOp::CpuTransform { kind: any_transform(), ownership },
-        9 => NodeOp::Splice,
-        10 => NodeOp::CopyFileRange,
-        11 => {
+        8 => NodeOp::AeadDecrypt { ownership },
+        9 => NodeOp::CpuTransform { kind: any_transform(), ownership },
+        10 => NodeOp::Splice,
+        11 => NodeOp::CopyFileRange,
+        12 => {
             let index: usize = kani::any_where(|&i| i < SyscallOpKind::COUNT);
             NodeOp::Syscall(SyscallOpKind::ALL[index])
         }
@@ -163,8 +175,9 @@ fn rewrite_preserves_caller_observed_outputs() {
     let caps = any_caps();
     let mask = any_splice_mask();
     let vectored = any_vectored_mask();
+    let ktls = any_ktls_mask();
     let planned =
-        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
+        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored, ktls);
 
     for orig_idx in 0..KANI_MAX_NODES {
         let Some(&orig_node) = nodes.get(orig_idx) else {
@@ -187,7 +200,10 @@ fn rewrite_preserves_caller_observed_outputs() {
                 let p_node = planned.nodes.get(usize::from(planned_node)).copied().expect("p_node");
                 assert!(p_node.op.is_observed());
                 assert_eq!(p_node.output_port, Port::Buffer);
-                assert!(matches!(p_node.op, NodeOp::FusedCpuTransform { .. }));
+                assert!(matches!(
+                    p_node.op,
+                    NodeOp::FusedCpuTransform { .. } | NodeOp::RecvSequential { .. }
+                ));
             }
             OutcomeTarget::FromVectored { .. } => {
                 panic!("vectored merge never consumes an observed intermediate node");
@@ -209,8 +225,9 @@ fn fused_outcomes_map_one_to_one() {
     let caps = any_caps();
     let mask = any_splice_mask();
     let vectored = any_vectored_mask();
+    let ktls = any_ktls_mask();
     let planned =
-        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
+        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored, ktls);
 
     let orig_len = nodes.len();
     let plan_len = planned.nodes.len();
@@ -331,8 +348,9 @@ fn plan_preserves_topological_order() {
     let caps = any_caps();
     let mask = any_splice_mask();
     let vectored = any_vectored_mask();
+    let ktls = any_ktls_mask();
     let planned =
-        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
+        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored, ktls);
 
     for i in 0..KANI_MAX_EDGES {
         let Some(&edge) = planned.edges.get(i) else {
@@ -379,9 +397,10 @@ fn plan_preserves_topological_order() {
     }
 }
 
-/// kTLS is per descriptor: an `AeadEncrypt` is elided
-/// into a send only if every `Sequential` input of that send comes
-/// from a `SequentialSource` with `KernelTls::Tx`, and it has one.
+/// kTLS is per descriptor and direction: an `AeadEncrypt` is elided into a
+/// send only if every `Sequential` input of that send comes from a
+/// `SequentialSource` with TX kTLS (`KernelTls::Tx | KernelTls::TxRx`), and
+/// it has one (when `KtlsMask::NONE` is passed).
 #[kani::proof]
 #[kani::unwind(8)]
 fn encryption_is_dropped_only_on_a_ktls_descriptor() {
@@ -391,8 +410,14 @@ fn encryption_is_dropped_only_on_a_ktls_descriptor() {
     let caps = any_caps();
     let mask = any_splice_mask();
     let vectored = any_vectored_mask();
-    let planned =
-        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
+    let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(
+        nodes,
+        edges,
+        caps,
+        mask,
+        vectored,
+        KtlsMask::NONE,
+    );
 
     for producer in 0..KANI_MAX_NODES {
         let Some(&node) = nodes.get(producer) else {
@@ -425,7 +450,7 @@ fn encryption_is_dropped_only_on_a_ktls_descriptor() {
                     continue;
                 }
                 let source = nodes.get(usize::from(edge.src)).expect("src").op;
-                if source == (NodeOp::SequentialSource { tls: KernelTls::Tx }) {
+                if matches!(source, NodeOp::SequentialSource { tls } if tls.has_tx()) {
                     tx_inputs = tx_inputs.saturating_add(1);
                 } else {
                     plain_inputs = plain_inputs.saturating_add(1);
@@ -433,6 +458,68 @@ fn encryption_is_dropped_only_on_a_ktls_descriptor() {
             }
         }
         assert!(tx_inputs > 0 && plain_inputs == 0);
+    }
+}
+
+/// kTLS RX is independent of TX: an `AeadDecrypt` is elided into a receive
+/// only if every `Sequential` input of that receive comes from a
+/// `SequentialSource` with RX kTLS (`KernelTls::Rx | KernelTls::TxRx`), and
+/// it has one (when `KtlsMask::NONE` is passed).
+#[kani::proof]
+#[kani::unwind(8)]
+fn decryption_is_dropped_only_on_a_ktls_rx_descriptor() {
+    let (node_buf, len, edge_buf, edge_count) = any_valid_graph();
+    let nodes = &node_buf[..len];
+    let edges = &edge_buf[..edge_count];
+    let caps = any_caps();
+    let mask = any_splice_mask();
+    let vectored = any_vectored_mask();
+    let planned = plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(
+        nodes,
+        edges,
+        caps,
+        mask,
+        vectored,
+        KtlsMask::NONE,
+    );
+
+    for consumer in 0..KANI_MAX_NODES {
+        let Some(&node) = nodes.get(consumer) else {
+            break;
+        };
+        if !matches!(node.op, NodeOp::AeadDecrypt { .. }) {
+            continue;
+        }
+        let target = planned.outcome_map.get(consumer).copied().expect("target");
+        let OutcomeTarget::FromFused { planned_node, .. } = target else {
+            continue;
+        };
+        let mut rx_inputs = 0_u8;
+        let mut plain_inputs = 0_u8;
+        for producer in 0..KANI_MAX_NODES {
+            if producer == consumer || producer >= len {
+                continue;
+            }
+            let other = planned.outcome_map.get(producer).copied().expect("target");
+            if other.planned_node() != planned_node {
+                continue;
+            }
+            for e in 0..KANI_MAX_EDGES {
+                let Some(&edge) = edges.get(e) else {
+                    break;
+                };
+                if usize::from(edge.dst) != producer || edge.port != Port::Sequential {
+                    continue;
+                }
+                let source = nodes.get(usize::from(edge.src)).expect("src").op;
+                if matches!(source, NodeOp::SequentialSource { tls } if tls.has_rx()) {
+                    rx_inputs = rx_inputs.saturating_add(1);
+                } else {
+                    plain_inputs = plain_inputs.saturating_add(1);
+                }
+            }
+        }
+        assert!(rx_inputs > 0 && plain_inputs == 0);
     }
 }
 
@@ -447,8 +534,9 @@ fn splice_fusion_requires_eligible_endpoints() {
     let caps = any_caps();
     let mask = any_splice_mask();
     let vectored = any_vectored_mask();
+    let ktls = any_ktls_mask();
     let planned =
-        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored);
+        plan_bounded::<KANI_MAX_NODES, KANI_MAX_EDGES>(nodes, edges, caps, mask, vectored, ktls);
 
     for producer in 0..KANI_MAX_NODES {
         if producer >= len {

@@ -80,20 +80,35 @@ cargo doc --no-deps                 # zero warnings
 cargo +nightly miri test --lib      # needs: rustup +nightly component add miri
 cargo +nightly test --doc           # also checks compile_fail error codes (stable does not)
 cargo kani --lib                    # proofs; needs: cargo install --locked kani-verifier && cargo kani setup
-cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib console::model   # loom models
+cargo --config "target.'cfg(all())'.rustflags=['--cfg=loom']" test --release --lib -- console::model secondary::model   # loom models
 cargo +1.100 check --all-targets     # the declared rust-version
 cargo deny check                     # licences, advisories, bans; needs: cargo install --locked cargo-deny
 cargo publish --dry-run              # what crates.io would receive
 actionlint                           # after changing .github/workflows
 ```
 
-With the `rayon` feature, run `clippy --all-targets`, `check-targets`,
-`test --lib` (both profiles), `doc`, Miri and the MSRV check once more
-with `--features rayon`; CI does. Miri with `rayon` runs under
+With the `rayon` and `crypto` features, run `clippy --all-targets`,
+`check-targets`, `test --lib` (both profiles), `doc`, nightly doctests, Miri
+and the MSRV check once more with `--features rayon`, `--features crypto`, and
+`--features crypto,rayon`; CI does. Miri with `rayon` runs under
 `MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks"`:
 crossbeam-epoch 0.9.21, which rayon uses, breaks Stacked Borrows inside
 its own list (`internal.rs:567`), not in charon's code; rayon's global
-threads never exit, which `-Zmiri-ignore-leaks` allows.
+threads never exit, which `-Zmiri-ignore-leaks` allows. Miri with
+`crypto` passes the `SOFT_CRYPTO` `--config` from the CI `miri` job:
+RustCrypto picks SHA-2, AES and POLYVAL instructions at runtime on Apple
+silicon, which Miri cannot run.
+
+With `quic`, which builds only on Linux and FreeBSD and needs the
+system OpenSSL headers, run `clippy --all-targets`, `test --lib` (both
+profiles), `doc` and the MSRV check once more with `--features quic`; CI
+does. `check-targets` cannot build `openssl-sys` for FreeBSD, so FreeBSD
+`quic` is verified natively.
+
+Run native `test --lib --features tokio,async-io -- task_readiness_tests`
+and the cross-target, docs and MSRV gates with all features when touching
+executor adapters. Verify the Windows staged-packet cases and Unix pipe
+wakeup in [executor readiness](docs/verification.md#executor-readiness).
 
 With `--config "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"`,
 run `clippy --all-targets`, `check-targets` and
@@ -119,8 +134,8 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  CI runs on pushes to main, with native Linux, macOS and Windows
-  runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
+  CI runs only when dispatched (`gh workflow run ci.yml --ref <branch>`),
+  with native Linux, macOS and Windows runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
   for pre-merge and BSD, illumos and Solaris verification.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at

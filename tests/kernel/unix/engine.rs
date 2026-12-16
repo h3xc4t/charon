@@ -249,8 +249,9 @@ fn directories_are_created_renamed_and_removed() {
 
         let unlink = |name, kind| SyscallOp::UnlinkAt { dir: registered, path: path(name), kind };
         let _ticket = engine.submit(unlink("elysium", UnlinkKind::File)).expect("submit");
-        // Linux reports EISDIR. Darwin reports EPERM.
-        let expected = if cfg!(target_os = "linux") {
+        // Linux and DragonFly (native 6.4.2 run on HAMMER2) report EISDIR.
+        // Darwin and the other BSDs report EPERM.
+        let expected = if cfg!(any(target_os = "linux", target_os = "dragonfly")) {
             ErrorKind::IsADirectory
         } else {
             ErrorKind::PermissionDenied
@@ -1109,6 +1110,8 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
     assert_eq!(completion.outcome, TerminalOutcome::Completed(0), "no fd number as a count");
     let fd = match completion.done {
         Done::Socket(fd) | Done::Accept(fd) | Done::OpenAt { file: fd, .. } => fd,
+        #[cfg(feature = "crypto")]
+        Done::Buffer(_) | Done::Aead { .. } | Done::Hash { .. } | Done::TlsRecord { .. } => None,
         Done::Read(_)
         | Done::ReadDirect(_)
         | Done::WriteDirect(_)
@@ -1127,11 +1130,13 @@ pub(super) fn created(completion: Completion<Heap>) -> OwnedFd {
         | Done::RecvMsg { .. }
         | Done::SendZeroCopy(_)
         | Done::SendMsgZeroCopy(_)
+        | Done::RecvZeroCopy(_)
         | Done::SendHandles(_)
         | Done::RecvHandles(_)
         | Done::Connect
         | Done::Bind
         | Done::Listen
+        | Done::SetOption
         | Done::Shutdown
         | Done::WatchVnode(_)
         | Done::Close(_)
@@ -1183,9 +1188,35 @@ pub(super) fn nonblocking(fd: &OwnedFd) -> bool {
     rustix::fs::fcntl_getfl(fd).expect("flags").contains(rustix::fs::OFlags::NONBLOCK)
 }
 
+/// `fd`, made non-blocking on NetBSD and OpenBSD, which give an internet
+/// socket no identity and so refuse to register a blocking one.
+#[cfg_attr(
+    not(any(target_os = "netbsd", target_os = "openbsd")),
+    expect(clippy::missing_const_for_fn, reason = "sets the mode on NetBSD and OpenBSD")
+)]
+pub(super) fn adoptable<T: AsFd>(fd: T) -> T {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    rustix::io::ioctl_fionbio(&fd, true).expect("non-blocking");
+    fd
+}
+
 pub(super) fn stream_socket() -> OwnedFd {
     use rustix::net::{AddressFamily, SocketType};
     rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("socket")
+}
+
+/// NetBSD and OpenBSD give an internet socket no identity, so a blocking
+/// one is refused at registration and handed back still blocking.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+#[test]
+fn a_blocking_internet_socket_is_refused_intact() {
+    each(&POLLERS, |engine| {
+        let (error, socket) = engine.register(stream_socket()).expect_err("no identity");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(!nonblocking(&socket));
+        let socket = engine.register(adoptable(socket)).expect("non-blocking registers");
+        drop(engine.unregister(socket).expect("unregister"));
+    });
 }
 
 /// Registration sets the mode the primary needs and puts back the one
@@ -1194,6 +1225,10 @@ pub(super) fn stream_socket() -> OwnedFd {
 /// refused before; io_uring and the pool leave the mode alone.
 /// `unregister` and the end of the scope restore it, as a duplicate
 /// the caller kept shows.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn registration_sets_and_restores_the_blocking_mode() {
     use std::net::{TcpListener, TcpStream};
@@ -1261,6 +1296,10 @@ fn registration_sets_and_restores_the_blocking_mode() {
 /// engines on one block. It is restored only when the last of them
 /// lets go, by `unregister` or the end of a scope, and a mode charon did not set is never
 /// cleared.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
     for backends in ALL {
@@ -1323,6 +1362,10 @@ fn a_shared_socket_keeps_its_mode_until_the_last_registration_goes() {
 /// never runs on a blocking socket. (On the registered id, the
 /// accept keeps `unregister` `Busy` instead.) io_uring changes no
 /// mode at all.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn an_accept_in_flight_keeps_its_socket_non_blocking() {
     for backends in POLLERS {
@@ -1395,6 +1438,455 @@ fn staged_connects_on_registered_sockets() {
             .expect("shutdown");
         assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
         drop(server);
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+fn accept_connected(listener: &std::net::TcpListener) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // A client completion can arrive before the server queues the connection.
+    let mut readiness = [PollFd::new(listener, PollFlags::IN)];
+    let deadline = Timespec { tv_sec: 5, tv_nsec: 0 };
+    assert_eq!(poll(&mut readiness, Some(&deadline)), Ok(1), "listener ready");
+    drop(listener.accept().expect("peer connected"));
+}
+
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
+#[test]
+fn registered_connect_applies_setup_before_completion() {
+    use crate::options::{ConnectFlags, KeepAlive};
+    use rustix::net::sockopt;
+
+    for (host, domain) in [("127.0.0.1", SocketDomain::Ipv4), ("::1", SocketDomain::Ipv6)] {
+        each(&POLLERS, |engine| {
+            let listener = std::net::TcpListener::bind((host, 0)).expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let address = listener.local_addr().expect("address");
+            let _socket = engine
+                .submit(SyscallOp::Socket { domain, kind: SocketType::Stream, setup: None })
+                .expect("create client");
+            let socket = created(only(engine));
+            let retained = socket.try_clone().expect("inspect socket");
+            let id = engine.register(socket).expect("register");
+            let mut setup = ConnectSetup::new();
+            setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
+            let idle = Duration::from_secs(17);
+            setup.common.keepalive = Some(KeepAlive { idle: Some(idle), ..KeepAlive::default() });
+
+            let _ticket = engine
+                .submit(SyscallOp::ConnectWithSetup {
+                    target: id.into(),
+                    address: address.into(),
+                    setup: &setup,
+                })
+                .expect("connect");
+            assert_eq!(
+                engine.unregister(id).expect_err("setup still pending").kind(),
+                ErrorKind::Busy
+            );
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+            assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
+            assert_eq!(sockopt::tcp_keepidle(&retained), Ok(idle));
+            accept_connected(&listener);
+            drop(engine.unregister(id).expect("setup released registration"));
+        });
+    }
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn set_option_changes_registered_tcp_and_refuses_borrowed_and_stale_targets() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let option = SocketOption::TcpNoDelay(true);
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: socket.as_fd().into(), option })
+            .expect_err("borrowed socket");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+
+        let id = engine.register(adoptable(socket)).expect("register TCP");
+        for enabled in [true, false] {
+            let ticket = engine
+                .submit(SyscallOp::SetOption {
+                    target: id.into(),
+                    option: SocketOption::TcpNoDelay(enabled),
+                })
+                .expect("set TCP_NODELAY");
+            let cookie = ticket.cookie();
+            let _canceled = engine.cancel(ticket);
+            let done = only(engine);
+            assert_eq!((done.cookie, done.outcome), (cookie, TerminalOutcome::Completed(0)));
+            core::assert_matches!(done.done, Done::SetOption);
+            assert_eq!(sockopt::tcp_nodelay(&retained), Ok(enabled));
+        }
+        for _ in 0..engine.capacity() {
+            let _ticket = engine
+                .submit(SyscallOp::Timeout { duration: Duration::ZERO })
+                .expect("fill Inline completion slots");
+        }
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: id.into(), option })
+            .expect_err("full engine");
+        assert_eq!(rejected.error.kind(), ErrorKind::Busy);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+        for _ in 0..engine.capacity() {
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        }
+        drop(engine.unregister(id).expect("unregister"));
+        let rejected = engine
+            .submit(SyscallOp::SetOption { target: id.into(), option })
+            .expect_err("stale registration");
+        assert_eq!(rejected.error.kind(), ErrorKind::BadDescriptor);
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn set_option_checks_udp_before_running_any_graph_node() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let tcp = engine.register(adoptable(socket)).expect("register TCP");
+        let udp = std::net::UdpSocket::bind((core::net::Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
+        let udp = engine.register(adoptable(udp)).expect("register UDP");
+        let option = SocketOption::TcpNoDelay(true);
+        let graph = OpGraph::build(|graph| {
+            let tcp = graph.add(SyscallOp::SetOption { target: tcp.into(), option }, &[])?;
+            graph.add(SyscallOp::SetOption { target: udp.into(), option }, &[tcp])?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let rejected = engine.submit_graph(graph).expect_err("UDP is not TCP");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn set_option_reports_a_native_failure_once() {
+    use crate::options::SocketOption;
+
+    // An ordinary file lets the kernel refuse this already-admitted request.
+    // Public engine admission rejects this descriptor before it gets here.
+    let file = scratch_file();
+    let target = Target { descriptor: file.as_fd(), registered: None };
+    let request = Request::SetOption { target, option: SocketOption::TcpNoDelay(true) };
+    let mut inline = Inline::new(1);
+    let cookie = CompletionCookie::new_with_raw_value(0);
+    core::assert_matches!(inline.start(cookie, &request), Start::Accepted);
+    let mut events = VecDeque::new();
+    inline.poll(&mut events, Wait::No).expect("poll Inline");
+    assert_eq!(events.len(), 1);
+    let event = events.pop_front().expect("terminal event");
+    let error = event.result.expect_err("setsockopt refuses a file");
+    assert_eq!(error.os_code(), libc::ENOTSOCK);
+    let held = Held::<Heap, Running>::SetOption;
+    assert_eq!(
+        outcome(event, held.quiet_failure(), held.quiet_cancel()),
+        TerminalOutcome::Failed { error, effect: FailureEffect::NoEffect }
+    );
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn set_option_graph_orders_option_changes() {
+    use crate::options::SocketOption;
+    use rustix::net::sockopt;
+
+    each(&with_inline(), |engine| {
+        let (_listener, address) = listener();
+        let socket = std::net::TcpStream::connect(address).expect("connect TCP socket");
+        let retained = socket.try_clone().expect("retain readback");
+        let id = engine.register(adoptable(socket)).expect("register TCP");
+        let graph = OpGraph::build(|graph| {
+            let first = graph.add(
+                SyscallOp::SetOption { target: id.into(), option: SocketOption::TcpNoDelay(true) },
+                &[],
+            )?;
+            graph.add(
+                SyscallOp::SetOption { target: id.into(), option: SocketOption::TcpNoDelay(false) },
+                &[first],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        assert_eq!(
+            engine.unregister(id).expect_err("graph pins the socket").kind(),
+            ErrorKind::Busy
+        );
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
+        let done = graph_done(engine, &tickets);
+        assert!(done.iter().all(|event| matches!(event.done, Done::SetOption)
+            && event.outcome == TerminalOutcome::Completed(0)));
+        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(false));
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn connect_setup_refuses_unsupported_options_before_connect() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::TCP_FASTOPEN;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("preflight");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            listener.accept().expect_err("no connection").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let setup = ConnectSetup::new();
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("empty setup");
+        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+        accept_connected(&listener);
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn connect_setup_refuses_datagram_before_connect() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP");
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(adoptable(OwnedFd::from(socket))).expect("register UDP");
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        let address = peer.local_addr().expect("peer address");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("reject UDP before connecting");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rustix::net::getpeername(&retained), Err(rustix::io::Errno::NOTCONN));
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn connect_setup_refuses_local_stream_socket() {
+    use crate::options::ConnectFlags;
+
+    each(&POLLERS, |engine| {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("local stream");
+        let id = engine.register(OwnedFd::from(socket)).expect("register");
+        let (_listener, address) = listener();
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("reject a local stream before connecting");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_setup_refuses_raw_tcp_before_connect() {
+    use crate::options::ConnectFlags;
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, getpeername, ipproto, socket_with};
+
+    let raw_socket = || {
+        socket_with(AddressFamily::INET, SocketType::RAW, SocketFlags::CLOEXEC, Some(ipproto::TCP))
+    };
+    // Raw sockets require CAP_NET_RAW.
+
+    each(&POLLERS, |engine| {
+        let socket = match raw_socket() {
+            Ok(socket) => socket,
+            Err(Errno::PERM | Errno::ACCESS) => return,
+            other => other.expect("raw TCP socket"),
+        };
+        let retained = socket.try_clone().expect("inspect socket");
+        let id = engine.register(socket).expect("register");
+        let (_listener, address) = listener();
+        let before = getpeername(&retained);
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+
+        let rejected = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect_err("raw TCP socket must be rejected before connect");
+        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(getpeername(&retained), before);
+        assert_eq!(engine.in_flight(), 0);
+    });
+}
+
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
+const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAlive {
+    // FreeBSD and NetBSD bound the tick count. XNU rejects the signed
+    // negative value.
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_vendor = "apple"))]
+    idle: Some(Duration::from_secs(1 << 31)),
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    idle: None,
+    interval: None,
+    // Linux and DragonFly reject more than 127 probes.
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    count: core::num::NonZeroU32::new(128),
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_vendor = "apple"))]
+    count: None,
+};
+
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
+#[test]
+fn connect_setup_failure_reports_the_live_connection() {
+    each(&POLLERS, |engine| {
+        let (listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.keepalive = Some(REJECTED_TCP_KEEPALIVE);
+        let _ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("submit");
+        core::assert_matches!(
+            only(engine).outcome,
+            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
+        );
+        accept_connected(&listener);
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(rustix::net::sockopt::socket_keepalive(socket), Ok(true));
+    });
+}
+
+#[cfg(any(target_os = "linux", kqueue))]
+#[test]
+fn canceled_connect_setup_only_applies_on_success() {
+    use crate::options::ConnectFlags;
+    use rustix::net::sockopt;
+
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let mut setup = ConnectSetup::new();
+        setup.common.flags = ConnectFlags::NODELAY;
+        let ticket = engine
+            .submit(SyscallOp::ConnectWithSetup {
+                target: id.into(),
+                address: address.into(),
+                setup: &setup,
+            })
+            .expect("connect");
+        let cookie = ticket.cookie();
+        let _canceling = engine.cancel(ticket);
+        let done = only(engine);
+        assert_eq!(done.cookie, cookie);
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Completed(0) | TerminalOutcome::Canceled(CancelEffect::Uncertain)
+        );
+        let socket = engine.unregister(id).expect("release connection");
+        assert_eq!(
+            sockopt::tcp_nodelay(&socket),
+            Ok(done.outcome == TerminalOutcome::Completed(0))
+        );
+    });
+}
+
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
+#[test]
+fn graph_waits_for_connect_setup_before_starting_dependents() {
+    use crate::options::CommonConnectSetup;
+
+    const SETUP: ConnectSetup = ConnectSetup {
+        common: CommonConnectSetup {
+            keepalive: Some(REJECTED_TCP_KEEPALIVE),
+            ..CommonConnectSetup::new()
+        },
+        ..ConnectSetup::new()
+    };
+    each(&POLLERS, |engine| {
+        let (_listener, address) = listener();
+        let socket = new_socket(engine);
+        let id = engine.register(socket).expect("register");
+        let graph = OpGraph::build(|graph| {
+            let connect = graph.add(
+                SyscallOp::ConnectWithSetup {
+                    target: id.into(),
+                    address: address.into(),
+                    setup: &SETUP,
+                },
+                &[],
+            )?;
+            graph.add(
+                SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both },
+                &[connect],
+            )?;
+            Ok::<_, Rejected<'_, '_, Heap>>(())
+        })
+        .expect("build graph");
+        let tickets = engine.submit_graph(graph).expect("submit graph");
+        let done = graph_done(engine, &tickets);
+        core::assert_matches!(
+            done.as_slice(),
+            [
+                Completion {
+                    outcome: TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. },
+                    ..
+                },
+                Completion { outcome: SKIPPED, .. }
+            ]
+        );
     });
 }
 
@@ -1536,7 +2028,12 @@ fn name_lookups_fill_the_buffer() {
             };
             let (outcome, _, buf) = resolve(engine, op);
             let TerminalOutcome::Failed { error, .. } = outcome else { panic!("{outcome:?}") };
-            assert_eq!(error.kind(), ErrorKind::NotFound, "no IPv4 address");
+            // OpenBSD's resolver answers a numeric address of the other family
+            // with `EAI_FAIL` (probed on an OpenBSD 8.0 snapshot), which is
+            // `Other`: the same code reports a name server's lasting refusal.
+            let expected =
+                if cfg!(target_os = "openbsd") { ErrorKind::Other } else { ErrorKind::NotFound };
+            assert_eq!(error.kind(), expected, "no IPv4 address");
             assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0), "emptied");
 
             let (outcome, _, buf) = resolve(engine, lookup(c"localhost", Some(IpFamily::Ipv4)));
@@ -1555,6 +2052,10 @@ fn name_lookups_fill_the_buffer() {
 /// primary, keeps its kind, and works there; the blocking mode the
 /// sender set stays counted on the way and is restored by the
 /// receiver's last registration (Q8).
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn detached_descriptors_move_between_engines() {
     use crate::resource::Listener;
@@ -2021,6 +2522,10 @@ fn descriptor_pair_preserves_both_registrations_on_refusal() {
 
 /// Readiness adoption makes two distinct blocking sockets nonblocking and
 /// restores each when its registration lets go.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
     use crate::op::Endpoint;
@@ -2059,6 +2564,10 @@ fn descriptor_pair_adopts_two_distinct_blocking_sockets() {
 
 /// Two registrations of one socket share its one flag change and hold
 /// separate mode counts until both descriptors are released.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_shares_one_socket_mode_change() {
     use crate::op::Endpoint;
@@ -2099,6 +2608,10 @@ fn descriptor_pair_shares_one_socket_mode_change() {
 
 /// A non-socket sequential descriptor needs no flag change, so it can
 /// travel with the blocking socket in the same pair.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_pipe_and_blocking_socket() {
     use crate::op::Endpoint;
@@ -2135,6 +2648,10 @@ fn descriptor_pair_adopts_pipe_and_blocking_socket() {
 
 /// A readiness destination can take one new mode claim as its final
 /// fallible step and keeps that count until its registration is released.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn descriptor_pair_adopts_one_new_mode_claim() {
     use crate::op::Endpoint;
@@ -2165,6 +2682,10 @@ fn descriptor_pair_adopts_one_new_mode_claim() {
 
 /// A refused adoption hands the parcel back intact, to be adopted
 /// later: from an engine on another block, or with a full table.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn a_refused_adoption_hands_the_parcel_back() {
     use crate::resource::Sequential;
@@ -2204,6 +2725,10 @@ fn a_refused_adoption_hands_the_parcel_back() {
 
 /// A parcel dropped unadopted lets go of its count, restoring the
 /// mode if no other registration needs it, and closes the descriptor.
+#[cfg_attr(
+    any(target_os = "netbsd", target_os = "openbsd"),
+    ignore = "registers a blocking internet socket, which NetBSD and OpenBSD cannot identify"
+)]
 #[test]
 fn an_unadopted_parcel_restores_the_mode_and_closes() {
     use crate::resource::Sequential;
@@ -2744,6 +3269,8 @@ fn files_are_opened_written_and_closed() {
 
 #[test]
 fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() {
+    use std::io::Read as _;
+
     use rustix::net::sockopt;
 
     use crate::options::AcceptFlags;
@@ -2753,6 +3280,8 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
 
     each(&POLLERS, |engine| {
         let (listener, address) = listener();
+        sockopt::set_socket_keepalive(&listener, true).expect("set listener keepalive");
+        sockopt::set_tcp_nodelay(&listener, false).expect("set listener nodelay");
         let _accept = engine
             .submit(SyscallOp::Accept { target: listener.as_fd().into(), setup: Some(&setup) })
             .expect("accept with setup");
@@ -2761,6 +3290,8 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));
         let accepted = created(done);
         assert_eq!(sockopt::tcp_nodelay(&accepted), Ok(true));
+        assert_eq!(sockopt::socket_keepalive(&accepted), Ok(true));
+        assert_eq!(sockopt::tcp_nodelay(&listener), Ok(false));
 
         // Applying `TCP_NODELAY` on a Unix domain socket fails `apply_accept`,
         // drops the accepted fd, and turns the completion into `Failed`.
@@ -2771,14 +3302,16 @@ fn accept_setup_configures_single_shot_accepted_socket_and_rejects_bad_option() 
         let _bad_accept = engine
             .submit(SyscallOp::Accept { target: unix_listener.as_fd().into(), setup: Some(&setup) })
             .expect("submit unix accept");
-        let _unix_client =
+        let mut unix_client =
             std::os::unix::net::UnixStream::connect(&sock_path).expect("connect unix");
+        unix_client.set_read_timeout(Some(Duration::from_secs(1))).expect("read timeout");
         let bad_done = only(engine);
         core::assert_matches!(
             bad_done.outcome,
             TerminalOutcome::Failed { effect: FailureEffect::NoEffect, .. }
         );
         core::assert_matches!(bad_done.done, Done::Accept(None));
+        assert_eq!(unix_client.read(&mut [0]).expect("read peer close"), 0);
     });
 }
 
@@ -2893,7 +3426,7 @@ fn recv_stream_receives_chunks_wraps_and_handles_eof_or_cancel() {
         Engine::<Heap>::scope(&PCB, &cfg, |engine| {
             force_fallback(engine, SyscallOpKind::RecvMultishot, force_decline);
             let (mut tx, rx) = tcp_pair();
-            let rx_id = engine.register(rx).expect("register rx");
+            let rx_id = engine.register(adoptable(rx)).expect("register rx");
             let ticket = engine.submit_recv_stream(rx_id.into()).expect("recv stream");
             assert_eq!(ticket.kind(), StreamKind::Recv);
 
@@ -3175,6 +3708,30 @@ fn advice_slab(bytes: usize) -> Slab {
     Slab::new(order, 2, PageSize::Base).expect("advice slab")
 }
 
+#[cfg(target_os = "openbsd")]
+#[test]
+fn direct_open_is_unsupported_on_openbsd() {
+    each(&ALL, |engine| {
+        let scratch = DirectScratch::new("openbsd");
+        let _ticket = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(scratch.dir.as_fd().into()),
+                path: path("obol-direct"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::direct(),
+            })
+            .expect("submit OpenAt(Direct)");
+        let TerminalOutcome::Failed { error, .. } = only(engine).outcome else {
+            panic!("direct open succeeded")
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(std::fs::metadata(scratch.path.join("obol-direct")).is_err(), "no file");
+    });
+}
+
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_open_write_read_on_all_primaries() {
     each(&ALL, |engine| {
@@ -3293,6 +3850,7 @@ impl Drop for DirectScratch {
     }
 }
 
+#[cfg(not(target_os = "openbsd"))]
 #[expect(clippy::panic, reason = "test helper fails if rejected operation variant changes")]
 fn assert_direct_invalid_ops<'e>(
     engine: &mut Engine<'e, Heap>,
@@ -3355,6 +3913,8 @@ fn assert_direct_invalid_ops<'e>(
     assert_eq!(engine.in_flight(), 0);
 }
 
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
     each(&ALL, |engine| {
@@ -3403,6 +3963,8 @@ fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
     });
 }
 
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_detach_and_adopt_preserves_direct_align() {
     let scratch = DirectScratch::new("parcel");
@@ -3456,6 +4018,7 @@ fn direct_io_detach_and_adopt_preserves_direct_align() {
     .expect("e2");
 }
 
+#[cfg(not(target_os = "openbsd"))]
 pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
     for extra in 0..16_usize {
         let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
@@ -3480,6 +4043,9 @@ mod handoffs;
 #[cfg(charon_hazmat)]
 #[path = "engine/hazmat.rs"]
 mod hazmat;
+#[cfg(posix_aio)]
+#[path = "../kqueue/engine/kernel_aio.rs"]
+mod kernel_aio;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
 #[path = "engine/raw_fcntl.rs"]
@@ -3946,8 +4512,14 @@ fn registration_classifies_descriptors() {
             (reader.into(), ResourceKind::Sequential),
             (std::fs::File::open("/dev/null").expect("open null").into(), ResourceKind::Sequential),
             (stream.into(), ResourceKind::Sequential),
-            (UdpSocket::bind("127.0.0.1:0").expect("udp").into(), ResourceKind::Datagram),
-            (TcpListener::bind("127.0.0.1:0").expect("tcp").into(), ResourceKind::Listener),
+            (
+                adoptable(UdpSocket::bind("127.0.0.1:0").expect("udp")).into(),
+                ResourceKind::Datagram,
+            ),
+            (
+                adoptable(TcpListener::bind("127.0.0.1:0").expect("tcp")).into(),
+                ResourceKind::Listener,
+            ),
             (
                 UnixListener::bind(scratch.path.join("socket")).expect("Unix listener").into(),
                 ResourceKind::Listener,
@@ -4021,7 +4593,7 @@ fn vectored_multi_slab_fixed_and_fallback() {
             let pinning = engine.register_slab(&slab1).expect("register slab1");
             assert_eq!(engine.register_slab(&slab2).expect("register slab2"), pinning);
             #[cfg(target_os = "linux")]
-            let fixed = if let Primary::Uring(driver) = &engine.primary {
+            let fixed = if let Primary::Uring(driver) = engine.drivers.primary() {
                 let enabled = driver.fixed_vectored_opcodes();
                 Some(enabled.into_iter().filter(|&op| op && pinning == Pinning::Pinned).count())
             } else {
@@ -4139,9 +4711,15 @@ fn vectored_validation_returns_rejected_buffers() {
     });
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(feature = "crypto")]
+#[path = "engine/crypto_tls.rs"]
+mod crypto_tls;
+
+#[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
 #[path = "engine/datagram_messages.rs"]
 mod datagram_messages;
+#[path = "engine/secondary.rs"]
+mod secondary;
 #[path = "engine/typed_offsets.rs"]
 mod typed_offsets;
 
@@ -4175,6 +4753,140 @@ fn portable_chain_cancels_followers_after_short_read() {
         core::assert_matches!(&done[0].done, Done::Read(buf) if buf.as_slice() == b"x");
         core::assert_matches!(&done[1].done, Done::Write(buf) if buf.as_slice() == b"never written");
         assert_eq!(rustix::fs::fstat(&target).expect("stat target").st_size, 0);
+    });
+}
+
+#[test]
+fn recv_zero_copy_rejects_every_mode_intact() {
+    use core::num::NonZeroU32;
+
+    use crate::net::RecvZeroCopyMode;
+    use crate::resource::Sequential;
+
+    let modes = [
+        RecvZeroCopyMode::IoUringIfq {
+            interface: NonZeroU32::new(1).expect("if_idx"),
+            rx_queue: 0,
+            rx_buf_len: NonZeroU32::new(4096),
+            dmabuf: false,
+        },
+        RecvZeroCopyMode::IoUringIfq {
+            interface: NonZeroU32::new(1).expect("if_idx"),
+            rx_queue: 1,
+            rx_buf_len: None,
+            dmabuf: true,
+        },
+        RecvZeroCopyMode::DevmemTcp,
+        RecvZeroCopyMode::TcpMmap,
+        RecvZeroCopyMode::WinRio,
+    ];
+    each(&ALL, |engine| {
+        assert!(
+            !engine.supports(SyscallOpKind::RecvZeroCopy),
+            "no active backend implements zero-copy receive yet"
+        );
+        let (a, _b) = tcp_pair();
+        let reg = engine.register_as::<Sequential>(adoptable(a)).expect("register socket");
+        for mode in modes {
+            let rejected = engine
+                .submit(SyscallOp::RecvZeroCopy {
+                    target: reg.into(),
+                    buf: IoBuf::new(Heap::new(64)),
+                    mode,
+                })
+                .expect_err("RecvZeroCopy must be refused as Unsupported");
+            assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
+            core::assert_matches!(
+                rejected.op,
+                SyscallOp::RecvZeroCopy { buf, mode: got, .. } if buf.capacity() == 64 && got == mode
+            );
+
+            let graph = OpGraph::build(|g| {
+                g.add(
+                    SyscallOp::RecvZeroCopy {
+                        target: reg.into(),
+                        buf: IoBuf::new(Heap::new(64)),
+                        mode,
+                    },
+                    &[],
+                )?;
+                Ok::<_, Rejected<'_, '_, Heap>>(())
+            })
+            .expect("build RecvZeroCopy graph");
+            let rejected_graph = engine
+                .submit_graph(graph)
+                .expect_err("graph RecvZeroCopy must be refused as Unsupported");
+            assert_eq!(rejected_graph.error.kind(), ErrorKind::Unsupported);
+            assert_eq!(rejected_graph.graph.len(), 1);
+        }
+        engine.unregister(reg).expect("unregister socket");
+    });
+}
+
+#[test]
+fn ktls_rx_blocks_splice_while_tx_remains_eligible() {
+    use crate::resource::Sequential;
+
+    each(&[POOL], |engine| {
+        let (sock, _peer) = tcp_pair();
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let sock_reg = engine.register_as::<Sequential>(sock).expect("register socket");
+        let reader_reg = engine.register_as::<Sequential>(reader).expect("register reader");
+        let writer_reg = engine.register_as::<Sequential>(writer).expect("register writer");
+
+        // Mark both TX and RX kTLS active on the registered socket.
+        let sock_id = sock_reg.id();
+        engine.files.get_mut(sock_id.index, sock_id.generation).expect("socket slot").tls =
+            KernelTls::TxRx;
+
+        assert_eq!(
+            node_splice_flags(
+                &engine.files,
+                &GraphOp::<Heap>::RecvSequential { stream: sock_reg, len: 64 }
+            ),
+            (false, false),
+            "kTLS RX socket must never fuse into RX splice"
+        );
+        assert_eq!(
+            node_splice_flags(
+                &engine.files,
+                &GraphOp::<Heap>::SendSequential { stream: sock_reg, source: 0 }
+            ),
+            (false, true),
+            "kTLS TX socket remains eligible for TX pipe splice"
+        );
+
+        let rx_route = transfer_end_to_end::<Heap>(
+            &engine.files,
+            &Endpoint::Sequential(sock_reg),
+            &Endpoint::Sequential(writer_reg),
+            64,
+            false,
+            true,
+        )
+        .expect("rx transfer route");
+        assert!(
+            matches!(rx_route, TransferRoute::Bounce(_)),
+            "kTLS RX socket -> pipe must bounce instead of RX splice"
+        );
+
+        let tx_route = transfer_end_to_end::<Heap>(
+            &engine.files,
+            &Endpoint::Sequential(reader_reg),
+            &Endpoint::Sequential(sock_reg),
+            64,
+            false,
+            true,
+        )
+        .expect("tx transfer route");
+        assert!(
+            matches!(tx_route, TransferRoute::Direct(Request::Splice { .. })),
+            "pipe -> kTLS TX socket keeps TX splice"
+        );
+
+        engine.unregister(writer_reg).expect("unregister writer");
+        engine.unregister(reader_reg).expect("unregister reader");
+        engine.unregister(sock_reg).expect("unregister socket");
     });
 }
 

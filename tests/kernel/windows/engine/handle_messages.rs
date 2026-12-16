@@ -112,6 +112,10 @@ unsafe impl OpaqueSource for FileRange {
     fn capacity(&self) -> usize {
         4
     }
+
+    fn initially_initialized(&self) -> usize {
+        4
+    }
 }
 
 // SAFETY: the owned file keeps the fixed range live across moves and threads.

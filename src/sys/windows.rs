@@ -26,6 +26,8 @@ use super::{RawBuf, RawBufs, RawRange, Request};
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 use crate::resource::ResourceKind;
+#[cfg(feature = "quic")]
+pub(crate) mod cng;
 pub(crate) mod handles;
 pub(crate) mod message;
 use crate::slab::PageSize;
@@ -54,6 +56,26 @@ pub(crate) fn page_size() -> usize {
     // SAFETY: `info` is writable.
     unsafe { GetSystemInfo(&raw mut info) };
     usize::try_from(info.dwPageSize).unwrap_or(usize::MAX)
+}
+
+/// Hints that the process will need the pages in `buf`.
+///
+/// # Safety
+///
+/// `buf` spans whole accessible pages kept alive throughout the call.
+pub(crate) unsafe fn prefetch(buf: RawBuf) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let range = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: buf.ptr.as_ptr().cast(),
+        NumberOfBytes: usize_from(buf.len),
+    };
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the one range record and its checked pages outlive the call.
+    let result = unsafe { PrefetchVirtualMemory(process, 1, &raw const range, 0) };
+    check(result).map(|()| 0).map_err(Error::from_win32)
 }
 
 /// Reserves `len` bytes of address space with no access, for a
@@ -217,9 +239,9 @@ pub(crate) fn classify(
 /// stream. Only IP streams can be registered as listeners.
 fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
     use windows_sys::Win32::Networking::WinSock::{
-        SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, WSAENOTSOCK,
+        SO_ACCEPTCONN, SO_TYPE, SOCK_DGRAM, SOL_SOCKET, WSAENOTSOCK,
     };
-    match socket_option(handle, SO_TYPE) {
+    match socket_option(handle, SOL_SOCKET, SO_TYPE) {
         Ok(SOCK_DGRAM) => {
             return message::udp_domain(handle)
                 .map(|_| ResourceKind::Datagram)
@@ -234,7 +256,7 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
             .map(|_| ResourceKind::Sequential)
             .map_err(|_| Error::new(ErrorKind::Unsupported));
     }
-    if socket_option(handle, SO_ACCEPTCONN)? != 0 {
+    if socket_option(handle, SOL_SOCKET, SO_ACCEPTCONN)? != 0 {
         return Ok(ResourceKind::Listener);
     }
     Ok(ResourceKind::Sequential)
@@ -246,8 +268,10 @@ fn classify_pipe(handle: BorrowedHandle<'_>) -> Result<ResourceKind, Error> {
 /// not a socket or whose type cannot be read, reads zero bytes only at
 /// its end; that answer is the one that never loops.
 pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
-    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM};
-    match socket_option(handle, SO_TYPE) {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_RDM, SOL_SOCKET,
+    };
+    match socket_option(handle, SOL_SOCKET, SO_TYPE) {
         Ok(kind) if kind == SOCK_DGRAM || kind == SOCK_RAW || kind == SOCK_RDM => {
             super::ZeroRead::EmptyMessage
         }
@@ -258,13 +282,13 @@ pub(crate) fn zero_read(handle: BorrowedHandle<'_>) -> super::ZeroRead {
 /// Whether `handle` is a socket, by whether it has a `SO_TYPE`. Winsock
 /// must have started, or every handle reads as not a socket.
 pub(crate) fn is_socket(handle: BorrowedHandle<'_>) -> bool {
-    use windows_sys::Win32::Networking::WinSock::SO_TYPE;
-    socket_option(handle, SO_TYPE).is_ok()
+    use windows_sys::Win32::Networking::WinSock::{SO_TYPE, SOL_SOCKET};
+    socket_option(handle, SOL_SOCKET, SO_TYPE).is_ok()
 }
 
-/// `getsockopt(SOL_SOCKET, option)` for an integer option.
-fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> {
-    use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, WSAGetLastError, getsockopt};
+/// `getsockopt(level, option)` for an integer option.
+fn socket_option(handle: BorrowedHandle<'_>, level: i32, option: i32) -> Result<i32, Error> {
+    use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, getsockopt};
     let mut value: i32 = 0;
     let mut len = i32::try_from(size_of::<i32>()).unwrap_or(i32::MAX);
     // SAFETY: the handle is valid for the duration of the borrow; `value`
@@ -272,7 +296,7 @@ fn socket_option(handle: BorrowedHandle<'_>, option: i32) -> Result<i32, Error> 
     let result = unsafe {
         getsockopt(
             handle.as_raw_handle().addr(),
-            SOL_SOCKET,
+            level,
             option,
             (&raw mut value).cast(),
             &raw mut len,
@@ -583,6 +607,8 @@ pub(crate) fn perform_blocking(
         Request::WritevDirect { ref bufs, offset, .. } => {
             transferv(raw, bufs, offset, super::Direction::Write, local)
         }
+        #[cfg(feature = "crypto")]
+        Request::Crypto(_) => Err(Error::new(ErrorKind::InvalidInput)),
         Request::FsSync { .. } => {
             // SAFETY: the handle is valid for the duration of the borrow.
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
@@ -626,6 +652,7 @@ pub(crate) fn perform_blocking(
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }
+        | Request::SetOption { .. }
         | Request::Shutdown { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -634,6 +661,13 @@ pub(crate) fn perform_blocking(
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
+}
+
+/// Windows has no kTLS offload route here; always reports [`KernelTls::Off`].
+pub(crate) const fn probe_descriptor_tls(
+    _handle: crate::op::BorrowedDescriptor<'_>,
+) -> crate::graph::KernelTls {
+    crate::graph::KernelTls::Off
 }
 
 /// No backend fills a metadata buffer on Windows yet.
@@ -740,6 +774,13 @@ pub(crate) fn ip_stream(handle: BorrowedHandle<'_>) -> bool {
 /// [`ip_stream`].
 pub(crate) fn ip_stream_domain(handle: BorrowedHandle<'_>) -> Option<crate::op::SocketDomain> {
     ip_socket_domain(handle, windows_sys::Win32::Networking::WinSock::SOCK_STREAM, None)
+}
+
+/// Whether `handle` is an IPv4 or IPv6 TCP stream, read from
+/// `SO_PROTOCOL_INFOW` without changing the socket.
+pub(crate) fn ip_tcp_stream(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, SOCK_STREAM};
+    ip_socket_domain(handle, SOCK_STREAM, Some(IPPROTO_TCP)).is_some()
 }
 
 fn ip_socket_domain(

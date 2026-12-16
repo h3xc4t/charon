@@ -11,7 +11,7 @@ use core::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
 const ROUTED: [BackendMask; 2] = [EPOLL, POOL];
 #[cfg(kqueue)]
-const ROUTED: [BackendMask; 2] = ALL;
+const ROUTED: [BackendMask; 2] = [KQUEUE, POOL];
 
 const fn shared(workers: usize, jobs: usize) -> ProcessControlBlock {
     let workers = NonZeroUsize::new(workers).expect("non-zero");

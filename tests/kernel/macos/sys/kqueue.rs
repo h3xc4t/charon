@@ -3,6 +3,19 @@ use super::*;
 #[cfg(target_os = "macos")]
 #[test]
 fn a_thread_directed_signal_completes_a_blocking_wait() {
+    thread_directed_signal(false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn readiness_rechecks_thread_directed_signals() {
+    thread_directed_signal(true);
+}
+
+#[cfg(target_os = "macos")]
+#[expect(clippy::expect_used, reason = "test setup and assertions fail by panicking")]
+fn thread_directed_signal(use_readiness: bool) {
+    use core::task::{Context, Waker};
     use std::os::unix::thread::JoinHandleExt as _;
 
     use crate::backend::BackendMask;
@@ -11,8 +24,12 @@ fn a_thread_directed_signal_completes_a_blocking_wait() {
     use crate::op::{Done, Signal, SyscallOp, TerminalOutcome};
     use crate::path::SignalBuf;
     use crate::process::ProcessControlBlock;
+    use crate::task::{Driver, test_support::local};
 
     static PCB: ProcessControlBlock = ProcessControlBlock::new();
+    // Both modes opt in to the same process-wide signal.
+    static SIGNAL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SIGNAL_TEST.lock().expect("exclusive signal test");
     let signals = SignalSet::of(Signal::User1);
     let (ready, started) = std::sync::mpsc::channel();
     let (finished, keep_alive) = std::sync::mpsc::channel();
@@ -23,6 +40,14 @@ fn a_thread_directed_signal_completes_a_blocking_wait() {
             .with_quirks(Quirks::SIGNAL_WAIT_MAY_BLOCK);
         let result = Engine::<Heap>::scope(&PCB, &config, |engine| {
             let buf = SignalBuf::new(signals).expect("buffer");
+            if use_readiness {
+                let driver = Driver::new(engine);
+                let signal = driver.submit(SyscallOp::SignalWait { buf }).expect("wait");
+                let mut readiness = driver.readiness().expect("readiness");
+                assert!(readiness.poll_turn(&mut Context::from_waker(Waker::noop())).is_pending());
+                ready.send(()).expect("armed");
+                return (None, local(readiness.run(signal)).expect("signal completion"));
+            }
             let ticket = engine.submit(SyscallOp::SignalWait { buf }).expect("wait");
             let watchdog = engine
                 .submit(SyscallOp::Timeout { duration: Duration::from_secs(2) })
@@ -30,7 +55,7 @@ fn a_thread_directed_signal_completes_a_blocking_wait() {
             ready.send(()).expect("armed");
             let done = engine.wait().expect("wait").expect("completion");
             let _canceling = engine.cancel(watchdog);
-            (ticket.cookie(), done)
+            (Some(ticket.cookie()), done)
         });
         keep_alive.recv().expect("signal sent");
         result.expect("engine")
@@ -43,7 +68,9 @@ fn a_thread_directed_signal_completes_a_blocking_wait() {
     finished.send(()).expect("receiver alive");
     let (cookie, done) = receiver.join().expect("receiver");
     assert_eq!(sent, 0);
-    assert_eq!(done.cookie, cookie, "signal must arrive before the watchdog");
+    if let Some(cookie) = cookie {
+        assert_eq!(done.cookie, cookie, "signal must arrive before the watchdog");
+    }
     assert_eq!(
         done.outcome,
         TerminalOutcome::Completed(u32::try_from(size_of::<SignalInfo>()).expect("record length"))

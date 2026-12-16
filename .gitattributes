@@ -1,0 +1,2 @@
+# Check out LF everywhere: tests compare docs text with "\n" markers.
+* text=auto eol=lf

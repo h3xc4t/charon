@@ -11,6 +11,7 @@ unsafe impl KernelSource for Sealed {
 // SAFETY: (sketch) as above.
 unsafe impl OpaqueSource for Sealed {
     fn capacity(&self) -> usize { self.1 }
+    fn initially_initialized(&self) -> usize { 0 }
 }
 // SAFETY: (sketch) as above.
 unsafe impl MemorySource for Sealed {}

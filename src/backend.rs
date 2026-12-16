@@ -28,7 +28,7 @@ flat_enum! {
         LinuxIoUring,
         /// Linux `epoll`: readiness for sockets, pipes and the special fds.
         LinuxEpoll,
-        /// Linux native AIO (`io_submit`): `O_DIRECT` block I/O only.
+        /// Linux native AIO (`io_submit`): registered regular `O_DIRECT` files.
         LinuxLibaio,
         /// Windows `IoRing` (Windows 11 / Server 2022): batched storage I/O.
         WinIoRing,
@@ -44,11 +44,13 @@ flat_enum! {
         DarwinKqueue,
         /// Darwin Grand Central Dispatch I/O channels.
         DarwinDispatchIo,
-        /// Darwin kernel POSIX AIO.
+        /// Darwin kernel POSIX AIO with `EVFILT_AIO` completions (macOS 26
+        /// and later): registered regular files.
         DarwinPosixAio,
-        /// BSD `kqueue`, including `EVFILT_AIO` on FreeBSD.
+        /// BSD `kqueue`.
         BsdKqueue,
-        /// FreeBSD kernel AIO (`vfs.aio`).
+        /// FreeBSD kernel AIO (`aio_read`, `aio_write`, `aio_fsync`) with
+        /// `EVFILT_AIO` completions: registered regular files.
         BsdKernelAio,
         /// Solaris / illumos event ports.
         SolarisEventPorts,
@@ -172,9 +174,13 @@ impl BackendMask {
     /// them actually works in this process is decided by its runtime probe.
     pub const IMPLEMENTED: Self = {
         let primary = if cfg!(target_os = "linux") {
-            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL)
+            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL).union(Self::LINUX_LIBAIO)
+        } else if cfg!(target_os = "macos") {
+            Self::DARWIN_KQUEUE.union(Self::DARWIN_POSIX_AIO)
         } else if cfg!(target_vendor = "apple") {
             Self::DARWIN_KQUEUE
+        } else if cfg!(target_os = "freebsd") {
+            Self::BSD_KQUEUE.union(Self::BSD_KERNEL_AIO)
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
         } else if cfg!(windows) {
@@ -186,11 +192,12 @@ impl BackendMask {
         primary.union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
     };
 
-    /// Backends that run beside the primary: `Inline`, `CpuBound` and the
+    /// Backends outside the kernel wait groups: `Inline`, `CpuBound` and the
     /// blocking pool. None owns the engine's wait.
     pub const AUXILIARY: Self = Self::INLINE.union(Self::CPU_BOUND).union(Self::BLOCKING_POOL);
 
-    /// Backends that own the engine's wait: at most one of them is active.
+    /// Kernel backend candidates. The engine selects one wait target and
+    /// can route work to multiple active candidates.
     pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
 }
 
@@ -239,9 +246,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
         K::ReadvFixed | K::WritevFixed => URING_OR_POOL,
         // libaio only works for O_DIRECT, so it appears only here.
-        K::ReadDirect | K::WriteDirect | K::ReadvDirect | K::WritevDirect => {
-            B::FILE_DATA.union(B::LINUX_LIBAIO)
-        }
+        K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
+        K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
         K::FsSync => B::LINUX_IO_URING
             .union(B::WIN_IORING)
             .union(B::WIN_IOCP)
@@ -278,6 +284,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // (Linux 6.11) are planned, for the sockets `Inline` declines.
         K::Bind => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
         K::Listen => B::INLINE.union(B::LINUX_IO_URING),
+        K::SetOption => B::INLINE,
         K::Send | K::Recv | K::RecvMultishot => NET.union(B::WIN_RIO),
         K::SendMsg | K::RecvMsg => NET,
         K::SendZeroCopy => URING_OR_POOL // SEND_ZC
@@ -300,7 +307,9 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // A CPU copy between two buffers: small ones during `submit`,
         // larger ones on rayon's threads, or the pool's without `rayon`,
         // so the engine's own never stalls.
-        K::MemCopy => B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL),
+        K::MemCopy | K::AeadEncrypt | K::AeadDecrypt | K::Hash => {
+            B::INLINE.union(B::CPU_BOUND).union(B::BLOCKING_POOL)
+        }
         // Lowered to one of these at submit, and routed as that one.
         K::Transfer => {
             let mut mask = B::empty();
@@ -321,7 +330,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Timers, signals and synchronisation.
         K::Timeout => B::INLINE // zero duration only
             .union(B::LINUX_IO_URING) // IORING_OP_TIMEOUT, no fd
-            .union(B::LINUX_EPOLL) // timer queue driving the wait timeout, no fd
+            .union(B::LINUX_EPOLL) // timer queue with wait timeout or timerfd
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER

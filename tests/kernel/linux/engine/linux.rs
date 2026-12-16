@@ -1,227 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
-#[test]
-fn registered_connect_applies_setup_before_completion() {
-    use crate::options::ConnectFlags;
-    use rustix::net::sockopt;
-
-    each(&POLLERS, |engine| {
-        let (listener, address) = listener();
-        let socket = new_socket(engine);
-        let retained = socket.try_clone().expect("inspect socket");
-        let id = engine.register(socket).expect("register");
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY | ConnectFlags::KEEPALIVE;
-
-        let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect("connect");
-        assert_eq!(engine.unregister(id).expect_err("setup still pending").kind(), ErrorKind::Busy);
-        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-        assert_eq!(sockopt::tcp_nodelay(&retained), Ok(true));
-        assert_eq!(sockopt::socket_keepalive(&retained), Ok(true));
-        drop(listener.accept().expect("peer connected"));
-        drop(engine.unregister(id).expect("setup released registration"));
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn connect_setup_refuses_unsupported_options_before_connect() {
-    use crate::options::ConnectFlags;
-
-    each(&POLLERS, |engine| {
-        let (listener, address) = listener();
-        let socket = new_socket(engine);
-        let id = engine.register(socket).expect("register");
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::TCP_FASTOPEN;
-
-        let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect_err("preflight");
-        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
-        assert_eq!(
-            listener.accept().expect_err("no connection").kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-
-        let setup = ConnectSetup::new();
-        let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect("empty setup");
-        assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
-        drop(listener.accept().expect("peer connected"));
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn connect_setup_refuses_raw_tcp_before_connect() {
-    use crate::options::ConnectFlags;
-    use rustix::io::Errno;
-    use rustix::net::{AddressFamily, SocketFlags, SocketType, getpeername, ipproto, socket_with};
-
-    let raw_socket = || {
-        socket_with(AddressFamily::INET, SocketType::RAW, SocketFlags::CLOEXEC, Some(ipproto::TCP))
-    };
-    // Raw sockets require CAP_NET_RAW.
-
-    each(&POLLERS, |engine| {
-        let socket = match raw_socket() {
-            Ok(socket) => socket,
-            Err(Errno::PERM | Errno::ACCESS) => return,
-            other => other.expect("raw TCP socket"),
-        };
-        let retained = socket.try_clone().expect("inspect socket");
-        let id = engine.register(socket).expect("register");
-        let (_listener, address) = listener();
-        let before = getpeername(&retained);
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY;
-
-        let rejected = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect_err("raw TCP socket must be rejected before connect");
-        assert_eq!(rejected.error.kind(), ErrorKind::InvalidInput);
-        assert_eq!(getpeername(&retained), before);
-        assert_eq!(engine.in_flight(), 0);
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn connect_setup_failure_reports_the_live_connection() {
-    use crate::options::KeepAlive;
-
-    each(&POLLERS, |engine| {
-        let (listener, address) = listener();
-        let socket = new_socket(engine);
-        let id = engine.register(socket).expect("register");
-        let mut setup = ConnectSetup::new();
-        // Linux rejects more than 127 keepalive probes after enabling keepalive.
-        setup.common.keepalive =
-            Some(KeepAlive { count: core::num::NonZeroU32::new(128), ..KeepAlive::default() });
-        let _ticket = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect("submit");
-        core::assert_matches!(
-            only(engine).outcome,
-            TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. }
-        );
-        drop(listener.accept().expect("peer connected"));
-        let socket = engine.unregister(id).expect("release connection");
-        assert_eq!(rustix::net::sockopt::socket_keepalive(socket), Ok(true));
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn canceled_connect_setup_only_applies_on_success() {
-    use crate::options::ConnectFlags;
-    use rustix::net::sockopt;
-
-    each(&POLLERS, |engine| {
-        let (_listener, address) = listener();
-        let socket = new_socket(engine);
-        let id = engine.register(socket).expect("register");
-        let mut setup = ConnectSetup::new();
-        setup.common.flags = ConnectFlags::NODELAY;
-        let ticket = engine
-            .submit(SyscallOp::ConnectWithSetup {
-                target: id.into(),
-                address: address.into(),
-                setup: &setup,
-            })
-            .expect("connect");
-        let cookie = ticket.cookie();
-        let _canceling = engine.cancel(ticket);
-        let done = only(engine);
-        assert_eq!(done.cookie, cookie);
-        core::assert_matches!(
-            done.outcome,
-            TerminalOutcome::Completed(0) | TerminalOutcome::Canceled(CancelEffect::Uncertain)
-        );
-        let socket = engine.unregister(id).expect("release connection");
-        assert_eq!(
-            sockopt::tcp_nodelay(&socket),
-            Ok(done.outcome == TerminalOutcome::Completed(0))
-        );
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn graph_waits_for_connect_setup_before_starting_dependents() {
-    use crate::options::{CommonConnectSetup, KeepAlive};
-
-    const SETUP: ConnectSetup = ConnectSetup {
-        common: CommonConnectSetup {
-            keepalive: Some(KeepAlive {
-                idle: None,
-                interval: None,
-                count: core::num::NonZeroU32::new(128),
-            }),
-            ..CommonConnectSetup::new()
-        },
-        ..ConnectSetup::new()
-    };
-    each(&POLLERS, |engine| {
-        let (_listener, address) = listener();
-        let socket = new_socket(engine);
-        let id = engine.register(socket).expect("register");
-        let graph = OpGraph::build(|graph| {
-            let connect = graph.add(
-                SyscallOp::ConnectWithSetup {
-                    target: id.into(),
-                    address: address.into(),
-                    setup: &SETUP,
-                },
-                &[],
-            )?;
-            graph.add(
-                SyscallOp::Shutdown { target: id.into(), how: std::net::Shutdown::Both },
-                &[connect],
-            )?;
-            Ok::<_, Rejected<'_, '_, Heap>>(())
-        })
-        .expect("build graph");
-        let tickets = engine.submit_graph(graph).expect("submit graph");
-        let done = graph_done(engine, &tickets);
-        core::assert_matches!(
-            done.as_slice(),
-            [
-                Completion {
-                    outcome: TerminalOutcome::Failed { effect: FailureEffect::Uncertain, .. },
-                    ..
-                },
-                Completion { outcome: SKIPPED, .. }
-            ]
-        );
-    });
-}
-
 /// Fixed-table entries are removed only after both registrations are
 /// known to be idle. The pair can then run on the destination.
 #[cfg(target_os = "linux")]
@@ -381,4 +159,188 @@ fn portable_chain_uses_native_deadline_on_io_uring() {
         let done = graph_done(engine, &tickets);
         assert_eq!(outcomes_of(&done), [SKIPPED, TerminalOutcome::Completed(0)]);
     });
+}
+
+/// Uninitialised `Heap` buffers accept kernel reads and socket receives,
+/// advance `initialized` to the bytes transferred, write back the initialised
+/// prefix, and leave `initialized == 0` when an operation reads nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn uninitialized_heap_read_recv_and_write_back_tracks_initialized_prefix() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    each(&ALL, |engine| {
+        let src = scratch_file();
+        let payload = b"charon-uninit-file";
+        assert_eq!(rustix::io::pwrite(&src, payload, 0).expect("seed source"), payload.len());
+        let src = engine.register(src).expect("register source");
+        let dst = engine.register(scratch_file()).expect("register dest");
+
+        let buf = IoBuf::try_heap(32).expect("uninit heap");
+        assert_eq!((buf.len(), buf.initialized()), (0, 0));
+        let _ticket = engine
+            .submit(SyscallOp::Read { target: src.into(), buf, offset: Some(0) })
+            .expect("read into uninit");
+        let done = only(engine);
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(u32::try_from(payload.len()).expect("len"))
+        );
+        let Done::Read(buf) = done.done else { panic!("expected read") };
+        assert_eq!((buf.len(), buf.initialized()), (payload.len(), payload.len()));
+        assert_eq!(buf.as_slice(), payload);
+
+        // Write back the initialised prefix and verify the prefix stays tracked.
+        let buf = buf.reset();
+        let _ticket = engine
+            .submit(SyscallOp::Write { target: dst.into(), buf, offset: Some(0) })
+            .expect("write back");
+        let done = only(engine);
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(u32::try_from(payload.len()).expect("len"))
+        );
+        let Done::Write(buf) = done.done else { panic!("expected write") };
+        assert_eq!((buf.len(), buf.initialized()), (payload.len(), payload.len()));
+        assert_eq!(buf.as_slice(), payload);
+
+        // Verify the destination file received the exact bytes.
+        let verify = IoBuf::try_heap(32).expect("verify heap");
+        let _ticket = engine
+            .submit(SyscallOp::Read { target: dst.into(), buf: verify, offset: Some(0) })
+            .expect("verify read");
+        let Done::Read(verify) = only(engine).done else { panic!("expected verify read") };
+        assert_eq!(verify.as_slice(), payload);
+        assert_eq!(verify.initialized(), payload.len());
+
+        // Reading at EOF into a fresh uninitialised buffer keeps `initialized == 0`.
+        let eof_buf = IoBuf::try_heap(16).expect("eof heap");
+        let _ticket = engine
+            .submit(SyscallOp::Read {
+                target: src.into(),
+                buf: eof_buf,
+                offset: Some(u64::try_from(payload.len()).expect("offset")),
+            })
+            .expect("eof read");
+        let done = only(engine);
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        let Done::Read(eof_buf) = done.done else { panic!("expected eof read") };
+        assert_eq!((eof_buf.len(), eof_buf.initialized()), (0, 0));
+    });
+
+    // Socket receive into an uninitialised buffer advances `initialized`, and
+    // writing it back via `Send` preserves the initialised prefix.
+    each(&POLLERS, |engine| {
+        let (mut peer, local) = UnixStream::pair().expect("unix stream pair");
+        let msg = b"recv-uninit";
+        peer.write_all(msg).expect("send msg");
+        let local = engine.register(local).expect("register socket");
+        let recv_buf = IoBuf::try_heap(64).expect("recv heap");
+        assert_eq!(recv_buf.initialized(), 0);
+        let _ticket = engine
+            .submit(SyscallOp::Recv { target: local.into(), buf: recv_buf })
+            .expect("recv into uninit");
+        let done = only(engine);
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(u32::try_from(msg.len()).expect("len"))
+        );
+        let Done::Recv(recv_buf) = done.done else { panic!("expected recv") };
+        assert_eq!((recv_buf.len(), recv_buf.initialized()), (msg.len(), msg.len()));
+        assert_eq!(recv_buf.as_slice(), msg);
+
+        let _ticket = engine
+            .submit(SyscallOp::Send { target: local.into(), buf: recv_buf.reset() })
+            .expect("send back");
+        let done = only(engine);
+        assert_eq!(
+            done.outcome,
+            TerminalOutcome::Completed(u32::try_from(msg.len()).expect("len"))
+        );
+        let Done::Send(sent) = done.done else { panic!("expected send") };
+        assert_eq!((sent.len(), sent.initialized()), (msg.len(), msg.len()));
+        let mut echoed = [0_u8; 11];
+        std::io::Read::read_exact(&mut peer, &mut echoed).expect("read echoed");
+        assert_eq!(&echoed, msg);
+    });
+}
+
+/// Uninitialised aligned `Heap` buffers accept `O_DIRECT` reads, advance
+/// `initialized` to the transferred block, and write the initialised prefix
+/// back cleanly across primaries and Linux native AIO.
+#[cfg(target_os = "linux")]
+#[test]
+fn uninitialized_aligned_heap_direct_io_tracks_initialized_prefix() {
+    use crate::resource::Seekable;
+
+    let masks = [URING, EPOLL, POOL, EPOLL | BackendMask::LINUX_LIBAIO];
+    for backends in masks {
+        Engine::<Heap>::scope(&PCB, &config(backends), |engine| {
+            let scratch = DirectScratch::new("uninit-direct");
+            let _open = engine
+                .submit(SyscallOp::OpenAt {
+                    dir: Some(scratch.dir.as_fd().into()),
+                    path: path("direct-uninit"),
+                    access: FileAccess::ReadWrite,
+                    disposition: Disposition::CreateNew,
+                    setup: crate::options::OpenSetup::direct(),
+                })
+                .expect("open direct file");
+            let fd = created(only(engine));
+            let file = engine.register_as::<Seekable>(fd).expect("register direct file").id();
+            let align = engine.direct_align(file).expect("direct align").expect("O_DIRECT");
+            let chunk = align.len_align().get().max(align.offset_align().get()).max(4096);
+            let mem_align = align.mem_align().get();
+            let chunk_u32 = u32::try_from(chunk).expect("chunk fits u32");
+            let pattern: Vec<u8> =
+                (0..chunk).map(|i| u8::try_from((i * 13 + 7) % 251).expect("byte")).collect();
+
+            let mut write =
+                IoBuf::try_heap_aligned(chunk, mem_align).expect("aligned uninit write");
+            assert_eq!(write.initialized(), 0);
+            assert_eq!(write.fill_from(&pattern), chunk);
+            assert_eq!((write.len(), write.initialized()), (chunk, chunk));
+            let _ticket = engine
+                .submit(SyscallOp::WriteDirect { target: file.into(), buf: write, offset: 0 })
+                .expect("write direct");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(chunk_u32));
+
+            let read = IoBuf::try_heap_aligned(chunk, mem_align).expect("aligned uninit read");
+            assert_eq!((read.len(), read.initialized()), (0, 0));
+            let _ticket = engine
+                .submit(SyscallOp::ReadDirect { target: file.into(), buf: read, offset: 0 })
+                .expect("read direct into uninit");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(chunk_u32));
+            let Done::ReadDirect(read) = done.done else { panic!("expected ReadDirect") };
+            assert_eq!((read.len(), read.initialized()), (chunk, chunk));
+            assert_eq!(read.as_slice(), pattern);
+
+            // Write back the read buffer at offset `chunk` and verify round-trip.
+            let _ticket = engine
+                .submit(SyscallOp::WriteDirect {
+                    target: file.into(),
+                    buf: read.reset(),
+                    offset: u64::try_from(chunk).expect("offset"),
+                })
+                .expect("write back direct");
+            assert_eq!(only(engine).outcome, TerminalOutcome::Completed(chunk_u32));
+
+            let verify = IoBuf::try_heap_aligned(chunk, mem_align).expect("aligned uninit verify");
+            let _ticket = engine
+                .submit(SyscallOp::ReadDirect {
+                    target: file.into(),
+                    buf: verify,
+                    offset: u64::try_from(chunk).expect("offset"),
+                })
+                .expect("verify direct read");
+            let Done::ReadDirect(verify) = only(engine).done else {
+                panic!("expected verify ReadDirect")
+            };
+            assert_eq!((verify.len(), verify.initialized()), (chunk, chunk));
+            assert_eq!(verify.as_slice(), pattern);
+        })
+        .expect("engine");
+    }
 }

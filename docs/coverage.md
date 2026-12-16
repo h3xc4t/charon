@@ -39,7 +39,10 @@ the same table (io_uring also asks its probe, so an old kernel shows less).
 Darwin kqueue supplies `Send` and `SendMsg` when the build targets macOS 11 or later.
 `RecvMsg` is available on macOS, including older supported deployments.
 FreeBSD supplies both datagram message routes. Other BSD and Apple
-targets decline them. The BSD pool's `Fallocate`
+targets decline them. `SendSegmentation::Offload` is a per-send request
+on these routes, not a separate route: Linux and Windows probe the socket
+before sending, FreeBSD and macOS refuse it
+([quirks](quirks.md#socket-families-and-privileges)). The BSD pool's `Fallocate`
 opt-in applies only on FreeBSD and only to `Reserve`; `Engine::supports`
 requires `Quirks::RESERVE_MAY_ALLOCATE_AT_SIZE_LIMIT` there. Filesystem
 support is determined by the operation's completion. `WatchVnode` runs on
@@ -52,6 +55,20 @@ descriptors close-on-exec after `recvmsg`.
 
 Opt-ins that are not tied to one operation (a ring larger than the kernel
 allows, clamped) are in `docs/quirks.md` only.
+
+## Executor readiness
+
+| Active backend | What wakes the readiness waiter |
+|---|---|
+| io_uring | Ring descriptor readable after CQ activity, including the engine's armed wake request |
+| epoll | Epoll descriptor readable, or the next userspace timer deadline |
+| Apple or BSD kqueue | Kqueue descriptor readable, including native timers and the wake filter. The Apple signal recheck follows [Q2](quirks.md#q2-signal-waits-on-apple-systems). |
+| Windows IOCP | One completion-port dequeue, or the next userspace timer deadline |
+| Pool-only or inline-only | Engine wake channel for worker results and remote messages |
+
+Pool and Rayon results notify the active primary after publication. Inline
+results are drained on the engine thread. This wait interface leaves each
+operation's admission and routing as shown in the matrix.
 
 ## Matrix
 
@@ -101,11 +118,11 @@ allows, clamped) are in `docs/quirks.md` only.
 | `CopyFileRange` | – | – | – | – | – | N T1? | – | – | P T1? | N T1? | – | P T1? |
 | `MemCopy` | N | N | – | – | N | N | – | – | N | N | – | N |
 | `Transfer` | N | N | N | N | N | N T1? | N | N | N T1? | N T1? | N | N T1? |
-| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | P T2? |
+| `MemAdvise` | – | – | N T2? | – | – | N T2? | – | – | N T2? | N T2? | – | N T1? |
 | `VmCommit` | – | – | – | – | – | N T1 | – | – | R T1 | R T1 | – | N |
-| `VmDecommit` | – | – | – | – | – | N | – | – | P | P | – | N |
-| `MemMap` | – | – | – | – | – | N T2 | – | – | P T2? | P T2? | – | P T2? |
-| `MemUnmap` | – | – | – | – | – | N | – | – | P | P | – | P |
+| `VmDecommit` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | N |
+| `MemMap` | – | – | – | – | – | N T2 | – | – | R T2? | R T2? | – | P T2? |
+| `MemUnmap` | – | – | – | – | – | N | – | – | R T1 | R T1 | – | P |
 | `MsgRing` | – | – | P | P | – | – | P | P | – | – | P | – |
 | `Timeout` | N | N | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `LinkTimeout` | – | – | N | – | – | – | – | – | – | – | – | – |
@@ -117,17 +134,18 @@ allows, clamped) are in `docs/quirks.md` only.
 | `RawFcntl` | N T2 | – | – | – | – | N T3 | – | – | N T3 | N T3 | – | – |
 | `RawIoctl` | – | – | – | – | – | R T3 | – | – | R T3 | R T3 | R T3 | – |
 | `RawUringCmd` | – | – | N T3 | – | – | – | – | – | – | – | – | – |
+| `SetOption` | N | N | – | – | – | – | – | – | – | – | – | – |
+| `AeadEncrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
+| `AeadDecrypt` | N | N | – | – | N | N | – | – | N | N | – | N |
+| `Hash` | N | N | – | – | N | N | – | – | N | N | – | N |
 
 Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 
-- `LinuxLibaio`: `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `AsyncCancel`
 - `WinIoRing`: `Read`, `Write`, `ReadFixed`, `WriteFixed`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `WinRio`: `Send`, `Recv`, `RecvMultishot`, `SendZeroCopy`, `RecvZeroCopy`, `Transfer`
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
 - `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
@@ -135,6 +153,49 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `PosixSelect`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixSigio`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 <!-- matrix:end -->
+
+Linux native AIO is an additional secondary route, not a primary column in
+this matrix: `LinuxLibaio` runs `ReadDirect` and `WriteDirect` on registered
+regular files opened with `O_DIRECT` and forwards `AsyncCancel` through
+`io_cancel`. It activates only beside a working Linux primary and after
+`io_setup` succeeds; otherwise routing continues to the next available backend.
+
+FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
+`Read` and `Write` at an explicit offset, `ReadDirect`, `WriteDirect` and
+`FsSync` on registered regular files, and forwards `AsyncCancel` through
+`aio_cancel`. It activates beside the kqueue primary. Stream-position
+transfers, positioned writes to an `O_APPEND` descriptor, borrowed
+descriptors and other file types continue to the pool. `ReadvDirect` and
+`WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
+FreeBSD 15.1 amd64 on ZFS and UFS. On NetBSD, which notifies by signal
+only (`sys_aio.c` accepts `SIGEV_NONE` through `SIGEV_SA`, and
+`kern_event.c` gives `EVFILT_AIO` no filter operations), `BsdKernelAio`
+runs the same kinds once the process claims a real-time signal (T2,
+[kernel AIO](quirks.md#kernel-aio)); native runs cover NetBSD 11.1 amd64
+on FFS. OpenBSD and DragonFly keep file I/O on the pool: OpenBSD has no
+POSIX AIO, and DragonFly's AIO system calls return `ENOSYS`
+(`sys/kern/vfs_aio.c`).
+`DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
+startup probe on earlier releases. It has cross-target checks only; the
+native run is pending.
+
+The [Darwin file I/O reference](darwin-file-io.md) records the planned
+vectored, grouped and signal-based routes for older macOS.
+
+`SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly, NetBSD, OpenBSD and Apple systems. The
+[option catalogue](options.md#after-creation) lists the admitted targets
+and option values.
+
+`AeadEncrypt`, `AeadDecrypt` and `Hash` require the additive `crypto` Cargo
+feature (off by default); without it, `Engine::supports` returns `false`. With
+`crypto` enabled, payloads up to `INLINE_AEAD_MAX` (4 KiB) for AEAD/TLS and
+`INLINE_HASH_MAX` (1 KiB) for SHA-2 run `Inline`, and larger payloads run on
+`CpuBound` (`rayon` feature) or `BlockingPool`. Graph-level
+TLS 1.3 record routes (`OpBuilder::tls_encrypt_buf`, `tls_encrypt_handoff`,
+`tls_decrypt`) fuse independently per descriptor and direction onto Linux and
+FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
+when installed via `Engine::enable_ktls` and fall back to the software AEAD
+route otherwise; see [crypto and direction-specific kTLS](architecture.md#crypto-and-direction-specific-ktls).
 
 ## Inventory
 
@@ -158,8 +219,9 @@ descriptor), `WatchVnode` (a read on an inotify descriptor), `SignalWait`
 `VmDecommit`, `MemMap` and `MemUnmap` have no opcode and run on the pool
 (`copy_file_range(2)`, the resolver, only with `Quirks::DNS_MAY_BLOCK`,
 Q5; `mprotect(2)` with `madvise(2)`, a commit on the kqueue systems only
-with `Quirks::LAZY_COMMIT`, Q6; `mmap(2)` then `mremap(2)`, and
-`mmap(2)` with `MAP_FIXED`, on Linux only so far); `MemCopy`, a copy
+with `Quirks::LAZY_COMMIT`, Q6. Mapping uses `mmap(2)` then `mremap(2)`
+on Linux. Fixed replacement on kqueue systems uses `mmap(2)` with
+`MAP_FIXED`, under Q7 for file mappings or Q15 for decommit); `MemCopy`, a copy
 between two buffers, is the CPU's, run `Inline` up to 4 KiB and above
 it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
@@ -250,6 +312,10 @@ whose signature takes an `OVERLAPPED` (found with
 `grep -E 'fn [A-Za-z0-9]+\([^)]*OVERLAPPED'` over its `src/Windows/Win32`).
 Not checked by a test: no Windows test runs here.
 
+Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
+`SO_UPDATE_CONNECT_CONTEXT`, then applies its
+[supported options](options.md#after-creation) before success.
+
 **IoRing** (`WinIoRing`, no driver yet), 7 operations:
 
 | Operation | Kind |
@@ -316,28 +382,55 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 ### kqueue
 
+On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
+`Connect` route and applies its [supported options](options.md#after-creation)
+before success. Native runs cover macOS, FreeBSD, NetBSD 11.1, an OpenBSD
+8.0 snapshot and DragonFly 6.4.2 amd64; the OpenBSD and DragonFly runs use
+packaged Rust below the MSRV ([native runs](native-runs.md#recorded-runs)).
+Apple's other systems follow their kernel sources; iOS passes
+cross-target Clippy, and tvOS, watchOS and visionOS are not compiled.
+
+NetBSD and OpenBSD share the BSD cells with these limits:
+
+- The wakeup is `EVFILT_USER` through `libc`, since `rustix` 1.1.6 has no
+  user filter there. On a kernel without the filter, engine startup fails
+  with the `kevent` error unless the configuration excludes kqueue.
+- `SendMsg` and `RecvMsg` use kqueue readiness as on FreeBSD, verified
+  natively. `SendHandles`, `RecvHandles` and `WatchVnode` decline to the
+  pool, as on DragonFly. `CopyFileRange` is refused (no
+  system call). `RawFcntl` uses each system's closed command table
+  (`src/sys/fcntl.rs`), verified natively.
+- Registering a blocking internet socket fails with `Unsupported`: `fstat`
+  numbers only Unix-domain sockets, so charon cannot tell whether two
+  registrations share its mode ([Q8](quirks.md#q8-a-sockets-blocking-mode-is-shared-by-its-duplicates)).
+  A non-blocking one registers.
+- OpenBSD has no `sigtimedwait`, so `SignalWait` takes signals as on Apple
+  systems, behind `SIGNAL_WAIT_MAY_BLOCK` (Q2). OpenBSD also has no direct
+  I/O (`CacheMode::Direct` is refused) and no TCP keepalive tuning.
+
 Filter availability comes from `libc` 0.2.191. Native macOS tests exercise
 the driver's readiness, timer and opted-in signal paths. This inventory
-also lists filters that charon has yet to use.
+also lists filters that charon has yet to use. The Apple AIO entry records
+macOS kernel support for the filter in addition to the ABI constant.
 
-| Filter | Apple | FreeBSD | DragonFly | Kind |
-|---|---|---|---|---|
-| `EVFILT_READ` | yes | yes | yes | `Read`, `Recv`, `Accept` |
-| `EVFILT_WRITE` | yes | yes | yes | `Write`, `Send`, `Connect` |
-| `EVFILT_TIMER` | yes | yes | yes | `Timeout` |
-| `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
-| `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
-| `EVFILT_USER` | yes | yes | yes | `MsgRing` |
-| `EVFILT_AIO` | yes | yes | yes | no kind yet (POSIX AIO completions; `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` would use it) |
-| `EVFILT_PROC` | yes | yes | yes | no kind yet |
-| `EVFILT_FS` | yes | yes | yes | no kind yet |
-| `EVFILT_EXCEPT` | yes | no | yes | no kind yet |
-| `EVFILT_MACHPORT` | yes | no | no | no kind yet |
-| `EVFILT_VM` | yes | no | no | no kind yet |
-| `EVFILT_PROCDESC` | no | yes | no | no kind yet |
-| `EVFILT_LIO` | no | yes | no | no kind yet |
-| `EVFILT_SENDFILE` | no | yes | no | no kind yet |
-| `EVFILT_EMPTY` | no | yes | no | no kind yet |
+| Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
+|---|---|---|---|---|---|---|
+| `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
+| `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
+| `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
+| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` |
+| `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
+| `EVFILT_USER` | yes | yes | yes | yes | yes | `MsgRing` |
+| `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
+| `EVFILT_PROC` | yes | yes | yes | yes | yes | no kind yet |
+| `EVFILT_FS` | yes | yes | yes | no | yes | no kind yet |
+| `EVFILT_EXCEPT` | yes | no | no | yes | yes | no kind yet |
+| `EVFILT_MACHPORT` | yes | no | no | no | no | no kind yet |
+| `EVFILT_VM` | yes | no | no | no | no | no kind yet |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | no kind yet |
+| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | no kind yet (list AIO completions) |
+| `EVFILT_SENDFILE` | no | yes | no | no | no | no kind yet |
+| `EVFILT_EMPTY` | no | yes | yes | no | no | no kind yet |
 
 ### Socket families and message I/O
 
@@ -350,8 +443,9 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  see the matrix and [socket catalogue](sockets.md) for Unix routes.
-  Windows handle transfer over IOCP is planned.
-- **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
-  (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
-  Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).
+  shipped on Linux (io_uring/epoll), FreeBSD (kqueue), macOS (kqueue; receive
+  requires Q13) and Windows (IOCP over registered `AF_UNIX` streams with
+  `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see the matrix and
+  [socket catalogue](sockets.md).
+- **Target OS drivers not built yet:** Solaris/illumos
+  (`SolarisEventPorts`, `SolarisDevPoll`).

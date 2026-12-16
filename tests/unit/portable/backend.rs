@@ -27,6 +27,8 @@ fn documented_traces() {
 
     let seccomp_linux = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::POSIX_AIO | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::ReadDirect, seccomp_linux), Some(Backend::LinuxLibaio));
+    let linux_secondary = B::LINUX_EPOLL | B::LINUX_LIBAIO | B::BLOCKING_POOL;
+    assert_eq!(select(SyscallOpKind::ReadvDirect, linux_secondary), Some(Backend::BlockingPool));
 
     let windows_11 = B::WIN_IORING | B::WIN_RIO | B::WIN_IOCP | B::BLOCKING_POOL;
     assert_eq!(select(SyscallOpKind::OpenAt, windows_11), Some(Backend::BlockingPool));
@@ -49,7 +51,14 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
     assert!(!BackendMask::PRIMARY.intersects(BackendMask::AUXILIARY));
     assert_eq!(BackendMask::PRIMARY | BackendMask::AUXILIARY, BackendMask::all());
     if cfg!(target_os = "linux") {
-        assert_eq!(primaries, BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL);
+        assert_eq!(
+            primaries,
+            BackendMask::LINUX_IO_URING | BackendMask::LINUX_EPOLL | BackendMask::LINUX_LIBAIO
+        );
+    } else if cfg!(target_os = "freebsd") {
+        assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(primaries, BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO);
     } else {
         assert!(primaries.bits().count_ones() <= 1);
     }
@@ -64,7 +73,7 @@ fn nothing_active_selects_nothing() {
 
 /// With `io_uring` active, it serves everything except DNS, file-range
 /// copies, `fcntl(2)` and changing a reservation's protection, which it has no
-/// opcode for, and copies between buffers, which the CPU makes.
+/// opcode for, memory copies and typed socket options.
 #[test]
 fn io_uring_only() {
     use SyscallOpKind as K;
@@ -80,6 +89,10 @@ fn io_uring_only() {
                 | K::MemUnmap
                 | K::RawFcntl
                 | K::RawIoctl
+                | K::SetOption
+                | K::AeadEncrypt
+                | K::AeadDecrypt
+                | K::Hash
         );
         let expected = (!other_backends).then_some(Backend::LinuxIoUring);
         assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -108,7 +121,14 @@ fn copies_prefer_cpu_bound_to_the_pool() {
     assert_eq!(order, [Backend::CpuBound, Backend::BlockingPool]);
     assert_eq!(select(SyscallOpKind::MemCopy, B::BLOCKING_POOL), Some(Backend::BlockingPool));
     for kind in SyscallOpKind::ALL {
-        let expected = matches!(kind, SyscallOpKind::MemCopy | SyscallOpKind::Transfer);
+        let expected = matches!(
+            kind,
+            SyscallOpKind::MemCopy
+                | SyscallOpKind::Transfer
+                | SyscallOpKind::AeadEncrypt
+                | SyscallOpKind::AeadDecrypt
+                | SyscallOpKind::Hash
+        );
         assert_eq!(capable(kind).contains(B::CPU_BOUND), expected, "{kind:?}");
     }
 }
@@ -146,7 +166,7 @@ fn unroutable_operations_are_known() {
     // Without it, nothing sets up a socket on a readiness primary.
     assert_eq!(
         unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-        [K::Listen, K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+        [K::Listen, K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd, K::SetOption]
     );
     // The pool alone: data transfer, metadata and DNS, but nothing that
     // needs a poller or a kernel timer.
@@ -171,6 +191,7 @@ fn unroutable_operations_are_known() {
             K::LinkTimeout,
             K::SignalWait,
             K::RawUringCmd,
+            K::SetOption,
         ]
     );
     assert_eq!(
@@ -178,7 +199,7 @@ fn unroutable_operations_are_known() {
         [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
     );
     // `Inline` gives the pool zero-length timeouts and `bind` and
-    // `listen`, nothing else new.
+    // `listen` and typed socket options.
     assert_eq!(
         unroutable(B::INLINE | B::BLOCKING_POOL),
         [

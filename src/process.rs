@@ -51,6 +51,10 @@ pub struct ProcessControlBlock {
     /// the mode, under the lock.
     #[cfg(any(target_os = "linux", kqueue))]
     modes: crate::sys::modes::Lock,
+    /// The real-time signal NetBSD kernel AIO completions raise, or 0
+    /// before [`claim_aio_signal`](Self::claim_aio_signal).
+    #[cfg(target_os = "netbsd")]
+    aio_signal: portable_atomic::AtomicI32,
     /// Keeps the fields private on every system.
     _private: (),
 }
@@ -82,6 +86,8 @@ impl ProcessControlBlock {
             winsock: crate::sys::lookup::Winsock::new(),
             #[cfg(any(target_os = "linux", kqueue))]
             modes: std::sync::Mutex::new(crate::sys::modes::Shared::new()),
+            #[cfg(target_os = "netbsd")]
+            aio_signal: portable_atomic::AtomicI32::new(0),
             _private: (),
         }
     }
@@ -286,5 +292,64 @@ impl ProcessControlBlock {
         return Ok(());
         #[cfg(not(any(target_os = "linux", kqueue, windows)))]
         return Err(Error::new(crate::error::ErrorKind::Unsupported));
+    }
+
+    /// Claims the real-time signal `SIGRTMIN + signal` for NetBSD kernel
+    /// AIO (`BsdKernelAio`), so engines opened afterwards with that backend
+    /// in their configuration start the driver. Each request then raises
+    /// the signal, whose disposition becomes `SIG_IGN` for the rest of the
+    /// process; the driver learns of it through `EVFILT_SIGNAL`. Calling
+    /// again with the same signal does nothing.
+    ///
+    /// # Safety
+    ///
+    /// For the rest of the process nothing else may install a handler for
+    /// the signal, wait for it (`sigwait`, a `SignalWait` operation) or
+    /// send it: a handler would run for every AIO completion, a waiter
+    /// would consume completions' signals, and a stray signal is taken for
+    /// a completion. `SIGRTMIN` is 33 on NetBSD.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` past `SIGRTMAX` (63); `Busy` if another signal is
+    /// claimed; the C library's error if `sigaction` refuses, when nothing
+    /// is claimed.
+    #[cfg(target_os = "netbsd")]
+    #[expect(unsafe_code, reason = "the caller keeps the signal to AIO for the process")]
+    pub unsafe fn claim_aio_signal(
+        &'static self,
+        signal: crate::op::RealtimeSignal,
+    ) -> Result<(), Error> {
+        use portable_atomic::Ordering;
+        let signo = crate::sys::posix_aio::realtime_number(signal)
+            .ok_or(Error::new(crate::error::ErrorKind::InvalidInput))?;
+        // Acquire pairs with the Release store below: a second caller sees
+        // the claim only after its disposition is set.
+        match self.aio_signal.load(Ordering::Acquire) {
+            0 => {}
+            claimed if claimed == signo => return Ok(()),
+            _ => return Err(Error::new(crate::error::ErrorKind::Busy)),
+        }
+        crate::sys::signal::ignore(signo)?;
+        self.aio_signal
+            .compare_exchange(0, signo, Ordering::Release, Ordering::Acquire)
+            .or_else(|claimed| {
+                if claimed == signo {
+                    Ok(0)
+                } else {
+                    Err(Error::new(crate::error::ErrorKind::Busy))
+                }
+            })
+            .map(|_| ())
+    }
+
+    /// The signal [`claim_aio_signal`](Self::claim_aio_signal) claimed.
+    #[cfg(target_os = "netbsd")]
+    pub(crate) fn aio_signal(&self) -> Option<libc::c_int> {
+        // Acquire pairs with the claim's Release store.
+        match self.aio_signal.load(portable_atomic::Ordering::Acquire) {
+            0 => None,
+            signo => Some(signo),
+        }
     }
 }

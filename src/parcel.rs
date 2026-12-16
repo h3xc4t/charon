@@ -166,15 +166,24 @@ impl Contents {
         self,
         attachment: Attachment,
         mode: ModeChange,
+        secondary: crate::sys::secondary::RegistrationNamespace,
     ) -> RegisteredFile {
+        let tls = core::cfg_select! {
+            unix => { crate::sys::os::probe_descriptor_tls(std::os::fd::AsFd::as_fd(&self.descriptor)) }
+            windows => { crate::sys::os::probe_descriptor_tls(self.descriptor.as_handle()) }
+        };
         RegisteredFile {
             inline: self.inline,
             medium: self.medium,
             direct: self.direct,
+            tls,
+            secondary,
             descriptor: Arc::new(self.descriptor),
             attachment,
             mode,
             flights: 0,
+            #[cfg(target_os = "linux")]
+            load: crate::sys::Load::None,
         }
     }
 }

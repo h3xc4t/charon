@@ -354,11 +354,9 @@ const fn admits(backs: Backs, change: Change, assurance: Assurance) -> bool {
 /// What a granule `change` started on becomes when it ends as `ended`. A
 /// commit that may have done part of its work leaves the granule
 /// reserved: committing again makes it accessible whatever the failure
-/// left, and nothing reads it before. A decommit that may have done part
-/// leaves it reserved too: its access may be gone. A map or unmap that
-/// may have done part of its work, or failed to put the address space
-/// back, poisons the granule: what lies there may not be the
-/// reservation's.
+/// left, and nothing reads it before. An uncertain decommit that keeps
+/// the mapping leaves it reserved. An uncertain replacement poisons the
+/// granule: what lies there may no longer belong to the reservation.
 const fn settle(change: Change, ended: Ended) -> Granule {
     match (change, ended) {
         (Change::Commit, Ended::Done) | (Change::Decommit, Ended::Undone) => {
@@ -368,10 +366,10 @@ const fn settle(change: Change, ended: Ended) -> Granule {
             Granule::Backed(Backing::File)
         }
         (Change::Commit | Change::Map, Ended::Undone)
-        | (Change::Unmap, Ended::Done)
-        | (Change::Commit, Ended::Unknown)
-        | (Change::Decommit, Ended::Done | Ended::Unknown) => Granule::Reserved,
-        (Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
+        | (Change::Unmap | Change::Decommit, Ended::Done)
+        | (Change::Commit, Ended::Unknown) => Granule::Reserved,
+        (Change::Decommit, Ended::Unknown) if !cfg!(kqueue) => Granule::Reserved,
+        (Change::Decommit | Change::Map | Change::Unmap, Ended::Unknown) => Granule::Poisoned,
     }
 }
 
@@ -762,9 +760,15 @@ const fn cpu_view_of(backs: Backs) -> CpuView {
     }
 }
 
-// SAFETY: as for `KernelSource` above: the granule is the slice's alone.
+// SAFETY: as for `KernelSource` above: the granule is the slice's alone and
+// committed anonymous or mapped file granules start initialised across their
+// full capacity.
 unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
     fn capacity(&self) -> usize {
+        self.core.granule()
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.core.granule()
     }
 }
@@ -813,6 +817,9 @@ unsafe impl<A: Readable> CpuAccessible for VmSlice<'_, A> {}
 // side effects (a store that finds the filesystem full raises `SIGBUS`,
 // which ends the process: no memory is touched).
 unsafe impl<A: Writable> CpuWritable for VmSlice<'_, A> {}
+
+#[cfg(any(test, kani))]
+mod sparse;
 
 #[cfg(test)]
 #[path = "../tests/unit/portable/vm.rs"]
