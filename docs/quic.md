@@ -2,8 +2,8 @@
 
 TCP stream and UDP datagram requests lower through `NetOp` to the same
 engine operations used for immediate submissions and graph nodes. See
-[socket I/O](../sockets.md) for descriptor, completion and segmentation
-contracts. RDMA transport has a [separate plan](rdma-verbs.md).
+[socket I/O](sockets.md) for descriptor, completion and segmentation
+contracts.
 
 ## QUIC adapter
 
@@ -105,15 +105,14 @@ and P-384 with SHA-256, and RSA signatures
 (`fixtures/provider_kat.py`). The RFC 9001 A.3
 vector covers QUIC keys and masks.
 Native verification covers macOS arm64, Windows Server x64 and Windows 11
-arm64. The Intel macOS test binary links with
-`MACOSX_DEPLOYMENT_TARGET=10.15`. Its native run is tracked in
-[PR #42](https://github.com/h3xc4t/charon/pull/42).
+arm64; Intel macOS links with `MACOSX_DEPLOYMENT_TARGET=10.15` and its
+native run is tracked in the [native kernel checklist](native-kernel-verification.md).
 
 ### Engine integration
 
 - **Ownership:** `quic::Endpoint` owns its protocol endpoint, bounded
-  connection table and preallocated send and receive buffers. The caller
-  owns the engine and socket registration. Quinn allocates its own
+  connection table and preallocated send and receive buffers (`IoBuf::try_heap`).
+  The caller owns the engine and socket registration. Quinn allocates its own
   protocol state, including connection state and received datagrams.
 - **Send:** the adapter lowers a transmit to `NetOp::SendDatagram`.
   `SendMode::Single` requests one datagram per transmit. With
@@ -154,4 +153,4 @@ crypto library through FFI, so Miri skips them. The kernel loopback
 fixture in `tests/kernel/portable/quic.rs` exercises Retry, application
 datagrams and cancellation through each applicable engine primary.
 
-[Architecture](../architecture.md) · [Sockets](../sockets.md) · [Options](../options.md)
+[Architecture](architecture.md) · [Sockets](sockets.md) · [Options](options.md)

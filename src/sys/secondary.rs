@@ -1,5 +1,5 @@
 //! Coexistence and bounded notification protocol for optional secondary
-//! completion backends alongside a primary driver (`docs/roadmap/backend-completion-integration.md`).
+//! completion backends alongside a primary driver (`docs/architecture.md`).
 //!
 //! A secondary backend (such as Linux `libaio` via `IOCB_FLAG_RESFD`, Windows
 //! `IoRing` via `SetIoRingCompletionEvent`, or Windows `RIO` via

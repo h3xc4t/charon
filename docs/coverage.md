@@ -178,7 +178,7 @@ TLS 1.3 record routes (`OpBuilder::tls_encrypt_buf`, `tls_encrypt_handoff`,
 `tls_decrypt`) fuse independently per descriptor and direction onto Linux and
 FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
 when installed via `Engine::enable_ktls` and fall back to the software AEAD
-route otherwise; see [crypto and direction-specific kTLS](roadmap/crypto-and-ktls.md).
+route otherwise; see [crypto and direction-specific kTLS](architecture.md#crypto-and-direction-specific-ktls).
 
 ## Inventory
 
@@ -407,8 +407,10 @@ above:
   (`LPFN_WSASENDMSG`), `LPFN_WSARECVMSG`, `WSAIoctl`, `RIOSendEx` and
   `RIOReceiveEx`.
 - **Cross-process handle and buffer passing (`SendHandles`, `RecvHandles`):**
-  see the matrix and [socket catalogue](sockets.md) for Unix routes.
-  Windows handle transfer over IOCP is planned.
+  shipped on Linux (io_uring/epoll), FreeBSD (kqueue), macOS (kqueue; receive
+  requires Q13) and Windows (IOCP over registered `AF_UNIX` streams with
+  `DuplicateHandle` and Q14 `WSADuplicateSocketW`); see the matrix and
+  [socket catalogue](sockets.md).
 - **Target OS drivers not built yet:** OpenBSD and NetBSD kqueue
   (OpenBSD using a self-pipe wakeup instead of `EVFILT_USER`), and
   Solaris/illumos (`SolarisEventPorts`, `SolarisDevPoll`).

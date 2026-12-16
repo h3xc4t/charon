@@ -1,7 +1,7 @@
 //! End-to-end coexistence tests for optional secondary backends alongside real
 //! Linux/Unix primaries (`io_uring`, `epoll`, `kqueue`, `BlockingPool`).
 //!
-//! Covers every acceptance case in `docs/roadmap/backend-completion-integration.md`:
+//! Covers secondary backend completion and registration integration (`docs/architecture.md`):
 //! - failed probe leaves active backends and primary/pool routing intact;
 //! - cross-thread secondary completion wakes a real blocking primary (`Notifier`)
 //!   with zero lost wakeups;

@@ -37,20 +37,20 @@ Missing backends are skipped without an error.
 
 | Platform | Primary | Also |
 |---|---|---|
-| Linux | io_uring, or epoll when io_uring is refused | Blocking pool, `Inline` for proven never-blocking devices |
-| macOS, FreeBSD (DragonFly builds the same driver, unchecked) | kqueue | Blocking pool |
-| Windows | I/O completion port | Blocking pool |
+| Linux | io_uring, or epoll when io_uring is refused | `LinuxLibaio` (`O_DIRECT` files), blocking pool, `CpuBound` (`rayon`), `Inline` for proven never-blocking work |
+| macOS, FreeBSD (DragonFly builds the same driver, unchecked) | kqueue | Blocking pool, `CpuBound` (`rayon`), `Inline` |
+| Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 
-The suite runs natively on Linux (io_uring, epoll and pool-only) and on
-macOS and FreeBSD (kqueue and pool-only). Windows IOCP is cross-checked.
+The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
+macOS and FreeBSD (kqueue and pool-only), and Windows (IOCP and pool-only).
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
-whether it runs natively, needs an
-opt-in, is planned, or has no mechanism there. Socket operations today
-cover IPv4/IPv6 stream and datagram sockets; planned coverage of all OS
-socket families (`AF_*`), socket types (`SOCK_*`), typed setup, and
-cross-process handle/descriptor and `HandleSource` buffer transfers
-(`SendHandles`/`RecvHandles`) is catalogued in
-[`docs/sockets.md`](docs/sockets.md) and
+whether it runs natively, needs an opt-in, is planned, or has no mechanism
+there. Socket operations cover IPv4/IPv6 and Unix-domain stream and datagram
+sockets, typed setup and UDP ancillary messages, cross-process handle and
+`HandleSource` buffer transfers (`SendHandles`/`RecvHandles`), optional
+software AEAD/SHA-2 and Linux/FreeBSD kTLS (`crypto`), and an optional QUIC
+adapter (`quic`); remaining OS socket families (`AF_*`) and options are
+catalogued in [`docs/sockets.md`](docs/sockets.md) and
 [`docs/options.md`](docs/options.md).
 
 ## Example
@@ -125,7 +125,8 @@ release builds:
   every input within stated bounds ([`docs/verification.md`](docs/verification.md)).
   The proofs run on development machines, not in CI.
 - [loom](https://github.com/tokio-rs/loom) model-checks the lock-free
-  console signal state.
+  console signal state (`console::model`) and secondary wakeup state
+  (`secondary::model`).
 
 ## Minimum supported Rust version
 

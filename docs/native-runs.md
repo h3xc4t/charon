@@ -77,6 +77,19 @@ check revocation, arm an `ATTRIB` watch on a file in a disposable APFS
 disk image and force-detach that image after the watch is accepted. The
 watch should complete once with `REVOKE`.
 
+## Windows
+
+Run on Windows with writable NTFS and FAT scratch directories for buffered
+device control (`FSCTL_GET_COMPRESSION`), setting `CHARON_TEST_NTFS_DIR` and
+`CHARON_TEST_NO_COMPRESSION_DIR`, in both debug and release:
+
+```powershell
+$cfg = "target.'cfg(all())'.rustflags=['--cfg=charon_hazmat']"
+cargo --config $cfg test --locked --test windows_device_control
+cargo --config $cfg test --locked --test windows_device_control -- --ignored
+cargo --config $cfg test --locked --lib buffered_control_pending_slot
+```
+
 ## Recorded runs
 
 | Rust source commit | Kernel and architecture | Filesystems | Results |
@@ -85,3 +98,5 @@ watch should complete once with `REVOKE`.
 | `9a829bc` | FreeBSD 15.1-RELEASE-p7, arm64 (Lima/VZ), Rust 1.100.0, ZFS 2.4.2 | UFS, ZFS | Each filesystem passed 359 library, 12 integration and 77 doc tests, the standalone binaries, and focused hazmat tests in both profiles. Native Clippy passed. |
 | `0c40574` implementation | FreeBSD 15.1-RELEASE-p7, amd64 (KVM), ZFS 2.4.2 | UFS, ZFS | Debug and release each passed 358 library, 12 integration and 77 doc tests on both filesystems. Vnode tests passed 20 repeats on UFS. Forced unmount was probed on both filesystems. |
 | `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |
+| PR #23 / #44 baseline | Windows Server 2025 Standard Evaluation 10.0.26100 x64, Rust 1.100.0 MSVC | NTFS, FAT32 | Debug and release each passed 237 library tests (1 resolver fixture ignored), `windows_device_control`, TCP/UDP setup and IOCP baseline, and native Clippy. |
+| PR #23 / #25 baseline | Windows 11 Pro ARM64 build 26200, Rust 1.100.0 MSVC | NTFS | Debug and release each passed 237 library tests (1 storage fixture ignored), IOCP `WSASendMsg`/`WSARecvMsg`, and IOCP pair port-move/rollback tests. |
