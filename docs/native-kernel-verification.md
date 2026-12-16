@@ -69,9 +69,11 @@ summary checklist in the PR body to record sign-off.
   `uring_mixed_width_commands_keep_their_own_completions` on Linux 7.3+ and
   intact refusal on Linux 6.1). Done on Linux 7.3 / 6.1 x86_64 and Linux 6.8
   arm64 in debug and release.
-- [ ] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
+- [x] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
   Unix datagrams carrying rights, and dedicated `SCM_RIGHTS` receipt with
   atomic close-on-exec and descriptor-count checks across hosted Linux images.
+  Done: every hosted Ubuntu x64 and arm64 image passed both profiles in
+  [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then AF_XDP and RDMA capability and refusal on their scoped
   hardware. Record each probe and run independently.
@@ -107,8 +109,9 @@ summary checklist in the PR body to record sign-off.
 - [ ] Verify vnode rename, delete and content changes. Pin duplicate key
   refusal, cancellation isolation and reuse after terminal cleanup.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
-- [ ] Verify typed datagram ancillary data, default refusal of non-atomic
+- [x] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
+  Done on macOS 27.2.1 arm64 at `53ca91c` in both profiles.
   [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
 - [x] On macOS 27.3 arm64, `test --lib -- kernel_aio` passes in both
   profiles with `DarwinPosixAio` active. Covered transfers, EOF, declines,
@@ -119,9 +122,11 @@ summary checklist in the PR body to record sign-off.
 
 ## FreeBSD
 
-- [ ] Boot the native guest, record the setup and recreate UFS and ZFS
+- [x] Boot the native guest, record the setup and recreate UFS and ZFS
   fixtures. Run kqueue and pool-only, including raw-control, signal and
   limit tests. Verify the file reservation behavior on both filesystems.
+  Done on FreeBSD 15.1 arm64 and amd64, both filesystems and both profiles
+  ([native runs](native-runs.md#recorded-runs)).
   [Fallocate](https://github.com/h3xc4t/charon/pull/13)
 - [ ] Verify file-range copy short counts and failure effects, vnode
   duplicate and cancellation behavior, and thread-directed and queued
