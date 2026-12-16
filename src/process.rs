@@ -184,7 +184,14 @@ impl ProcessControlBlock {
         not(any(target_os = "linux", kqueue, windows)),
         expect(clippy::missing_const_for_fn, reason = "calls the C library on Unix")
     )]
-    pub fn block_signals(&'static self, signals: SignalSet) -> Result<(), Error> {
+    pub fn block_signals(
+        &'static self,
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "no signal mask without a signal driver")
+        )]
+        signals: SignalSet,
+    ) -> Result<(), Error> {
         #[cfg(any(target_os = "linux", kqueue))]
         return crate::sys::signal::block(signals);
         #[cfg(windows)]

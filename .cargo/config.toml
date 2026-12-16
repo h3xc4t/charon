@@ -39,8 +39,9 @@ rustflags = [
     "-Ccontrol-flow-guard=true",
 ]
 
-# Apple's Mach-O linker rejects the ELF -z relro and -z now switches.
-[target.'cfg(all(unix, not(target_vendor = "apple")))']
+# Apple's Mach-O linker and the illumos and Solaris link editor reject the
+# GNU -z relro switch.
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "illumos", target_os = "solaris"))))']
 rustflags = ["-Crelro-level=full"]
 
 # Dependency cooldown: the resolver skips registry versions published in the

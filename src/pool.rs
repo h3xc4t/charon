@@ -46,10 +46,12 @@ use crate::engine::RemoteShared;
 use crate::error::{Error, ErrorKind};
 use crate::num::usize_from;
 #[cfg(any(target_os = "linux", kqueue))]
+use crate::op::IpFamily;
+#[cfg(any(target_os = "linux", kqueue))]
 use crate::op::Symlinks;
 use crate::op::SyscallOpKind;
 #[cfg(unix)]
-use crate::op::{Disposition, FileAccess, IpFamily, SocketDomain, SocketType, UnlinkKind};
+use crate::op::{Disposition, FileAccess, SocketDomain, SocketType, UnlinkKind};
 use crate::quirks::Quirks;
 use crate::sys::RawBufs;
 #[cfg(any(target_os = "linux", kqueue))]
