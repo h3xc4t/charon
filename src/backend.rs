@@ -28,7 +28,7 @@ flat_enum! {
         LinuxIoUring,
         /// Linux `epoll`: readiness for sockets, pipes and the special fds.
         LinuxEpoll,
-        /// Linux native AIO (`io_submit`): `O_DIRECT` block I/O only.
+        /// Linux native AIO (`io_submit`): registered regular `O_DIRECT` files.
         LinuxLibaio,
         /// Windows `IoRing` (Windows 11 / Server 2022): batched storage I/O.
         WinIoRing,
@@ -172,7 +172,7 @@ impl BackendMask {
     /// them actually works in this process is decided by its runtime probe.
     pub const IMPLEMENTED: Self = {
         let primary = if cfg!(target_os = "linux") {
-            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL)
+            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL).union(Self::LINUX_LIBAIO)
         } else if cfg!(target_vendor = "apple") {
             Self::DARWIN_KQUEUE
         } else if cfg!(kqueue) {
@@ -240,9 +240,8 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
         K::ReadvFixed | K::WritevFixed => URING_OR_POOL,
         // libaio only works for O_DIRECT, so it appears only here.
-        K::ReadDirect | K::WriteDirect | K::ReadvDirect | K::WritevDirect => {
-            B::FILE_DATA.union(B::LINUX_LIBAIO)
-        }
+        K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
+        K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
         K::FsSync => B::LINUX_IO_URING
             .union(B::WIN_IORING)
             .union(B::WIN_IOCP)
