@@ -134,8 +134,8 @@ warnings per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
   `cargo kani`; clippy and the other commands never see them. See
   `docs/verification.md`.
 - `check-targets` needs the targets installed (see `.cargo/config.toml`).
-  CI runs on pushes to main, with native Linux, macOS and Windows
-  runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
+  CI runs only when dispatched (`gh workflow run ci.yml --ref <branch>`),
+  with native Linux, macOS and Windows runners. Use the [native kernel checklist](docs/native-kernel-verification.md)
   for pre-merge and BSD, illumos and Solaris verification.
 - A `RUSTFLAGS` environment variable replaces the flags in
   `.cargo/config.toml`; do not set it for routine builds. The CPU is left at

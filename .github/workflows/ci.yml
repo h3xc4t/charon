@@ -5,11 +5,11 @@
 # rust-toolchain.toml overrides whatever a setup step installs. Warnings are
 # denied per command (`-- -D warnings`, `RUSTDOCFLAGS`), never through
 # `RUSTFLAGS`, which would replace the hardening flags in .cargo/config.toml.
+# The suite is costly, so it runs only when dispatched:
+# `gh workflow run ci.yml --ref <branch>`.
 name: CI
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
