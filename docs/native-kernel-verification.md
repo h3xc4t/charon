@@ -17,13 +17,13 @@ integration commit.
 | NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
 | OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
 | DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
-| illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
+| illumos | amd64 KVM guest from the OmniOS r151060 cloud image ([native runs](native-runs.md#illumos-vm)). | None. |
 | Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
 
 Linux, NT and XNU are available on the named machines. BSD, illumos and
 Solaris require booting the target kernel in a guest or on a separate host.
-FreeBSD has a prior local guest. The other four currently have no confirmed
-local execution path. Hosted Intel and ARM64 lanes cover architectures the
+FreeBSD, NetBSD, OpenBSD, DragonFly BSD and illumos have local KVM guests.
+Oracle Solaris has no confirmed local execution path. Hosted Intel and ARM64 lanes cover architectures the
 named machines may lack, subject to Actions quota. CI selects one label
 per distinct standard image. Ubuntu 24.04 x64 and macOS 15 arm64 run the
 full CI gates. Other full VM images run Clippy and both test profiles in
@@ -164,8 +164,12 @@ summary checklist in the PR body to record sign-off.
 
 ## illumos
 
-- [ ] Provision native access and establish a build plus event-port and
-  `/dev/poll` probes. Pin notification, rearm and hangup behavior.
+- [x] Provision native access and establish a build: the pool-only engine
+  builds and is Clippy-clean on OmniOS r151060 at the MSRV, and the
+  library tests pass ([native runs](native-runs.md#recorded-runs)).
+- [ ] Add event-port and `/dev/poll` probes. Pin notification, rearm and
+  hangup behavior. Until a readiness driver ships, the pool declines pipes
+  and sockets, so the two pipe doctests fail with `Unsupported`.
 - [ ] Verify the scoped pipe and socket routes for capacity, stale events,
   cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
   separately from event ports.
