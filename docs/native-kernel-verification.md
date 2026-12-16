@@ -163,9 +163,18 @@ summary checklist in the PR body to record sign-off.
 
 - [x] Provision native access and run kqueue and pool-only, in both
   profiles, with packaged Rust below the MSRV.
-- [ ] Find the cause of the intermittent single-test failures (about one
-  full library run in five, a different test each time), and repeat at the
-  MSRV once DragonFly packages it.
+- [x] Find the cause of the intermittent single-test failures.
+  `a_refused_connect_fails` connected to a freed ephemeral port that a
+  parallel test could take; it now holds the port with a bound socket that
+  never listens (15 of 15 debug runs clean, against 2 failures in 10).
+  `kqueue_file_mapping_round_trip` sees `MemUnmap` fail with `ENOMEM`
+  (`OutOfMemory`, effect `Uncertain`) in about one release run in five
+  under the parallel suite: the fixed-replacement `mmap` is refused by the
+  kernel, and the engine reports it as [Q7](quirks.md) requires.
+- [ ] Find why fixed replacement fails with `ENOMEM` on DragonFly under
+  load, and decide whether the unmap should retry. Reproduce
+  `a_cancelled_close_hands_the_descriptor_back` (not seen in 25 runs).
+  Repeat at the MSRV once DragonFly packages it.
 
 ## illumos
 

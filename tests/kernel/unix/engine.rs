@@ -1391,8 +1391,14 @@ fn an_accept_in_flight_keeps_its_socket_non_blocking() {
 #[test]
 fn a_refused_connect_fails() {
     each(&POLLERS, |engine| {
-        // A port that was just free: nothing listens on it any more.
-        let address = listener().1;
+        // A bound socket that never listens holds the port, so no other
+        // test can take it, and a connect to it is refused.
+        let held = stream_socket();
+        rustix::net::bind(&held, &core::net::SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let address: core::net::SocketAddr = rustix::net::getsockname(&held)
+            .expect("address")
+            .try_into()
+            .expect("an internet address");
         let client = new_socket(engine);
         let _connect = engine
             .submit(SyscallOp::Connect { target: client.as_fd().into(), address: address.into() })
