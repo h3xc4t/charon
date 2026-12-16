@@ -279,6 +279,26 @@ fn verify_matches_openssl() {
             &include_bytes!("fixtures/rsa.pub")[..],
             &include_bytes!("fixtures/rsa-pkcs1-sha256.sig")[..],
         ),
+        (
+            VerifyKind::RsaPss(Digest::Sha384),
+            &include_bytes!("fixtures/rsa.pub")[..],
+            &include_bytes!("fixtures/rsa-pss-sha384.sig")[..],
+        ),
+        (
+            VerifyKind::RsaPss(Digest::Sha512),
+            &include_bytes!("fixtures/rsa.pub")[..],
+            &include_bytes!("fixtures/rsa-pss-sha512.sig")[..],
+        ),
+        (
+            VerifyKind::RsaPkcs1(Digest::Sha384),
+            &include_bytes!("fixtures/rsa.pub")[..],
+            &include_bytes!("fixtures/rsa-pkcs1-sha384.sig")[..],
+        ),
+        (
+            VerifyKind::RsaPkcs1(Digest::Sha512),
+            &include_bytes!("fixtures/rsa.pub")[..],
+            &include_bytes!("fixtures/rsa-pkcs1-sha512.sig")[..],
+        ),
     ];
     for (kind, public, signature) in cases {
         os::verify(kind, public, MSG, signature)
@@ -308,6 +328,12 @@ fn signatures_verify() {
             &include_bytes!("fixtures/rsa.pub")[..],
             SignatureScheme::RSA_PSS_SHA256,
             VerifyKind::RsaPss(Digest::Sha256),
+        ),
+        (
+            &include_bytes!("fixtures/rsa.key.der")[..],
+            &include_bytes!("fixtures/rsa.pub")[..],
+            SignatureScheme::RSA_PSS_SHA512,
+            VerifyKind::RsaPss(Digest::Sha512),
         ),
     ];
     for (pkcs8, public, scheme, kind) in cases {

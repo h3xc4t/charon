@@ -28,9 +28,7 @@ use core_foundation_sys::dictionary::{
     kCFTypeDictionaryValueCallBacks,
 };
 use core_foundation_sys::error::{CFErrorGetCode, CFErrorRef};
-use core_foundation_sys::number::{
-    CFNumberCreate, CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type,
-};
+use core_foundation_sys::number::{CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type};
 use security_framework_sys::item::{
     kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyClassPublic, kSecAttrKeySizeInBits,
     kSecAttrKeyType, kSecAttrKeyTypeRSA,
@@ -423,30 +421,26 @@ impl Cf {
     }
 }
 
-/// RSA key attributes: type, class and size. The size is required by the
-/// API but ignored for imported keys; [`key_bits`] reads the real size.
+/// RSA key attributes: type and class. Security reads the size from the
+/// imported key; [`key_bits`] reads it back.
 fn rsa_attributes(private: bool) -> Result<Cf, OsFailure> {
     // SAFETY: reading Security.framework's constant CFString statics.
-    let class = unsafe { if private { kSecAttrKeyClassPrivate } else { kSecAttrKeyClassPublic } };
-    let bits = 2048_i32;
-    // SAFETY: CFNumberCreate copies the 32-bit value.
-    let size =
-        unsafe { CFNumberCreate(ptr::null(), kCFNumberSInt32Type, ptr::from_ref(&bits).cast()) };
-    let size = Cf::owned("CFNumberCreate", size.cast(), ptr::null_mut())?;
-    // SAFETY: reading Security.framework's constant CFString statics.
-    let keys: [CFTypeRef; 3] =
-        unsafe { [kSecAttrKeyType.cast(), kSecAttrKeyClass.cast(), kSecAttrKeySizeInBits.cast()] };
+    let keys: [CFTypeRef; 2] = unsafe { [kSecAttrKeyType.cast(), kSecAttrKeyClass.cast()] };
     // SAFETY: as above.
-    let key_type = unsafe { kSecAttrKeyTypeRSA };
-    let values: [CFTypeRef; 3] = [key_type.cast(), class.cast(), size.0];
-    // SAFETY: three keys and values, retained by the dictionary with the
+    let values: [CFTypeRef; 2] = unsafe {
+        [
+            kSecAttrKeyTypeRSA.cast(),
+            if private { kSecAttrKeyClassPrivate } else { kSecAttrKeyClassPublic }.cast(),
+        ]
+    };
+    // SAFETY: two keys and values, retained by the dictionary with the
     // CFType callbacks.
     let dict = unsafe {
         CFDictionaryCreate(
             ptr::null(),
             keys.as_ptr(),
             values.as_ptr(),
-            3,
+            2,
             &raw const kCFTypeDictionaryKeyCallBacks,
             &raw const kCFTypeDictionaryValueCallBacks,
         )

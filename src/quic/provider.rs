@@ -630,8 +630,12 @@ static RSA_PKCS1_SHA512: Verify = Verify {
     signature: alg_id::RSA_PKCS1_SHA512,
 };
 
-/// Certificate chains may use every listed algorithm; TLS 1.3 handshake
-/// signatures use only the mapped schemes (RFC 8446 §4.2.3).
+/// Certificate chains may use every listed algorithm. A TLS 1.3 handshake
+/// signature is checked only against the first algorithm mapped to its
+/// scheme (rustls `verify_tls13_signature`), which binds the curve as RFC
+/// 8446 §4.2.3 requires; the later entries serve certificate signatures.
+/// rustls refuses PKCS#1 schemes in a TLS 1.3 `CertificateVerify`, but they
+/// stay advertised for certificate signatures.
 static VERIFY: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[
         &ECDSA_P256_SHA256,
@@ -646,11 +650,14 @@ static VERIFY: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
         &RSA_PKCS1_SHA512,
     ],
     mapping: &[
-        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256]),
-        (SignatureScheme::ECDSA_NISTP384_SHA384, &[&ECDSA_P384_SHA384]),
+        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256, &ECDSA_P384_SHA256]),
+        (SignatureScheme::ECDSA_NISTP384_SHA384, &[&ECDSA_P384_SHA384, &ECDSA_P256_SHA384]),
         (SignatureScheme::RSA_PSS_SHA256, &[&RSA_PSS_SHA256]),
         (SignatureScheme::RSA_PSS_SHA384, &[&RSA_PSS_SHA384]),
         (SignatureScheme::RSA_PSS_SHA512, &[&RSA_PSS_SHA512]),
+        (SignatureScheme::RSA_PKCS1_SHA256, &[&RSA_PKCS1_SHA256]),
+        (SignatureScheme::RSA_PKCS1_SHA384, &[&RSA_PKCS1_SHA384]),
+        (SignatureScheme::RSA_PKCS1_SHA512, &[&RSA_PKCS1_SHA512]),
     ],
 };
 

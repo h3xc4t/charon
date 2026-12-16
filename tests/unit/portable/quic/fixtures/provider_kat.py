@@ -28,5 +28,7 @@ w("p384-sha256.sig", p384.sign(MSG, ec.ECDSA(hashes.SHA256())))
 r = rsa.generate_private_key(65537, 2048)
 w("rsa.key.der", pkcs8(r))
 w("rsa.pub", r.public_key().public_bytes(ser.Encoding.DER, ser.PublicFormat.PKCS1))
-w("rsa-pss-sha256.sig", r.sign(MSG, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256()))
-w("rsa-pkcs1-sha256.sig", r.sign(MSG, padding.PKCS1v15(), hashes.SHA256()))
+for h in (hashes.SHA256(), hashes.SHA384(), hashes.SHA512()):
+    bits = h.digest_size * 8
+    w(f"rsa-pss-sha{bits}.sig", r.sign(MSG, padding.PSS(padding.MGF1(h), h.digest_size), h))
+    w(f"rsa-pkcs1-sha{bits}.sig", r.sign(MSG, padding.PKCS1v15(), h))
