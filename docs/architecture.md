@@ -102,6 +102,12 @@ configuration. `active_backends` and `supports` expose the result. The
 [coverage matrix](coverage.md) records native, planned, refused and absent
 routes and their opt-in tiers.
 
+[Socket I/O](sockets.md) exposes `NetOp` lowering over registered stream
+and datagram resources. The lowered requests use ordinary engine routing
+and can be submitted directly or added as graph nodes. The optional
+[QUIC adapter](roadmap/protocol-dispatch.md) runs its protocol state machine
+on the engine thread and uses UDP message operations and an engine timer.
+
 `SendMsg` keeps source buffers in the engine slot and a bounded copy of
 their descriptors with the readiness request. The driver validates the
 UDP socket before arming it. Each `sendmsg` attempt borrows stack-local

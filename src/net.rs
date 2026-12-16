@@ -16,7 +16,98 @@ pub use handles::WinHandleReceive;
 #[cfg(any(unix, windows))]
 pub use handles::{HandleBuf, HandleReceipt};
 
+use crate::buf::{IoBuf, KernelSource};
 use crate::error::Error;
+use crate::op::{MAX_IOV, SyscallOp};
+use crate::resource::{Datagram, Listener, Registered, Sequential};
+use crate::state::Unsubmitted;
+
+/// Network requests over engine-registered sockets.
+///
+/// Lower a request for immediate submission or graph construction. Stream
+/// transfers complete with the actual byte count. Datagram transfers
+/// preserve message boundaries and return the normal message metadata.
+/// The engine chooses an available backend that preserves the requested
+/// result, including any explicitly requested UDP segmentation mechanism.
+#[derive(Debug)]
+pub enum NetOp<'e, S: KernelSource> {
+    /// Connect a stream socket to an IP peer.
+    Connect {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The remote IP address and port.
+        peer: core::net::SocketAddr,
+    },
+    /// Accept one connection on a listening socket.
+    Accept {
+        /// The registered listener.
+        socket: Registered<'e, Listener>,
+    },
+    /// Send bytes on a connected stream socket.
+    Send {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The bytes to send.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Receive bytes on a connected stream socket.
+    Receive {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The writable buffer.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Send a UDP message with the requested segmentation policy.
+    SendDatagram {
+        /// The registered UDP socket.
+        socket: Registered<'e, Datagram>,
+        /// The payload segments. An empty list sends an empty datagram.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or the connected peer when absent.
+        peer: Option<core::net::SocketAddr>,
+        /// Optional local source address and outgoing interface.
+        packet_info: Option<SendPacketInfo>,
+        /// Socket-default segmentation or an explicit kernel offload.
+        segmentation: SendSegmentation,
+    },
+    /// Receive UDP data and its datagram boundaries.
+    ReceiveDatagram {
+        /// The registered UDP socket.
+        socket: Registered<'e, Datagram>,
+        /// The writable payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The requested receive control information.
+        control: ReceiveControl,
+    },
+}
+
+impl<'e, S: KernelSource> NetOp<'e, S> {
+    /// Lower to the engine operation without starting it or moving its
+    /// buffers into flight. The backend validates socket-specific options.
+    #[must_use]
+    pub fn lower(self) -> SyscallOp<'e, 'static, S> {
+        match self {
+            Self::Connect { socket, peer } => {
+                SyscallOp::Connect { target: socket.into(), address: SocketAddress::Ip(peer) }
+            }
+            Self::Accept { socket } => SyscallOp::Accept { target: socket.into(), setup: None },
+            Self::Send { socket, buf } => SyscallOp::Send { target: socket.into(), buf },
+            Self::Receive { socket, buf } => SyscallOp::Recv { target: socket.into(), buf },
+            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation } => {
+                SyscallOp::SendMsg {
+                    target: socket.into(),
+                    bufs,
+                    destination: peer,
+                    packet_info,
+                    segmentation,
+                }
+            }
+            Self::ReceiveDatagram { socket, bufs, control } => {
+                SyscallOp::RecvMsg { target: socket.into(), bufs, control }
+            }
+        }
+    }
+}
 
 /// IPv4 or IPv6 source information for one UDP datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

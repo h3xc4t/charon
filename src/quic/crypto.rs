@@ -227,11 +227,11 @@ impl crypto::PacketKey for PacketKey {
 /// ALPN and SNI once the first handshake flight is read, as the
 /// `Box<dyn Any>` from `Connection::handshake_data`.
 #[derive(Debug)]
-pub(crate) struct HandshakeData {
+pub struct HandshakeData {
     /// The negotiated application protocol.
-    pub(crate) protocol: Option<Vec<u8>>,
+    pub protocol: Option<Vec<u8>>,
     /// The server name the client sent; always `None` on the client.
-    pub(crate) server_name: Option<String>,
+    pub server_name: Option<String>,
 }
 
 struct Session {

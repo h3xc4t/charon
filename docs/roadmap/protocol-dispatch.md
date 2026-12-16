@@ -1,19 +1,15 @@
 # TCP, UDP and QUIC protocol dispatch
 
-Define result-oriented NetOp lowering over typed sockets and graph execution. Stage TCP and UDP before an optional QUIC adapter. RDMA transport has a separate plan.
+TCP stream and UDP datagram requests lower through `NetOp` to the same
+engine operations used for immediate submissions and graph nodes. See
+[socket I/O](../sockets.md) for descriptor, completion and segmentation
+contracts. RDMA transport has a [separate plan](rdma-verbs.md).
 
-## Implementation and acceptance
+## QUIC adapter
 
-- [x] Document the existing UDP message, offload, coalescing and truncation contracts. See [sockets](../sockets.md) and [options](../options.md).
-- [x] Design the QUIC adapter around `quinn-proto`, UDP, timers and owned per-connection state.
-- [x] Exercise QUIC loss, reordering, idle expiry and stateless reset in deterministic fixtures.
-- [ ] Implement result-oriented TCP and UDP lowering and the QUIC engine adapter. Verify mixed capability routing and loopback on each applicable primary.
-
-## QUIC adapter design (planned)
-
-The adapter is an optional `quic` feature, off by default and additive.
-Charon drives a `quinn-proto` state machine over its own UDP operations
-and timers. The adapter takes no sockets or threads of its own.
+The optional `quic` feature drives a `quinn-proto` endpoint over Charon
+UDP operations and timers. It is off by default. The application
+registers a UDP socket and drives the endpoint on the engine thread.
 
 ### Crypto and trust
 
@@ -23,18 +19,18 @@ from the operating system's crypto library through a rustls
 
 | Target | Provider | QUIC suites | Status |
 |---|---|---|---|
-| Linux, FreeBSD | system OpenSSL through `rustls-openssl` (default features off, not vendored) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | TLS glue shipped, adapter planned |
-| Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | TLS glue shipped and run natively, adapter planned |
-| macOS | CryptoKit through a Swift shim, Security.framework for RSA and CommonCrypto for one AES block, through a Charon provider | AES-128-GCM, AES-256-GCM | TLS glue shipped and run natively, adapter planned |
+| Linux, FreeBSD | system OpenSSL through `rustls-openssl` (default features off, not vendored) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | Native provider |
+| Windows | CNG (`BCrypt*`, `NCrypt*`, crypt32 codecs) through a Charon provider over `windows-sys` | AES-128-GCM, AES-256-GCM | Native provider |
+| macOS | CryptoKit through a Swift shim, Security.framework for RSA and CommonCrypto for one AES block, through a Charon provider | AES-128-GCM, AES-256-GCM | Native provider |
 
-`rustls-platform-verifier` will check peer certificates against the OS
-trust store, using the same provider; it joins with the adapter's API. On Linux and FreeBSD it reads the system
-store and webpki validates the chain. No `ring` or `aws-lc-rs` is built
-for any driver target.
+`quic::client_config` uses `rustls-platform-verifier` and the OS trust
+store. On Linux and FreeBSD it loads the system roots for WebPKI.
+`quic::client_config_with_roots` accepts a caller-supplied root store.
+The provided constructors use the native provider.
 
 `quinn-proto` ships its rustls glue only with `ring` or `aws-lc-rs`, so
 `src/quic/crypto.rs` implements the `quinn_proto::crypto` traits over
-`rustls::quic` for QUIC version 1. It is not wired to the engine yet. Each
+`rustls::quic` for QUIC version 1. Each
 glue primitive comes from the provider:
 
 | quinn-proto need | Source |
@@ -115,29 +111,35 @@ arm64. The Intel macOS test binary links with
 
 ### Engine integration
 
-- **Ownership:** one adapter per engine owns the `quinn_proto::Endpoint`,
-  its connections, and the send and receive buffers. Their sizes are fixed
-  when the adapter starts. `quinn-proto` allocates per connection and
-  keeps hash maps internally. That is protocol-library state, not
-  Charon operation state, and it stays inside the optional adapter.
-- **Send:** each `Transmit` becomes one `SendMsg`.
-  `Transmit::segment_size` maps to `SendSegmentation::Offload` when the
-  socket's probe passes. Otherwise the adapter asks for one datagram per
-  transmit. `src_ip` maps to `SendPacketInfo`.
-- **Receive:** `RecvMsg` with receive coalescing. A
-  `ReceivedSegments::Coalesced(size)` batch is split into datagrams for
-  `Endpoint::handle`. A truncated payload is dropped and counted, never
-  handed to the endpoint.
-- **Timers:** one `Timeout` per engine, armed for the earliest
-  `Connection::poll_timeout`. On expiry the adapter calls `handle_timeout`
-  on every connection due by then.
-- **Bounds:** `poll_transmit` gets a `max_datagrams` that fits `MAX_IOV`
-  and the configured segment limit. The adapter keeps at most one send and
-  one receive in flight per socket, and admission control reserves them.
-- **Retries and cancellation:** Retry tokens and address validation are
-  `ServerConfig` settings. Cancelling a stream or connection is an explicit
-  call that queues the QUIC frame. Teardown closes every connection,
-  drains the in-flight UDP operations, then drops the endpoint.
+- **Ownership:** `quic::Endpoint` owns its protocol endpoint, bounded
+  connection table and preallocated send and receive buffers. The caller
+  owns the engine and socket registration. Quinn allocates its own
+  protocol state, including connection state and received datagrams.
+- **Send:** the adapter lowers a transmit to `NetOp::SendDatagram`.
+  `SendMode::Single` requests one datagram per transmit. With
+  `PreferOffload`, the adapter requests up to `MAX_IOV` datagrams.
+  If offload admission returns `Unsupported`, the adapter sends the
+  queued datagrams individually and disables batching. It preserves
+  `Busy` for the caller to handle and treats accepted send failures as
+  packet loss. Use a socket without configured default send segmentation.
+- **Receive:** the adapter splits coalesced batches at the reported
+  boundaries. It drops a receive with payload truncation, missing peer
+  metadata or unknown boundaries and increments `discarded_receives`.
+  Enable packet information on sockets that need explicit source address
+  selection. ECN is left to Quinn's unmarked path.
+- **Drive:** forward completions through `Endpoint::complete`. It
+  returns unrelated completions intact. Call `Endpoint::drive` after
+  completions and application changes. It services bounded receive batches
+  and arms one engine timer for the earliest connection timeout.
+- **Lifecycle:** `AddressValidation::Retry` validates the source before
+  allocating the connection. `close_all` starts a graceful close and
+  `take_drained` returns the connection and pending application events.
+  `cancel_io` stops submissions and cancels outstanding operations.
+  Keep forwarding completions until `is_quiescent` before unregistering
+  the UDP socket.
+- **macOS:** the TLS provider builds with an Intel 10.15 deployment target.
+  The adapter requires the existing `SendMsg` route, which on macOS
+  requires a deployment target of 11.0 or later.
 
 ### Tests
 
@@ -148,10 +150,8 @@ the RFC 9001 Retry tag vector, the RFC 9001 A.3 protected server
 Initial, reordered datagrams, idle timeout, reset after an endpoint restart,
 reset HMACs, token sealing and refused configurations. They
 load a fixed P-256 certificate chain from DER fixtures and call the OS
-crypto library through FFI, so Miri skips them. The engine adapter needs
-kernel loopback tests on each applicable primary backend.
-
-Update the affected architecture, coverage and quirks alongside the route.
-Record native execution separately from cross-target checks.
+crypto library through FFI, so Miri skips them. The kernel loopback
+fixture in `tests/kernel/portable/quic.rs` exercises Retry, application
+datagrams and cancellation through each applicable engine primary.
 
 [Architecture](../architecture.md) · [Sockets](../sockets.md) · [Options](../options.md)

@@ -67,7 +67,7 @@ pub mod process;
     feature = "quic",
     any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)
 ))]
-mod quic;
+pub mod quic;
 pub mod quirks;
 pub mod resource;
 pub mod slab;

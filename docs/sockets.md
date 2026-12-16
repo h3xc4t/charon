@@ -33,6 +33,12 @@ completion. FreeBSD IPv4 accepts an explicit source address only on a
 wildcard-bound socket and refuses an interface selection before sending.
 Windows requires a registered overlapped UDP socket.
 
+`NetOp::lower` preserves stream byte counts and datagram boundaries in
+the engine's ordinary completions. It also accepts registered listeners
+for `Accept` and IP peers for `Connect`. Use the lowered operation
+directly or add it to an operation graph. A requested UDP offload keeps
+its native-only contract.
+
 `RecvMsg` receives one IPv4 or IPv6 UDP datagram, or one coalesced batch
 (below), through Linux io_uring,
 Linux epoll, FreeBSD kqueue, macOS kqueue or Windows IOCP. It returns
