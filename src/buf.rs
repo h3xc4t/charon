@@ -50,16 +50,22 @@
 #![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview_3.md")]
 //!
 //! * [`MemorySource`], above [`KernelSource`]: the memory is mapped,
-//!   initialised and written by nothing else. Memory where plain loads
-//!   are slow or have side effects (write-combined or uncached mappings)
-//!   stops here, with no accessor:
+//!   written by nothing else, and initialised across its tracked prefix
+//!   (`0..IoBuf::initialized()`), while the remaining bytes may be
+//!   uninitialised (`MaybeUninit<u8>`). Memory where plain loads are slow or
+//!   have side effects (write-combined or uncached mappings) stops here, with
+//!   no accessor:
 //!
 #![doc = include_str!("../tests/doctest/compile-fail/portable/buf/overview_4.md")]
 //!
 //! * [`CpuAccessible`], above [`MemorySource`]: user code may load the
-//!   bytes, through [`IoBuf::as_slice`].
+//!   initialised bytes, through [`IoBuf::as_slice`] and
+//!   [`IoBuf::initialized_slice`].
 //! * [`CpuWritable`], above [`CpuAccessible`]: user code may also store
-//!   them, through [`IoBuf::as_mut_slice`] and [`IoBuf::fill_from`]. A
+//!   to the buffer, through [`IoBuf::as_mut_slice`],
+//!   [`IoBuf::initialized_mut`], [`IoBuf::capacity_mut`],
+//!   [`IoBuf::spare_capacity_mut`], [`IoBuf::fill_from`],
+//!   [`IoBuf::put_slice`], [`IoBuf::zero_init`] and [`IoBuf::zero_fill`]. A
 //!   read-only view (a sealed `memfd`) stops below it.
 #![allow(
     unsafe_code,
@@ -68,6 +74,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::op::BorrowedDescriptor;
@@ -107,10 +114,25 @@ use crate::state::{
 ///
 /// * [`capacity`](Self::capacity) returns the same size;
 /// * that many bytes of memory are held by this value: not freed, and not
-///   handed to anything else, until it is dropped.
+///   handed to anything else, until it is dropped;
+/// * [`initially_initialized`](Self::initially_initialized) returns a count at
+///   most [`capacity`](Self::capacity) whose leading bytes satisfy any
+///   initialization promise required by subtraits such as [`MemorySource`].
 pub unsafe trait OpaqueSource {
     /// Size of the memory region in bytes.
     fn capacity(&self) -> usize;
+
+    /// Number of leading bytes guaranteed to be initialized when wrapped in a
+    /// fresh [`IoBuf`].
+    ///
+    /// Defaults to `0` so custom sources never accidentally expose
+    /// uninitialized bytes. Sources whose backing starts initialized (such as
+    /// [`SlabSlice`], [`VmSlice`](crate::vm::VmSlice), zeroed [`Heap`], or
+    /// already-populated external memory) override this to return their
+    /// initialized prefix length (at most [`capacity`](Self::capacity)).
+    fn initially_initialized(&self) -> usize {
+        0
+    }
 }
 
 /// Memory the kernel may transfer into or out of through an address: what
@@ -206,8 +228,9 @@ pub enum Protection {
     ReadOnly,
 }
 
-/// Memory that only its owner changes: mapped, initialised, and changed
-/// by nothing but its owner and the operations it is submitted to.
+/// Memory that only its owner changes: mapped, initialised across its
+/// tracked prefix, and changed by nothing but its owner and the operations it
+/// is submitted to.
 ///
 /// # Safety
 ///
@@ -216,7 +239,10 @@ pub enum Protection {
 ///
 /// * the [`capacity`](OpaqueSource::capacity) bytes at
 ///   [`as_ptr`](KernelSource::as_ptr) are mapped readable in this
-///   process, and all of them are initialised;
+///   process, and the first
+///   [`initially_initialized`](OpaqueSource::initially_initialized) bytes
+///   (at most `capacity`) are initialised; the remaining bytes may be
+///   uninitialised (`MaybeUninit<u8>`);
 /// * nothing else writes that memory: no other process, device or
 ///   mapping of the same pages (others may read it, as from a sealed
 ///   `memfd`);
@@ -229,19 +255,22 @@ pub enum Protection {
 pub unsafe trait MemorySource: KernelSource {}
 
 /// Backing memory the CPU may read directly, which unlocks
-/// [`IoBuf::as_slice`].
+/// [`IoBuf::as_slice`] and [`IoBuf::initialized_slice`].
 ///
 /// # Safety
 ///
 /// In addition to the [`MemorySource`] contract, for as long as the value
-/// exists: ordinary loads from the [`capacity`](OpaqueSource::capacity)
-/// bytes at [`as_ptr`](KernelSource::as_ptr) have no side effects, so user
-/// code may view them as a plain slice.
+/// exists: ordinary loads from the initialised bytes within the
+/// [`capacity`](OpaqueSource::capacity) bytes at
+/// [`as_ptr`](KernelSource::as_ptr) have no side effects, so user code may
+/// view the initialised prefix as a plain slice.
 pub unsafe trait CpuAccessible: MemorySource {}
 
 /// Backing memory the CPU may also write directly, which unlocks
-/// [`IoBuf::as_mut_slice`], [`IoBuf::capacity_mut`] and
-/// [`IoBuf::fill_from`].
+/// [`IoBuf::as_mut_slice`], [`IoBuf::initialized_mut`],
+/// [`IoBuf::capacity_mut`], [`IoBuf::spare_capacity_mut`],
+/// [`IoBuf::fill_from`], [`IoBuf::put_slice`], [`IoBuf::zero_init`] and
+/// [`IoBuf::zero_fill`].
 ///
 /// Memory mapped read-only (a view of a `memfd` sealed against writes)
 /// is [`CpuAccessible`] without this, so it can be read but not filled:
@@ -312,31 +341,126 @@ pub unsafe trait HandleSource: OpaqueSource {
     fn offset(&self) -> u64;
 }
 
-/// How a [`Heap`] buffer was allocated so `Drop` frees it the same way.
-#[derive(Clone, Copy)]
-enum Backing {
-    Boxed,
-    Aligned(core::alloc::Layout),
-    Empty,
+/// Heap-allocated memory for I/O buffers.
+///
+/// By default ([`Heap::try_new`], [`Heap::new`], [`Heap::try_aligned`],
+/// [`Heap::aligned`]), bytes start uninitialised (`MaybeUninit<u8>`) and are
+/// tracked by [`IoBuf`]'s initialised prefix. Use [`Heap::try_zeroed`],
+/// [`Heap::zeroed`], [`Heap::try_aligned_zeroed`], or [`Heap::zero_init`]
+/// when eager zero-initialisation is required.
+pub struct Heap {
+    // Raw pointer + length rather than `Box` (moving a `Box` invalidates
+    // pointers derived from it) and shift + flag rather than `Layout` so
+    // `Heap` stays three words wide alongside `IoBuf`'s `initialized` count.
+    ptr: NonNull<MaybeUninit<u8>>,
+    len: usize,
+    align_shift: u8,
+    zeroed: bool,
 }
 
-/// Zero-initialised heap memory.
-pub struct Heap {
-    // A raw pointer rather than a `Box`, because moving a `Box` invalidates
-    // pointers derived from it and the kernel holds exactly such a pointer.
-    memory: NonNull<[u8]>,
-    backing: Backing,
-}
+const _: () = assert!(size_of::<Heap>() <= 3 * size_of::<usize>());
 
 impl Heap {
-    /// Allocates `capacity` zeroed bytes.
-    #[must_use]
-    pub fn new(capacity: usize) -> Self {
-        let memory = Box::into_non_null(vec![0_u8; capacity].into_boxed_slice());
-        Self { memory, backing: Backing::Boxed }
+    fn alloc_with(
+        capacity: usize,
+        align: usize,
+        zeroed: bool,
+    ) -> Result<Self, crate::error::Error> {
+        let Ok(layout) = core::alloc::Layout::from_size_align(capacity, align) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+        };
+        let Ok(align_shift) = u8::try_from(layout.align().trailing_zeros()) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
+        };
+        if capacity == 0 {
+            let ptr = layout.dangling_ptr().cast::<MaybeUninit<u8>>();
+            return Ok(Self { ptr, len: 0, align_shift, zeroed: false });
+        }
+        let raw = if zeroed {
+            // SAFETY: `layout.size() == capacity > 0` and `layout.align()` is a
+            // validated power of two.
+            unsafe { alloc::alloc::alloc_zeroed(layout) }
+        } else {
+            // SAFETY: `layout.size() == capacity > 0` and `layout.align()` is a
+            // validated power of two.
+            unsafe { alloc::alloc::alloc(layout) }
+        };
+        let Some(ptr) = NonNull::new(raw.cast::<MaybeUninit<u8>>()) else {
+            return Err(crate::error::Error::new(crate::error::ErrorKind::OutOfMemory));
+        };
+        Ok(Self { ptr, len: capacity, align_shift, zeroed })
     }
 
-    /// Allocates `capacity` zeroed bytes aligned to at least `align` bytes.
+    fn alloc_or_abort(capacity: usize, zeroed: bool) -> Self {
+        let layout = core::alloc::Layout::from_size_align(capacity, 1);
+        assert!(layout.is_ok(), "capacity {capacity} exceeds allocation limit");
+        let Ok(layout) = layout else {
+            alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<u8>());
+        };
+        match Self::alloc_with(capacity, 1, zeroed) {
+            Ok(heap) => heap,
+            Err(_) => alloc::alloc::handle_alloc_error(layout),
+        }
+    }
+
+    /// Allocates `capacity` uninitialised bytes.
+    ///
+    /// Prefer [`Heap::try_new`] when allocation failure should be returned as
+    /// an error instead of aborting.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` exceeds `isize::MAX`; invokes the global allocation
+    /// error handler if allocation fails.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self::alloc_or_abort(capacity, false)
+    }
+
+    /// Allocates `capacity` zero-initialised bytes.
+    ///
+    /// Prefer [`Heap::try_zeroed`] when allocation failure should be returned
+    /// as an error instead of aborting.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` exceeds `isize::MAX`; invokes the global allocation
+    /// error handler if allocation fails.
+    #[must_use]
+    pub fn zeroed(capacity: usize) -> Self {
+        Self::alloc_or_abort(capacity, true)
+    }
+
+    /// Fallibly allocates `capacity` uninitialised bytes.
+    ///
+    /// When `capacity == 0`, no allocation is made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// if `capacity` exceeds `isize::MAX`, or
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if the
+    /// allocator returns null.
+    pub fn try_new(capacity: usize) -> Result<Self, crate::error::Error> {
+        Self::alloc_with(capacity, 1, false)
+    }
+
+    /// Fallibly allocates `capacity` zero-initialised bytes.
+    ///
+    /// When `capacity == 0`, no allocation is made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`](crate::error::ErrorKind::InvalidInput)
+    /// if `capacity` exceeds `isize::MAX`, or
+    /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if the
+    /// allocator returns null.
+    pub fn try_zeroed(capacity: usize) -> Result<Self, crate::error::Error> {
+        Self::alloc_with(capacity, 1, true)
+    }
+
+    /// Fallibly allocates `capacity` uninitialised bytes aligned to at least
+    /// `align` bytes.
     ///
     /// Intended for direct I/O buffers whose starting address must match a
     /// [`DirectAlign::mem_align`](crate::direct::DirectAlign::mem_align)
@@ -351,43 +475,62 @@ impl Heap {
     /// `align` overflows `isize::MAX`; returns
     /// [`ErrorKind::OutOfMemory`](crate::error::ErrorKind::OutOfMemory) if
     /// the allocator returns null.
+    pub fn try_aligned(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
+        Self::alloc_with(capacity, align, false)
+    }
+
+    /// Fallibly allocates `capacity` zero-initialised bytes aligned to at least
+    /// `align` bytes.
+    ///
+    /// Same layout and zero-capacity guarantees as [`Heap::try_aligned`],
+    /// starting with all `capacity` bytes initialised to zero.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_aligned`].
+    pub fn try_aligned_zeroed(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
+        Self::alloc_with(capacity, align, true)
+    }
+
+    /// Alias for [`Heap::try_aligned`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_aligned`].
     pub fn aligned(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
-        let Ok(layout) = core::alloc::Layout::from_size_align(capacity, align) else {
-            return Err(crate::error::Error::new(crate::error::ErrorKind::InvalidInput));
-        };
-        if capacity == 0 {
-            let ptr = layout.dangling_ptr();
-            return Ok(Self {
-                memory: NonNull::slice_from_raw_parts(ptr, 0),
-                backing: Backing::Empty,
-            });
+        Self::try_aligned(capacity, align)
+    }
+
+    /// Eagerly zero-initialises every byte of this heap allocation in place.
+    ///
+    /// After this call, [`OpaqueSource::initially_initialized`] returns
+    /// [`OpaqueSource::capacity`].
+    pub const fn zero_init(&mut self) {
+        if self.len > 0 {
+            // SAFETY: `self.ptr` uniquely owns `self.len` writable bytes of
+            // this allocation; writing zeroes initialises every byte.
+            unsafe {
+                self.ptr.as_ptr().cast::<u8>().write_bytes(0, self.len);
+            }
+            self.zeroed = true;
         }
-        // SAFETY: `layout.size() == capacity > 0` and `layout.align()` is a
-        // validated power of two.
-        let Some(raw) = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }) else {
-            return Err(crate::error::Error::new(crate::error::ErrorKind::OutOfMemory));
-        };
-        Ok(Self {
-            memory: NonNull::slice_from_raw_parts(raw, capacity),
-            backing: Backing::Aligned(layout),
-        })
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        match self.backing {
-            Backing::Boxed => {
-                // SAFETY: `memory` came from `Box::into_non_null` and is freed only here.
-                drop(unsafe { Box::from_non_null(self.memory) });
-            }
-            Backing::Aligned(layout) => {
-                // SAFETY: `memory` came from `alloc_zeroed(layout)` with
-                // `layout.size() > 0` and is freed only here.
-                unsafe { alloc::alloc::dealloc(self.memory.as_ptr().cast(), layout) };
-            }
-            Backing::Empty => {}
+        if self.len == 0 {
+            return;
         }
+        let Some(align) = 1_usize.checked_shl(u32::from(self.align_shift)) else {
+            return;
+        };
+        let Ok(layout) = core::alloc::Layout::from_size_align(self.len, align) else {
+            return;
+        };
+        // SAFETY: `self.len > 0` and `self.ptr` came from `alloc(layout)` or
+        // `alloc_zeroed(layout)` with this exact `layout` and is freed only here.
+        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
     }
 }
 
@@ -397,21 +540,21 @@ mod heap_aligned_tests;
 
 impl fmt::Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Heap").field("capacity", &self.memory.len()).finish_non_exhaustive()
+        f.debug_struct("Heap").field("capacity", &self.len).finish_non_exhaustive()
     }
 }
 
-// SAFETY: `Heap` uniquely owns its allocation, like `Box<[u8]>`.
+// SAFETY: `Heap` uniquely owns its allocation, like `Box<[MaybeUninit<u8>]>`.
 unsafe impl Send for Heap {}
 // SAFETY: `&Heap` exposes no way to reach the bytes.
 unsafe impl Sync for Heap {}
 
-// SAFETY: the allocation is a zeroed boxed slice that lives, unmoved, until
-// `Drop`, and nothing but this value points at it; it is `CpuWritable`
-// (below), so the CPU may read and write it.
+// SAFETY: the allocation lives, unmoved, until `Drop`, and nothing but this
+// value points at it; it is `CpuWritable` (below), so the CPU may read
+// initialised bytes and write anywhere within `capacity`.
 unsafe impl KernelSource for Heap {
     fn as_ptr(&self) -> NonNull<u8> {
-        self.memory.cast()
+        self.ptr.cast()
     }
 
     fn cpu_view(&self) -> CpuView {
@@ -419,19 +562,24 @@ unsafe impl KernelSource for Heap {
     }
 }
 
-// SAFETY: as for `KernelSource` above.
+// SAFETY: as for `KernelSource` above; `initially_initialized` reports
+// `capacity` only when allocated via `alloc_zeroed` or zeroed by `zero_init`.
 unsafe impl OpaqueSource for Heap {
     fn capacity(&self) -> usize {
-        self.memory.len()
+        self.len
+    }
+
+    fn initially_initialized(&self) -> usize {
+        if self.zeroed { self.len } else { 0 }
     }
 }
 
-// SAFETY: the facts above cover this contract too: the memory is
-// mapped, initialised, and reached only through this value.
+// SAFETY: the memory is mapped, reached only through this value, and
+// initialised across `0..initially_initialized()`.
 unsafe impl MemorySource for Heap {}
 
-// SAFETY: ordinary zero-initialised heap memory, mapped for the whole
-// life of the value.
+// SAFETY: ordinary heap memory, mapped for the whole life of the value; plain
+// loads from initialised bytes have no side effects.
 unsafe impl CpuAccessible for Heap {}
 
 // SAFETY: the heap allocation is writable, plain stores have no side
@@ -610,12 +758,20 @@ unsafe impl<H: KernelSource, T: KernelSource> KernelSource for Cons<H, T> {
 }
 
 // SAFETY: a set holds exactly one member for its whole life and answers
-// with that member's capacity, so the member's contract is the set's.
+// with that member's capacity and initial initialisation, so the member's
+// contract is the set's.
 unsafe impl<H: OpaqueSource, T: OpaqueSource> OpaqueSource for Cons<H, T> {
     fn capacity(&self) -> usize {
         match self {
             Self::Head(head) => head.capacity(),
             Self::Tail(tail) => tail.capacity(),
+        }
+    }
+
+    fn initially_initialized(&self) -> usize {
+        match self {
+            Self::Head(head) => head.initially_initialized(),
+            Self::Tail(tail) => tail.initially_initialized(),
         }
     }
 }
@@ -664,6 +820,10 @@ unsafe impl OpaqueSource for Nil {
     fn capacity(&self) -> usize {
         match *self {}
     }
+
+    fn initially_initialized(&self) -> usize {
+        match *self {}
+    }
 }
 
 // SAFETY: as for `KernelSource`: there is no value to break it.
@@ -699,11 +859,14 @@ macro_rules! buffer_set {
 
 /// A buffer whose ownership state `St` is tracked at compile time.
 ///
-/// `len` is the number of meaningful bytes: what a write sends, and what a
-/// read received.
+/// `len` is the number of meaningful bytes: what a write/send reads from the
+/// buffer, and what a read/recv wrote into it. `initialized` is the
+/// high-water mark of bytes known to be initialised, always preserving the
+/// invariant `0 <= len <= initialized <= capacity`.
 pub struct IoBuf<S: OpaqueSource, St: BufState> {
     source: S,
     len: usize,
+    initialized: usize,
     state: PhantomData<fn() -> St>,
 }
 
@@ -712,6 +875,12 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
     /// backend. Reading them never touches the bytes.
     pub(crate) fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
         (self.source.as_ptr(), self.source.capacity(), self.len)
+    }
+
+    /// Number of leading bytes currently tracked as initialised.
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn initialized_len(&self) -> usize {
+        self.initialized
     }
 
     /// The pages mapping the memory ([`KernelSource::page_size`]).
@@ -734,7 +903,12 @@ impl<S: KernelSource, St: BufState> IoBuf<S, St> {
 
 impl<S: OpaqueSource, St: BufState> IoBuf<S, St> {
     fn retag<To: BufState>(self) -> IoBuf<S, To> {
-        IoBuf { source: self.source, len: self.len, state: PhantomData }
+        IoBuf {
+            source: self.source,
+            len: self.len,
+            initialized: self.initialized,
+            state: PhantomData,
+        }
     }
 
     /// Total size of the backing memory.
@@ -749,14 +923,16 @@ impl<S: OpaqueSource, St: BufState> fmt::Debug for IoBuf<S, St> {
         f.debug_struct("IoBuf")
             .field("state", &core::any::type_name::<St>())
             .field("len", &self.len)
+            .field("initialized", &self.initialized)
             .field("capacity", &self.capacity())
             .finish_non_exhaustive()
     }
 }
 
-/// Length and ownership, in every state where the user owns the buffer.
+/// Length, initialised prefix and ownership, in every state where the user owns
+/// the buffer.
 impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
-    /// Number of meaningful bytes.
+    /// Number of meaningful bytes (`<= self.initialized()`).
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
@@ -768,6 +944,12 @@ impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
         self.len == 0
     }
 
+    /// Number of leading bytes guaranteed to be initialised (`<= self.capacity()`).
+    #[must_use]
+    pub const fn initialized(&self) -> usize {
+        self.initialized
+    }
+
     /// Gives the backing memory back.
     #[must_use]
     pub fn into_source(self) -> S {
@@ -775,7 +957,8 @@ impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
     }
 
     /// The same buffer, as a member of the buffer set `U` ([`Cons`]),
-    /// keeping its contents and `len`. Written `widen::<U, _>()`.
+    /// keeping its contents, `len` and `initialized` prefix. Written
+    /// `widen::<U, _>()`.
     ///
     /// An inherent method rather than `From`: the member's position `I`
     /// would be a parameter no `From` impl could constrain, and the impl
@@ -785,11 +968,16 @@ impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
     where
         U: OpaqueSource + Member<S, I>,
     {
-        IoBuf { source: U::inject(self.source), len: self.len, state: PhantomData }
+        IoBuf {
+            source: U::inject(self.source),
+            len: self.len,
+            initialized: self.initialized,
+            state: PhantomData,
+        }
     }
 
-    /// The buffer as its member type `M`, keeping its contents and `len`.
-    /// Written `narrow::<M, _>()`.
+    /// The buffer as its member type `M`, keeping its contents, `len` and
+    /// `initialized` prefix. Written `narrow::<M, _>()`.
     ///
     /// Only where the user owns the buffer: an in-flight one stays the
     /// engine's.
@@ -804,32 +992,42 @@ impl<S: OpaqueSource, St: UserOwned> IoBuf<S, St> {
         M: OpaqueSource,
         S: Member<M, I>,
     {
-        let Self { source, len, state } = self;
+        let Self { source, len, initialized, state } = self;
         match source.uninject() {
-            Ok(source) => Ok(IoBuf { source, len, state }),
-            Err(source) => Err(Self { source, len, state }),
+            Ok(source) => Ok(IoBuf { source, len, initialized, state }),
+            Err(source) => Err(Self { source, len, initialized, state }),
         }
     }
 }
 
-/// Access to the bytes, in every state where the user owns them, for
-/// memory the CPU may touch.
+/// Access to the initialised bytes, in every state where the user owns them,
+/// for memory the CPU may touch.
 impl<S: CpuAccessible, St: UserOwned> IoBuf<S, St> {
-    /// The meaningful bytes.
+    /// The meaningful bytes (`0..self.len()`).
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `MemorySource` guarantees `capacity` readable, initialised
-        // bytes that nothing else writes, `CpuAccessible` that plain loads
-        // are fine, `len <= capacity`, and `St: UserOwned` means the kernel
-        // holds no pointer into them.
+        // SAFETY: `MemorySource` guarantees `capacity` readable bytes with
+        // `0..initialized` initialised and written by nothing else,
+        // `CpuAccessible` guarantees plain loads have no side effects,
+        // `len <= initialized <= capacity`, and `St: UserOwned` means the
+        // kernel holds no pointer into them.
         unsafe { core::slice::from_raw_parts(self.source.as_ptr().as_ptr(), self.len) }
+    }
+
+    /// The initialised prefix (`0..self.initialized()`).
+    ///
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/buf/initialized_slice_inflight.md")]
+    #[must_use]
+    pub fn initialized_slice(&self) -> &[u8] {
+        // SAFETY: as in `as_slice`, with `initialized <= capacity`.
+        unsafe { core::slice::from_raw_parts(self.source.as_ptr().as_ptr(), self.initialized) }
     }
 }
 
-/// Changing the bytes, in every state where the user owns them, for
+/// Changing the initialised bytes, in every state where the user owns them, for
 /// memory the CPU may store to.
 impl<S: CpuWritable, St: UserOwned> IoBuf<S, St> {
-    /// The meaningful bytes, mutably.
+    /// The meaningful bytes (`0..self.len()`), mutably.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: as in `as_slice`; `CpuWritable` adds that the bytes are
@@ -837,23 +1035,128 @@ impl<S: CpuWritable, St: UserOwned> IoBuf<S, St> {
         // borrow unique.
         unsafe { core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.len) }
     }
+
+    /// The initialised prefix (`0..self.initialized()`), mutably.
+    #[must_use]
+    pub fn initialized_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_mut_slice`, with `initialized <= capacity`.
+        unsafe { core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.initialized) }
+    }
+}
+
+/// Fallible heap-backed buffer constructors.
+impl IoBuf<Heap, Unsubmitted> {
+    /// Fallibly allocates an uninitialised heap buffer of `capacity` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_new`].
+    pub fn try_heap(capacity: usize) -> Result<Self, crate::error::Error> {
+        Heap::try_new(capacity).map(Self::new)
+    }
+
+    /// Fallibly allocates a zero-initialised heap buffer of `capacity` bytes
+    /// (`len == 0`, `initialized == capacity`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_zeroed`].
+    pub fn try_heap_zeroed(capacity: usize) -> Result<Self, crate::error::Error> {
+        Heap::try_zeroed(capacity).map(Self::new)
+    }
+
+    /// Fallibly allocates an uninitialised heap buffer of `capacity` bytes
+    /// aligned to at least `align` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_aligned`].
+    pub fn try_heap_aligned(capacity: usize, align: usize) -> Result<Self, crate::error::Error> {
+        Heap::try_aligned(capacity, align).map(Self::new)
+    }
+
+    /// Fallibly allocates a zero-initialised heap buffer of `capacity` bytes
+    /// aligned to at least `align` bytes (`len == 0`, `initialized == capacity`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Heap::try_aligned_zeroed`].
+    pub fn try_heap_aligned_zeroed(
+        capacity: usize,
+        align: usize,
+    ) -> Result<Self, crate::error::Error> {
+        Heap::try_aligned_zeroed(capacity, align).map(Self::new)
+    }
 }
 
 impl<S: OpaqueSource> IoBuf<S, Unsubmitted> {
-    /// Wraps `source` as an empty buffer.
+    /// Wraps `source` as an empty buffer (`len == 0`), starting with
+    /// `initialized = source.initially_initialized().min(source.capacity())`.
     #[must_use]
     pub fn new(source: S) -> Self {
-        Self { source, len: 0, state: PhantomData }
+        let initialized = source.initially_initialized().min(source.capacity());
+        Self { source, len: 0, initialized, state: PhantomData }
     }
 
-    /// Sets the number of meaningful bytes.
+    /// Sets the number of meaningful bytes within the initialised prefix.
     ///
     /// # Panics
     ///
-    /// If `len` exceeds the capacity.
+    /// If `len` exceeds [`initialized`](Self::initialized).
     pub fn set_len(&mut self, len: usize) {
-        assert!(len <= self.capacity(), "len {len} exceeds capacity {}", self.capacity());
+        assert!(len <= self.initialized, "len {len} exceeds initialized {}", self.initialized);
         self.len = len;
+    }
+
+    /// Resets `len` to zero while preserving [`initialized`](Self::initialized).
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Advances [`initialized`](Self::initialized) to at least `initialized`
+    /// bytes without shrinking it.
+    ///
+    /// # Panics
+    ///
+    /// If `initialized` exceeds [`capacity`](Self::capacity).
+    ///
+    /// # Safety
+    ///
+    /// If `S` is a [`MemorySource`], every byte in `0..initialized` must
+    /// already be initialised (for example, written through
+    /// [`capacity_mut`](Self::capacity_mut) or
+    /// [`spare_capacity_mut`](Self::spare_capacity_mut)).
+    pub unsafe fn assume_init_to(&mut self, initialized: usize) {
+        assert!(
+            initialized <= self.capacity(),
+            "initialized {initialized} exceeds capacity {}",
+            self.capacity()
+        );
+        if initialized > self.initialized {
+            self.initialized = initialized;
+        }
+    }
+
+    /// Advances [`len`](Self::len) by `cnt` bytes after writing into
+    /// [`spare_capacity_mut`](Self::spare_capacity_mut), updating
+    /// [`initialized`](Self::initialized) to at least the new length.
+    ///
+    /// # Panics
+    ///
+    /// If `self.len() + cnt` overflows or exceeds [`capacity`](Self::capacity).
+    ///
+    /// # Safety
+    ///
+    /// If `S` is a [`MemorySource`], the `cnt` bytes starting at `self.len()`
+    /// must have been initialised before calling this method.
+    pub unsafe fn advance_mut(&mut self, cnt: usize) {
+        let remaining = self.capacity().saturating_sub(self.len);
+        assert!(cnt <= remaining, "advance {cnt} exceeds remaining capacity {remaining}");
+        let new_len = self.len.saturating_add(cnt);
+        self.len = new_len;
+        if new_len > self.initialized {
+            self.initialized = new_len;
+        }
     }
 }
 
@@ -873,39 +1176,117 @@ impl<S: OpaqueSource> IoBuf<S, Unsubmitted> {
     }
 
     /// Hands back a receiving buffer whose operation never started, with
-    /// nothing received (`len` 0), as a failed read leaves one.
+    /// nothing received (`len` 0) and [`initialized`](Self::initialized)
+    /// unchanged, as a failed read leaves one.
     pub(crate) fn unread(mut self) -> IoBuf<S, Completed> {
         self.len = 0;
         self.retag()
     }
 }
 
-/// Filling, for memory the CPU may store to.
+/// Filling, writing through `MaybeUninit`, and eager zero-initialisation, for
+/// memory the CPU may store to.
 impl<S: CpuWritable> IoBuf<S, Unsubmitted> {
-    /// The whole backing memory, regardless of `len`.
+    /// The whole backing memory (`0..self.capacity()`) as writable
+    /// [`MaybeUninit<u8>`] bytes, regardless of `len` or `initialized`.
+    ///
+    /// Writing through this slice does not update
+    /// [`initialized`](Self::initialized); call
+    /// [`assume_init_to`](Self::assume_init_to) after initialising bytes
+    /// directly.
     #[must_use]
-    pub fn capacity_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as in `as_mut_slice`; every byte up to `capacity` is
-        // initialised.
+    pub fn capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: `CpuWritable` guarantees `capacity` exclusively writable
+        // bytes at `as_ptr`, `Unsubmitted` means the kernel holds no pointer
+        // into them, `&mut self` makes the borrow unique, and `MaybeUninit<u8>`
+        // has the same size and alignment as `u8` with no initialisation
+        // requirement.
         unsafe {
-            core::slice::from_raw_parts_mut(self.source.as_ptr().as_ptr(), self.source.capacity())
+            core::slice::from_raw_parts_mut(
+                self.source.as_ptr().as_ptr().cast::<MaybeUninit<u8>>(),
+                self.source.capacity(),
+            )
         }
     }
 
-    /// Copies as much of `bytes` as fits, sets `len` to that amount and
-    /// returns it.
+    /// The writable tail beyond [`len`](Self::len) (`self.len()..self.capacity()`)
+    /// as [`MaybeUninit<u8>`].
+    ///
+    /// Writing into this slice does not advance [`len`](Self::len) or
+    /// [`initialized`](Self::initialized); call
+    /// [`advance_mut`](Self::advance_mut) after initialising bytes directly,
+    /// or use [`put_slice`](Self::put_slice) for safe appends.
+    ///
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/buf/spare_capacity_read_only.md")]
+    #[must_use]
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        let len = self.len;
+        self.capacity_mut().get_mut(len..).unwrap_or(&mut [])
+    }
+
+    /// Copies as much of `bytes` as fits from offset 0, sets `len` to that
+    /// amount, advances [`initialized`](Self::initialized) to at least `len`,
+    /// and returns the number of bytes copied.
     pub fn fill_from(&mut self, bytes: &[u8]) -> usize {
         let n = bytes.len().min(self.capacity());
         if let (Some(dst), Some(src)) = (self.capacity_mut().get_mut(..n), bytes.get(..n)) {
-            dst.copy_from_slice(src);
+            dst.write_copy_of_slice(src);
         }
         self.len = n;
+        if n > self.initialized {
+            self.initialized = n;
+        }
         n
+    }
+
+    /// Appends as much of `bytes` as fits into
+    /// [`spare_capacity_mut`](Self::spare_capacity_mut), advancing
+    /// [`len`](Self::len) and [`initialized`](Self::initialized), and returns
+    /// the number of bytes appended.
+    pub fn put_slice(&mut self, bytes: &[u8]) -> usize {
+        let spare = self.spare_capacity_mut();
+        let n = bytes.len().min(spare.len());
+        if let (Some(dst), Some(src)) = (spare.get_mut(..n), bytes.get(..n)) {
+            dst.write_copy_of_slice(src);
+        }
+        let new_len = self.len.saturating_add(n);
+        self.len = new_len;
+        if new_len > self.initialized {
+            self.initialized = new_len;
+        }
+        n
+    }
+
+    /// Eagerly zero-initialises every byte in `0..self.capacity()` and sets
+    /// [`initialized`](Self::initialized) to [`capacity`](Self::capacity),
+    /// leaving [`len`](Self::len) unchanged.
+    ///
+    #[doc = include_str!("../tests/doctest/compile-fail/portable/buf/zero_init_completed.md")]
+    pub fn zero_init(&mut self) {
+        let cap = self.source.capacity();
+        if cap > 0 {
+            // SAFETY: `CpuWritable` guarantees `cap` exclusively writable bytes
+            // at `as_ptr`, and `Unsubmitted` means the kernel holds no pointer
+            // into them; writing zeroes initialises every byte.
+            unsafe {
+                self.source.as_ptr().as_ptr().write_bytes(0, cap);
+            }
+        }
+        self.initialized = cap;
+    }
+
+    /// Eagerly zero-initialises every byte in `0..self.capacity()` and sets
+    /// both [`initialized`](Self::initialized) and [`len`](Self::len) to
+    /// [`capacity`](Self::capacity).
+    pub fn zero_fill(&mut self) {
+        self.zero_init();
+        self.len = self.initialized;
     }
 }
 
 impl<S: OpaqueSource> IoBuf<S, Completed> {
-    /// Makes the buffer submittable again, keeping its contents and `len`.
+    /// Makes the buffer submittable again, keeping its contents, `len` and
+    /// `initialized` prefix.
     #[must_use]
     pub fn reset(self) -> IoBuf<S, Unsubmitted> {
         self.retag()
@@ -933,13 +1314,21 @@ impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
     }
 
     /// Like [`complete`](Self::complete), additionally recording how many
-    /// bytes the kernel wrote.
+    /// bytes the kernel or engine wrote and advancing
+    /// [`initialized`](Self::initialized) to at least that length.
     ///
     /// # Safety
     ///
-    /// As for [`complete`](Self::complete).
+    /// In addition to [`complete`](Self::complete), if `S` is a
+    /// [`MemorySource`], the first `len.min(self.capacity())` bytes must have
+    /// been initialised by the completed operation (or already initialised
+    /// prior to submission).
     pub(crate) unsafe fn complete_with_len(mut self, len: usize) -> IoBuf<S, Completed> {
-        self.len = len.min(self.source.capacity());
+        let clamped = len.min(self.source.capacity());
+        self.len = clamped;
+        if clamped > self.initialized {
+            self.initialized = clamped;
+        }
         self.retag()
     }
 }
@@ -947,3 +1336,8 @@ impl<S: KernelSource, P: Phase> IoBuf<S, InFlight<P>> {
 #[cfg(test)]
 #[path = "../tests/unit/portable/buf.rs"]
 mod tests;
+
+/// Kani proofs: `cargo kani --lib` (see `docs/verification.md`).
+#[cfg(kani)]
+#[path = "../tests/kani/portable/buf.rs"]
+mod proofs;

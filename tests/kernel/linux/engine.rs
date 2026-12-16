@@ -1085,6 +1085,10 @@ unsafe impl OpaqueSource for ClaimsHuge<'_> {
     fn capacity(&self) -> usize {
         self.0.capacity()
     }
+
+    fn initially_initialized(&self) -> usize {
+        self.0.initially_initialized()
+    }
 }
 
 // SAFETY: the facts above cover this contract too: the memory is
@@ -1152,9 +1156,13 @@ unsafe impl KernelSource for Mapping {
     }
 }
 
-// SAFETY: as for `KernelSource` above.
+// SAFETY: as for `KernelSource` above; anonymous mapping starts zeroed.
 unsafe impl OpaqueSource for Mapping {
     fn capacity(&self) -> usize {
+        self.len
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.len
     }
 }
@@ -1204,9 +1212,14 @@ unsafe impl KernelSource for View<'_> {
     }
 }
 
-// SAFETY: as for `KernelSource` above.
+// SAFETY: as for `KernelSource` above; the shared file mapping is externally
+// backed and never exposed to CPU slices.
 unsafe impl OpaqueSource for View<'_> {
     fn capacity(&self) -> usize {
+        self.0.len
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.0.len
     }
 }

@@ -760,9 +760,15 @@ const fn cpu_view_of(backs: Backs) -> CpuView {
     }
 }
 
-// SAFETY: as for `KernelSource` above: the granule is the slice's alone.
+// SAFETY: as for `KernelSource` above: the granule is the slice's alone and
+// committed anonymous or mapped file granules start initialised across their
+// full capacity.
 unsafe impl<A: Access> OpaqueSource for VmSlice<'_, A> {
     fn capacity(&self) -> usize {
+        self.core.granule()
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.core.granule()
     }
 }

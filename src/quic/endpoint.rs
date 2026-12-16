@@ -162,6 +162,8 @@ impl<'e> Endpoint<'e> {
             HmacKey::new(&provider, &secret).ok_or_else(|| Error::new(ErrorKind::Unsupported))?;
         let mut configuration = EndpointConfig::new(Arc::new(key));
         configuration.supported_versions(alloc::vec![1]);
+        let rx = IoBuf::try_heap(UDP_CAPACITY)?;
+        let tx = IoBuf::try_heap(UDP_CAPACITY)?;
         let protocol =
             quinn_proto::Endpoint::new(Arc::new(configuration), server.map(Arc::new), false, None);
         Ok(Self {
@@ -173,8 +175,8 @@ impl<'e> Endpoint<'e> {
             address_validation,
             send_mode,
             cursor: 0,
-            rx: Some(IoBuf::new(Heap::new(UDP_CAPACITY))),
-            tx: Some(IoBuf::new(Heap::new(UDP_CAPACITY))),
+            rx: Some(rx),
+            tx: Some(tx),
             rx_ticket: None,
             tx_ticket: None,
             timer: None,
@@ -300,9 +302,7 @@ impl<'e> Endpoint<'e> {
                 return Err(Error::new(ErrorKind::InvalidInput));
             };
             let received = bufs.pop().ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
-            let len = received.len();
-            let mut buf = IoBuf::new(received.into_source());
-            buf.set_len(len);
+            let buf = received.reset();
             self.rx_ticket = None;
             self.receive_complete(
                 buf,
@@ -314,7 +314,9 @@ impl<'e> Endpoint<'e> {
             };
             let sent = bufs.pop().ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
             self.tx_ticket = None;
-            self.tx = Some(IoBuf::new(sent.into_source()));
+            let mut buf = sent.reset();
+            buf.clear();
+            self.tx = Some(buf);
         } else if self.timer.as_ref().is_some_and(|ticket| ticket.matches(&completion)) {
             let canceling = matches!(self.timer.take(), Some(Flight::Canceling(_)));
             self.deadline = None;

@@ -157,6 +157,8 @@ fn a_dropped_cpu_side_waits_for_its_copies() {
     assert!(matches!(cpu.start(cookie, &Request::MemCopy { copy }), Start::Accepted));
     drop(cpu);
     let mut to = to;
+    // SAFETY: `drop(cpu)` joined the Rayon copy that wrote all `len` bytes.
+    unsafe { to.assume_init_to(len) };
     to.set_len(len);
     assert_eq!(to.as_slice(), pattern.get(..len).expect("within"));
 }

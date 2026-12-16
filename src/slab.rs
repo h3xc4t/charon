@@ -292,9 +292,13 @@ unsafe impl KernelSource for SlabSlice<'_> {
     }
 }
 
-// SAFETY: as for `KernelSource` above.
+// SAFETY: as for `KernelSource` above; anonymous mappings start zero-filled.
 unsafe impl OpaqueSource for SlabSlice<'_> {
     fn capacity(&self) -> usize {
+        self.slab.granule()
+    }
+
+    fn initially_initialized(&self) -> usize {
         self.slab.granule()
     }
 }
