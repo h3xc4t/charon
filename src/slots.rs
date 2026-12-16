@@ -248,8 +248,8 @@ impl<T> BySlot<T> {
 
     /// The mutable state stored for exactly this cookie.
     #[cfg_attr(
-        not(any(target_os = "linux", test)),
-        expect(dead_code, reason = "only Linux native AIO mutates a pending slot by cookie")
+        not(any(target_os = "linux", target_os = "freebsd", test)),
+        expect(dead_code, reason = "only kernel AIO drivers mutate a pending slot by cookie")
     )]
     pub(crate) fn get_mut(&mut self, cookie: CompletionCookie) -> Option<&mut T> {
         match self.entries.get_mut(Self::slot(cookie)) {
@@ -270,8 +270,8 @@ impl<T> BySlot<T> {
     /// Retains every slot at its current address if the kernel may still
     /// reference one of its values.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the Linux native AIO driver needs to leak active slots")
+        not(any(target_os = "linux", target_os = "freebsd")),
+        expect(dead_code, reason = "only kernel AIO drivers need to leak active slots")
     )]
     pub(crate) fn leak(&mut self) {
         let entries = core::mem::replace(&mut self.entries, Vec::new().into_boxed_slice());

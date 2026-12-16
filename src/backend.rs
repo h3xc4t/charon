@@ -46,9 +46,10 @@ flat_enum! {
         DarwinDispatchIo,
         /// Darwin kernel POSIX AIO.
         DarwinPosixAio,
-        /// BSD `kqueue`, including `EVFILT_AIO` on FreeBSD.
+        /// BSD `kqueue`.
         BsdKqueue,
-        /// FreeBSD kernel AIO (`vfs.aio`).
+        /// FreeBSD kernel AIO (`aio_read`, `aio_write`, `aio_fsync`) with
+        /// `EVFILT_AIO` completions: registered regular files.
         BsdKernelAio,
         /// Solaris / illumos event ports.
         SolarisEventPorts,
@@ -175,6 +176,8 @@ impl BackendMask {
             Self::LINUX_IO_URING.union(Self::LINUX_EPOLL).union(Self::LINUX_LIBAIO)
         } else if cfg!(target_vendor = "apple") {
             Self::DARWIN_KQUEUE
+        } else if cfg!(target_os = "freebsd") {
+            Self::BSD_KQUEUE.union(Self::BSD_KERNEL_AIO)
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
         } else if cfg!(windows) {

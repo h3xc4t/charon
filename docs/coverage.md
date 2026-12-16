@@ -147,7 +147,6 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
 - `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
-- `BsdKernelAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
 - `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
@@ -161,6 +160,15 @@ this matrix: `LinuxLibaio` runs `ReadDirect` and `WriteDirect` on registered
 regular files opened with `O_DIRECT` and forwards `AsyncCancel` through
 `io_cancel`. It activates only beside a working Linux primary and after
 `io_setup` succeeds; otherwise routing continues to the next available backend.
+
+FreeBSD kernel AIO is the same kind of secondary: `BsdKernelAio` runs
+`Read` and `Write` at an explicit offset, `ReadDirect`, `WriteDirect` and
+`FsSync` on registered regular files, and forwards `AsyncCancel` through
+`aio_cancel`. It activates beside the kqueue primary. Stream-position
+transfers, positioned writes to an `O_APPEND` descriptor, borrowed
+descriptors and other file types continue to the pool. `ReadvDirect` and
+`WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
+FreeBSD 15.1 amd64 on ZFS and UFS; DragonFly has no driver.
 
 The [Darwin file I/O plan](roadmap/darwin-file-io.md) records the native
 kqueue completion route and the planned signal fallback for older macOS.
@@ -385,7 +393,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
 | `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | `MsgRing` |
-| `EVFILT_AIO` | macOS 26+ | yes | yes | Planned POSIX AIO completions through `DarwinPosixAio` and `BsdKernelAio` |
+| `EVFILT_AIO` | macOS 26+ | yes | yes | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD; planned for `DarwinPosixAio` |
 | `EVFILT_PROC` | yes | yes | yes | no kind yet |
 | `EVFILT_FS` | yes | yes | yes | no kind yet |
 | `EVFILT_EXCEPT` | yes | no | yes | no kind yet |

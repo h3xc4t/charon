@@ -269,6 +269,16 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SignalWait,
             K::WatchVnode,
         ])),
+        // FreeBSD only: positioned transfers and `fsync` on registered
+        // regular files. Other BSD builds have no driver.
+        (Backend::BsdKernelAio, Os::Bsd) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::FsSync,
+            K::AsyncCancel,
+        ]),
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -387,6 +397,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::DARWIN_KQUEUE)
     .union(BackendMask::BSD_KQUEUE)
+    .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 

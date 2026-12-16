@@ -250,7 +250,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as holding a valid registration for this resource.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux")),
+        not(any(test, kani, target_os = "linux", target_os = "freebsd")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_registered(&mut self, backend: Backend) {
@@ -261,7 +261,7 @@ impl RegistrationNamespace {
 
     /// Marks `backend` as having declined registration (capability loss).
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux")),
+        not(any(test, kani, target_os = "linux", target_os = "freebsd")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn record_declined(&mut self, backend: Backend) {
@@ -272,7 +272,7 @@ impl RegistrationNamespace {
 
     /// Clears registration state for `backend` after unregistration.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux")),
+        not(any(test, kani, target_os = "linux", target_os = "freebsd")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) fn clear(&mut self, backend: Backend) {
@@ -283,7 +283,7 @@ impl RegistrationNamespace {
 
     /// Whether `backend` holds an active registration for this resource.
     #[cfg_attr(
-        not(any(test, kani, target_os = "linux")),
+        not(any(test, kani, target_os = "linux", target_os = "freebsd")),
         expect(dead_code, reason = "used by optional secondary backends")
     )]
     pub(crate) const fn is_registered(self, backend: Backend) -> bool {
@@ -413,7 +413,7 @@ impl<const CAP: usize> ActiveRegistry<CAP> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use super::Driver as _;
 use super::{Event, Notifier, Primary, Request, Start, Wait};
 use crate::engine::Config;
@@ -452,6 +452,8 @@ pub(crate) enum DriverEntry<'env> {
     Epoll(Box<super::epoll::Driver<'env>>),
     #[cfg(target_os = "linux")]
     Libaio(Box<super::libaio::Driver<'env>>),
+    #[cfg(target_os = "freebsd")]
+    PosixAio(Box<super::posix_aio::Driver<'env>>),
     #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
     Prototype(Box<prototype::Driver>),
 }
@@ -464,6 +466,8 @@ impl DriverEntry<'_> {
             Self::Epoll(_) => Some(Backend::LinuxEpoll),
             #[cfg(target_os = "linux")]
             Self::Libaio(_) => Some(Backend::LinuxLibaio),
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(_) => Some(Backend::BsdKernelAio),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => Some(driver.backend()),
         }
@@ -476,6 +480,8 @@ impl DriverEntry<'_> {
             Self::Epoll(driver) => driver.supports(kind),
             #[cfg(target_os = "linux")]
             Self::Libaio(driver) => driver.supports(kind),
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(driver) => driver.supports(kind),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.supports(kind),
         }
@@ -494,6 +500,8 @@ impl DriverEntry<'_> {
             Self::Epoll(driver) => driver.start(cookie, request),
             #[cfg(target_os = "linux")]
             Self::Libaio(driver) => driver.start(cookie, request),
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(driver) => driver.start(cookie, request),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.start(cookie, request, registration),
         }
@@ -506,6 +514,8 @@ impl DriverEntry<'_> {
             Self::Epoll(driver) => driver.cancel(cookie),
             #[cfg(target_os = "linux")]
             Self::Libaio(driver) => driver.cancel(cookie),
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(driver) => driver.cancel(cookie),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => driver.cancel(cookie),
         }
@@ -518,6 +528,8 @@ impl DriverEntry<'_> {
             Self::Epoll(driver) => driver.poll(out, Wait::No),
             #[cfg(target_os = "linux")]
             Self::Libaio(driver) => driver.poll(out, Wait::No),
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(driver) => driver.poll(out, Wait::No),
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             Self::Prototype(driver) => {
                 driver.poll(out);
@@ -535,6 +547,8 @@ impl DriverEntry<'_> {
             Self::Epoll(_) => 0,
             #[cfg(target_os = "linux")]
             Self::Libaio(_) => 0,
+            #[cfg(target_os = "freebsd")]
+            Self::PosixAio(_) => 0,
         }
     }
 }
@@ -642,7 +656,7 @@ impl<'env> Drivers<'env> {
     ) -> Result<Self, Error> {
         #[allow(unused_mut, reason = "Linux attaches an epoll secondary to io_uring")]
         let mut primary = Primary::open(config, capacity, notifier, pcb);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let has_primary = primary.backend().is_some();
         #[cfg(target_os = "linux")]
         let libaio_capacity =
@@ -668,6 +682,17 @@ impl<'env> Drivers<'env> {
         {
             registered
                 .push(DriverEntry::Libaio(Box::new(driver)))
+                .map_err(|_| Error::new(ErrorKind::Other))?;
+        }
+        #[cfg(target_os = "freebsd")]
+        if has_primary
+            && config.backends.contains(Backend::BsdKernelAio.mask())
+            && let Notifier::Kqueue(kq) = notifier
+            && let Ok(driver) =
+                super::posix_aio::Driver::new(capacity, std::os::fd::AsFd::as_fd(kq))
+        {
+            registered
+                .push(DriverEntry::PosixAio(Box::new(driver)))
                 .map_err(|_| Error::new(ErrorKind::Other))?;
         }
         Ok(Self { registered, bridged: heapless::Vec::new(), secondary_error: None })
@@ -736,6 +761,10 @@ impl<'env> Drivers<'env> {
             if let DriverEntry::Libaio(_) = driver {
                 super::libaio::Driver::register_file(descriptor, direct, ns);
             }
+            #[cfg(target_os = "freebsd")]
+            if let DriverEntry::PosixAio(_) = driver {
+                super::posix_aio::Driver::register_file(descriptor, ns);
+            }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
                 driver.register_file(descriptor, ns);
@@ -753,6 +782,10 @@ impl<'env> Drivers<'env> {
             #[cfg(target_os = "linux")]
             if let DriverEntry::Libaio(_) = driver {
                 super::libaio::Driver::unregister_file(ns);
+            }
+            #[cfg(target_os = "freebsd")]
+            if let DriverEntry::PosixAio(_) = driver {
+                super::posix_aio::Driver::unregister_file(ns);
             }
             #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
             if let DriverEntry::Prototype(driver) = driver {
