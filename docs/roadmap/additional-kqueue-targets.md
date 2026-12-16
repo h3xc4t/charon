@@ -1,15 +1,18 @@
-# OpenBSD and NetBSD kqueue
+# OpenBSD and NetBSD kqueue: remaining work
 
-Bring up each target independently using the existing readiness contract and the BSD fixture approach in PR #18.
+Both targets build the kqueue driver; NetBSD 11.1 passes the native suite
+([coverage](../coverage.md#kqueue)). Planned:
 
-## Implementation and acceptance
+- [ ] Pin each target's UDP packet-info, source selection and truncation
+  controls natively, then route ordinary `SendMsg` and `RecvMsg` as on
+  FreeBSD kqueue.
+- [ ] Add NetBSD and OpenBSD `fcntl` command tables for `RawFcntl`.
+- [ ] Run the native suite on OpenBSD once its packaged Rust reaches the
+  MSRV, then record the run and confirm the OpenBSD cells.
+- [ ] Test notifier saturation and missed-wake races before admitting
+  mixed worker and primary traffic.
 
-- [ ] Compare supported filters, socket identity and signal semantics, and select a native notifier or a self-pipe where required. Establish what keeps readiness operations bounded under competing consumers.
-- [ ] Stage build and probe, then pipes and IP sockets, timers and signals. Advertise target-specific cells only once each route is verified.
-- [ ] Pin each target's UDP packet-info, source selection and truncation controls natively, then route ordinary `SendMsg` and `RecvMsg` as on FreeBSD kqueue.
-- [ ] Run native smoke tests for startup, remote wake, EOF, cancel, descriptor reuse and teardown. Test notifier saturation and missed-wake races before admitting mixed worker/primary traffic.
-
-Update the affected architecture, coverage and quirks alongside the route.
+Update the affected architecture, coverage and quirks alongside each route.
 Record native execution separately from cross-target checks.
 
 [Architecture](../architecture.md) · [Coverage](../coverage.md) · [Quirks](../quirks.md)

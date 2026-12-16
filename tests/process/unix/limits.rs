@@ -250,8 +250,9 @@ pub(super) fn write_at_limit(
         .expect("submit crossing write");
     let done = engine.wait().expect("wait").expect("in flight");
     let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
-    let buf = if cfg!(target_os = "freebsd") && limited(done.outcome) {
-        // FreeBSD ZFS may refuse the entire write that crosses the limit.
+    let buf = if cfg!(any(target_os = "freebsd", target_os = "netbsd")) && limited(done.outcome) {
+        // FreeBSD ZFS may, and NetBSD FFS does, refuse the entire write
+        // that crosses the limit.
         assert_eq!(target.metadata().expect("meta").len(), 0, "{name} crossing write len");
         let mut buf = buf.reset();
         buf.fill_from(b"abcd");

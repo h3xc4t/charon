@@ -305,7 +305,11 @@ and rejects with `Unsupported` intact until an engine driver implements a
 verified kernel primitive.
 
 Apple and BSD use kqueue for readiness and the blocking pool for filesystem
-work. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
+work, apart from the kernel AIO secondary above. NetBSD, OpenBSD and
+DragonFly have no kqueue AIO completion and keep file I/O on the pool
+([coverage](coverage.md#kqueue)). NetBSD and OpenBSD wake the kqueue
+through `libc` `EVFILT_USER` and cannot identify internet sockets, so a
+blocking one is refused at registration. On macOS, the deployment target must support per-send `MSG_NOSIGNAL`
 (macOS 11 or later). The socket's `SO_NOSIGPIPE` and process disposition stay
 under caller control. Nonblocking datagram transfers use the caller's length,
 independent of kqueue's readiness byte estimate. FreeBSD blocking pipe writes
@@ -489,7 +493,7 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 [Native runs](native-runs.md) records completed platform runs and
 [native kernel verification](native-kernel-verification.md) tracks remaining
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
-Intel macOS, DragonFly, NetBSD, illumos and Solaris).
+Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
 
 - Extend typed socket families beyond IPv4/IPv6 and Unix-domain sockets,
   resolve Bluetooth and VM address portability, non-IP IOCP extension
@@ -499,7 +503,7 @@ Intel macOS, DragonFly, NetBSD, illumos and Solaris).
 - Add remaining secondary and target backends: vectored and signal-based
   Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
   (`SetIoRingCompletionEvent` bridged to IOCP), Linux `AF_XDP`, RDMA verbs,
-  OpenBSD/NetBSD kqueue, and illumos/Solaris readiness backends. Each new
+  and illumos/Solaris readiness backends. Each new
   route must meet the same admission and completion contract.
 - Extend protocol routing beyond the initial TLS 1.3 record and QUIC routes,
   and wire verified kernel RX zero-copy primitives behind `RecvZeroCopy`.

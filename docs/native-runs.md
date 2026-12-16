@@ -69,6 +69,29 @@ with Bash. Add the prefix's `bin` to `PATH` and confirm `rustc -vV`
 reports a FreeBSD host.
 [Official Rust distributions](https://static.rust-lang.org/dist/channel-rust-1.100.0.toml)
 
+## NetBSD VM
+
+Needs `qemu-system-x86_64` with KVM and an SSH client. Keep the VM outside
+the repository.
+
+1. Download `NetBSD-<version>-amd64-live.img.gz` and its `SHA512` from
+   `https://cdn.netbsd.org/pub/NetBSD/images/<version>/`, verify it,
+   convert it to qcow2 and grow it by 2 GiB; the root file system grows to
+   fill the disk on first boot. Add an empty 40 GiB qcow2 work disk.
+2. Boot with both disks on virtio, user networking forwarding a local
+   port to 22, and the serial port on a Unix socket. The boot menu shows on
+   VGA: choose "Drop to boot prompt", type `consdev com0`, then `boot` on
+   the serial console. Log in as root (no password on the live image).
+3. Install an SSH key for root; `sshd` already runs. Partition the work
+   disk (`gpt create ld1`, `gpt add -t ffs ld1`), `newfs -O2` its wedge and
+   mount it with `log` at `/work`.
+4. Install Rust with `rustup-init` for `x86_64-unknown-netbsd`, fetched
+   with `ftp`, into `/work` (`RUSTUP_HOME`, `CARGO_HOME`,
+   `CARGO_TARGET_DIR`), at the MSRV.
+5. Copy the tracked tree (`git ls-files -z | tar --null -T - -cz`) and run
+   `cargo test --locked` and `cargo test --locked --release`. The engine
+   tests run each case on kqueue with the pool and on pool-only.
+
 ## macOS
 
 Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
@@ -100,3 +123,4 @@ cargo --config $cfg test --locked --lib buffered_control_pending_slot
 | `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |
 | PR #23 / #44 baseline | Windows Server 2025 Standard Evaluation 10.0.26100 x64, Rust 1.100.0 MSVC | NTFS, FAT32 | Debug and release each passed 237 library tests (1 resolver fixture ignored), `windows_device_control`, TCP/UDP setup and IOCP baseline, and native Clippy. |
 | PR #23 / #25 baseline | Windows 11 Pro ARM64 build 26200, Rust 1.100.0 MSVC | NTFS | Debug and release each passed 237 library tests (1 storage fixture ignored), IOCP `WSASendMsg`/`WSARecvMsg`, and IOCP pair port-move/rollback tests. |
+| PR #39 head | NetBSD 11.1 (GENERIC), amd64 (KVM), Rust 1.100.1 | FFS (WAPBL) | Debug and release each passed 403 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries. |

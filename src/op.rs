@@ -960,7 +960,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         offset: Option<u64>,
     },
     /// Write the first `buf.len()` bytes. A write that crosses the
-    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit; one
+    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit
+    /// (FreeBSD ZFS and NetBSD FFS may fail it whole, like a write past it); one
     /// starting at or past it fails with [`ErrorKind::LimitReached`] and
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless
