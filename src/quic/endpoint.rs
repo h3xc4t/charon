@@ -14,8 +14,8 @@ use crate::net::{
     Datagrams, NetOp, ReceiveControl, ReceivedControl, ReceivedMessage, SendPacketInfo,
     SendSegmentation,
 };
-use crate::op::{Completion, Done, SyscallOp, Ticket};
-use crate::resource::{Datagram, Registered};
+use crate::op::{Completion, Done, SyscallOp, TerminalOutcome, Ticket};
+use crate::resource::{Datagram, Registered, ResourceId};
 use crate::state::{Canceling, Running, Unsubmitted};
 
 use super::crypto::{HmacKey, os_provider};
@@ -47,10 +47,13 @@ pub enum SendMode {
 
 /// Identifies a connection within its endpoint. The endpoint never reuses IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ConnectionId(u64);
+pub struct ConnectionId<'e> {
+    socket: ResourceId<'e>,
+    sequence: u64,
+}
 
-struct Entry {
-    id: ConnectionId,
+struct Entry<'e> {
+    id: ConnectionId<'e>,
     handle: ConnectionHandle,
     connection: Connection,
 }
@@ -101,7 +104,7 @@ struct PendingSend {
 pub struct Endpoint<'e> {
     socket: Registered<'e, Datagram>,
     protocol: quinn_proto::Endpoint,
-    connections: Vec<Entry>,
+    connections: Vec<Entry<'e>>,
     limit: usize,
     next_id: u64,
     address_validation: AddressValidation,
@@ -196,7 +199,7 @@ impl<'e> Endpoint<'e> {
         configuration: ClientConfig,
         peer: SocketAddr,
         name: &str,
-    ) -> Result<ConnectionId, quinn_proto::ConnectError> {
+    ) -> Result<ConnectionId<'e>, quinn_proto::ConnectError> {
         let Some(id) = self.reserve_connection() else {
             return Err(quinn_proto::ConnectError::EndpointStopping);
         };
@@ -207,19 +210,19 @@ impl<'e> Endpoint<'e> {
 
     /// Connections owned by the endpoint, including drained connections
     /// whose terminal events are still available to the application.
-    pub fn connections(&self) -> impl Iterator<Item = ConnectionId> + '_ {
+    pub fn connections(&self) -> impl Iterator<Item = ConnectionId<'e>> + '_ {
         self.connections.iter().map(|entry| entry.id)
     }
 
     /// Access application streams, datagrams and connection events.
     /// The endpoint drives packets, endpoint events and timers.
-    pub fn connection(&mut self, id: ConnectionId) -> Option<&mut Connection> {
+    pub fn connection(&mut self, id: ConnectionId<'e>) -> Option<&mut Connection> {
         self.connections.iter_mut().find(|entry| entry.id == id).map(|entry| &mut entry.connection)
     }
 
     /// Return a drained connection and release its admission slot. Its
     /// remaining application events and statistics travel with it.
-    pub fn take_drained(&mut self, id: ConnectionId) -> Option<Connection> {
+    pub fn take_drained(&mut self, id: ConnectionId<'e>) -> Option<Connection> {
         let index = self
             .connections
             .iter()
@@ -259,7 +262,8 @@ impl<'e> Endpoint<'e> {
     }
 
     /// Advance the protocol and submit available I/O. A true result means
-    /// a buffered receive needs another call before blocking in the engine.
+    /// application events may be ready or buffered input needs another
+    /// call before blocking in the engine.
     ///
     /// # Errors
     /// Returns an admission error. On `Busy`, drive again after reaping
@@ -268,8 +272,7 @@ impl<'e> Endpoint<'e> {
         if self.stopped {
             return Ok(false);
         }
-        self.service_connections(now);
-        self.receive_packets(now);
+        let changed = self.service_connections(now) | self.receive_packets(now);
         if self.transmit.is_none() && self.tx.is_some() {
             self.poll_transmit(now);
         }
@@ -278,7 +281,7 @@ impl<'e> Endpoint<'e> {
         let deadline =
             self.connections.iter_mut().filter_map(|entry| entry.connection.poll_timeout()).min();
         self.arm_timer(engine, now, deadline)?;
-        Ok(self.batch.is_some() && self.transmit.is_none())
+        Ok(changed || (self.batch.is_some() && self.transmit.is_none()))
     }
 
     /// Consume an endpoint completion and return unrelated completions intact.
@@ -301,7 +304,10 @@ impl<'e> Endpoint<'e> {
             let mut buf = IoBuf::new(received.into_source());
             buf.set_len(len);
             self.rx_ticket = None;
-            self.receive_complete(buf, message);
+            self.receive_complete(
+                buf,
+                message.filter(|_| matches!(outcome, TerminalOutcome::Completed(_))),
+            );
         } else if self.tx_ticket.as_ref().is_some_and(|ticket| ticket.matches(&completion)) {
             let Done::SendMsg(mut bufs) = completion.done else {
                 return Err(Error::new(ErrorKind::InvalidInput));
@@ -324,11 +330,11 @@ impl<'e> Endpoint<'e> {
         Ok(None)
     }
 
-    fn reserve_connection(&mut self) -> Option<ConnectionId> {
+    fn reserve_connection(&mut self) -> Option<ConnectionId<'e>> {
         if self.closing || self.stopped || self.connections.len() >= self.limit {
             return None;
         }
-        let id = ConnectionId(self.next_id);
+        let id = ConnectionId { socket: self.socket.id(), sequence: self.next_id };
         self.next_id = self.next_id.checked_add(1)?;
         Some(id)
     }
@@ -360,7 +366,8 @@ impl<'e> Endpoint<'e> {
         self.rx = Some(buf);
     }
 
-    fn receive_packets(&mut self, now: Instant) {
+    fn receive_packets(&mut self, now: Instant) -> bool {
+        let mut processed = false;
         for _ in 0..RECEIVE_BUDGET {
             if self.transmit.is_some() {
                 break;
@@ -385,6 +392,7 @@ impl<'e> Endpoint<'e> {
                 datagram,
                 &mut self.scratch,
             );
+            processed = true;
             match event {
                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                     self.connection_event(handle, event);
@@ -394,6 +402,7 @@ impl<'e> Endpoint<'e> {
                 None => {}
             }
         }
+        processed
     }
 
     fn connection_event(&mut self, handle: ConnectionHandle, event: quinn_proto::ConnectionEvent) {
@@ -433,16 +442,19 @@ impl<'e> Endpoint<'e> {
         }
     }
 
-    fn service_connections(&mut self, now: Instant) {
+    fn service_connections(&mut self, now: Instant) -> bool {
+        let mut expired = false;
         for entry in &mut self.connections {
             if entry.connection.poll_timeout().is_some_and(|deadline| deadline <= now) {
                 entry.connection.handle_timeout(now);
+                expired = true;
             }
             Self::relay_endpoint_events(&mut self.protocol, entry);
         }
+        expired
     }
 
-    fn relay_endpoint_events(protocol: &mut quinn_proto::Endpoint, entry: &mut Entry) {
+    fn relay_endpoint_events(protocol: &mut quinn_proto::Endpoint, entry: &mut Entry<'e>) {
         while let Some(event) = entry.connection.poll_endpoint_events() {
             if let Some(reply) = protocol.handle_event(entry.handle, event) {
                 entry.connection.handle_event(reply);
@@ -588,3 +600,7 @@ impl PendingSend {
         (end, SendSegmentation::Socket)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/portable/quic/endpoint.rs"]
+mod tests;

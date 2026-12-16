@@ -8,7 +8,8 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use super::{Engine, Heap, POLLERS, SyscallOp, each, only};
 use crate::quic::{
-    AddressValidation, ConnectionId, Endpoint, SendMode, client_config_with_roots, server_config,
+    AddressValidation, ConnectionId, Endpoint, Event, SendMode, TransportConfig,
+    client_config_with_roots, server_config,
 };
 use crate::resource::Datagram;
 
@@ -29,7 +30,11 @@ fn quic_loopback_through_the_engine() {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(CA)).expect("fixture CA");
         let alpn = || vec![b"charon-loopback".to_vec()];
-        let client_cfg = client_config_with_roots(alpn(), roots).expect("client TLS");
+        let mut client_cfg = client_config_with_roots(alpn(), roots).expect("client TLS");
+        let idle = core::time::Duration::from_millis(500).try_into().expect("idle timeout");
+        let mut transport = TransportConfig::default();
+        transport.max_idle_timeout(Some(idle));
+        client_cfg.transport_config(alloc::sync::Arc::new(transport));
         let server_cfg = server_config(
             alpn(),
             vec![CertificateDer::from(LEAF)],
@@ -63,11 +68,11 @@ fn quic_loopback_through_the_engine() {
 fn exchange<'e>(
     engine: &mut Engine<'e, Heap>,
     client: &mut Endpoint<'e>,
-    authorized: ConnectionId,
+    authorized: ConnectionId<'e>,
     server: &mut Endpoint<'e>,
 ) {
     let watchdog = engine
-        .submit(SyscallOp::Timeout { duration: core::time::Duration::from_secs(5) })
+        .submit(SyscallOp::Timeout { duration: core::time::Duration::from_secs(10) })
         .expect("watchdog");
     let mut sent = false;
     loop {
@@ -97,6 +102,7 @@ fn exchange<'e>(
         }
     }
 
+    wait_for_idle(engine, client, authorized, server);
     client.cancel_io(engine);
     server.cancel_io(engine);
     let cancel = engine.cancel(watchdog);
@@ -107,6 +113,34 @@ fn exchange<'e>(
             watchdog_returned = true;
         } else {
             forward(client, server, completion).expect("endpoint completion");
+        }
+    }
+}
+
+fn wait_for_idle<'e>(
+    engine: &mut Engine<'e, Heap>,
+    client: &mut Endpoint<'e>,
+    id: ConnectionId<'e>,
+    server: &mut Endpoint<'e>,
+) {
+    loop {
+        let connection = client.connection(id).expect("terminal events remain available");
+        let timed_out = core::iter::from_fn(|| connection.poll()).any(|event| {
+            matches!(
+                event,
+                Event::ConnectionLost { reason: quinn_proto::ConnectionError::TimedOut }
+            )
+        });
+        if timed_out {
+            let _retired = client.take_drained(id).expect("idle connection drained");
+            assert!(client.connection(id).is_none());
+            return;
+        }
+        let now = Instant::now();
+        let more = client.drive(engine, now).expect("drive client")
+            | server.drive(engine, now).expect("drive server");
+        if !more {
+            forward(client, server, only(engine)).expect("idle timeout before watchdog");
         }
     }
 }
