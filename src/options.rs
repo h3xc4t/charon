@@ -1888,16 +1888,27 @@ pub(crate) fn validate_registered_tcp(target: crate::sys::Target<'_>) -> Result<
         use rustix::net::{AddressFamily, SocketType, sockopt};
         (sockopt::socket_type(fd)? == SocketType::STREAM).ok_or(invalid)?;
         let domain = core::cfg_select! {
-            any(target_os = "dragonfly", target_vendor = "apple") => {
+            any(
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_vendor = "apple",
+            ) => {
                 rustix::net::getsockname(fd)?.address_family()
             }
             _ => sockopt::socket_domain(fd)?,
         };
         matches!(domain, AddressFamily::INET | AddressFamily::INET6).ok_or(invalid)?;
         core::cfg_select! {
-            // Without SO_PROTOCOL, XNU and DragonFly answer a read-only TCP
-            // option query on unconnected TCP streams and refuse it otherwise.
-            any(target_os = "dragonfly", target_vendor = "apple") => {
+            // Without SO_PROTOCOL, XNU and the DragonFly, NetBSD and OpenBSD
+            // kernels answer a read-only TCP option query on unconnected TCP
+            // streams and refuse it otherwise.
+            any(
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_vendor = "apple",
+            ) => {
                 sockopt::tcp_nodelay(fd).map(|_| ()).map_err(Error::from)
             }
             _ => (sockopt::socket_protocol(fd)? == Some(rustix::net::ipproto::TCP)).ok_or(invalid),
@@ -1951,7 +1962,7 @@ mod os {
     use core::time::Duration;
     use std::os::fd::{AsRawFd as _, BorrowedFd};
 
-    use rustix::net::{AddressFamily, sockopt};
+    use rustix::net::sockopt;
 
     use super::{
         AcceptFlags, CommonAcceptSetup, CommonConnectSetup, CommonSocketSetup, ConnectFlags,
@@ -1961,12 +1972,7 @@ mod os {
     use crate::error::{Error, ErrorKind};
     use crate::num::usize_from;
 
-    #[cfg(any(
-        target_os = "linux",
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "linux", kqueue))]
     fn setsockopt_val<T>(
         fd: BorrowedFd<'_>,
         level: libc::c_int,
@@ -2012,12 +2018,7 @@ mod os {
         Err(map_last_os_error())
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "linux", kqueue))]
     fn setsockopt_cint(
         fd: BorrowedFd<'_>,
         level: libc::c_int,
@@ -2036,9 +2037,9 @@ mod os {
     fn socket_ip_family(fd: BorrowedFd<'_>) -> Result<IpFamily, Error> {
         let addr = rustix::net::getsockname(fd).map_err(map_sockopt_errno)?;
         let family = addr.address_family();
-        if family == AddressFamily::INET {
+        if family == rustix::net::AddressFamily::INET {
             Ok(IpFamily::V4)
-        } else if family == AddressFamily::INET6 {
+        } else if family == rustix::net::AddressFamily::INET6 {
             Ok(IpFamily::V6)
         } else {
             Err(Error::new(ErrorKind::Unsupported))
@@ -2138,12 +2139,17 @@ mod os {
         Ok(())
     }
 
+    #[cfg_attr(
+        target_os = "openbsd",
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_keepalive(fd: BorrowedFd<'_>, ka: KeepAlive) -> Result<(), Error> {
         #[cfg(any(
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd"
         ))]
         {
             if let Some(idle) = ka.idle {
@@ -2161,7 +2167,8 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd"
         )))]
         {
             let _ = (fd, ka);
@@ -2174,7 +2181,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         ))]
         {
             sockopt::set_ip_tos(fd, tos).map_err(map_sockopt_errno)
@@ -2183,7 +2192,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         )))]
         {
             let _ = (fd, tos);
@@ -2196,7 +2207,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         ))]
         {
             sockopt::set_ipv6_tclass(fd, u32::from(tc)).map_err(map_sockopt_errno)
@@ -2205,7 +2218,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         )))]
         {
             let _ = (fd, tc);
@@ -2213,6 +2228,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_fastopen(fd: BorrowedFd<'_>, is_connect: bool) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         {
@@ -2427,7 +2446,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         ))]
         {
             let val = libc::c_int::try_from(bytes.get())
@@ -2438,7 +2459,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         )))]
         {
             let _ = (fd, bytes);
@@ -2451,7 +2474,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         ))]
         {
             let val = libc::c_int::try_from(mss.get())
@@ -2462,7 +2487,9 @@ mod os {
             target_os = "linux",
             target_vendor = "apple",
             target_os = "freebsd",
-            target_os = "dragonfly"
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
         )))]
         {
             let _ = (fd, mss);
@@ -2558,6 +2585,10 @@ mod os {
         }
     }
 
+    #[cfg_attr(
+        any(target_os = "netbsd", target_os = "openbsd"),
+        expect(clippy::missing_const_for_fn, reason = "performs setsockopt elsewhere")
+    )]
     fn apply_pktinfo(fd: BorrowedFd<'_>) -> Result<(), Error> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
@@ -2905,6 +2936,7 @@ mod os {
     }
 
     #[cfg(target_os = "dragonfly")]
+    #[expect(clippy::unnecessary_wraps, reason = "the signature of the other systems' setup")]
     pub(super) const fn apply_dragonfly_socket(
         _fd: BorrowedFd<'_>,
         _setup: super::dragonfly::DragonFlySocketSetup,
@@ -2913,6 +2945,7 @@ mod os {
     }
 
     #[cfg(target_os = "dragonfly")]
+    #[expect(clippy::unnecessary_wraps, reason = "the signature of the other systems' setup")]
     pub(super) const fn apply_dragonfly_accept(
         _fd: BorrowedFd<'_>,
         _setup: super::dragonfly::DragonFlyAcceptSetup,
@@ -2921,6 +2954,7 @@ mod os {
     }
 
     #[cfg(target_os = "dragonfly")]
+    #[expect(clippy::unnecessary_wraps, reason = "the signature of the other systems' setup")]
     pub(super) const fn apply_dragonfly_connect(
         _fd: BorrowedFd<'_>,
         _setup: super::dragonfly::DragonFlyConnectSetup,

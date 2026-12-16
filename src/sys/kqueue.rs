@@ -30,9 +30,9 @@ use core::ptr;
 use core::time::Duration;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
-use rustix::event::kqueue::{
-    Event as KEvent, EventFilter, EventFlags, UserDefinedFlags, UserFlags, kevent, kqueue,
-};
+use rustix::event::kqueue::{Event as KEvent, EventFilter, EventFlags, kevent, kqueue};
+#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+use rustix::event::kqueue::{UserDefinedFlags, UserFlags};
 use rustix::fs::{FileType, fstat};
 use rustix::io::Errno;
 
@@ -66,21 +66,64 @@ fn apply(kq: BorrowedFd<'_>, changes: &[KEvent]) -> Result<(), Errno> {
     unsafe { kevent::<_, &mut [KEvent; 0]>(kq, changes, &mut [], None) }.map(drop)
 }
 
-/// The wakeup registration with the given flags.
-fn wake_event(flags: UserFlags, action: EventFlags) -> KEvent {
-    KEvent::new(
+/// What a change to the wakeup registration does.
+#[derive(Clone, Copy, Debug)]
+enum Wake {
+    /// Adds the registration, cleared as each wait reports it.
+    Register,
+    /// Triggers the registration.
+    Trigger,
+}
+
+/// Applies `wake` to the wakeup registration of `kq`.
+#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+fn wake(kq: BorrowedFd<'_>, change: Wake) -> Result<(), Errno> {
+    let (flags, action) = match change {
+        Wake::Register => (UserFlags::empty(), EventFlags::ADD | EventFlags::CLEAR),
+        Wake::Trigger => (UserFlags::TRIGGER, EventFlags::empty()),
+    };
+    let event = KEvent::new(
         EventFilter::User { ident: WAKE, flags, user_flags: UserDefinedFlags::new(0) },
         action,
         ptr::null_mut(),
-    )
+    );
+    apply(kq, &[event])
+}
+
+/// Applies `wake` to the wakeup registration of `kq`. rustix has no
+/// `EVFILT_USER` here, so the change goes through libc; the driver never
+/// collects the event, which `poll` skips as an unknown filter.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+fn wake(kq: BorrowedFd<'_>, change: Wake) -> Result<(), Errno> {
+    let (action, note) = match change {
+        Wake::Register => (libc::EV_ADD | libc::EV_CLEAR, 0),
+        Wake::Trigger => (0, libc::NOTE_TRIGGER),
+    };
+    let change = libc::kevent {
+        ident: WAKE.cast_unsigned(),
+        filter: libc::EVFILT_USER,
+        flags: action,
+        fflags: note,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    // SAFETY: `change` is one initialized change record; no event list is
+    // passed, so the kernel writes nothing back.
+    let result = unsafe {
+        libc::kevent(kq.as_raw_fd(), &raw const change, 1, ptr::null_mut(), 0, ptr::null())
+    };
+    if result < 0 {
+        Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO))
+    } else {
+        Ok(())
+    }
 }
 
 /// Creates the kqueue and its wakeup registration.
 pub(crate) fn notifier() -> Result<OwnedFd, Error> {
     use std::os::fd::AsFd as _;
     let kq = kqueue()?;
-    let change = wake_event(UserFlags::empty(), EventFlags::ADD | EventFlags::CLEAR);
-    apply(kq.as_fd(), &[change])?;
+    wake(kq.as_fd(), Wake::Register)?;
     Ok(kq)
 }
 
@@ -89,7 +132,7 @@ pub(crate) fn notify(kq: &OwnedFd) {
     use std::os::fd::AsFd as _;
     // A failed trigger means the kqueue itself is broken, and the waiting
     // thread's own `kevent` reports that.
-    apply(kq.as_fd(), &[wake_event(UserFlags::TRIGGER, EventFlags::empty())]).ok();
+    wake(kq.as_fd(), Wake::Trigger).ok();
 }
 
 /// The `udata` that carries an operation's slot through the kernel.
@@ -443,9 +486,11 @@ impl<'env> Driver<'env> {
     }
 
     /// Whether this driver takes signal waits: everywhere but on Apple
-    /// systems, where only the `SIGNAL_WAIT_MAY_BLOCK` opt-in (Q2) lets it.
+    /// systems and OpenBSD, which lack `sigtimedwait`, where only the
+    /// `SIGNAL_WAIT_MAY_BLOCK` opt-in (Q2) lets it.
     const fn waits_for_signals(&self) -> bool {
-        !cfg!(target_vendor = "apple") || self.quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)
+        !cfg!(any(target_vendor = "apple", target_os = "openbsd"))
+            || self.quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)
     }
 
     /// Starts a signal wait: watches its signals, then takes one already
@@ -674,7 +719,7 @@ impl DriverTrait for Driver<'_> {
         reason = "rustix's `EventFilter` is foreign and non-exhaustive"
     )]
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
-        out.extend(self.ready.drain(..));
+        out.append(&mut self.ready);
         let check_pending = self.check_pending_signals();
         let timeout = if wait == Wait::No || !out.is_empty() {
             Some(Duration::ZERO)

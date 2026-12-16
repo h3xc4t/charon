@@ -2,7 +2,9 @@
 # Type-check and lint every target with a driver. Needs the targets
 # installed with rustup target add: x86_64-pc-windows-msvc,
 # aarch64-apple-darwin, x86_64-apple-darwin, aarch64-unknown-freebsd,
-# x86_64-unknown-freebsd and x86_64-unknown-linux-gnu.
+# x86_64-unknown-freebsd, x86_64-unknown-netbsd and x86_64-unknown-linux-gnu.
+# OpenBSD and DragonFly have no rustup std; check them with nightly
+# `-Zbuild-std` (docs/native-kernel-verification.md).
 check-targets = [
     "clippy", "--all-targets",
     "--target", "x86_64-unknown-linux-gnu",
@@ -11,6 +13,7 @@ check-targets = [
     "--target", "x86_64-apple-darwin",
     "--target", "aarch64-unknown-freebsd",
     "--target", "x86_64-unknown-freebsd",
+    "--target", "x86_64-unknown-netbsd",
 ]
 
 # Global rustc flags

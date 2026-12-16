@@ -1413,7 +1413,8 @@ fn accept_connected(listener: &std::net::TcpListener) {
     drop(listener.accept().expect("peer connected"));
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
 #[test]
 fn registered_connect_applies_setup_before_completion() {
     use crate::options::{ConnectFlags, KeepAlive};
@@ -1723,10 +1724,12 @@ fn connect_setup_refuses_raw_tcp_before_connect() {
     });
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
 const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAlive {
-    // FreeBSD bounds the tick count. XNU rejects the signed negative value.
-    #[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
+    // FreeBSD and NetBSD bound the tick count. XNU rejects the signed
+    // negative value.
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_vendor = "apple"))]
     idle: Some(Duration::from_secs(1 << 31)),
     #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     idle: None,
@@ -1734,11 +1737,12 @@ const REJECTED_TCP_KEEPALIVE: crate::options::KeepAlive = crate::options::KeepAl
     // Linux and DragonFly reject more than 127 probes.
     #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     count: core::num::NonZeroU32::new(128),
-    #[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_vendor = "apple"))]
     count: None,
 };
 
-#[cfg(any(target_os = "linux", kqueue))]
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
 #[test]
 fn connect_setup_failure_reports_the_live_connection() {
     each(&POLLERS, |engine| {
@@ -1799,7 +1803,8 @@ fn canceled_connect_setup_only_applies_on_success() {
     });
 }
 
-#[cfg(any(target_os = "linux", kqueue))]
+// OpenBSD has no TCP keepalive tuning options.
+#[cfg(any(target_os = "linux", all(kqueue, not(target_os = "openbsd"))))]
 #[test]
 fn graph_waits_for_connect_setup_before_starting_dependents() {
     use crate::options::CommonConnectSetup;

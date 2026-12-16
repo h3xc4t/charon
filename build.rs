@@ -16,7 +16,12 @@ fn main() {
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let vendor = std::env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
-    if vendor == "apple" || os == "freebsd" || os == "dragonfly" {
+    if vendor == "apple"
+        || os == "freebsd"
+        || os == "dragonfly"
+        || os == "netbsd"
+        || os == "openbsd"
+    {
         println!("cargo::rustc-cfg=kqueue");
     }
     if os != "macos" {

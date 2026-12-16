@@ -650,11 +650,13 @@ pub(crate) fn is_disk(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(matches!(file_type, FileType::RegularFile | FileType::BlockDevice))
 }
 
+#[cfg(not(target_os = "openbsd"))]
 fn valid_block_size(candidate: u64) -> Option<usize> {
     let size = usize::try_from(candidate).ok()?;
     (size >= 512 && size.is_power_of_two()).then_some(size)
 }
 
+#[cfg(not(target_os = "openbsd"))]
 fn fallback_direct_align(
     fd: BorrowedFd<'_>,
     stat: &rustix::fs::Stat,
@@ -710,8 +712,17 @@ pub(crate) fn probe_direct(
     fallback_direct_align(fd, &stat).map(Some)
 }
 
+/// See the other versions: OpenBSD has no direct I/O mode.
+#[cfg(target_os = "openbsd")]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as the other versions")]
+pub(crate) const fn probe_direct(
+    _fd: BorrowedFd<'_>,
+) -> Result<Option<crate::direct::DirectAlign>, Error> {
+    Ok(None)
+}
+
 /// Reads the cache mode of this open file description.
-#[cfg(kqueue)]
+#[cfg(all(kqueue, not(target_os = "openbsd")))]
 pub(crate) fn probe_direct(
     fd: BorrowedFd<'_>,
 ) -> Result<Option<crate::direct::DirectAlign>, Error> {
@@ -1226,7 +1237,13 @@ const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "netbsd")]
+const fn direct_open_flag() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::from_bits_retain(libc::O_DIRECT.cast_unsigned())
+}
+
+// OpenBSD has no direct I/O; `open_at` refuses `CacheMode::Direct` instead.
+#[cfg(any(target_vendor = "apple", target_os = "openbsd"))]
 const fn direct_open_flag() -> rustix::fs::OFlags {
     rustix::fs::OFlags::empty()
 }
@@ -1277,6 +1294,10 @@ pub(crate) fn open_at(
     disposition: Disposition,
     setup: crate::options::OpenSetup,
 ) -> Result<u32, Error> {
+    #[cfg(target_os = "openbsd")]
+    if matches!(setup.cache, crate::options::CacheMode::Direct) {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
     let fd =
         rustix::fs::openat(base(dir), path, open_flags(access, disposition, setup), open_mode())?;
     #[cfg(target_vendor = "apple")]
@@ -1400,7 +1421,11 @@ pub(crate) unsafe fn decode_metadata(buf: &MetadataBuf) -> Option<Metadata> {
     let stat = unsafe { buf.read() };
     Some(Metadata {
         kind: Some(file_kind(FileType::from_raw_mode(stat.st_mode))),
-        permissions: Some(stat.st_mode & 0o7777),
+        permissions: core::cfg_select! {
+            // `mode_t` is 32 bits on NetBSD and OpenBSD.
+            any(target_os = "netbsd", target_os = "openbsd") => u16::try_from(stat.st_mode & 0o7777).ok(),
+            _ => Some(stat.st_mode & 0o7777),
+        },
         size: u64::try_from(stat.st_size).ok(),
         links: core::cfg_select! {
             target_os = "freebsd" => u32::try_from(stat.st_nlink).ok(),
@@ -1860,10 +1885,7 @@ pub(crate) fn restore_blocking(
 /// # Errors
 ///
 /// None here; the signature is FreeBSD's and Apple's.
-#[cfg(any(
-    target_os = "linux",
-    all(kqueue, not(any(target_os = "freebsd", target_vendor = "apple")))
-))]
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
 #[expect(clippy::useless_conversion, reason = "`u64` on Linux; `dev_t` is `u32` on DragonFly")]
 #[expect(clippy::unnecessary_wraps, reason = "FreeBSD's and Apple's versions can fail")]
 fn socket_key(
@@ -1926,15 +1948,20 @@ fn socket_info(fd: BorrowedFd<'_>) -> Result<SocketFdinfo, Error> {
 }
 
 /// A socket's identity on Apple's other systems (iOS, tvOS, watchOS,
-/// visionOS): none, since `libc` declares `proc_pidfdinfo` for macOS only
-/// and `fstat` reports 0 for internet sockets, so registering a blocking
-/// socket on kqueue fails there.
+/// visionOS), NetBSD and OpenBSD: none. `libc` declares `proc_pidfdinfo`
+/// for macOS only, and XNU, NetBSD and OpenBSD `soo_stat` report no inode
+/// for internet sockets, so registering a blocking socket on kqueue fails
+/// there.
 ///
 /// # Errors
 ///
 /// Always [`ErrorKind::Unsupported`].
-#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-fn socket_key(
+#[cfg(any(
+    all(target_vendor = "apple", not(target_os = "macos")),
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const fn socket_key(
     _fd: BorrowedFd<'_>,
     _stat: &rustix::fs::Stat,
 ) -> Result<super::modes::SocketKey, Error> {
