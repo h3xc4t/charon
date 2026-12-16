@@ -146,7 +146,6 @@ Backends without a driver yet (`P` where routing lists them, `–` elsewhere):
 - `WinApc`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `WinEventWait`: `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`
 - `DarwinDispatchIo`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `Transfer`
-- `DarwinPosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
 - `SolarisEventPorts`: `Read`, `Write`, `Readv`, `Writev`, `WatchVnode`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `MsgRing`, `Timeout`, `AsyncCancel`
 - `SolarisDevPoll`: `Read`, `Write`, `Readv`, `Writev`, `Accept`, `AcceptMultishot`, `Connect`, `Send`, `SendMsg`, `Recv`, `RecvMsg`, `RecvMultishot`, `Transfer`, `AsyncCancel`
 - `PosixAio`: `Read`, `Write`, `ReadDirect`, `WriteDirect`, `ReadvDirect`, `WritevDirect`, `FsSync`, `Transfer`, `AsyncCancel`
@@ -169,9 +168,12 @@ transfers, positioned writes to an `O_APPEND` descriptor, borrowed
 descriptors and other file types continue to the pool. `ReadvDirect` and
 `WritevDirect` (`aio_readv`, `aio_writev`) are planned. Native runs cover
 FreeBSD 15.1 amd64 on ZFS and UFS; DragonFly has no driver.
+`DarwinPosixAio` runs the same kinds on macOS 26 and later and fails its
+startup probe on earlier releases. It has cross-target checks only; the
+native run is pending.
 
-The [Darwin file I/O plan](roadmap/darwin-file-io.md) records the native
-kqueue completion route and the planned signal fallback for older macOS.
+The [Darwin file I/O reference](darwin-file-io.md) records the planned
+vectored, grouped and signal-based routes for older macOS.
 
 `SetOption` runs inline on Linux, Windows, FreeBSD, DragonFly and Apple systems. The
 [option catalogue](options.md#after-creation) lists the admitted targets
@@ -393,7 +395,7 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_VNODE` | yes | yes | yes | `WatchVnode` |
 | `EVFILT_SIGNAL` | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | `MsgRing` |
-| `EVFILT_AIO` | macOS 26+ | yes | yes | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD; planned for `DarwinPosixAio` |
+| `EVFILT_AIO` | macOS 26+ | yes | yes | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
 | `EVFILT_PROC` | yes | yes | yes | no kind yet |
 | `EVFILT_FS` | yes | yes | yes | no kind yet |
 | `EVFILT_EXCEPT` | yes | no | yes | no kind yet |

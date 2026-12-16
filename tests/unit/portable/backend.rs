@@ -57,6 +57,8 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
         );
     } else if cfg!(target_os = "freebsd") {
         assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(primaries, BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO);
     } else {
         assert!(primaries.bits().count_ones() <= 1);
     }

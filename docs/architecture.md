@@ -105,9 +105,10 @@ Linux native AIO is another secondary: `ReadDirect` and `WriteDirect` on
 registered regular files opened with `O_DIRECT` use `IOCB_FLAG_RESFD` to
 notify that same primary. It activates only when a Linux primary and
 `io_setup` probe succeed; it never owns a blocking wait or starts a worker.
-FreeBSD kernel AIO is the kqueue counterpart: positioned transfers and
-`fsync` on registered regular files post `EVFILT_AIO` to the driver's own
-kqueue, which the kqueue primary watches, so it also adds no thread.
+Kernel AIO is the kqueue counterpart on FreeBSD and macOS 26 and later:
+positioned transfers and `fsync` on registered regular files post
+`EVFILT_AIO` to the driver's own kqueue, which the kqueue primary watches,
+so it also adds no thread.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -493,8 +494,8 @@ Intel macOS, DragonFly, NetBSD, illumos and Solaris).
   support, move-on-success ownership, and kqueue identity keys for non-IP
   families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
-- Add remaining secondary and target backends: Darwin POSIX AIO ([Darwin file I/O](roadmap/darwin-file-io.md)),
-  Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
+- Add remaining secondary and target backends: vectored and signal-based
+  Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
   (`SetIoRingCompletionEvent` bridged to IOCP), Linux `AF_XDP`, RDMA verbs,
   OpenBSD/NetBSD kqueue, and illumos/Solaris readiness backends. Each new
   route must meet the same admission and completion contract.

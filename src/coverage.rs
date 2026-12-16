@@ -269,9 +269,10 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SignalWait,
             K::WatchVnode,
         ])),
-        // FreeBSD only: positioned transfers and `fsync` on registered
-        // regular files. Other BSD builds have no driver.
-        (Backend::BsdKernelAio, Os::Bsd) => KindSet::of(&[
+        // FreeBSD and macOS 26 and later: positioned transfers and `fsync`
+        // on registered regular files. Other BSD and Apple builds have no
+        // driver, and older macOS fails its probe.
+        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => KindSet::of(&[
             K::Read,
             K::Write,
             K::ReadDirect,
@@ -396,6 +397,7 @@ pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
     .union(BackendMask::DARWIN_KQUEUE)
+    .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)
     .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::CPU_BOUND)
