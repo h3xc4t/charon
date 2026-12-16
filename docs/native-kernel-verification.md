@@ -15,8 +15,8 @@ integration commit.
 | XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
 | FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
 | NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
-| OpenBSD | No guest: OpenBSD packages Rust 1.98, below the MSRV. Cross-checked with nightly `-Zbuild-std`. | None. |
-| DragonFly BSD | No provisioned guest or host confirmed. Needs an x86-64 guest or a collaborator. | None. |
+| OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
+| DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
 | illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
 | Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
 
@@ -139,22 +139,22 @@ summary checklist in the PR body to record sign-off.
   signal wakeups, cancellation, stale events and teardown, in both
   profiles.
 - [ ] Pin UDP packet information, source selection and truncation, then
-  route `SendMsg` and `RecvMsg`. Add an `fcntl` command table.
+  route `SendMsg` and `RecvMsg`.
+- [x] Run the `fcntl` command table (`raw_fcntl`) natively.
 
 ## OpenBSD
 
-- [ ] Run the NetBSD checks on a guest once OpenBSD packages Rust at the
-  MSRV. Confirm `EVFILT_USER`, Unix-socket inodes, `sigwait`-based signal
-  waits (Q2) and the `EAI_*` code for a name without an address of the
-  family.
+- [x] Run the NetBSD checks on a guest, in both profiles, with packaged
+  Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
+  `raw_fcntl` and the resolver codes pass.
+- [ ] Repeat at the MSRV once OpenBSD packages it.
 
 ## DragonFly BSD
 
-- [ ] Provision native access and build the existing kqueue and pool-only
-  routes. Record runtime support and unsupported operations.
-- [ ] Run native file and socket I/O, readiness, wakeups, signals,
-  cancellation and teardown. Update coverage from the observed results.
-  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [x] Provision native access and run kqueue and pool-only, in both
+  profiles, with packaged Rust below the MSRV.
+- [ ] Capture the outcome of the rare release `kqueue_file_mapping_round_trip`
+  failure, and repeat at the MSRV once DragonFly packages it.
 
 ## illumos
 

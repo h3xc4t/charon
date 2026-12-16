@@ -844,9 +844,42 @@ pub(crate) fn zero_read(fd: BorrowedFd<'_>) -> super::ZeroRead {
 }
 
 /// Whether a socket listens (`SO_ACCEPTCONN`).
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
 fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
     Ok(rustix::net::sockopt::socket_acceptconn(fd)?)
+}
+
+/// DragonFly answers `SO_ACCEPTCONN` with `ENOPROTOOPT`; its
+/// `SO_ACCEPTFILTER` query fails with `EINVAL` unless the socket listens
+/// (`sys/kern/uipc_socket.c`; native DragonFly 6.4.2 probe: TCP and
+/// Unix-domain listeners succeed, unbound, bound, UDP and paired sockets
+/// refuse).
+#[cfg(target_os = "dragonfly")]
+fn listening(fd: BorrowedFd<'_>) -> Result<bool, Error> {
+    use std::os::fd::AsRawFd as _;
+    let mut arg = core::mem::MaybeUninit::<libc::accept_filter_arg>::uninit();
+    let Ok(mut len) = libc::socklen_t::try_from(size_of::<libc::accept_filter_arg>()) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    // SAFETY: `arg` is writable storage of `len` bytes; the kernel writes
+    // at most `len` and nothing reads it back.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTFILTER,
+            arg.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let code = std::io::Error::last_os_error().raw_os_error();
+    match Errno::from_raw_os_error(code.unwrap_or(libc::EIO)) {
+        Errno::INVAL => Ok(false),
+        errno => Err(errno.into()),
+    }
 }
 
 /// macOS exposes the kernel listener flag in its descriptor metadata.

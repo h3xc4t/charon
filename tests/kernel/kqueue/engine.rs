@@ -302,11 +302,17 @@ fn kqueue_file_mapping_round_trip() {
                 })
                 .expect("write through mapping");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
-            assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
-            assert_eq!(&bytes, b"new");
+            // OpenBSD has no unified buffer cache: `pread` sees bytes written
+            // through a shared mapping only once it is unmapped.
+            if !cfg!(target_os = "openbsd") {
+                assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
+                assert_eq!(&bytes, b"new");
+            }
 
             let _ticket = engine.submit(unmap.op).expect("unmap");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
+            assert_eq!(&bytes, b"new");
             assert!(reservation.take(0).is_none());
             assert!(reservation.take(1).is_none());
         })

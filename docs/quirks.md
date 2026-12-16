@@ -139,7 +139,8 @@ blocking the engine. Assign one waiter per signal when opting in.
 OpenBSD has no `sigtimedwait`, so its kqueue driver takes signals the same
 way behind the same opt-in and refuses `SignalWait` without it. The 10 ms
 recheck answers an Apple gap (`pthread_kill` does not wake kqueue) and is
-not applied there. OpenBSD follows its source and is cross-checked only.
+not applied there. OpenBSD's route passes the native signal tests on an
+OpenBSD 8.0 snapshot.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
@@ -282,8 +283,8 @@ the raw errno, since it can also indicate allocation failure.
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
 `Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
 can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
-refuse the whole write with `EFBIG`, and NetBSD FFS does (native NetBSD
-11.1 `tests/process/unix/limits.rs`). A transfer starting at or past
+refuse the whole write with `EFBIG`, and NetBSD FFS and DragonFly HAMMER2
+do (native NetBSD 11.1 and DragonFly 6.4.2 `tests/process/unix/limits.rs`). A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
 `NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
@@ -762,8 +763,10 @@ destination. With `CONFIG_ANON_VMA_NAME`, Charon uses each reservation's
 reservation and return `LimitReached` with `NoEffect`. Without names,
 file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 
-On macOS, FreeBSD and DragonFly BSD, both `MemMap` and `MemUnmap` require
-the flag. The pool checks that the target is a regular file open for
+On macOS, FreeBSD, DragonFly BSD, NetBSD and OpenBSD, both `MemMap` and
+`MemUnmap` require the flag. OpenBSD has no unified buffer cache: `read(2)`
+on the file sees bytes written through the mapping only after `MemUnmap`
+(probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
 reading and writing before mapping it into a `KernelOnly` reservation.
 It restores anonymous, inaccessible pages on unmap. Fixed replacement can
 remove the old mapping before returning an error. See the

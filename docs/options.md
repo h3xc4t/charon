@@ -140,9 +140,8 @@ NetBSD and OpenBSD use the rustix-backed rows above (`RestartSafe`, no delay,
 linger, buffer sizes, IPv6 only, hop limit, multicast) plus `IP_TOS`,
 `IPV6_TCLASS`, `SO_RCVLOWAT` and `TCP_MAXSEG`. NetBSD also sets the TCP
 keepalive parameters. Fast open, packet information and the other
-system-specific rows, including `SharedPort`, are `Unsupported` there. Native NetBSD 11.1 runs cover
-the connect-setup, keepalive and `SetOption` tests; OpenBSD is cross-checked
-only.
+system-specific rows, including `SharedPort`, are `Unsupported` there. Native NetBSD 11.1 and OpenBSD
+8.0 snapshot runs cover the connect-setup, keepalive and `SetOption` tests.
 
 The two UDP rows are tier 1 and engine features at once. `RecvMsg`
 reports the receive coalescing size in `ReceivedMessage::segments`

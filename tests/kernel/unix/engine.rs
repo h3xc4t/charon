@@ -249,8 +249,9 @@ fn directories_are_created_renamed_and_removed() {
 
         let unlink = |name, kind| SyscallOp::UnlinkAt { dir: registered, path: path(name), kind };
         let _ticket = engine.submit(unlink("elysium", UnlinkKind::File)).expect("submit");
-        // Linux reports EISDIR. Darwin reports EPERM.
-        let expected = if cfg!(target_os = "linux") {
+        // Linux and DragonFly (native 6.4.2 run on HAMMER2) report EISDIR.
+        // Darwin and the other BSDs report EPERM.
+        let expected = if cfg!(any(target_os = "linux", target_os = "dragonfly")) {
             ErrorKind::IsADirectory
         } else {
             ErrorKind::PermissionDenied
@@ -2027,7 +2028,12 @@ fn name_lookups_fill_the_buffer() {
             };
             let (outcome, _, buf) = resolve(engine, op);
             let TerminalOutcome::Failed { error, .. } = outcome else { panic!("{outcome:?}") };
-            assert_eq!(error.kind(), ErrorKind::NotFound, "no IPv4 address");
+            // OpenBSD's resolver answers a numeric address of the other family
+            // with `EAI_FAIL` (probed on an OpenBSD 8.0 snapshot), which is
+            // `Other`: the same code reports a name server's lasting refusal.
+            let expected =
+                if cfg!(target_os = "openbsd") { ErrorKind::Other } else { ErrorKind::NotFound };
+            assert_eq!(error.kind(), expected, "no IPv4 address");
             assert_eq!((buf.addresses(), buf.found()), ([].as_slice(), 0), "emptied");
 
             let (outcome, _, buf) = resolve(engine, lookup(c"localhost", Some(IpFamily::Ipv4)));
@@ -3702,6 +3708,30 @@ fn advice_slab(bytes: usize) -> Slab {
     Slab::new(order, 2, PageSize::Base).expect("advice slab")
 }
 
+#[cfg(target_os = "openbsd")]
+#[test]
+fn direct_open_is_unsupported_on_openbsd() {
+    each(&ALL, |engine| {
+        let scratch = DirectScratch::new("openbsd");
+        let _ticket = engine
+            .submit(SyscallOp::OpenAt {
+                dir: Some(scratch.dir.as_fd().into()),
+                path: path("obol-direct"),
+                access: FileAccess::ReadWrite,
+                disposition: Disposition::CreateNew,
+                setup: crate::options::OpenSetup::direct(),
+            })
+            .expect("submit OpenAt(Direct)");
+        let TerminalOutcome::Failed { error, .. } = only(engine).outcome else {
+            panic!("direct open succeeded")
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(std::fs::metadata(scratch.path.join("obol-direct")).is_err(), "no file");
+    });
+}
+
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_open_write_read_on_all_primaries() {
     each(&ALL, |engine| {
@@ -3820,6 +3850,7 @@ impl Drop for DirectScratch {
     }
 }
 
+#[cfg(not(target_os = "openbsd"))]
 #[expect(clippy::panic, reason = "test helper fails if rejected operation variant changes")]
 fn assert_direct_invalid_ops<'e>(
     engine: &mut Engine<'e, Heap>,
@@ -3882,6 +3913,8 @@ fn assert_direct_invalid_ops<'e>(
     assert_eq!(engine.in_flight(), 0);
 }
 
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
     each(&ALL, |engine| {
@@ -3930,6 +3963,8 @@ fn direct_io_rejects_misaligned_and_mode_mismatched_ops() {
     });
 }
 
+// OpenBSD has no direct I/O; `direct_open_is_unsupported_on_openbsd` pins the refusal.
+#[cfg(not(target_os = "openbsd"))]
 #[test]
 fn direct_io_detach_and_adopt_preserves_direct_align() {
     let scratch = DirectScratch::new("parcel");
@@ -3983,6 +4018,7 @@ fn direct_io_detach_and_adopt_preserves_direct_align() {
     .expect("e2");
 }
 
+#[cfg(not(target_os = "openbsd"))]
 pub(super) fn alloc_unaligned_heap(capacity: usize, align: usize) -> IoBuf<Heap, Unsubmitted> {
     for extra in 0..16_usize {
         let candidate = IoBuf::new(Heap::new(capacity.saturating_add(extra)));
@@ -4012,8 +4048,6 @@ mod hazmat;
 mod kernel_aio;
 #[path = "engine/process_pool.rs"]
 mod process_pool;
-// NetBSD and OpenBSD have no `fcntl` command table yet (`FcntlOs::Other`).
-#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
 #[path = "engine/raw_fcntl.rs"]
 mod raw_fcntl;
 #[path = "engine/repeaters.rs"]

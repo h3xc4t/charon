@@ -92,6 +92,41 @@ the repository.
    `cargo test --locked` and `cargo test --locked --release`. The engine
    tests run each case on kqueue with the pool and on pool-only.
 
+## OpenBSD VM
+
+OpenBSD packages Rust below the MSRV (1.99.1 in snapshots), so this run
+checks the code, not the declared `rust-version`.
+
+1. Download `install<NN>.img` and `SHA256` from
+   `https://cdn.openbsd.org/pub/OpenBSD/snapshots/amd64/`, verify it, and
+   boot it beside an empty 60 GiB qcow2 root disk with the serial port on
+   a Unix socket. At the `boot>` prompt type `set tty com0`, then `boot`.
+2. Install to the qcow2 disk with the auto layout, sets from the install
+   image, `sshd` on and root login allowed. Boot the installed system and
+   add an SSH key for root over the serial console.
+3. `pkg_add rust git`, copy the tracked tree to `/home` (the largest
+   partition) and run `cargo test --locked --ignore-rust-version` in both
+   profiles with `CARGO_HOME` and `TMPDIR` under `/home`.
+
+## DragonFly BSD VM
+
+DragonFly packages Rust 1.98.1, which lacks the stable
+`box_vec_non_null` API; the run enables it with `RUSTC_BOOTSTRAP=1` and a
+`RUSTC_WRAPPER` that adds `-Zcrate-attr=feature(box_vec_non_null)` to
+charon's own crates only. It checks the code, not the MSRV.
+
+1. Download `dfly-x86_64-<version>_REL.img.bz2`, check it against
+   `md5.txt`, and boot it (snapshot) beside an empty qcow2 work disk.
+2. Log in as root on the VGA console, run `dhclient vtnet0`, add an SSH
+   key and start `sshd`. The live root shell is `csh`; wrap commands in
+   `sh -c`.
+3. `newfs_hammer2 -L WORK` the work disk, mount it at `/work`, copy
+   `/usr/local` there and null-mount it back, then
+   `pkg install rust git openssl` and `pkg upgrade -f curl libssh2`.
+4. Copy the tracked tree and run `cargo test --locked
+   --ignore-rust-version` in both profiles with `CARGO_HOME` and `TMPDIR`
+   under `/work`.
+
 ## macOS
 
 Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
@@ -123,4 +158,6 @@ cargo --config $cfg test --locked --lib buffered_control_pending_slot
 | `9a829bc` | Linux 6.8.0-147-generic, arm64, Rust 1.100.0 | ext4 | Debug and release each passed 492 library, 12 integration and 77 doc tests plus the standalone binaries. |
 | PR #23 / #44 baseline | Windows Server 2025 Standard Evaluation 10.0.26100 x64, Rust 1.100.0 MSVC | NTFS, FAT32 | Debug and release each passed 237 library tests (1 resolver fixture ignored), `windows_device_control`, TCP/UDP setup and IOCP baseline, and native Clippy. |
 | PR #23 / #25 baseline | Windows 11 Pro ARM64 build 26200, Rust 1.100.0 MSVC | NTFS | Debug and release each passed 237 library tests (1 storage fixture ignored), IOCP `WSASendMsg`/`WSARecvMsg`, and IOCP pair port-move/rollback tests. |
+| PR #39 head | OpenBSD 8.0 snapshot (GENERIC.MP #191), amd64 (KVM), Rust 1.99.1 with `--ignore-rust-version` | FFS | Debug and release each passed 401 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries. |
+| PR #39 head | DragonFly 6.4.2-RELEASE, amd64 (KVM), Rust 1.98.1 with `box_vec_non_null` enabled | HAMMER2 | Debug and release each passed 417 library, 12 integration and 81 doc tests plus the standalone binaries; descriptor-limit tests skip (lowered `RLIMIT_NOFILE` is not applied). One of ten release library runs failed `kqueue_file_mapping_round_trip` at the map completion; the outcome was not captured and nine reruns passed. |
 | PR #39 head | NetBSD 11.1 (GENERIC), amd64 (KVM), Rust 1.100.1 | FFS (WAPBL) | Debug and release each passed 403 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries. |

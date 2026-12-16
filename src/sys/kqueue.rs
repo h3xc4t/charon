@@ -629,8 +629,12 @@ impl DriverTrait for Driver<'_> {
         {
             return false;
         }
+        // The BSD table counts signal waits native, but OpenBSD has no
+        // `sigtimedwait`; the driver decides.
+        if kind == SyscallOpKind::SignalWait {
+            return self.waits_for_signals();
+        }
         coverage::native(self.backend(), Os::CURRENT).contains(kind)
-            || (kind == SyscallOpKind::SignalWait && self.waits_for_signals())
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {

@@ -92,9 +92,11 @@ pub(crate) fn take(set: SignalSet) -> Result<Option<Taken>, Error> {
         }
         // SAFETY: `sigtimedwait` succeeded, so it filled `info`.
         let info = unsafe { info.assume_init() };
-        let origin = origin(&info);
+        // `SI_NOINFO` (0): the kernel recorded no sender, as DragonFly
+        // 6.4.2 does for `kill(2)` (native probe).
+        let origin = (info.si_code != 0).then(|| origin(&info));
         let signal = Realtime::current().signal(signo);
-        return Ok(Some(Taken(signal.map(|signal| SignalInfo { signal, origin: Some(origin) }))));
+        return Ok(Some(Taken(signal.map(|signal| SignalInfo { signal, origin }))));
     }
 }
 

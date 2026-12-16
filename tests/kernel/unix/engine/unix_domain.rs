@@ -56,10 +56,21 @@ fn pollers() -> [BackendMask; POLLERS.len()] {
     POLLERS.map(|primary| primary | BackendMask::INLINE)
 }
 
+/// The bound path, read up to its NUL: OpenBSD reports the whole
+/// `sockaddr_un` length, which rustix's decoder rejects in debug builds.
 fn local_path(fd: &OwnedFd) -> Option<Vec<u8>> {
-    let address = rustix::net::getsockname(fd).expect("getsockname");
-    let unix = rustix::net::SocketAddrUnix::try_from(address).expect("a Unix address");
-    unix.path_bytes().map(<[u8]>::to_vec)
+    use std::os::fd::AsRawFd as _;
+    let mut raw = core::mem::MaybeUninit::<libc::sockaddr_un>::zeroed();
+    let mut len = libc::socklen_t::try_from(size_of::<libc::sockaddr_un>()).expect("fits");
+    // SAFETY: `raw` is writable storage of `len` bytes for one address.
+    let rc = unsafe { libc::getsockname(fd.as_raw_fd(), raw.as_mut_ptr().cast(), &raw mut len) };
+    assert_eq!(rc, 0, "getsockname");
+    // SAFETY: zeroed storage is a valid `sockaddr_un`; the call filled some.
+    let raw = unsafe { raw.assume_init() };
+    assert_eq!(libc::c_int::from(raw.sun_family), libc::AF_UNIX, "a Unix address");
+    let path: Vec<u8> =
+        raw.sun_path.iter().map(|&c| c.to_ne_bytes()[0]).take_while(|&b| b != 0).collect();
+    (!path.is_empty()).then_some(path)
 }
 
 /// The pool binds a path, creating the socket file; `Inline` listens;

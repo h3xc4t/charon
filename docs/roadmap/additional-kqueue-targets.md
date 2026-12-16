@@ -1,14 +1,14 @@
 # OpenBSD and NetBSD kqueue: remaining work
 
-Both targets build the kqueue driver; NetBSD 11.1 passes the native suite
+Both targets build the kqueue driver and pass the native suite, NetBSD
+11.1 at the MSRV and an OpenBSD 8.0 snapshot on its packaged Rust
 ([coverage](../coverage.md#kqueue)). Planned:
 
 - [ ] Pin each target's UDP packet-info, source selection and truncation
   controls natively, then route ordinary `SendMsg` and `RecvMsg` as on
   FreeBSD kqueue.
-- [ ] Add NetBSD and OpenBSD `fcntl` command tables for `RawFcntl`.
-- [ ] Run the native suite on OpenBSD once its packaged Rust reaches the
-  MSRV, then record the run and confirm the OpenBSD cells.
+- [ ] Repeat the native OpenBSD suite at the MSRV once OpenBSD packages it
+  (the recorded run used Rust 1.99.1).
 - [ ] Test notifier saturation and missed-wake races before admitting
   mixed worker and primary traffic.
 

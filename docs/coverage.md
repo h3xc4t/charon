@@ -381,11 +381,11 @@ change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
 
 On every kqueue system, registered TCP `ConnectWithSetup` uses the kqueue
 `Connect` route and applies its [supported options](options.md#after-creation)
-before success. Native runs cover macOS, FreeBSD and NetBSD 11.1 amd64.
-OpenBSD, DragonFly and Apple's other systems follow their kernel sources;
-OpenBSD, DragonFly and iOS pass cross-target Clippy with no new warnings
-(OpenBSD and DragonFly through nightly `-Zbuild-std`), and tvOS, watchOS
-and visionOS are not compiled.
+before success. Native runs cover macOS, FreeBSD, NetBSD 11.1, an OpenBSD
+8.0 snapshot and DragonFly 6.4.2 amd64; the OpenBSD and DragonFly runs use
+packaged Rust below the MSRV ([native runs](native-runs.md#recorded-runs)).
+Apple's other systems follow their kernel sources; iOS passes
+cross-target Clippy, and tvOS, watchOS and visionOS are not compiled.
 
 NetBSD and OpenBSD share the BSD cells with these limits:
 
@@ -393,8 +393,9 @@ NetBSD and OpenBSD share the BSD cells with these limits:
   user filter there. On a kernel without the filter, engine startup fails
   with the `kevent` error unless the configuration excludes kqueue.
 - `SendMsg`, `RecvMsg`, `SendHandles`, `RecvHandles` and `WatchVnode`
-  decline to the pool, as on DragonFly. `CopyFileRange` and `RawFcntl`
-  are refused (no system call; no command table yet).
+  decline to the pool, as on DragonFly. `CopyFileRange` is refused (no
+  system call). `RawFcntl` uses each system's closed command table
+  (`src/sys/fcntl.rs`), verified natively.
 - Registering a blocking internet socket fails with `Unsupported`: `fstat`
   numbers only Unix-domain sockets, so charon cannot tell whether two
   registrations share its mode ([Q8](quirks.md#q8-a-sockets-blocking-mode-is-shared-by-its-duplicates)).
