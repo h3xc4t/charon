@@ -2,7 +2,7 @@
 
 Run Windows `IoRing` (files) and registered I/O (sockets) beside IOCP in one
 engine. Build on the single-secondary protocol in
-[backend completion integration](backend-completion-integration.md); each
+[engine and routing](../architecture.md#engine-and-routing); each
 backend's own binding stays in its roadmap.
 
 ## Gaps in the single-secondary baseline
