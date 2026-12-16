@@ -119,6 +119,15 @@ because IoRing refuses port-associated handles. Its completion event wakes
 a thread-pool wait, whose callback posts the primary's wakeup packet; the
 engine thread drains the ring. `FsSync` and every other kind on such a
 file go to the pool ([IoRing](quirks.md#windows-ioring)).
+Windows RIO serves `Send` and `Recv` from registered slabs on TCP sockets
+registered with `register_for_rio`. Its completion queue posts the
+primary's wake key to the port, and the engine thread drains it. Such a
+socket refuses ordinary transfers, so `offer_all` narrows its candidates
+first: RIO alone for `Send` and `Recv`, the others for `Connect`,
+`Shutdown`, `SetOption` and `Bind`, none for anything else. RIO
+operations hold no reference to the registration, so cancelling one
+removes the registration and its last reference closes the socket, the
+only way to end a RIO request ([RIO](quirks.md#windows-rio)).
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The
@@ -509,7 +518,7 @@ Intel macOS, OpenBSD, DragonFly, illumos and Solaris).
   families beyond Unix-domain sockets (see
   [typed socket families](roadmap/typed-socket-families.md)).
 - Add remaining secondary and target backends: vectored and signal-based
-  Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows RIO (`RIO_IOCP_COMPLETION`), Windows IoRing
+  Darwin AIO ([Darwin file I/O](darwin-file-io.md)), Windows IoRing
   registered buffers ([IoRing](roadmap/windows-ioring.md)), Linux `AF_XDP`, RDMA verbs,
   and illumos/Solaris readiness backends. Each new
   route must meet the same admission and completion contract.

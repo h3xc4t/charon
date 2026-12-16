@@ -3084,7 +3084,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None, Primary::register)
+        self.register_owned(descriptor.into(), None, primary_attach)
             .map(|(id, kind)| Resource::new(id, kind))
     }
 
@@ -3100,7 +3100,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), Some(K::KIND), Primary::register)
+        self.register_owned(descriptor.into(), Some(K::KIND), primary_attach)
             .map(|(id, _)| Registered::new(id))
     }
 
@@ -3130,10 +3130,107 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let descriptor = descriptor.into();
         let unassociated = self.drivers.has_secondary(Backend::WinIoRing)
             && crate::sys::ioring::Driver::eligible(&descriptor, Attachment::Plain);
-        let attach = |primary: &mut Primary<'env>, slot, descriptor: &OwnedDescriptor| {
-            if unassociated { Ok(Attachment::Plain) } else { primary.register(slot, descriptor) }
+        let attach = |drivers: &mut Drivers<'env>, slot, descriptor: &OwnedDescriptor| {
+            if unassociated {
+                Ok(Attachment::Plain)
+            } else {
+                primary_attach(drivers, slot, descriptor)
+            }
         };
         self.register_owned(descriptor, None, attach).map(|(id, kind)| Resource::new(id, kind))
+    }
+
+    /// Registers a TCP stream socket created with `WSA_FLAG_REGISTERED_IO`,
+    /// connected or not, so that its `Send` and `Recv` run through
+    /// Registered I/O ([`Backend::WinRio`]).
+    ///
+    /// The socket is associated with the completion port, which serves its
+    /// `Connect` (`ConnectEx`) and `Shutdown`. RIO serves `Send` and `Recv`
+    /// whose buffers lie in a slab registered with
+    /// [`register_slab`](Self::register_slab); anything else on the socket
+    /// is [`ErrorKind::Unsupported`], since such a socket refuses ordinary
+    /// transfers. A send reserves its whole slab: it waits, with
+    /// [`ErrorKind::Busy`], until nothing else is in flight on that slab,
+    /// and a receive waits for sends.
+    ///
+    /// The registration cannot be undone: [`unregister`](Self::unregister)
+    /// and [`detach`](Self::detach) are [`ErrorKind::Unsupported`], and
+    /// [`unregister_rio`](Self::unregister_rio) closes the socket.
+    /// Cancelling any of its operations, explicitly, by dropping a task's
+    /// future or at teardown, also closes the socket and ends this
+    /// registration: its other operations then end with an error, and its
+    /// id is stale. While an operation of another backend
+    /// (a `Connect`) holds the socket, the close waits for that to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the descriptor, unchanged, if the engine runs no RIO driver,
+    /// the socket is not an IPv4 or IPv6 TCP stream, or it lacks
+    /// `WSA_FLAG_REGISTERED_IO` ([`ErrorKind::Unsupported`]); if it listens
+    /// ([`ErrorKind::InvalidInput`]); if the table or the completion queue
+    /// is full ([`ErrorKind::Busy`]: each socket takes 8 entries of a queue
+    /// twice the engine's capacity, and a closed socket's entries come
+    /// back shortly after the close); or as for
+    /// [`register`](Self::register).
+    #[cfg(windows)]
+    pub fn register_for_rio(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        let descriptor = descriptor.into();
+        if !self.drivers.has_secondary(Backend::WinRio)
+            || !crate::sys::rio::Driver::eligible(&descriptor)
+        {
+            return Err((Error::new(ErrorKind::Unsupported), descriptor));
+        }
+        let attach = |drivers: &mut Drivers<'env>, slot, descriptor: &OwnedDescriptor| {
+            let associated = drivers.primary_mut().register(slot, descriptor)?;
+            let created = drivers
+                .rio_mut()
+                .ok_or(Error::new(ErrorKind::Unsupported))
+                .and_then(|rio| rio.attach(descriptor));
+            // The request queue is the last step: undo the association if
+            // it fails, so the socket goes back as it came.
+            created.inspect_err(|_| {
+                drivers.primary_mut().unregister(associated, descriptor).ok();
+            })
+        };
+        let (id, kind) = self.register_owned(descriptor, Some(ResourceKind::Sequential), attach)?;
+        Ok(Resource::new(id, kind))
+    }
+
+    /// Closes a socket registered with
+    /// [`register_for_rio`](Self::register_for_rio) once none of its
+    /// operations is in flight.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more),
+    /// [`ErrorKind::InvalidInput`] if it was not registered for RIO, and
+    /// [`ErrorKind::Busy`] while an operation names it.
+    #[cfg(windows)]
+    pub fn unregister_rio(&mut self, id: impl Into<ResourceId<'env>>) -> Result<(), Error> {
+        let id = id.into();
+        let registered = self
+            .files
+            .get_mut(id.index, id.generation)
+            .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        matches!(registered.attachment, Attachment::Rio(_))
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
+        self.close_rio(id.index, id.generation);
+        Ok(())
+    }
+
+    /// Ends a RIO registration and closes its socket: now if the engine
+    /// holds the only reference, else when the operation holding the other
+    /// ends. The socket's RIO operations then complete with an error.
+    #[cfg(windows)]
+    fn close_rio(&mut self, index: u32, generation: u16) {
+        // Dropping the registration drops the engine's reference; the
+        // last reference closes the socket, exactly once.
+        drop(self.files.remove(index, generation));
     }
 
     /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
@@ -3224,7 +3321,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err((Error::new(ErrorKind::Busy), connection));
         };
         let (id, _) =
-            self.register_owned(connection, Some(ResourceKind::Sequential), Primary::register)?;
+            self.register_owned(connection, Some(ResourceKind::Sequential), primary_attach)?;
         if let Some(file) = self.files.get_mut(id.index, id.generation) {
             file.load = Load::Connection { index: listener.index, generation: listener.generation };
         }
@@ -3259,7 +3356,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
-        attach: impl FnOnce(&mut Primary<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
+        attach: impl FnOnce(&mut Drivers<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
@@ -3297,7 +3394,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let attachment = match attach(self.drivers.primary_mut(), vacant.key().0, &descriptor) {
+        let attachment = match attach(&mut self.drivers, vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the
@@ -3425,6 +3522,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
+        refuse_rio(registered.attachment)?;
         // Exclusive now means exclusive below: only the engine clones the
         // `Arc`, and it is not doing so concurrently.
         Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
@@ -3475,6 +3573,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
+        refuse_rio(registered.attachment)?;
         // io_uring's operations hold the kernel's reference, not the
         // engine's, so the count is what sees them.
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
@@ -3723,6 +3822,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 .files
                 .get_mut(id.index, id.generation)
                 .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            refuse_rio(file.attachment)?;
             (file.flights == 0 && Arc::get_mut(&mut file.descriptor).is_some())
                 .ok_or(Error::new(ErrorKind::Busy))?;
             Ok(file.attachment)
@@ -5379,7 +5479,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 // holds every registered file the request names until
                 // terminal completion. Setup runs on the engine after the
                 // backend finishes connecting, so a connect holds its socket.
-                let hold = if self.drivers.has_secondary(backend) {
+                // RIO needs no hold: its request queue outlives the
+                // operation, and cancelling closes the socket.
+                let hold = if holds_files(&self.drivers, backend) {
                     registered_files(&request)
                         .map(|file| file.map(|registered| Arc::clone(&registered.descriptor)))
                 } else {
@@ -5502,6 +5604,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(flight) = self.slots.get(index, generation) else {
             return;
         };
+        #[cfg(windows)]
+        let on = flight.on;
         let backend = match (&flight.phase, flight.backend) {
             (
                 FlightPhase::FusedPartner { carrier }
@@ -5535,6 +5639,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             Lane::Secondary => {
                 if let Some(driver) = self.drivers.secondary_mut(backend) {
                     driver.cancel(cookie);
+                }
+                // RIO cannot cancel one request; closing the socket ends
+                // them all.
+                #[cfg(windows)]
+                if backend == Backend::WinRio
+                    && let [Some(id), _] = on
+                {
+                    self.close_rio(id.index, id.generation);
                 }
             }
             Lane::Pool => {
@@ -5893,7 +6005,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             begin_change(&self.reservations, sys_op);
         }
         // As in `submit`: a secondary and a connect's setup keep the hold.
-        let keep_hold = self.drivers.has_secondary(backend)
+        let keep_hold = holds_files(&self.drivers, backend)
             || matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
@@ -6384,7 +6496,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// # Errors
     ///
-    /// * [`ErrorKind::Unsupported`] if no active primary supports receives.
+    /// * [`ErrorKind::Unsupported`] if no active primary supports receives,
+    ///   or `target` was registered with `Engine::register_for_rio`.
     /// * [`ErrorKind::InvalidInput`] if [`Config::stream_buffers`] is `0`.
     /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
     /// * [`ErrorKind::Busy`] if the slot table, stream buffer pool, or CQ headroom
@@ -6400,6 +6513,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let resolved = resolve(&self.files, target)?;
+        // RIO serves no stream: its receives need slab buffers.
+        if let Some(registered) = resolved.registered {
+            refuse_rio(registered.attachment)?;
+        }
         self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
@@ -7810,6 +7927,9 @@ impl<S: KernelSource> Engine<'_, S> {
     /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`,
     /// `READV_FIXED`/`WRITEV_FIXED`).
     /// Unpinned, the slab still works as ordinary memory on every backend.
+    /// With a RIO driver, Windows also registers it with
+    /// `RIORegisterBuffer`, so that sockets registered with
+    /// `register_for_rio` can send and receive through it.
     ///
     /// The slab is borrowed for as long as the engine's slices are, so it
     /// outlives the registration, which lasts as long as the engine.
@@ -7833,6 +7953,10 @@ impl<S: KernelSource> Engine<'_, S> {
         #[cfg(target_os = "linux")]
         if self.would_pin_dont_need(base, len) {
             return Err(Error::new(ErrorKind::Busy));
+        }
+        #[cfg(windows)]
+        if let Some(rio) = self.drivers.rio_mut() {
+            rio.register_buffer(base, len)?;
         }
         let pinned = self.drivers.primary_mut().pin(base, len);
         // Pinning charges the pages to the locked-memory limit
@@ -7998,6 +8122,7 @@ impl Lanes<'_, '_> {
         entry: Entry,
     ) -> Result<Backend, Error> {
         let mut error = Error::new(ErrorKind::Unsupported);
+        let active = rio_route(request, active);
         for backend in candidates(request.kind(), active) {
             match self.offer(backend, cookie, request, entry) {
                 Start::Accepted => return Ok(backend),
@@ -8010,6 +8135,36 @@ impl Lanes<'_, '_> {
         }
         Err(error)
     }
+}
+
+/// The backends that may serve `request`. On a RIO socket `Send` and `Recv`
+/// run on RIO alone, `Connect`, `Shutdown`, `SetOption` and `Bind` on the
+/// others, and nothing else runs: the socket refuses ordinary transfers
+/// with a raw `WSAENOTSOCK`, so they are refused before any syscall.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::missing_const_for_fn, reason = "the Windows check is not const")
+)]
+fn rio_route(request: &Request<'_>, active: BackendMask) -> BackendMask {
+    #[cfg(windows)]
+    if registered_files(request)
+        .iter()
+        .flatten()
+        .any(|file| matches!(file.attachment, Attachment::Rio(_)))
+    {
+        use SyscallOpKind as K;
+        let rio = Backend::WinRio.mask();
+        let kind = request.kind();
+        if matches!(kind, K::Send | K::Recv) {
+            return active.intersection(rio);
+        }
+        if matches!(kind, K::Connect | K::Shutdown | K::SetOption | K::Bind) {
+            return active.difference(rio);
+        }
+        return BackendMask::empty();
+    }
+    let _ = request;
+    active
 }
 
 /// Whether the primary must decline `request` without the quirk that
@@ -8072,6 +8227,38 @@ impl Lane {
             Self::Primary
         }
     }
+}
+
+/// [`ErrorKind::Unsupported`] for a RIO socket, which the engine never
+/// gives back: its request queue lives as long as the socket.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::unnecessary_wraps, reason = "only Windows has RIO sockets")
+)]
+const fn refuse_rio(attachment: Attachment) -> Result<(), Error> {
+    #[cfg(windows)]
+    if let Attachment::Rio(_) = attachment {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let _ = attachment;
+    Ok(())
+}
+
+/// Whether an operation `backend` accepted holds the registered files it
+/// names: a secondary keeps no reference of its own. A RIO operation holds
+/// none, so the registration stays the only owner and cancelling can close
+/// the socket.
+fn holds_files(drivers: &Drivers<'_>, backend: Backend) -> bool {
+    drivers.has_secondary(backend) && backend != Backend::WinRio
+}
+
+/// The primary's part of an ordinary registration.
+fn primary_attach(
+    drivers: &mut Drivers<'_>,
+    slot: u32,
+    descriptor: &OwnedDescriptor,
+) -> Result<Attachment, Error> {
+    drivers.primary_mut().register(slot, descriptor)
 }
 
 /// Resolves what an operation acts on.

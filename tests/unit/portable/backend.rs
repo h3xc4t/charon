@@ -59,6 +59,11 @@ fn implemented_backends_are_one_kind_of_primary_plus_the_auxiliaries() {
         assert_eq!(primaries, BackendMask::BSD_KQUEUE | BackendMask::BSD_KERNEL_AIO);
     } else if cfg!(target_os = "macos") {
         assert_eq!(primaries, BackendMask::DARWIN_KQUEUE | BackendMask::DARWIN_POSIX_AIO);
+    } else if cfg!(windows) {
+        assert_eq!(
+            primaries,
+            BackendMask::WIN_IOCP | BackendMask::WIN_IORING | BackendMask::WIN_RIO
+        );
     } else {
         assert!(primaries.bits().count_ones() <= 1);
     }

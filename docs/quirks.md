@@ -155,6 +155,46 @@ claims no speed-up. `tests/kernel/windows/engine/ioring.rs` covers
 transfers, EOF, the pool's share, ordinary registration, declines,
 cancellation and teardown.
 
+## Windows RIO
+
+The `WinRio` secondary reads the RIO function table at engine startup
+(`SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER` on a temporary socket) and
+creates one completion queue that posts to the IOCP primary's port with
+the ordinary wake key, so the engine drains it on its next turn. It serves
+only sockets registered with `Engine::register_for_rio`: IPv4 or IPv6 TCP
+streams created with `WSA_FLAG_REGISTERED_IO`.
+
+Windows Server 2025 (build 26100) showed these conflicts with the IOCP
+route:
+
+| Behaviour | Effect | Default | Alternative |
+|---|---|---|---|
+| A socket needs `WSA_FLAG_REGISTERED_IO` for a request queue (`WSAEOPNOTSUPP` without it), and with it `WSASend`, `WSARecv` and `send` fail with `WSAENOTSOCK`. `ConnectEx`, `setsockopt` and `shutdown` still work | One socket cannot use both routes | `register` keeps every socket on IOCP | `register_for_rio`: RIO serves `Send` and `Recv`; IOCP, `Inline` and the pool serve `Connect`, `Shutdown`, `SetOption` and `Bind`; every other kind is `Unsupported` before any syscall |
+| A request queue cannot be replaced or removed (a second one fails with `WSAEFAULT`); a queue whose completion queue closed still accepts sends and loses their completions | The socket cannot go back to IOCP or move to another engine | — | `unregister` and `detach` are `Unsupported`; `unregister_rio` closes the socket |
+| A pending receive ignores `CancelIoEx` (`ERROR_NOT_FOUND`) and `shutdown(SD_BOTH)`; only `closesocket` ends it (`WSAECONNABORTED`) | No request can be cancelled alone | — | Any cancel of a RIO operation (explicit, a dropped task future, teardown) closes the socket; the cancelled operation ends `Canceled`, its siblings with `ConnectionAborted`, and the id goes stale. Deadlines and kernel links, which cancel elsewhere, do not exist on Windows |
+| On loopback a send completes only once the peer reads, about 1 s later with an idle peer | Completion order follows the peer | — | none |
+
+The opt-in keeps P1–P10 for the kinds it serves; the cost is the
+lifetime above. Buffers must lie in a slab registered with
+`Engine::register_slab`; others are `Unsupported`. A send reserves its
+whole slab registration: it is `Busy` while any receive or send is
+outstanding on that slab, and a receive is `Busy` while a send is.
+Each socket's request queue holds 4 receives and 4 sends; past that, or
+when the completion queue has no room for another socket, the result is
+`Busy`. Each socket takes 8 of the completion queue's entries, which
+number twice the engine's capacity. A closed socket's entries come back
+shortly after the close, not at once: on Server 2025 a registration
+right after a close was `Busy` in 6 of 400 rounds, for at most four
+thread yields. While a `Connect` holds the socket, a cancel closes it
+only once the connect ends. `tests/kernel/windows/engine/rio.rs` covers
+transfers, the slab reservation, refusals, a full request queue, a full
+completion queue and its room coming back, cancel and unregister
+closing the socket, connecting after registration, and teardown.
+`AcceptEx` into a flagged socket is not verified. See
+[RIOSend](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riosend)
+and
+[RIOCreateCompletionQueue](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riocreatecompletionqueue).
+
 ## Q1: a zero-copy send's buffer is released by the peer
 
 The io_uring result may precede the notification that releases the buffer.
