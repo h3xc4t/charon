@@ -127,6 +127,21 @@ charon's own crates only. It checks the code, not the MSRV.
    --ignore-rust-version` in both profiles with `CARGO_HOME` and `TMPDIR`
    under `/work`.
 
+## illumos VM
+
+OmniOS publishes a cloud image with cloud-init, so no installer runs.
+
+1. Download `omnios-<release>.cloud.qcow2` and its `.sha256` from
+   `https://downloads.omnios.org/media/stable/`, verify it, convert it to
+   a new qcow2 and grow that to 60 GiB; the root pool grows on boot.
+2. Write a NoCloud seed (`meta-data`, and `user-data` with
+   `disable_root: false` and an `ssh_authorized_keys` entry), pack it with
+   `mkisofs -V cidata`, and boot both with a host port forwarded to 22.
+3. `pkg install build-essential`, then install the MSRV with `rustup`
+   (`x86_64-unknown-illumos` has host tools). The system `tar` reads no
+   gzip; unpack with `gzip -dc | tar xf -`.
+4. Run `cargo clippy --all-targets` and `cargo test` in both profiles.
+
 ## macOS
 
 Run on the host with an APFS `TMPDIR`. The suite exercises both kqueue
@@ -161,4 +176,5 @@ cargo --config $cfg test --locked --lib buffered_control_pending_slot
 | PR #23 / #25 baseline | Windows 11 Pro ARM64 build 26200, Rust 1.100.0 MSVC | NTFS | Debug and release each passed 237 library tests (1 storage fixture ignored), IOCP `WSASendMsg`/`WSARecvMsg`, and IOCP pair port-move/rollback tests. |
 | PR #39 head | OpenBSD 8.0 snapshot (GENERIC.MP #191), amd64 (KVM), Rust 1.99.1 with `--ignore-rust-version` | FFS | Debug and release each passed 412 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries, including the UDP message tests. |
 | PR #39 head | DragonFly 6.4.2-RELEASE, amd64 (KVM), Rust 1.98.1 with `box_vec_non_null` enabled | HAMMER2 | Debug and release each passed 417 library, 12 integration and 81 doc tests plus the standalone binaries; descriptor-limit tests skip (lowered `RLIMIT_NOFILE` is not applied). About one library run in five fails one test, a different one each time (`kqueue_file_mapping_round_trip`, `a_refused_connect_fails`, `a_cancelled_close_hands_the_descriptor_back`); each passes on rerun. |
+| illumos build fix (`47efd3f`) | OmniOS r151060 (illumos `513bc64de92`), amd64 (KVM), Rust 1.100.1 | ZFS | Build and Clippy clean. Debug and release each passed 210 library tests (engine tests need a primary driver and are not built), 91 of 93 doc tests and the standalone binaries. Two pipe doctests (`README.md` example, `src/lib.rs` line 30) fail with `Unsupported`: the pool declines pipes and no readiness driver exists yet. |
 | PR #39 head | NetBSD 11.1 (GENERIC), amd64 (KVM), Rust 1.100.1 | FFS (WAPBL) | Debug and release each passed 418 library tests (10 ignored: blocking internet socket mode tests), 12 integration and 81 doc tests plus the standalone binaries. |
