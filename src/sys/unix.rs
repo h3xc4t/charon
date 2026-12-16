@@ -2105,7 +2105,8 @@ impl SocketFdinfo {
 /// `kf_sock_pcb`. Every socket gets its block when it is
 /// created and keeps it until it is closed, so no two open sockets share
 /// one, and a key is listed only while a registration holds the socket
-/// open. Type-checked only: not run on FreeBSD here.
+/// open. Every socket registration in the native FreeBSD suite goes
+/// through it.
 ///
 /// # Errors
 ///
