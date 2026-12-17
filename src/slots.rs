@@ -215,8 +215,8 @@ impl<T> BySlot<T> {
 
     /// How many slots it has room for.
     #[cfg_attr(
-        not(any(kqueue, windows)),
-        expect(dead_code, reason = "only the kqueue and IOCP drivers visit every slot")
+        not(any(kqueue, windows, target_os = "linux")),
+        expect(dead_code, reason = "only kqueue, IOCP and Linux inotify visit every slot")
     )]
     pub(crate) const fn capacity(&self) -> usize {
         self.entries.len()
@@ -284,8 +284,8 @@ impl<T> BySlot<T> {
     /// The state in slot `index`, whatever its cookie. For kernel events
     /// that carry only the slot.
     #[cfg_attr(
-        not(any(kqueue, windows, test)),
-        expect(dead_code, reason = "only kqueue and IOCP events carry a bare slot")
+        not(any(kqueue, windows, target_os = "linux", test)),
+        expect(dead_code, reason = "only kqueue, IOCP and Linux inotify index bare slots")
     )]
     pub(crate) fn get_slot(&self, index: usize) -> Option<(CompletionCookie, &T)> {
         let (cookie, value) = self.entries.get(index)?.as_ref()?;
@@ -294,8 +294,8 @@ impl<T> BySlot<T> {
 
     /// Takes the state in slot `index`, whatever its cookie.
     #[cfg_attr(
-        not(any(kqueue, windows, test)),
-        expect(dead_code, reason = "only kqueue and IOCP events carry a bare slot")
+        not(any(kqueue, windows, target_os = "linux", test)),
+        expect(dead_code, reason = "only kqueue, IOCP and Linux inotify index bare slots")
     )]
     pub(crate) fn remove_slot(&mut self, index: usize) -> Option<(CompletionCookie, T)> {
         self.entries.get_mut(index)?.take()

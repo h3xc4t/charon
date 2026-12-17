@@ -37,6 +37,7 @@ use crate::timers::Timers;
 /// Tag of the eventfd registration.
 const WAKE: u8 = 1;
 const TIMER: u8 = 2;
+const INOTIFY: u8 = 3;
 
 /// Most events taken from the kernel per wait: the length of the array on
 /// `poll`'s stack the kernel fills, so no buffer is allocated or kept.
@@ -85,10 +86,14 @@ pub(crate) struct Driver<'env> {
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
     timers: Timers,
+    inotify: Option<super::inotify::Inotify>,
+    capacity: usize,
     /// Results known without asking the kernel (cancellations).
     ready: VecDeque<Event>,
     /// The process's table of sockets charon made non-blocking.
     modes: &'env super::modes::Lock,
+    #[cfg(test)]
+    pub(crate) declined: coverage::KindSet,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -128,8 +133,12 @@ impl<'env> Driver<'env> {
             timer_armed: false,
             pending: BySlot::new(capacity),
             timers: Timers::new(capacity),
+            inotify: None,
+            capacity,
             ready: VecDeque::with_capacity(capacity),
             modes,
+            #[cfg(test)]
+            declined: coverage::KindSet::EMPTY,
         })
     }
 
@@ -179,6 +188,20 @@ impl<'env> Driver<'env> {
         timerfd_settime(fd, TimerfdTimerFlags::empty(), &spec)?;
         self.timer_armed = !delay.is_zero();
         Ok(())
+    }
+
+    fn ensure_inotify(&mut self) -> Result<&mut super::inotify::Inotify, Error> {
+        if self.inotify.is_none() {
+            let created = super::inotify::Inotify::new(self.capacity)?;
+            epoll::add(
+                &self.epoll,
+                created.fd(),
+                EventData::new_u64(CompletionCookie::internal(INOTIFY).raw_value()),
+                EventFlags::IN,
+            )?;
+            self.inotify = Some(created);
+        }
+        self.inotify.as_mut().ok_or_else(|| Error::new(ErrorKind::Unsupported))
     }
 
     fn drain_wake(&self) {
@@ -246,11 +269,21 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        #[cfg(test)]
+        if self.declined.contains(request.kind()) {
+            return Start::Declined;
+        }
         if let Request::Timeout { duration } = *request {
             return if self.timers.add(cookie, duration) {
                 Start::Accepted
             } else {
                 Start::Rejected(Error::new(ErrorKind::Busy))
+            };
+        }
+        if let Request::WatchVnode { target, events } = *request {
+            return match self.ensure_inotify() {
+                Ok(inotify) => inotify.start(cookie, target, events),
+                Err(err) => Start::Rejected(err),
             };
         }
         let Some((target, attempt)) = request.readiness() else {
@@ -297,6 +330,10 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
+        if let Some(event) = self.inotify.as_mut().and_then(|i| i.cancel(cookie)) {
+            self.ready.push_back(event);
+            return;
+        }
         // A readiness transfer that has not happened yet, or a timer that
         // has not fired, can be stopped without side effects.
         if self.finish(cookie).is_some() || self.timers.cancel(cookie) {
@@ -329,6 +366,10 @@ impl DriverTrait for Driver<'_> {
             let cookie = CompletionCookie::new_with_raw_value(event.data.u64());
             if !cookie.is_internal() {
                 self.on_ready(cookie, out);
+            } else if cookie.kind_index() == INOTIFY
+                && let Some(inotify) = &mut self.inotify
+            {
+                inotify.drain(out);
             } else if cookie.kind_index() == TIMER
                 && let Some(fd) = &self.timerfd
             {

@@ -3,7 +3,21 @@ use super::*;
 impl<'env, S: KernelSource> Engine<'env, S> {
     pub(crate) fn decline_on_uring(&mut self, kind: SyscallOpKind) {
         if let Primary::Uring(driver) = self.drivers.primary_mut() {
-            driver.declined = Some(kind);
+            driver.declined = driver.declined.union(crate::coverage::KindSet::of(&[kind]));
+        }
+    }
+
+    pub(crate) fn decline_on_linux_primary(&mut self, kind: SyscallOpKind) {
+        let mask = crate::coverage::KindSet::of(&[kind]);
+        match self.drivers.primary_mut() {
+            Primary::Uring(driver) => driver.declined = driver.declined.union(mask),
+            Primary::Epoll(driver) => driver.declined = driver.declined.union(mask),
+            Primary::None | Primary::_Phantom(_, _) => {}
+        }
+        if let Some(crate::sys::secondary::DriverEntry::Epoll(driver)) =
+            self.drivers.secondary_mut(Backend::LinuxEpoll)
+        {
+            driver.declined = driver.declined.union(mask);
         }
     }
 

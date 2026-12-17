@@ -4078,7 +4078,7 @@ mod signals;
 mod socket_sends;
 #[path = "engine/unix_domain.rs"]
 mod unix_domain;
-#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+#[cfg(kqueue)]
 #[path = "../kqueue/engine/vnode.rs"]
 mod vnode;
 

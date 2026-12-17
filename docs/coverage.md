@@ -123,7 +123,7 @@ operation's admission and routing as shown in the matrix.
 | `SetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FGetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
 | `FSetXattr` | – | – | N | – | – | N | – | – | N | P | – | P |
-| `WatchVnode` | – | – | P | P | – | – | N | N | – | – | P | – |
+| `WatchVnode` | – | – | N | N | – | – | N | N | – | – | N | – |
 | `Socket` | N | N | N | – | – | N | – | – | N | N | – | P |
 | `Accept` | – | – | N | N | – | R T1? | N | N | R T1? | R T1? | N | R T1? |
 | `AcceptMultishot` | – | – | N | P | – | – | P | P | – | – | P | – |
@@ -490,12 +490,12 @@ macOS kernel support for the filter in addition to the ABI constant.
 | `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
 | `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
-| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on macOS and FreeBSD |
+| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on all kqueue targets |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
 | `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
 | `EVFILT_PROC` | yes | yes | yes | yes | yes | Planned process wait route |
-| `EVFILT_FS` | yes | yes | yes | no | yes | Planned filesystem notification |
+| `EVFILT_FS` | yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`) |
 | `EVFILT_EXCEPT` | yes | no | no | yes | yes | Platform readiness extension requiring an operand contract |
 | `EVFILT_MACHPORT` | yes | no | no | no | no | Platform extension requiring a Mach port ownership contract |
 | `EVFILT_VM` | yes | no | no | no | no | Platform extension requiring a VM notification contract |

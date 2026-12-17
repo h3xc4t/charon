@@ -105,9 +105,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && kind == K::SignalWait
                         && (!cfg!(any(target_vendor = "apple", target_os = "openbsd"))
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
-                    || (readiness
-                        && kind == K::WatchVnode
-                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
+                    || (readiness && kind == K::WatchVnode)
                     || (quirks.contains(Quirks::DNS_MAY_BLOCK) && kind == K::ResolveDns)
                     || (quirks.contains(Quirks::LAZY_COMMIT) && kind == K::VmCommit);
                 assert_eq!(engine.supports(kind), supported, "{backends:?} {quirks:?} {kind:?}");
