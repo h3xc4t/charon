@@ -1261,6 +1261,12 @@ pub(crate) fn perform_blocking(
             fallocate(handle, offset, len, mode)?;
             Ok(0)
         }
+        Request::Truncate { len, .. } => {
+            require_local_volume(handle)?;
+            let new_eof = i64::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            set_file_eof(raw, new_eof)?;
+            Ok(0)
+        }
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => Err(Error::new(ErrorKind::Unsupported)),
         // No `fcntl(2)` on Windows: refused at submit (the table is empty).
@@ -1304,6 +1310,14 @@ pub(crate) fn perform_blocking(
         | Request::Close { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }

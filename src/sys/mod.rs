@@ -884,6 +884,127 @@ pub(crate) enum Request<'a> {
         to_dir: Option<Target<'a>>,
         to: RawPath,
     },
+    Truncate {
+        target: Target<'a>,
+        len: u64,
+    },
+    SymlinkAt {
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        target: RawPath,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        dir: Option<Target<'a>>,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        link: RawPath,
+    },
+    LinkAt {
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        old_dir: Option<Target<'a>>,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        old_path: RawPath,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        new_dir: Option<Target<'a>>,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        new_path: RawPath,
+        #[cfg_attr(windows, expect(dead_code, reason = "Unix only"))]
+        symlinks: Symlinks,
+    },
+    FileAdvise {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+        )]
+        offset: u64,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+        )]
+        len: u64,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "freebsd")),
+            expect(dead_code, reason = "only Linux and FreeBSD run posix_fadvise")
+        )]
+        advice: crate::op::FileAdvice,
+    },
+    SyncFileRange {
+        target: Target<'a>,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        offset: u64,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        len: u64,
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+        flags: crate::op::SyncRangeFlags,
+    },
+    GetXattr {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        path: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        name: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        buf: RawBuf,
+    },
+    SetXattr {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        path: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        name: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        value: RawBuf,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        flags: crate::op::XattrFlags,
+    },
+    FGetXattr {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        name: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        buf: RawBuf,
+    },
+    FSetXattr {
+        target: Target<'a>,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        name: RawPath,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        value: RawBuf,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple")),
+            expect(dead_code, reason = "Linux and Apple only")
+        )]
+        flags: crate::op::XattrFlags,
+    },
     FsSync {
         target: Target<'a>,
         data_only: bool,
@@ -1091,6 +1212,10 @@ impl<'a> Request<'a> {
         not(any(target_os = "linux", kqueue)),
         expect(dead_code, reason = "no readiness driver on this target")
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per request kind: exhaustive match (AGENTS.md §3)"
+    )]
     pub(crate) const fn readiness(&self) -> Option<(Target<'a>, Attempt)> {
         let (target, attempt) = match *self {
             Self::Read { target, buf, offset } => {
@@ -1165,6 +1290,15 @@ impl<'a> Request<'a> {
             | Self::Close { .. }
             | Self::Statx { .. }
             | Self::MkdirAt { .. }
+            | Self::Truncate { .. }
+            | Self::SymlinkAt { .. }
+            | Self::LinkAt { .. }
+            | Self::FileAdvise { .. }
+            | Self::SyncFileRange { .. }
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
+            | Self::FGetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::UnlinkAt { .. }
             | Self::RenameAt { .. }
             | Self::SendZeroCopy { .. }
@@ -1232,6 +1366,15 @@ impl<'a> Request<'a> {
             Self::Close { .. } => SyscallOpKind::Close,
             Self::Statx { .. } => SyscallOpKind::Statx,
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
+            Self::Truncate { .. } => SyscallOpKind::Truncate,
+            Self::SymlinkAt { .. } => SyscallOpKind::SymlinkAt,
+            Self::LinkAt { .. } => SyscallOpKind::LinkAt,
+            Self::FileAdvise { .. } => SyscallOpKind::FileAdvise,
+            Self::SyncFileRange { .. } => SyscallOpKind::SyncFileRange,
+            Self::GetXattr { .. } => SyscallOpKind::GetXattr,
+            Self::SetXattr { .. } => SyscallOpKind::SetXattr,
+            Self::FGetXattr { .. } => SyscallOpKind::FGetXattr,
+            Self::FSetXattr { .. } => SyscallOpKind::FSetXattr,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
             Self::FsSync { .. } => SyscallOpKind::FsSync,

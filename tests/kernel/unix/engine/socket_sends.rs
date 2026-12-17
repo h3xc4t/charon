@@ -61,6 +61,15 @@ fn sockets_send_and_receive() {
                 | Done::RawIoctl
                 | Done::RawUringCmd(_)
                 | Done::Fallocate
+                | Done::Truncate
+                | Done::SymlinkAt { .. }
+                | Done::LinkAt { .. }
+                | Done::FileAdvise
+                | Done::SyncFileRange
+                | Done::GetXattr { .. }
+                | Done::SetXattr { .. }
+                | Done::FGetXattr { .. }
+                | Done::FSetXattr { .. }
                 | Done::Splice
                 | Done::Tee
                 | Done::CopyFileRange

@@ -970,6 +970,10 @@ impl Local {
 
 /// Performs `request` on `fd`, blocking if it has to. Used by pool workers,
 /// which only receive storage descriptors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per request kind: exhaustive match (AGENTS.md §7)"
+)]
 pub(crate) fn perform_blocking(
     request: &Request<'_>,
     fd: BorrowedFd<'_>,
@@ -1007,6 +1011,43 @@ pub(crate) fn perform_blocking(
         }
         #[cfg(not(target_os = "linux"))]
         Request::Fallocate { .. } => return Err(Error::new(ErrorKind::Unsupported)),
+        Request::Truncate { len, .. } => {
+            rustix::fs::ftruncate(fd, len)?;
+            0
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        Request::FileAdvise { offset, len, advice, .. } => {
+            fadvise(fd, offset, len, advice)?;
+            0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        Request::FileAdvise { .. } => return Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(target_os = "linux")]
+        Request::SyncFileRange { offset, len, flags, .. } => {
+            sync_file_range(fd, offset, len, flags)?;
+            0
+        }
+        #[cfg(not(target_os = "linux"))]
+        Request::SyncFileRange { .. } => return Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        Request::FGetXattr { name, buf, .. } => {
+            // SAFETY: the engine holds `name` until terminal completion.
+            let name = unsafe { name.as_c_str() };
+            // SAFETY: the engine holds `buf` exclusively until terminal completion.
+            unsafe { fgetxattr(fd, name, buf)? }
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        Request::FGetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        Request::FSetXattr { name, value, flags, .. } => {
+            // SAFETY: the engine holds `name` until terminal completion.
+            let name = unsafe { name.as_c_str() };
+            // SAFETY: the engine holds `value` exclusively until terminal completion.
+            unsafe { fsetxattr(fd, name, value, flags)? };
+            0
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        Request::FSetXattr { .. } => return Err(Error::new(ErrorKind::Unsupported)),
         // Pipes can wait forever; the pool takes neither. It copies file
         // ranges with `copy_file_range`, which takes two descriptors.
         Request::Splice { .. } | Request::Tee { .. } | Request::CopyFileRange { .. } => {
@@ -1069,6 +1110,10 @@ pub(crate) fn perform_blocking(
         | Request::Close { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => {
             return Err(Errno::INVAL.into());
@@ -1335,7 +1380,8 @@ pub(crate) const fn open_mode() -> rustix::fs::Mode {
         .union(Mode::WOTH)
 }
 
-/// `openat(2)`; the new descriptor's number, for the engine to adopt.
+/// `openat(2)` or `openat2(2)` (Linux with non-empty [`OpenResolve`](crate::options::OpenResolve));
+/// returns the new descriptor's number for the engine to adopt.
 pub(crate) fn open_at(
     dir: Option<BorrowedFd<'_>>,
     path: &CStr,
@@ -1347,6 +1393,10 @@ pub(crate) fn open_at(
     if matches!(setup.cache, crate::options::CacheMode::Direct) {
         return Err(Error::new(ErrorKind::Unsupported));
     }
+    #[cfg(target_os = "linux")]
+    if !setup.resolve.is_empty() {
+        return open_at2(dir, path, access, disposition, setup);
+    }
     let fd =
         rustix::fs::openat(base(dir), path, open_flags(access, disposition, setup), open_mode())?;
     #[cfg(target_vendor = "apple")]
@@ -1355,6 +1405,70 @@ pub(crate) fn open_at(
         // Dropping `fd` on error closes it so no leaked descriptor escapes.
         rustix::fs::fcntl_nocache(fd.as_fd(), true)?;
     }
+    Ok(release(fd))
+}
+
+/// `<linux/openat2.h>` `struct open_how` layout.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct OpenHow {
+    pub(crate) flags: u64,
+    pub(crate) mode: u64,
+    pub(crate) resolve: u64,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(size_of::<OpenHow>() == 24);
+
+/// Builds the `<linux/openat2.h>` `open_how` descriptor for `openat2(2)` and `IORING_OP_OPENAT2`.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_how(
+    access: FileAccess,
+    disposition: Disposition,
+    setup: crate::options::OpenSetup,
+) -> OpenHow {
+    let flags = open_flags(access, disposition, setup);
+    let creates = matches!(
+        disposition,
+        Disposition::OpenOrCreate | Disposition::CreateNew | Disposition::CreateOrTruncate
+    );
+    let mode = if creates { u64::from(open_mode().bits()) } else { 0 };
+    OpenHow { flags: u64::from(flags.bits()), mode, resolve: setup.resolve.bits() }
+}
+
+/// Linux `openat2(2)` with explicit [`OpenResolve`](crate::options::OpenResolve) flags.
+#[cfg(target_os = "linux")]
+fn open_at2(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    access: FileAccess,
+    disposition: Disposition,
+    setup: crate::options::OpenSetup,
+) -> Result<u32, Error> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    let dirfd = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    let how = open_how(access, disposition, setup);
+    // SAFETY: `path` is NUL-terminated and `how` matches `<linux/openat2.h>`'s `open_how`.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            path.as_ptr(),
+            (&raw const how).cast::<libc::c_void>(),
+            size_of::<OpenHow>(),
+        )
+    };
+    if raw < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    let fd_num = i32::try_from(raw).map_err(|_| Error::new(ErrorKind::Unsupported))?;
+    // SAFETY: `openat2` returned a fresh owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd_num) };
     Ok(release(fd))
 }
 
@@ -1526,6 +1640,262 @@ pub(crate) fn rename_at(
     to: &CStr,
 ) -> Result<(), Error> {
     Ok(rustix::fs::renameat(base(from_dir), from, base(to_dir), to)?)
+}
+
+/// `symlinkat(2)`.
+pub(crate) fn symlink_at(
+    target: &CStr,
+    dir: Option<BorrowedFd<'_>>,
+    link: &CStr,
+) -> Result<(), Error> {
+    Ok(rustix::fs::symlinkat(target, base(dir), link)?)
+}
+
+/// `linkat(2)`.
+pub(crate) fn link_at(
+    old_dir: Option<BorrowedFd<'_>>,
+    old_path: &CStr,
+    new_dir: Option<BorrowedFd<'_>>,
+    new_path: &CStr,
+    symlinks: Symlinks,
+) -> Result<(), Error> {
+    let flags = match symlinks {
+        Symlinks::Follow => rustix::fs::AtFlags::SYMLINK_FOLLOW,
+        Symlinks::DoNotFollow => rustix::fs::AtFlags::empty(),
+    };
+    Ok(rustix::fs::linkat(base(old_dir), old_path, base(new_dir), new_path, flags)?)
+}
+
+/// Maps [`FileAdvice`](crate::op::FileAdvice) to POSIX `POSIX_FADV_*`.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) const fn fadvise_code(advice: crate::op::FileAdvice) -> libc::c_int {
+    use crate::op::FileAdvice;
+    match advice {
+        FileAdvice::Normal => libc::POSIX_FADV_NORMAL,
+        FileAdvice::Random => libc::POSIX_FADV_RANDOM,
+        FileAdvice::Sequential => libc::POSIX_FADV_SEQUENTIAL,
+        FileAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+        FileAdvice::DontNeed => libc::POSIX_FADV_DONTNEED,
+        FileAdvice::NoReuse => libc::POSIX_FADV_NOREUSE,
+    }
+}
+
+/// `posix_fadvise(2)`.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn fadvise(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+    advice: crate::op::FileAdvice,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    let off = libc::off_t::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let length = libc::off_t::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `fd` is borrowed live; `posix_fadvise` returns 0 or a positive errno.
+    let rc = unsafe { libc::posix_fadvise(fd.as_raw_fd(), off, length, fadvise_code(advice)) };
+    if rc != 0 {
+        return Err(Errno::from_raw_os_error(rc).into());
+    }
+    Ok(())
+}
+
+/// Linux `sync_file_range(2)` (page-cache writeback only, not durable sync).
+#[cfg(target_os = "linux")]
+fn sync_file_range(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+    flags: crate::op::SyncRangeFlags,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    let off = libc::off64_t::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let nbytes = libc::off64_t::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `fd` is borrowed live; flags are validated `SyncRangeFlags` bits.
+    let rc = unsafe { libc::sync_file_range(fd.as_raw_fd(), off, nbytes, flags.bits()) };
+    if rc < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) const fn xattr_flags_raw(flags: crate::op::XattrFlags) -> libc::c_int {
+    match flags {
+        crate::op::XattrFlags::ReplaceOrCreate => 0,
+        crate::op::XattrFlags::Create => libc::XATTR_CREATE,
+        crate::op::XattrFlags::Replace => libc::XATTR_REPLACE,
+    }
+}
+
+/// Reads extended attribute `name` on `path` into `buf`.
+///
+/// # Safety
+///
+/// `buf` must be exclusively owned and valid for `buf.len` writable bytes.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) unsafe fn getxattr(path: &CStr, name: &CStr, buf: RawBuf) -> Result<usize, Error> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `path` and `name` are NUL-terminated; `buf` is writable for `buf.len` bytes.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.ptr.as_ptr().cast(),
+            crate::num::usize_from(buf.len),
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `path` and `name` are NUL-terminated; `buf` is writable for `buf.len` bytes.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.ptr.as_ptr().cast(),
+            crate::num::usize_from(buf.len),
+            0,
+            0,
+        )
+    };
+    if n < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    usize::try_from(n).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// Sets extended attribute `name` on `path` to `value`.
+///
+/// # Safety
+///
+/// `value` must be exclusively owned and valid for `value.len` readable bytes.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) unsafe fn setxattr(
+    path: &CStr,
+    name: &CStr,
+    value: RawBuf,
+    flags: crate::op::XattrFlags,
+) -> Result<(), Error> {
+    let raw_flags = xattr_flags_raw(flags);
+    #[cfg(target_os = "linux")]
+    // SAFETY: `path` and `name` are NUL-terminated; `value` is readable for `value.len` bytes.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.ptr.as_ptr().cast(),
+            crate::num::usize_from(value.len),
+            raw_flags,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `path` and `name` are NUL-terminated; `value` is readable for `value.len` bytes.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.ptr.as_ptr().cast(),
+            crate::num::usize_from(value.len),
+            0,
+            raw_flags,
+        )
+    };
+    if rc < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Reads extended attribute `name` on open `fd` into `buf`.
+///
+/// # Safety
+///
+/// `buf` must be exclusively owned and valid for `buf.len` writable bytes.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+unsafe fn fgetxattr(fd: BorrowedFd<'_>, name: &CStr, buf: RawBuf) -> Result<usize, Error> {
+    use std::os::fd::AsRawFd as _;
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fd` is live, `name` is NUL-terminated, and `buf` is writable for `buf.len` bytes.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            buf.ptr.as_ptr().cast(),
+            crate::num::usize_from(buf.len),
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `fd` is live, `name` is NUL-terminated, and `buf` is writable for `buf.len` bytes.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            buf.ptr.as_ptr().cast(),
+            crate::num::usize_from(buf.len),
+            0,
+            0,
+        )
+    };
+    if n < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    usize::try_from(n).map_err(|_| Error::new(ErrorKind::InvalidInput))
+}
+
+/// Sets extended attribute `name` on open `fd` to `value`.
+///
+/// # Safety
+///
+/// `value` must be exclusively owned and valid for `value.len` readable bytes.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+unsafe fn fsetxattr(
+    fd: BorrowedFd<'_>,
+    name: &CStr,
+    value: RawBuf,
+    flags: crate::op::XattrFlags,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    let raw_flags = xattr_flags_raw(flags);
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fd` is live, `name` is NUL-terminated, and `value` is readable for `value.len` bytes.
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            value.ptr.as_ptr().cast(),
+            crate::num::usize_from(value.len),
+            raw_flags,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `fd` is live, `name` is NUL-terminated, and `value` is readable for `value.len` bytes.
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            value.ptr.as_ptr().cast(),
+            crate::num::usize_from(value.len),
+            0,
+            raw_flags,
+        )
+    };
+    if rc < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Takes ownership of a descriptor an operation created, which a driver
@@ -2520,6 +2890,15 @@ pub(crate) fn perform_ready(
         | Request::Close { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::Truncate { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => return Err(Errno::INVAL),
     };
