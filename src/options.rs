@@ -50,16 +50,38 @@ pub enum CacheMode {
     Direct,
 }
 
+bitflags! {
+    /// Path resolution restrictions for [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt)
+    /// (Linux `openat2(2)` `RESOLVE_*` flags).
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct OpenResolve: u64 {
+        /// Refuse mount-point crossings (`RESOLVE_NO_XDEV`).
+        const NO_XDEV = 0x01;
+        /// Refuse magic links such as `/proc/<pid>/fd/*` (`RESOLVE_NO_MAGICLINKS`).
+        const NO_MAGICLINKS = 0x02;
+        /// Refuse all symlink traversal during resolution (`RESOLVE_NO_SYMLINKS`).
+        const NO_SYMLINKS = 0x04;
+        /// Confine resolution strictly beneath `dir` (`RESOLVE_BENEATH`).
+        const BENEATH = 0x08;
+        /// Treat `dir` as the root directory (`RESOLVE_IN_ROOT`).
+        const IN_ROOT = 0x10;
+    }
+}
+
 /// Typed options applied when opening a file via
 /// [`SyscallOp::OpenAt`](crate::op::SyscallOp::OpenAt).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpenSetup {
     /// Page-cache policy for the opened file descriptor.
     pub cache: CacheMode,
+    /// Path resolution restrictions (`openat2(2)` on Linux; non-empty sets
+    /// are rejected with [`ErrorKind::Unsupported`] on other platforms).
+    pub resolve: OpenResolve,
 }
 
 impl OpenSetup {
-    /// Default options: normal page-cache I/O ([`CacheMode::Cached`]).
+    /// Default options: normal page-cache I/O ([`CacheMode::Cached`]) and no
+    /// extra path resolution restrictions.
     #[must_use]
     pub const fn new() -> Self {
         Self::cached()
@@ -68,13 +90,20 @@ impl OpenSetup {
     /// Normal page-cache-backed open ([`CacheMode::Cached`]).
     #[must_use]
     pub const fn cached() -> Self {
-        Self { cache: CacheMode::Cached }
+        Self { cache: CacheMode::Cached, resolve: OpenResolve::empty() }
     }
 
     /// Direct, unbuffered open ([`CacheMode::Direct`]).
     #[must_use]
     pub const fn direct() -> Self {
-        Self { cache: CacheMode::Direct }
+        Self { cache: CacheMode::Direct, resolve: OpenResolve::empty() }
+    }
+
+    /// Adds path resolution restrictions (`openat2(2)` on Linux).
+    #[must_use]
+    pub const fn with_resolve(mut self, resolve: OpenResolve) -> Self {
+        self.resolve = resolve;
+        self
     }
 }
 

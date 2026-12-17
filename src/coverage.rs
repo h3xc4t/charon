@@ -118,10 +118,10 @@ impl Os {
 
 /// A set of operation kinds, one bit per [`SyscallOpKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct KindSet(u64);
+pub struct KindSet(u128);
 
 // Every kind needs its own bit.
-const _: () = assert!(SyscallOpKind::COUNT <= 64, "a kind needs a bit in a u64");
+const _: () = assert!(SyscallOpKind::COUNT <= 128, "a kind needs a bit in a u128");
 
 impl KindSet {
     /// No kinds.
@@ -130,7 +130,7 @@ impl KindSet {
     /// The set holding exactly `kinds`.
     #[must_use]
     pub const fn of(kinds: &[SyscallOpKind]) -> Self {
-        let mut bits = 0_u64;
+        let mut bits = 0_u128;
         let mut rest = kinds;
         while let [kind, tail @ ..] = rest {
             bits |= Self::bit(*kind);
@@ -155,9 +155,9 @@ impl KindSet {
         clippy::as_conversions,
         reason = "widening u8 -> u32 in a const fn, where `From` is unavailable"
     )]
-    const fn bit(kind: SyscallOpKind) -> u64 {
-        // `COUNT <= 64` (asserted above), so the shift is in range.
-        match 1_u64.checked_shl(kind.discriminant() as u32) {
+    const fn bit(kind: SyscallOpKind) -> u128 {
+        // `COUNT <= 128` (asserted above), so the shift is in range.
+        match 1_u128.checked_shl(kind.discriminant() as u32) {
             Some(bit) => bit,
             None => 0,
         }
@@ -235,6 +235,15 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::Close,
             K::Statx,
             K::MkdirAt,
+            K::Truncate,
+            K::SymlinkAt,
+            K::LinkAt,
+            K::FileAdvise,
+            K::SyncFileRange,
+            K::GetXattr,
+            K::SetXattr,
+            K::FGetXattr,
+            K::FSetXattr,
             K::UnlinkAt,
             K::RenameAt,
             K::Fallocate,
@@ -354,6 +363,7 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::OpenAt,
             K::RenameAt,
             K::Statx,
+            K::Truncate,
             K::UnlinkAt,
         ]));
     }
@@ -368,14 +378,31 @@ const fn lowered_pool(os: Os) -> KindSet {
         set = set.union(KindSet::of(&[K::MemAdvise]));
     }
     if matches!(os, Os::Linux) {
-        set = set.union(KindSet::of(&[K::Fallocate, K::CopyFileRange, K::MemMap, K::MemUnmap]));
+        set = set.union(KindSet::of(&[
+            K::Fallocate,
+            K::CopyFileRange,
+            K::MemMap,
+            K::MemUnmap,
+            K::FileAdvise,
+            K::SyncFileRange,
+            K::GetXattr,
+            K::SetXattr,
+            K::FGetXattr,
+            K::FSetXattr,
+        ]));
     }
     if matches!(os, Os::Apple) {
-        set = set.union(KindSet::of(&[K::Fallocate]));
+        set = set.union(KindSet::of(&[
+            K::Fallocate,
+            K::GetXattr,
+            K::SetXattr,
+            K::FGetXattr,
+            K::FSetXattr,
+        ]));
     }
-    // FreeBSD only: DragonFly has no `copy_file_range(2)` and declines it.
+    // FreeBSD/NetBSD: posix_fadvise; FreeBSD only: copy_file_range(2).
     if matches!(os, Os::Bsd) {
-        set = set.union(KindSet::of(&[K::CopyFileRange]));
+        set = set.union(KindSet::of(&[K::CopyFileRange, K::FileAdvise]));
     }
     if os.is_unix() {
         set = set.union(KindSet::of(&[
@@ -387,6 +414,9 @@ const fn lowered_pool(os: Os) -> KindSet {
             K::OpenAt,
             K::Close,
             K::MkdirAt,
+            K::Truncate,
+            K::SymlinkAt,
+            K::LinkAt,
             K::UnlinkAt,
             K::RenameAt,
             K::RawFcntl,

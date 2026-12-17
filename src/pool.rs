@@ -173,6 +173,37 @@ enum Work {
         len: core::num::NonZeroU64,
         mode: crate::op::Allocation,
     },
+    Truncate {
+        descriptor: HeldDescriptor,
+        len: u64,
+    },
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    FileAdvise {
+        descriptor: HeldDescriptor,
+        offset: u64,
+        len: u64,
+        advice: crate::op::FileAdvice,
+    },
+    #[cfg(target_os = "linux")]
+    SyncFileRange {
+        descriptor: HeldDescriptor,
+        offset: u64,
+        len: u64,
+        flags: crate::op::SyncRangeFlags,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    FGetXattr {
+        descriptor: HeldDescriptor,
+        name: RawPath,
+        buf: RawBuf,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    FSetXattr {
+        descriptor: HeldDescriptor,
+        name: RawPath,
+        value: RawBuf,
+        flags: crate::op::XattrFlags,
+    },
     /// Both are regular files, held for the job.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     CopyFileRange {
@@ -324,6 +355,33 @@ enum Work {
         from: RawPath,
         to_dir: HeldDescriptor,
         to: RawPath,
+    },
+    #[cfg(unix)]
+    SymlinkAt {
+        target: RawPath,
+        dir: Option<HeldDescriptor>,
+        link: RawPath,
+    },
+    #[cfg(unix)]
+    LinkAt {
+        old_dir: Option<HeldDescriptor>,
+        old_path: RawPath,
+        new_dir: Option<HeldDescriptor>,
+        new_path: RawPath,
+        symlinks: Symlinks,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    GetXattr {
+        path: RawPath,
+        name: RawPath,
+        buf: RawBuf,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    SetXattr {
+        path: RawPath,
+        name: RawPath,
+        value: RawBuf,
+        flags: crate::op::XattrFlags,
     },
     /// `getaddrinfo(3)`, which may wait without bound: queued only under
     /// `Quirks::DNS_MAY_BLOCK` (Q5). The host name and the buffer belong
@@ -504,6 +562,49 @@ impl Work {
                 let to = unsafe { to.as_c_str() };
                 sys::os::rename_at(from_dir.borrow(), from, to_dir.borrow(), to).map(|()| 0)
             }
+            #[cfg(unix)]
+            Self::SymlinkAt { target, ref dir, link } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let target = unsafe { target.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let link = unsafe { link.as_c_str() };
+                sys::os::symlink_at(target, borrow(dir.as_ref()), link).map(|()| 0)
+            }
+            #[cfg(unix)]
+            Self::LinkAt { ref old_dir, old_path, ref new_dir, new_path, symlinks } => {
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let old_path = unsafe { old_path.as_c_str() };
+                // SAFETY: the engine holds both paths until this job reports its result.
+                let new_path = unsafe { new_path.as_c_str() };
+                sys::os::link_at(
+                    borrow(old_dir.as_ref()),
+                    old_path,
+                    borrow(new_dir.as_ref()),
+                    new_path,
+                    symlinks,
+                )
+                .map(|()| 0)
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::GetXattr { path, name, buf } => {
+                // SAFETY: the engine holds `path` until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                // SAFETY: the engine holds `name` until this job reports its result.
+                let name = unsafe { name.as_c_str() };
+                // SAFETY: the engine holds `buf` exclusively until this job reports its result.
+                let n = unsafe { sys::os::getxattr(path, name, buf)? };
+                Ok(u32::try_from(n).unwrap_or(u32::MAX))
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::SetXattr { path, name, value, flags } => {
+                // SAFETY: the engine holds `path` until this job reports its result.
+                let path = unsafe { path.as_c_str() };
+                // SAFETY: the engine holds `name` until this job reports its result.
+                let name = unsafe { name.as_c_str() };
+                // SAFETY: the engine holds `value` exclusively until this job reports its result.
+                unsafe { sys::os::setxattr(path, name, value, flags)? };
+                Ok(0)
+            }
             #[cfg(any(target_os = "linux", kqueue))]
             Self::ResolveDns { host, port, family, out } => {
                 // SAFETY: as for `OpenAt`.
@@ -521,7 +622,14 @@ impl Work {
             | Self::WriteDirect { .. }
             | Self::ReadvDirect { .. }
             | Self::WritevDirect { .. }
-            | Self::FsSync { .. } => self.run_on_descriptor(local),
+            | Self::FsSync { .. }
+            | Self::Truncate { .. } => self.run_on_descriptor(local),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::FileAdvise { .. } => self.run_on_descriptor(local),
+            #[cfg(target_os = "linux")]
+            Self::SyncFileRange { .. } => self.run_on_descriptor(local),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::FGetXattr { .. } | Self::FSetXattr { .. } => self.run_on_descriptor(local),
             #[cfg(any(
                 target_os = "linux",
                 target_vendor = "apple",
@@ -538,6 +646,10 @@ impl Work {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per pool work kind: exhaustive match (AGENTS.md §3)"
+    )]
     fn run_on_descriptor(&self, local: &sys::os::Local) -> Result<u32, Error> {
         let invalid = || Error::new(ErrorKind::InvalidInput);
         let (descriptor, request) = match *self {
@@ -572,6 +684,27 @@ impl Work {
             Self::FsSync { ref descriptor, data_only } => {
                 (descriptor, Request::FsSync { target: target(descriptor), data_only })
             }
+            Self::Truncate { ref descriptor, len } => {
+                (descriptor, Request::Truncate { target: target(descriptor), len })
+            }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Self::FileAdvise { ref descriptor, offset, len, advice } => (
+                descriptor,
+                Request::FileAdvise { target: target(descriptor), offset, len, advice },
+            ),
+            #[cfg(target_os = "linux")]
+            Self::SyncFileRange { ref descriptor, offset, len, flags } => (
+                descriptor,
+                Request::SyncFileRange { target: target(descriptor), offset, len, flags },
+            ),
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::FGetXattr { ref descriptor, name, buf } => {
+                (descriptor, Request::FGetXattr { target: target(descriptor), name, buf })
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::FSetXattr { ref descriptor, name, value, flags } => {
+                (descriptor, Request::FSetXattr { target: target(descriptor), name, value, flags })
+            }
             #[cfg(any(
                 target_os = "linux",
                 target_vendor = "apple",
@@ -603,9 +736,11 @@ impl Work {
                 return Err(invalid());
             }
             #[cfg(unix)]
-            Self::Socket { .. } => {
+            Self::Socket { .. } | Self::SymlinkAt { .. } | Self::LinkAt { .. } => {
                 return Err(invalid());
             }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Self::GetXattr { .. } | Self::SetXattr { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue, windows))]
             Self::Statx { .. } => return Err(invalid()),
             #[cfg(any(target_os = "linux", kqueue))]
@@ -719,6 +854,10 @@ fn decommit_granules(range: sys::RawRange) -> (Result<u32, Error>, Moved) {
 /// a peer, so any descriptor will do: `None` if the pool does not run it
 /// here, or the error from taking the references it needs.
 #[cfg(unix)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per request kind: exhaustive match (AGENTS.md §7)"
+)]
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
     let work = match *request {
         #[cfg(any(unix, windows))]
@@ -754,6 +893,28 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
                 Ok(Work::RenameAt { from_dir, from, to_dir: persist(to_dir)?, to })
             })
         }
+        Request::SymlinkAt { target, dir, link } => {
+            persist(dir).map(|dir| Work::SymlinkAt { target, dir, link })
+        }
+        Request::LinkAt { old_dir, old_path, new_dir, new_path, symlinks } => {
+            persist(old_dir).and_then(|old_dir| {
+                Ok(Work::LinkAt {
+                    old_dir,
+                    old_path,
+                    new_dir: persist(new_dir)?,
+                    new_path,
+                    symlinks,
+                })
+            })
+        }
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        Request::GetXattr { path, name, buf } => Ok(Work::GetXattr { path, name, buf }),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        Request::SetXattr { path, name, value, flags } => {
+            Ok(Work::SetXattr { path, name, value, flags })
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        Request::GetXattr { .. } | Request::SetXattr { .. } => return None,
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => return None,
         #[cfg(feature = "crypto")]
@@ -787,6 +948,11 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::RawIoctl { .. }
         | Request::RawUringCmd { .. }
         | Request::Fallocate { .. }
+        | Request::Truncate { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
@@ -1288,6 +1454,8 @@ impl Driver for Pool {
             && (kind != SyscallOpKind::MemMap || self.maps())
             // `Os::Bsd` lists FreeBSD's; the other BSDs have no such call.
             && (kind != SyscallOpKind::CopyFileRange
+                || cfg!(any(target_os = "linux", target_os = "freebsd")))
+            && (kind != SyscallOpKind::FileAdvise
                 || cfg!(any(target_os = "linux", target_os = "freebsd"))))
             || (kind == SyscallOpKind::Fallocate && self.reserves_file_space())
             || (kind == SyscallOpKind::ResolveDns && self.resolves())
@@ -1328,7 +1496,21 @@ impl Driver for Pool {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             // No position involved.
-            Request::FsSync { target, .. } => (target, Some(0)),
+            Request::FsSync { target, .. } | Request::Truncate { target, .. } => (target, Some(0)),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::FileAdvise { target, .. } => (target, Some(0)),
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            Request::FileAdvise { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::SyncFileRange { target, .. } => (target, Some(0)),
+            #[cfg(not(target_os = "linux"))]
+            Request::SyncFileRange { .. } => return Start::Declined,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Request::FGetXattr { target, .. } | Request::FSetXattr { target, .. } => {
+                (target, Some(0))
+            }
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             Request::MemMap { .. } if !self.maps() => return Start::Declined,
             Request::MemMap { .. } => return self.offer(cookie, map_work(request)),
             #[cfg(target_os = "freebsd")]
@@ -1422,6 +1604,10 @@ impl Driver for Pool {
             | Request::Close { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue))]
@@ -1486,6 +1672,27 @@ impl Driver for Pool {
             #[cfg(not(unix))]
             Request::Readv { .. } | Request::Writev { .. } => return Start::Declined,
             Request::FsSync { data_only, .. } => Work::FsSync { descriptor, data_only },
+            Request::Truncate { len, .. } => Work::Truncate { descriptor, len },
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Request::FileAdvise { offset, len, advice, .. } => {
+                Work::FileAdvise { descriptor, offset, len, advice }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            Request::FileAdvise { .. } => return Start::Declined,
+            #[cfg(target_os = "linux")]
+            Request::SyncFileRange { offset, len, flags, .. } => {
+                Work::SyncFileRange { descriptor, offset, len, flags }
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::SyncFileRange { .. } => return Start::Declined,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Request::FGetXattr { name, buf, .. } => Work::FGetXattr { descriptor, name, buf },
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            Request::FSetXattr { name, value, flags, .. } => {
+                Work::FSetXattr { descriptor, name, value, flags }
+            }
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            Request::FGetXattr { .. } | Request::FSetXattr { .. } => return Start::Declined,
             #[cfg(any(
                 target_os = "linux",
                 target_vendor = "apple",
@@ -1543,6 +1750,10 @@ impl Driver for Pool {
             | Request::Close { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {
                 return Start::Declined;

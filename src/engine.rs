@@ -444,6 +444,35 @@ enum Held<S: KernelSource, P: Phase> {
         from: KernelPath,
         to: KernelPath,
     },
+    Truncate,
+    SymlinkAt {
+        target: KernelPath,
+        link: KernelPath,
+    },
+    LinkAt {
+        old_path: KernelPath,
+        new_path: KernelPath,
+    },
+    FileAdvise,
+    SyncFileRange,
+    GetXattr {
+        path: KernelPath,
+        name: KernelPath,
+        buf: IoBuf<S, InFlight<P>>,
+    },
+    SetXattr {
+        path: KernelPath,
+        name: KernelPath,
+        value: IoBuf<S, InFlight<P>>,
+    },
+    FGetXattr {
+        name: KernelPath,
+        buf: IoBuf<S, InFlight<P>>,
+    },
+    FSetXattr {
+        name: KernelPath,
+        value: IoBuf<S, InFlight<P>>,
+    },
     FsSync,
     RawFcntl,
     #[cfg(all(windows, charon_hazmat))]
@@ -532,6 +561,10 @@ enum Held<S: KernelSource, P: Phase> {
 
 impl<S: KernelSource> Held<S, Running> {
     /// Moves an accepted operation's buffer into its in-flight state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     fn submit(op: SyscallOp<'_, '_, S>) -> Self {
         match op {
             SyscallOp::Read { buf, .. } => Self::Read(buf.submit()),
@@ -588,6 +621,21 @@ impl<S: KernelSource> Held<S, Running> {
             SyscallOp::MkdirAt { path, .. } => Self::MkdirAt(path),
             SyscallOp::UnlinkAt { path, .. } => Self::UnlinkAt(path),
             SyscallOp::RenameAt { from, to, .. } => Self::RenameAt { from, to },
+            SyscallOp::Truncate { .. } => Self::Truncate,
+            SyscallOp::SymlinkAt { target, link, .. } => Self::SymlinkAt { target, link },
+            SyscallOp::LinkAt { old_path, new_path, .. } => Self::LinkAt { old_path, new_path },
+            SyscallOp::FileAdvise { .. } => Self::FileAdvise,
+            SyscallOp::SyncFileRange { .. } => Self::SyncFileRange,
+            SyscallOp::GetXattr { path, name, buf } => {
+                Self::GetXattr { path, name, buf: buf.submit() }
+            }
+            SyscallOp::SetXattr { path, name, value, .. } => {
+                Self::SetXattr { path, name, value: value.submit() }
+            }
+            SyscallOp::FGetXattr { name, buf, .. } => Self::FGetXattr { name, buf: buf.submit() },
+            SyscallOp::FSetXattr { name, value, .. } => {
+                Self::FSetXattr { name, value: value.submit() }
+            }
             SyscallOp::FsSync { .. } => Self::FsSync,
             SyscallOp::RawFcntl { .. } => Self::RawFcntl,
             #[cfg(all(windows, charon_hazmat))]
@@ -693,6 +741,15 @@ impl<S: KernelSource> Held<S, Running> {
             | SyscallOp::MkdirAt { .. }
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
+            | SyscallOp::Truncate { .. }
+            | SyscallOp::SymlinkAt { .. }
+            | SyscallOp::LinkAt { .. }
+            | SyscallOp::FileAdvise { .. }
+            | SyscallOp::SyncFileRange { .. }
+            | SyscallOp::GetXattr { .. }
+            | SyscallOp::SetXattr { .. }
+            | SyscallOp::FGetXattr { .. }
+            | SyscallOp::FSetXattr { .. }
             | SyscallOp::FsSync { .. }
             | SyscallOp::RawFcntl { .. }
             | SyscallOp::RawIoctl { .. }
@@ -714,6 +771,10 @@ impl<S: KernelSource> Held<S, Running> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per held operation kind: exhaustive match (AGENTS.md §3)"
+    )]
     fn cancel(self) -> Held<S, Canceling> {
         match self {
             Self::Read(buf) => Held::Read(buf.cancel()),
@@ -759,6 +820,17 @@ impl<S: KernelSource> Held<S, Running> {
             Self::MkdirAt(path) => Held::MkdirAt(path),
             Self::UnlinkAt(path) => Held::UnlinkAt(path),
             Self::RenameAt { from, to } => Held::RenameAt { from, to },
+            Self::Truncate => Held::Truncate,
+            Self::SymlinkAt { target, link } => Held::SymlinkAt { target, link },
+            Self::LinkAt { old_path, new_path } => Held::LinkAt { old_path, new_path },
+            Self::FileAdvise => Held::FileAdvise,
+            Self::SyncFileRange => Held::SyncFileRange,
+            Self::GetXattr { path, name, buf } => Held::GetXattr { path, name, buf: buf.cancel() },
+            Self::SetXattr { path, name, value } => {
+                Held::SetXattr { path, name, value: value.cancel() }
+            }
+            Self::FGetXattr { name, buf } => Held::FGetXattr { name, buf: buf.cancel() },
+            Self::FSetXattr { name, value } => Held::FSetXattr { name, value: value.cancel() },
             Self::FsSync => Held::FsSync,
             Self::RawFcntl => Held::RawFcntl,
             #[cfg(all(windows, charon_hazmat))]
@@ -863,6 +935,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
+            | Self::Truncate
+            | Self::SymlinkAt { .. }
+            | Self::LinkAt { .. }
+            | Self::FileAdvise
+            | Self::SyncFileRange
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
+            | Self::FGetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
@@ -925,6 +1006,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MkdirAt(_) => SyscallOpKind::MkdirAt,
             Self::UnlinkAt(_) => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
+            Self::Truncate => SyscallOpKind::Truncate,
+            Self::SymlinkAt { .. } => SyscallOpKind::SymlinkAt,
+            Self::LinkAt { .. } => SyscallOpKind::LinkAt,
+            Self::FileAdvise => SyscallOpKind::FileAdvise,
+            Self::SyncFileRange => SyscallOpKind::SyncFileRange,
+            Self::GetXattr { .. } => SyscallOpKind::GetXattr,
+            Self::SetXattr { .. } => SyscallOpKind::SetXattr,
+            Self::FGetXattr { .. } => SyscallOpKind::FGetXattr,
+            Self::FSetXattr { .. } => SyscallOpKind::FSetXattr,
             Self::FsSync => SyscallOpKind::FsSync,
             Self::RawFcntl => SyscallOpKind::RawFcntl,
             #[cfg(all(windows, charon_hazmat))]
@@ -1005,6 +1095,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
+            | Self::Truncate
+            | Self::SymlinkAt { .. }
+            | Self::LinkAt { .. }
+            | Self::FileAdvise
+            | Self::SyncFileRange
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
+            | Self::FGetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
@@ -1093,6 +1192,11 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
+            | Self::SymlinkAt { .. }
+            | Self::LinkAt { .. }
+            | Self::FileAdvise
+            | Self::GetXattr { .. }
+            | Self::FGetXattr { .. }
             | Self::Splice
             | Self::Tee
             | Self::Timeout
@@ -1118,6 +1222,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             // A failed unmap could not reserve its granules again.
             | Self::MemUnmap(_)
             | Self::FsSync
+            | Self::Truncate
+            | Self::SyncFileRange
+            | Self::SetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::RawFcntl
             | Self::RawIoctl
             | Self::RawUringCmd(_)
@@ -1189,6 +1297,15 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             | Self::MkdirAt(_)
             | Self::UnlinkAt(_)
             | Self::RenameAt { .. }
+            | Self::Truncate
+            | Self::SymlinkAt { .. }
+            | Self::LinkAt { .. }
+            | Self::FileAdvise
+            | Self::SyncFileRange
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
+            | Self::FGetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::FsSync
             | Self::RawFcntl
             | Self::RawIoctl
@@ -1338,6 +1455,33 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             Self::MkdirAt(path) => Done::MkdirAt(path),
             Self::UnlinkAt(path) => Done::UnlinkAt(path),
             Self::RenameAt { from, to } => Done::RenameAt { from, to },
+            Self::Truncate => Done::Truncate,
+            Self::SymlinkAt { target, link } => Done::SymlinkAt { target, link },
+            Self::LinkAt { old_path, new_path } => Done::LinkAt { old_path, new_path },
+            Self::FileAdvise => Done::FileAdvise,
+            Self::SyncFileRange => Done::SyncFileRange,
+            Self::GetXattr { path, name, buf } => Done::GetXattr {
+                path,
+                name,
+                // SAFETY: forwarded from the caller; the backend wrote at most `transferred` bytes.
+                buf: unsafe { buf.complete_with_len(usize_from(transferred)) },
+            },
+            Self::SetXattr { path, name, value } => Done::SetXattr {
+                path,
+                name,
+                // SAFETY: forwarded from the caller.
+                value: unsafe { value.complete() },
+            },
+            Self::FGetXattr { name, buf } => Done::FGetXattr {
+                name,
+                // SAFETY: forwarded from the caller; the backend wrote at most `transferred` bytes.
+                buf: unsafe { buf.complete_with_len(usize_from(transferred)) },
+            },
+            Self::FSetXattr { name, value } => Done::FSetXattr {
+                name,
+                // SAFETY: forwarded from the caller.
+                value: unsafe { value.complete() },
+            },
             Self::FsSync => Done::FsSync,
             Self::RawFcntl => Done::RawFcntl,
             #[cfg(all(windows, charon_hazmat))]
@@ -1771,6 +1915,15 @@ impl Expect {
             | Request::MkdirAt { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
+            | Request::Truncate { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::FileAdvise { .. }
+            | Request::SyncFileRange { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
+            | Request::FGetXattr { .. }
+            | Request::FSetXattr { .. }
             | Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
@@ -2178,6 +2331,10 @@ fn unstarted<S: KernelSource>(op: PlannedOp<'_, S>) -> Done<S> {
 /// What a standalone graph node that never started hands back: everything it
 /// was given, a receiving buffer with nothing received, a descriptor to close
 /// still open, and nothing created or decoded.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per operation kind: exhaustive match (AGENTS.md §3)"
+)]
 fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
     match op {
         SyscallOp::Read { buf, .. } => Done::Read(buf.unread()),
@@ -2233,6 +2390,17 @@ fn unstarted_syscall<S: KernelSource>(op: SyscallOp<'_, '_, S>) -> Done<S> {
         SyscallOp::MkdirAt { path, .. } => Done::MkdirAt(path),
         SyscallOp::UnlinkAt { path, .. } => Done::UnlinkAt(path),
         SyscallOp::RenameAt { from, to, .. } => Done::RenameAt { from, to },
+        SyscallOp::Truncate { .. } => Done::Truncate,
+        SyscallOp::SymlinkAt { target, link, .. } => Done::SymlinkAt { target, link },
+        SyscallOp::LinkAt { old_path, new_path, .. } => Done::LinkAt { old_path, new_path },
+        SyscallOp::FileAdvise { .. } => Done::FileAdvise,
+        SyscallOp::SyncFileRange { .. } => Done::SyncFileRange,
+        SyscallOp::GetXattr { path, name, buf } => Done::GetXattr { path, name, buf: buf.unread() },
+        SyscallOp::SetXattr { path, name, value, .. } => {
+            Done::SetXattr { path, name, value: value.unsent() }
+        }
+        SyscallOp::FGetXattr { name, buf, .. } => Done::FGetXattr { name, buf: buf.unread() },
+        SyscallOp::FSetXattr { name, value, .. } => Done::FSetXattr { name, value: value.unsent() },
         SyscallOp::FsSync { .. } => Done::FsSync,
         SyscallOp::RawFcntl { .. } => Done::RawFcntl,
         #[cfg(all(windows, charon_hazmat))]
@@ -7731,6 +7899,15 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             | Done::MkdirAt(_)
             | Done::UnlinkAt(_)
             | Done::RenameAt { .. }
+            | Done::Truncate
+            | Done::SymlinkAt { .. }
+            | Done::LinkAt { .. }
+            | Done::FileAdvise
+            | Done::SyncFileRange
+            | Done::GetXattr { .. }
+            | Done::SetXattr { .. }
+            | Done::FGetXattr { .. }
+            | Done::FSetXattr { .. }
             | Done::FsSync
             | Done::RawFcntl
             | Done::RawIoctl
@@ -8448,6 +8625,11 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::Shutdown { target, .. }
         | Request::WatchVnode { target, .. }
         | Request::FsSync { target, .. }
+        | Request::Truncate { target, .. }
+        | Request::FileAdvise { target, .. }
+        | Request::SyncFileRange { target, .. }
+        | Request::FGetXattr { target, .. }
+        | Request::FSetXattr { target, .. }
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
         | Request::RawUringCmd { target, .. }
@@ -8465,6 +8647,10 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::MkdirAt { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
         | Request::MemAdvise { .. }
         | Request::MemCopy { .. }
         | Request::Vm { .. } | Request::MemMap { .. }
@@ -8680,6 +8866,60 @@ fn describe<'a, S: KernelSource>(
         SyscallOp::FsSync { target, data_only } => {
             Request::FsSync { target: resolve(files, target)?, data_only }
         }
+        SyscallOp::Truncate { target, len } => {
+            if i64::try_from(len).is_err() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::Truncate { target: resolve(files, target)?, len }
+        }
+        SyscallOp::SymlinkAt { ref target, dir, ref link } => Request::SymlinkAt {
+            target: RawPath::new(target),
+            dir: resolve_dir(files, dir)?,
+            link: RawPath::new(link),
+        },
+        SyscallOp::LinkAt { old_dir, ref old_path, new_dir, ref new_path, symlinks } => {
+            Request::LinkAt {
+                old_dir: resolve_dir(files, old_dir)?,
+                old_path: RawPath::new(old_path),
+                new_dir: resolve_dir(files, new_dir)?,
+                new_path: RawPath::new(new_path),
+                symlinks,
+            }
+        }
+        SyscallOp::FileAdvise { target, offset, len, advice } => {
+            if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::FileAdvise { target: resolve(files, target)?, offset, len, advice }
+        }
+        SyscallOp::SyncFileRange { target, offset, len, flags } => {
+            if i64::try_from(offset).is_err() || i64::try_from(len).is_err() {
+                return Err(Error::new(ErrorKind::InvalidInput));
+            }
+            Request::SyncFileRange { target: resolve(files, target)?, offset, len, flags }
+        }
+        SyscallOp::GetXattr { ref path, ref name, ref buf } => Request::GetXattr {
+            path: RawPath::new(path),
+            name: RawPath::new(name),
+            buf: raw(buf, Flow::In)?,
+        },
+        SyscallOp::SetXattr { ref path, ref name, ref value, flags } => Request::SetXattr {
+            path: RawPath::new(path),
+            name: RawPath::new(name),
+            value: raw(value, Flow::Out)?,
+            flags,
+        },
+        SyscallOp::FGetXattr { target, ref name, ref buf } => Request::FGetXattr {
+            target: resolve(files, target)?,
+            name: RawPath::new(name),
+            buf: raw(buf, Flow::In)?,
+        },
+        SyscallOp::FSetXattr { target, ref name, ref value, flags } => Request::FSetXattr {
+            target: resolve(files, target)?,
+            name: RawPath::new(name),
+            value: raw(value, Flow::Out)?,
+            flags,
+        },
         SyscallOp::RawFcntl { target, ref call } => {
             let call = call.0;
             let may_block =
@@ -9846,6 +10086,15 @@ fn extract_vectored_member<'e, S: KernelSource>(
             | SyscallOp::MkdirAt { .. }
             | SyscallOp::UnlinkAt { .. }
             | SyscallOp::RenameAt { .. }
+            | SyscallOp::Truncate { .. }
+            | SyscallOp::SymlinkAt { .. }
+            | SyscallOp::LinkAt { .. }
+            | SyscallOp::FileAdvise { .. }
+            | SyscallOp::SyncFileRange { .. }
+            | SyscallOp::GetXattr { .. }
+            | SyscallOp::SetXattr { .. }
+            | SyscallOp::FGetXattr { .. }
+            | SyscallOp::FSetXattr { .. }
             | SyscallOp::FsSync { .. }
             | SyscallOp::RawFcntl { .. }
             | SyscallOp::RawIoctl { .. }
@@ -10845,6 +11094,10 @@ const fn open_at<'a>(
 ) -> Result<Request<'a>, Error> {
     if disposition.truncates() && matches!(access, FileAccess::Read) {
         return Err(Error::new(ErrorKind::InvalidInput));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !setup.resolve.is_empty() {
+        return Err(Error::new(ErrorKind::Unsupported));
     }
     Ok(Request::OpenAt { dir, path: RawPath::new(path), access, disposition, setup })
 }

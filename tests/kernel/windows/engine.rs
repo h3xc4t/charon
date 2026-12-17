@@ -1767,20 +1767,8 @@ fn graph_descriptor_returns_read_buffer_when_windows_open_is_unsupported() {
             Ok::<_, Error>(())
         })
         .expect("graph");
-        let tickets = engine.submit_graph(graph).expect("submit graph");
-        let opened = only(engine);
-        assert_eq!(opened.cookie, tickets[0].cookie());
-        assert_eq!(
-            opened.outcome,
-            TerminalOutcome::Failed {
-                error: Error::new(ErrorKind::Unsupported),
-                effect: FailureEffect::NoEffect,
-            }
-        );
-        let read = only(engine);
-        assert_eq!(read.cookie, tickets[1].cookie());
-        assert_eq!(read.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
-        core::assert_matches!(read.done, Done::Read(buf) if buf.capacity() == 4 && buf.is_empty());
+        let rejected = engine.submit_graph(graph).expect_err("unanchored Windows OpenAt rejected");
+        assert_eq!(rejected.error.kind(), ErrorKind::Unsupported);
         assert!(engine.graphs.is_empty());
     });
 }
@@ -2111,6 +2099,22 @@ fn windows_open_stat_unlink_rename_and_fallocate_routes() {
                 mode: Allocation::Reserve,
             })
             .expect("submit Reserve");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 64);
+
+        // Truncate resizes the file via FileEndOfFileInfo.
+        let ticket = engine
+            .submit(SyscallOp::Truncate { target: reg.id().into(), len: 32 })
+            .expect("submit Truncate");
+        let done = only(engine);
+        assert_eq!(done.cookie, ticket.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(std::fs::metadata(dir_a_path.join("alpha.bin")).expect("meta").len(), 32);
+        let ticket = engine
+            .submit(SyscallOp::Truncate { target: reg.id().into(), len: 64 })
+            .expect("submit Truncate restore");
         let done = only(engine);
         assert_eq!(done.cookie, ticket.cookie());
         assert_eq!(done.outcome, TerminalOutcome::Completed(0));

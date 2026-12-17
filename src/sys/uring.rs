@@ -686,6 +686,8 @@ pub(crate) struct Driver<'env> {
     /// so it cannot live on the stack. Only shared references are taken;
     /// the kernel writes nothing back.
     timespecs: Box<[UnsafeCell<KernelTimespec>]>,
+    /// One `open_how` per engine slot for `IORING_OP_OPENAT2`.
+    open_hows: Box<[UnsafeCell<super::unix::OpenHow>]>,
     /// One native address per slot. Connect and sends read it. Message
     /// receives write it and leave it live through the terminal CQE.
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
@@ -774,6 +776,7 @@ impl<'env> Driver<'env> {
             wake_epoll: None,
             wake_armed: false,
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
+            open_hows: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
             iovecs: (0..capacity)
                 .map(|_| {
@@ -1123,12 +1126,89 @@ impl<'env> Driver<'env> {
                     std::net::Shutdown::Both => 2,
                 };
             }
+            Request::OpenAt { dir, path, access, disposition, setup }
+                if !setup.resolve.is_empty() =>
+            {
+                if !self.opcode_supported(IoringOp::Openat2) {
+                    return Err(Start::Declined);
+                }
+                let Some(cell) = self.open_hows.get(usize_from(cookie.slot().value())) else {
+                    return Err(Start::Declined);
+                };
+                // SAFETY: slot is exclusive to this in-flight operation.
+                unsafe {
+                    cell.get().write(super::unix::open_how(access, disposition, setup));
+                }
+                sqe.opcode = IoringOp::Openat2;
+                let mut d: Dirs = [None, None];
+                sqe.fd = dirfd(hold(&mut d[0], dir)?);
+                set_path(&mut sqe, path);
+                sqe.len.len = u32::try_from(size_of::<super::unix::OpenHow>())
+                    .map_err(|_| Start::Declined)?;
+                sqe.off_or_addr2.addr2 = io_uring_ptr::new(cell.get().cast());
+                dirs = d;
+            }
             Request::OpenAt { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => {
                 dirs = set_path_op(&mut sqe, request)?;
+            }
+            Request::Truncate { target, len } => {
+                sqe.opcode = IoringOp::Ftruncate;
+                set_target(&mut sqe, target);
+                sqe.off_or_addr2.off = len;
+            }
+            Request::FileAdvise { target, offset, len, advice } => {
+                let Ok(len32) = u32::try_from(len) else {
+                    return Err(Start::Declined);
+                };
+                sqe.opcode = IoringOp::Fadvise;
+                set_target(&mut sqe, target);
+                sqe.off_or_addr2.off = offset;
+                sqe.len.len = len32;
+                sqe.op_flags.fadvise_advice = match advice {
+                    crate::op::FileAdvice::Normal => rustix::fs::Advice::Normal,
+                    crate::op::FileAdvice::Random => rustix::fs::Advice::Random,
+                    crate::op::FileAdvice::Sequential => rustix::fs::Advice::Sequential,
+                    crate::op::FileAdvice::WillNeed => rustix::fs::Advice::WillNeed,
+                    crate::op::FileAdvice::DontNeed => rustix::fs::Advice::DontNeed,
+                    crate::op::FileAdvice::NoReuse => rustix::fs::Advice::NoReuse,
+                };
+            }
+            Request::SyncFileRange { target, offset, len, flags } => {
+                let Ok(len32) = u32::try_from(len) else {
+                    return Err(Start::Declined);
+                };
+                sqe.opcode = IoringOp::SyncFileRange;
+                set_target(&mut sqe, target);
+                sqe.off_or_addr2.off = offset;
+                sqe.len.len = len32;
+                sqe.op_flags.sync_range_flags = flags.bits();
+            }
+            Request::FGetXattr { target, name, buf } => {
+                sqe.opcode = IoringOp::Fgetxattr;
+                set_target(&mut sqe, target);
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(name.as_ptr().cast_mut().cast());
+                sqe.off_or_addr2.addr2 = io_uring_ptr::new(buf.ptr.as_ptr().cast());
+                sqe.len.len = buf.len;
+            }
+            Request::FSetXattr { target, name, value, flags } => {
+                sqe.opcode = IoringOp::Fsetxattr;
+                set_target(&mut sqe, target);
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(name.as_ptr().cast_mut().cast());
+                sqe.off_or_addr2.addr2 = io_uring_ptr::new(value.ptr.as_ptr().cast());
+                sqe.len.len = value.len;
+                sqe.op_flags.xattr_flags = match flags {
+                    crate::op::XattrFlags::ReplaceOrCreate => rustix::fs::XattrFlags::empty(),
+                    crate::op::XattrFlags::Create => rustix::fs::XattrFlags::CREATE,
+                    crate::op::XattrFlags::Replace => rustix::fs::XattrFlags::REPLACE,
+                };
             }
             Request::Close { descriptor } => {
                 // By number: the engine owns the descriptor, never as a
@@ -2067,6 +2147,15 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         Request::Shutdown { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::Truncate { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
@@ -2119,6 +2208,15 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::Close => Some(IoringOp::Close),
         K::Statx => Some(IoringOp::Statx),
         K::MkdirAt => Some(IoringOp::Mkdirat),
+        K::Truncate => Some(IoringOp::Ftruncate),
+        K::SymlinkAt => Some(IoringOp::Symlinkat),
+        K::LinkAt => Some(IoringOp::Linkat),
+        K::FileAdvise => Some(IoringOp::Fadvise),
+        K::SyncFileRange => Some(IoringOp::SyncFileRange),
+        K::GetXattr => Some(IoringOp::Getxattr),
+        K::SetXattr => Some(IoringOp::Setxattr),
+        K::FGetXattr => Some(IoringOp::Fgetxattr),
+        K::FSetXattr => Some(IoringOp::Fsetxattr),
         K::UnlinkAt => Some(IoringOp::Unlinkat),
         K::RenameAt => Some(IoringOp::Renameat),
         K::Fallocate => Some(IoringOp::Fallocate),
@@ -2179,6 +2277,10 @@ fn set_signal_read(sqe: &mut io_uring_sqe, target: Target<'_>, out: RawBuf) {
 
 /// Fills the entry for a path operation, and returns the directories it
 /// names.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per path/xattr request kind: exhaustive match (AGENTS.md §3)"
+)]
 fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, Start> {
     let mut dirs: Dirs = [None, None];
     let [first, second] = &mut dirs;
@@ -2224,6 +2326,44 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
             sqe.off_or_addr2.addr2 = io_uring_ptr::new(to.as_ptr().cast_mut().cast());
             // `rename_flags` stays empty: replace, as `rename(2)` does.
         }
+        Request::SymlinkAt { target, dir, link } => {
+            sqe.opcode = IoringOp::Symlinkat;
+            sqe.fd = dirfd(hold(first, dir)?);
+            set_path(sqe, target);
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(link.as_ptr().cast_mut().cast());
+        }
+        Request::LinkAt { old_dir, old_path, new_dir, new_path, symlinks } => {
+            sqe.opcode = IoringOp::Linkat;
+            sqe.fd = dirfd(hold(first, old_dir)?);
+            set_path(sqe, old_path);
+            sqe.len.len = dirfd(hold(second, new_dir)?).cast_unsigned();
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(new_path.as_ptr().cast_mut().cast());
+            sqe.op_flags.hardlink_flags = match symlinks {
+                crate::op::Symlinks::Follow => rustix::fs::AtFlags::SYMLINK_FOLLOW,
+                crate::op::Symlinks::DoNotFollow => rustix::fs::AtFlags::empty(),
+            };
+        }
+        Request::GetXattr { path, name, buf } => {
+            sqe.opcode = IoringOp::Getxattr;
+            sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(name.as_ptr().cast_mut().cast());
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(buf.ptr.as_ptr().cast());
+            sqe.addr3_or_cmd.addr3.addr3 =
+                u64::try_from(path.as_ptr().addr()).map_err(|_| Start::Declined)?;
+            sqe.len.len = buf.len;
+        }
+        Request::SetXattr { path, name, value, flags } => {
+            sqe.opcode = IoringOp::Setxattr;
+            sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(name.as_ptr().cast_mut().cast());
+            sqe.off_or_addr2.addr2 = io_uring_ptr::new(value.ptr.as_ptr().cast());
+            sqe.addr3_or_cmd.addr3.addr3 =
+                u64::try_from(path.as_ptr().addr()).map_err(|_| Start::Declined)?;
+            sqe.len.len = value.len;
+            sqe.op_flags.xattr_flags = match flags {
+                crate::op::XattrFlags::ReplaceOrCreate => rustix::fs::XattrFlags::empty(),
+                crate::op::XattrFlags::Create => rustix::fs::XattrFlags::CREATE,
+                crate::op::XattrFlags::Replace => rustix::fs::XattrFlags::REPLACE,
+            };
+        }
         #[cfg(feature = "crypto")]
         Request::Crypto(_) => return Err(Start::Declined),
         Request::Read { .. }
@@ -2255,6 +2395,11 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Shutdown { .. }
         | Request::Close { .. }
         | Request::FsSync { .. }
+        | Request::Truncate { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::RawFcntl { .. }
         | Request::RawIoctl { .. }
         | Request::RawUringCmd { .. }
@@ -2344,6 +2489,15 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Close { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::Truncate { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. }
         | Request::FsSync { .. }
