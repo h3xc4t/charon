@@ -1206,9 +1206,15 @@ impl Driver for Pool {
             Request::Read { target, offset, .. } | Request::Write { target, offset, .. } => {
                 (target, offset)
             }
+            #[cfg(target_os = "solaris")]
+            Request::Readv { offset: Some(_), .. }
+            | Request::Writev { offset: Some(_), .. }
+            | Request::ReadvDirect { .. }
+            | Request::WritevDirect { .. } => return Start::Declined,
             Request::ReadDirect { target, offset, .. }
-            | Request::WriteDirect { target, offset, .. }
-            | Request::ReadvDirect { target, offset, .. }
+            | Request::WriteDirect { target, offset, .. } => (target, Some(offset)),
+            #[cfg(not(target_os = "solaris"))]
+            Request::ReadvDirect { target, offset, .. }
             | Request::WritevDirect { target, offset, .. } => (target, Some(offset)),
             #[cfg(unix)]
             Request::Readv { target, offset, .. } | Request::Writev { target, offset, .. } => {
