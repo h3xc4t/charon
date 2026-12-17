@@ -122,7 +122,6 @@ fn native_aio_coexists_with_io_uring_and_clamps_capacity() {
             return;
         }
         assert!(engine.active_backends().contains(BackendMask::LINUX_LIBAIO));
-        assert!(engine.supports(SyscallOpKind::AsyncCancel));
 
         let scratch = DirectScratch::new("libaio-uring");
         let _open = engine

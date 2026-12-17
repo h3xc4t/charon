@@ -222,7 +222,6 @@ fn supported_kinds_follow_the_active_backends() {
                 K::Timeout,
                 K::LinkTimeout,
                 K::SignalWait,
-                K::AsyncCancel,
                 K::RawFcntl,
                 K::RawUringCmd,
                 #[cfg(feature = "crypto")]
@@ -287,7 +286,6 @@ fn supported_kinds_follow_the_active_backends() {
                 K::MemUnmap,
                 K::Timeout,
                 K::SignalWait,
-                K::AsyncCancel,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -336,7 +334,6 @@ fn supported_kinds_follow_the_active_backends() {
                 K::VmDecommit,
                 K::MemMap,
                 K::MemUnmap,
-                K::AsyncCancel,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,

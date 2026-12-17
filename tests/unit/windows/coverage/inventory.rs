@@ -21,7 +21,7 @@ fn the_ioring_inventory_in_the_docs_is_current() {
         IORING_OP_READ => "`Read`",
         IORING_OP_REGISTER_FILES => "Internal registration",
         IORING_OP_REGISTER_BUFFERS => "Internal registration",
-        IORING_OP_CANCEL => "Internal cancellation (`AsyncCancel`)",
+        IORING_OP_CANCEL => "Internal cancellation",
         IORING_OP_WRITE => "`Write`",
         IORING_OP_FLUSH => "Refused. Flush blocks inside `SubmitIoRing`. `FsSync` uses the pool",
     ];

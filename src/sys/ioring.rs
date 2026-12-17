@@ -344,11 +344,7 @@ impl<'env> Driver<'env> {
         if !supported(IORING_OP_READ) || !supported(IORING_OP_CANCEL) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
-        let mut kinds = KindSet::of(&[
-            SyscallOpKind::Read,
-            SyscallOpKind::ReadDirect,
-            SyscallOpKind::AsyncCancel,
-        ]);
+        let mut kinds = KindSet::of(&[SyscallOpKind::Read, SyscallOpKind::ReadDirect]);
         if self.api.build_write.is_some() && supported(IORING_OP_WRITE) {
             kinds = kinds.union(KindSet::of(&[SyscallOpKind::Write, SyscallOpKind::WriteDirect]));
         }

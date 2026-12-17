@@ -113,24 +113,10 @@ flat_enum! {
         Read,
         /// Write file data.
         Write,
-        /// Read into a pinned buffer: the io_uring lowering of `Read` into a
-        /// registered slab, not submitted as such.
-        ReadFixed,
-        /// Write from a pinned buffer: the io_uring lowering of `Write` from
-        /// a registered slab, not submitted as such.
-        WriteFixed,
         /// Vectored read into up to [`MAX_IOV`] buffers.
         Readv,
         /// Vectored write from up to [`MAX_IOV`] buffers.
         Writev,
-        /// Vectored read into a pinned slab: the io_uring lowering of
-        /// [`Readv`](Self::Readv) when every buffer lies in the same pinned
-        /// slab, not submitted as such.
-        ReadvFixed,
-        /// Vectored write from a pinned slab: the io_uring lowering of
-        /// [`Writev`](Self::Writev) when every buffer lies in the same pinned
-        /// slab, not submitted as such.
-        WritevFixed,
         /// Block-aligned read bypassing the page cache.
         ReadDirect,
         /// Block-aligned write bypassing the page cache.
@@ -234,8 +220,6 @@ flat_enum! {
         MemMap,
         /// Take a file's mapping out of granules of a reservation.
         MemUnmap,
-        /// Diagnostic kind for internal cross-ring or cross-thread wakeups.
-        MsgRing,
         /// Complete after a duration.
         Timeout,
         /// Cancel the linked operation after a duration.
@@ -246,8 +230,6 @@ flat_enum! {
         FutexWait,
         /// Wake futex waiters.
         FutexWake,
-        /// Diagnostic kind for cancellation through a ticket or stream.
-        AsyncCancel,
         /// Resolve a host name.
         ResolveDns,
         /// Run an `fcntl(2)` command from charon's per-system table on a
