@@ -510,6 +510,10 @@ impl DriverTrait for Driver<'_> {
             | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::Pipe { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         match target.registered.map(|registered| registered.attachment) {

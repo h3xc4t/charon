@@ -1093,6 +1093,10 @@ pub(crate) fn perform_blocking(
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::Recv { .. }
         | Request::Send { .. }
         | Request::SendMsg { .. }
@@ -2876,6 +2880,10 @@ pub(crate) fn perform_ready(
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
         | Request::Socket { .. }
@@ -2905,6 +2913,144 @@ pub(crate) fn perform_ready(
         | Request::RenameAt { .. } => return Err(Errno::INVAL),
     };
     Ok(u32::try_from(transferred).unwrap_or(u32::MAX))
+}
+
+/// Creates a pipe `(read, write)` with explicit inheritance policy.
+pub(crate) fn create_pipe(
+    setup: crate::process::PipeSetup,
+) -> Result<(crate::op::OwnedDescriptor, crate::op::OwnedDescriptor), Error> {
+    #[cfg(not(target_vendor = "apple"))]
+    let (read, write) = if setup.inherit {
+        rustix::pipe::pipe()?
+    } else {
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?
+    };
+    #[cfg(target_vendor = "apple")]
+    let (read, write) = {
+        let (r, w) = rustix::pipe::pipe()?;
+        if !setup.inherit {
+            rustix::io::fcntl_setfd(&r, rustix::io::FdFlags::CLOEXEC)?;
+            rustix::io::fcntl_setfd(&w, rustix::io::FdFlags::CLOEXEC)?;
+        }
+        (r, w)
+    };
+    Ok((crate::op::OwnedDescriptor::from(read), crate::op::OwnedDescriptor::from(write)))
+}
+
+/// Wakes up to `max_waiters` private futex waiters on `word`.
+#[cfg(target_os = "linux")]
+pub(crate) fn futex_wake(word: &crate::process::FutexWord, max_waiters: u32) -> Result<u32, Error> {
+    let val = i32::try_from(max_waiters).unwrap_or(i32::MAX);
+    // SAFETY: `word.as_ptr()` points to a live heap-pinned `AtomicU32` and
+    // `FUTEX_WAKE_PRIVATE` reads only the address, never dereferencing null
+    // timeout/uaddr2 pointers.
+    let woken = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            val,
+            0_usize,
+            0_usize,
+            0_u32,
+        )
+    };
+    if woken < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(u32::try_from(woken).unwrap_or(u32::MAX))
+}
+
+/// Non-blocking `waitid(P_PIDFD, ...)` on Linux, observing (`WNOWAIT`) or
+/// reaping (`0`).
+#[cfg(target_os = "linux")]
+pub(crate) fn waitid_pidfd(
+    pidfd: BorrowedFd<'_>,
+    mode: crate::process::WaitMode,
+) -> Result<crate::process::ExitStatus, Error> {
+    // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+    let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+    let mut options = libc::WEXITED | libc::WNOHANG;
+    if matches!(mode, crate::process::WaitMode::Observe) {
+        options |= libc::WNOWAIT;
+    }
+    let id = u32::try_from(std::os::fd::AsRawFd::as_raw_fd(&pidfd))
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `info` is valid writable storage and `pidfd` is a live pidfd.
+    let res = unsafe { libc::waitid(libc::P_PIDFD, id, &raw mut info, options) };
+    if res != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `waitid` populated `si_code` and `si_status` for the exited child.
+    let si_status = unsafe { info.si_status() };
+    Ok(crate::process::ExitStatus::from_siginfo(info.si_code, si_status))
+}
+
+/// Non-blocking `waitpid` / `waitid(WNOWAIT)` on kqueue targets.
+#[cfg(kqueue)]
+pub(crate) fn wait_pid_nonblocking(
+    pid: u32,
+    mode: crate::process::WaitMode,
+) -> Result<Option<crate::process::ExitStatus>, Error> {
+    let pid_t = libc::pid_t::try_from(pid).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    match mode {
+        crate::process::WaitMode::Reap => {
+            let mut status = 0_i32;
+            // SAFETY: `status` is valid writable storage.
+            let res = unsafe { libc::waitpid(pid_t, &raw mut status, libc::WNOHANG) };
+            if res < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if res == 0 {
+                return Ok(None);
+            }
+            Ok(Some(crate::process::ExitStatus::from_wait_status(status)))
+        }
+        crate::process::WaitMode::Observe => {
+            #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+            {
+                // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+                let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+                let id = libc::id_t::from(pid);
+                // SAFETY: `info` is valid writable storage.
+                let res = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        id,
+                        &raw mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if res != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                #[cfg(target_vendor = "apple")]
+                let (si_pid, si_status) = (info.si_pid, info.si_status);
+                #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+                let (si_pid, si_status) = {
+                    // SAFETY: `waitid` populated `siginfo_t`.
+                    let si_pid = unsafe { info.si_pid() };
+                    // SAFETY: `waitid` populated `siginfo_t`.
+                    let si_status = unsafe { info.si_status() };
+                    (si_pid, si_status)
+                };
+                if si_pid == 0 {
+                    return Ok(None);
+                }
+                // On Apple/BSD, `si_code == CLD_EXITED (1)` has exit code in `si_status`.
+                if info.si_code == libc::CLD_EXITED {
+                    Ok(Some(crate::process::ExitStatus::Exited(si_status)))
+                } else {
+                    Ok(Some(crate::process::ExitStatus::Signaled(si_status)))
+                }
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd")))]
+            {
+                let _ = pid_t;
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Receives without waiting (`MSG_DONTWAIT`).

@@ -222,6 +222,10 @@ fn supported_kinds_follow_the_active_backends() {
                 K::Timeout,
                 K::LinkTimeout,
                 K::SignalWait,
+                K::Pipe,
+                K::WaitChild,
+                K::FutexWait,
+                K::FutexWake,
                 K::RawFcntl,
                 K::RawUringCmd,
                 #[cfg(feature = "crypto")]
@@ -286,6 +290,8 @@ fn supported_kinds_follow_the_active_backends() {
                 K::MemUnmap,
                 K::Timeout,
                 K::SignalWait,
+                K::Pipe,
+                K::WaitChild,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -334,6 +340,7 @@ fn supported_kinds_follow_the_active_backends() {
                 K::VmDecommit,
                 K::MemMap,
                 K::MemUnmap,
+                K::Pipe,
                 K::RawFcntl,
                 #[cfg(feature = "crypto")]
                 K::AeadEncrypt,
@@ -4862,6 +4869,107 @@ fn read_stream_pipe_delivers_chunks_eof_and_cancels() {
         })
         .expect("engine");
     }
+}
+
+#[test]
+fn linux_pipe_wait_child_and_futex_round_trip() {
+    use crate::process::{ChildHandle, ExitStatus, FutexWord, PipeSetup, WaitMode};
+    use core::sync::atomic::Ordering;
+
+    // 1. Pipe creation with explicit CLOEXEC / inherit across all primaries.
+    each(&ALL, |engine| {
+        for inherit in [false, true] {
+            let _t = engine
+                .submit(SyscallOp::Pipe { setup: PipeSetup::new().with_inherit(inherit) })
+                .expect("submit Pipe");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::Pipe(Some((read_end, write_end))) = done.done else {
+                panic!("expected Done::Pipe");
+            };
+            let flags = rustix::io::fcntl_getfd(&read_end).expect("getfd");
+            assert_eq!(flags.contains(rustix::io::FdFlags::CLOEXEC), !inherit);
+            drop(write_end);
+        }
+    });
+
+    // 2. WaitChild observe, reap, duplicate-reap refusal, and cancel on io_uring and epoll.
+    each(&[URING, EPOLL], |engine| {
+        let child =
+            std::process::Command::new("/bin/sh").args(["-c", "exit 9"]).spawn().expect("spawn sh");
+        let handle = ChildHandle::from_child(child).expect("from_child");
+        let _t = engine
+            .submit(SyscallOp::WaitChild { child: handle, mode: WaitMode::Observe })
+            .expect("submit Observe");
+        let done = only(engine);
+        let Done::WaitChild { child, status } = done.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(9)));
+        assert!(!child.is_reaped());
+
+        let _t2 = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect("submit Reap");
+        let done2 = only(engine);
+        let Done::WaitChild { child, status } = done2.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(9)));
+        assert!(child.is_reaped());
+
+        let dup = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect_err("duplicate reap refused");
+        assert_eq!(dup.error.kind(), ErrorKind::InvalidInput);
+    });
+
+    // 3. FutexWait (WouldBlock mismatch, cross-thread wake, cancel) and FutexWake on io_uring.
+    each(&[URING], |engine| {
+        if !engine.supports(SyscallOpKind::FutexWait) {
+            return;
+        }
+        let word = FutexWord::new(1);
+        // Mismatch returns WouldBlock immediately.
+        let _t = engine
+            .submit(SyscallOp::FutexWait { word: word.clone(), expected: 0 })
+            .expect("submit mismatch");
+        let done = only(engine);
+        core::assert_matches!(
+            done.outcome,
+            TerminalOutcome::Failed { error, .. } if error.kind() == ErrorKind::WouldBlock
+        );
+
+        // Matching value sleeps until woken from another thread.
+        let w = word.clone();
+        let wait_t = engine
+            .submit(SyscallOp::FutexWait { word: word.clone(), expected: 1 })
+            .expect("submit FutexWait");
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            w.store(2, Ordering::Release);
+            crate::sys::unix::futex_wake(&w, 1).ok();
+        });
+        let done = only(engine);
+        waker.join().expect("waker join");
+        assert_eq!(done.cookie, wait_t.cookie());
+        assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+        assert_eq!(word.load(Ordering::Acquire), 2);
+
+        // Cancel a sleeping FutexWait cleanly.
+        let wait_c = engine
+            .submit(SyscallOp::FutexWait { word: word.clone(), expected: 2 })
+            .expect("submit FutexWait cancel");
+        let _c = engine.cancel(wait_c);
+        let done_c = only(engine);
+        core::assert_matches!(done_c.outcome, TerminalOutcome::Canceled(_));
+
+        // FutexWake with no waiters completes with 0 woken.
+        let _tw =
+            engine.submit(SyscallOp::FutexWake { word, max_waiters: 1 }).expect("submit FutexWake");
+        let done_w = only(engine);
+        assert_eq!(done_w.outcome, TerminalOutcome::Completed(0));
+    });
 }
 
 #[test]

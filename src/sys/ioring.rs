@@ -597,6 +597,10 @@ impl DriverTrait for Driver<'_> {
             | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::Pipe { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         let Some(file) = target.registered else {

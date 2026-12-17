@@ -51,6 +51,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::Transfer,
         K::MemAdvise,
         K::RawFcntl,
+        K::Pipe,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,
         #[cfg(target_os = "freebsd")]
@@ -70,7 +71,7 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         #[cfg(feature = "crypto")]
         K::Hash,
     ];
-    let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout];
+    let kqueue = [K::Accept, K::AcceptMultishot, K::Connect, K::Recv, K::Timeout, K::WaitChild];
     let quirks = Quirks::DNS_MAY_BLOCK | Quirks::LAZY_COMMIT | Quirks::SIGNAL_WAIT_MAY_BLOCK;
     for (backends, buffers, quirks) in [
         (POOL, 0, Quirks::empty()),
@@ -411,4 +412,77 @@ fn kqueue_read_stream_pipe_delivers_chunks_eof_and_cancels() {
         }
     })
     .expect("engine");
+}
+
+#[cfg(kqueue)]
+#[test]
+fn kqueue_pipe_and_wait_child_observe_reap_and_cancel() {
+    use crate::process::{ChildHandle, ExitStatus, PipeSetup, WaitMode};
+
+    each(&ALL, |engine| {
+        // Pipe with default CLOEXEC and explicit inherit=true.
+        for inherit in [false, true] {
+            let _t = engine
+                .submit(SyscallOp::Pipe { setup: PipeSetup::new().with_inherit(inherit) })
+                .expect("submit Pipe");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::Pipe(Some((read_end, write_end))) = done.done else {
+                panic!("expected Done::Pipe");
+            };
+            let flags = rustix::io::fcntl_getfd(&read_end).expect("getfd");
+            assert_eq!(flags.contains(rustix::io::FdFlags::CLOEXEC), !inherit);
+            drop(write_end);
+        }
+    });
+
+    each(&[KQUEUE], |engine| {
+        // Observe exit without reaping, then reap once, then reject duplicate reap.
+        let child =
+            std::process::Command::new("/bin/sh").args(["-c", "exit 7"]).spawn().expect("spawn sh");
+        let handle = ChildHandle::from_child(child).expect("from_child");
+        let _t = engine
+            .submit(SyscallOp::WaitChild { child: handle, mode: WaitMode::Observe })
+            .expect("submit Observe");
+        let done = only(engine);
+        let Done::WaitChild { child, status } = done.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(7)));
+        assert!(!child.is_reaped());
+
+        let _t2 = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect("submit Reap");
+        let done2 = only(engine);
+        let Done::WaitChild { child, status } = done2.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(7)));
+        assert!(child.is_reaped());
+
+        let dup = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect_err("duplicate reap refused");
+        assert_eq!(dup.error.kind(), ErrorKind::InvalidInput);
+
+        // Cancel a pending WaitChild cleanly.
+        let sleeper =
+            std::process::Command::new("/bin/sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = sleeper.id();
+        let handle = ChildHandle::from_child(sleeper).expect("from_child");
+        let t = engine
+            .submit(SyscallOp::WaitChild { child: handle, mode: WaitMode::Observe })
+            .expect("submit sleeper");
+        let _c = engine.cancel(t);
+        let done_c = only(engine);
+        assert_eq!(done_c.outcome, TerminalOutcome::Canceled(CancelEffect::NoEffect));
+        let Done::WaitChild { mut child, status } = done_c.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert!(status.is_none());
+        // Clean up the sleeper process.
+        std::process::Command::new("/bin/kill").args(["-9", &pid.to_string()]).status().ok();
+        child.try_reap().ok();
+    });
 }

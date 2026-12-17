@@ -675,6 +675,39 @@ pub(crate) enum ZeroRead {
     EmptyMessage,
 }
 
+/// Raw output slot where a `Pipe` operation writes its two owned endpoints.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawPipeOut {
+    ptr: *mut Option<(OwnedDescriptor, OwnedDescriptor)>,
+}
+
+// SAFETY: The slot belongs exclusively to one in-flight `Pipe` operation until
+// its terminal event arrives.
+#[allow(unsafe_code, reason = "raw output pointer for exclusive in-flight Pipe slot")]
+unsafe impl Send for RawPipeOut {}
+
+impl RawPipeOut {
+    pub(crate) const fn new(ptr: *mut Option<(OwnedDescriptor, OwnedDescriptor)>) -> Self {
+        Self { ptr }
+    }
+
+    pub(crate) const fn dangling() -> Self {
+        Self { ptr: core::ptr::null_mut() }
+    }
+
+    /// Writes the created `(read, write)` endpoints into the engine's slot.
+    ///
+    /// # Safety
+    ///
+    /// The slot must still be live and exclusively owned by this in-flight
+    /// operation.
+    #[allow(unsafe_code, reason = "write created pipe endpoints into engine-owned slot")]
+    pub(crate) const unsafe fn write(self, pair: (OwnedDescriptor, OwnedDescriptor)) {
+        // SAFETY: caller guarantees exclusive access to the live slot.
+        unsafe { self.ptr.write(Some(pair)) };
+    }
+}
+
 /// An operation as a driver sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Request<'a> {
@@ -1216,6 +1249,51 @@ pub(crate) enum Request<'a> {
         family: Option<crate::op::IpFamily>,
         out: crate::path::RawAddrs,
     },
+    /// Create a pipe writing `(read, write)` into `out`.
+    Pipe {
+        setup: crate::process::PipeSetup,
+        out: RawPipeOut,
+    },
+    /// Wait for a child process to exit (observing or reaping).
+    WaitChild {
+        #[cfg_attr(
+            any(target_os = "linux", windows),
+            expect(dead_code, reason = "Linux uses pidfd; Windows uses handle")
+        )]
+        pid: u32,
+        #[cfg(target_os = "linux")]
+        pidfd: std::os::fd::BorrowedFd<'a>,
+        #[cfg(windows)]
+        handle: std::os::windows::io::BorrowedHandle<'a>,
+        #[cfg_attr(windows, expect(dead_code, reason = "Windows handles WaitMode in the engine"))]
+        mode: crate::process::WaitMode,
+    },
+    /// Wait on a heap-pinned futex word while it equals `expected`.
+    FutexWait {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+        )]
+        word: &'a crate::process::FutexWord,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux io_uring implements FutexWait")
+        )]
+        expected: u32,
+    },
+    /// Wake up to `max_waiters` waiters sleeping on `word`.
+    FutexWake {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux implements FutexWake")
+        )]
+        word: &'a crate::process::FutexWord,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux implements FutexWake")
+        )]
+        max_waiters: u32,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -1333,7 +1411,11 @@ impl<'a> Request<'a> {
             | Self::AcceptMultishot { .. }
             | Self::RecvMultishot { .. }
             | Self::ReadMultishot { .. }
-            | Self::ResolveDns { .. } => return None,
+            | Self::ResolveDns { .. }
+            | Self::Pipe { .. }
+            | Self::WaitChild { .. }
+            | Self::FutexWait { .. }
+            | Self::FutexWake { .. } => return None,
         };
         Some((target, attempt))
     }
@@ -1414,6 +1496,10 @@ impl<'a> Request<'a> {
             Self::LinkTimeout { .. } => SyscallOpKind::LinkTimeout,
             Self::SignalWait { .. } => SyscallOpKind::SignalWait,
             Self::ResolveDns { .. } => SyscallOpKind::ResolveDns,
+            Self::Pipe { .. } => SyscallOpKind::Pipe,
+            Self::WaitChild { .. } => SyscallOpKind::WaitChild,
+            Self::FutexWait { .. } => SyscallOpKind::FutexWait,
+            Self::FutexWake { .. } => SyscallOpKind::FutexWake,
         }
     }
 }

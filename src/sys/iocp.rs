@@ -98,6 +98,8 @@ pub(crate) const SIGNAL_KEY: usize = 3;
 /// Completion key of the packets a name lookup's routine posts
 /// ([`resolved`]).
 const RESOLVE_KEY: usize = 4;
+/// Completion key of the packets a child-process wait callback posts.
+const CHILD_WAIT_KEY: usize = 5;
 
 /// Most packets taken from the port per wait: the length of the array on
 /// `poll`'s stack the system fills, so no buffer is allocated or kept.
@@ -516,8 +518,50 @@ pub(crate) struct Driver<'env> {
     winsock: &'env lookup::Winsock,
     /// Active directory watches (`ReadDirectoryChangesW`), by engine slot.
     watches: BySlot<WatchSlot>,
+    /// Active child-process waits (`RegisterWaitForSingleObject`), by engine slot.
+    child_waits: BySlot<ChildWait>,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
+}
+
+struct ChildWaitCtx {
+    port: Arc<OwnedHandle>,
+    cookie: CompletionCookie,
+}
+
+struct ChildWait {
+    wait_handle: windows_sys::Win32::Foundation::HANDLE,
+    proc_handle: windows_sys::Win32::Foundation::HANDLE,
+    ctx: *mut ChildWaitCtx,
+}
+
+impl Drop for ChildWait {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+
+        // SAFETY: `wait_handle` came from `RegisterWaitForSingleObject`;
+        // `INVALID_HANDLE_VALUE` waits for any running callback to finish.
+        unsafe { UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE) };
+        // SAFETY: no callback can run after `UnregisterWaitEx` returns.
+        drop(unsafe { Box::from_raw(self.ctx) });
+    }
+}
+
+unsafe extern "system" fn child_wait_callback(context: *mut core::ffi::c_void, _timed_out: u8) {
+    // SAFETY: `context` is a live `ChildWaitCtx` kept alive until
+    // `UnregisterWaitEx` completes on the engine thread.
+    let ctx = unsafe { &*context.cast::<ChildWaitCtx>() };
+    let slot = ctx.cookie.slot().value();
+    // SAFETY: `ctx.port` keeps the completion port open.
+    unsafe {
+        PostQueuedCompletionStatus(
+            ctx.port.as_raw_handle(),
+            slot,
+            CHILD_WAIT_KEY,
+            ptr::without_provenance(usize::from(ctx.cookie.generation())),
+        );
+    }
 }
 
 struct WatchSlot {
@@ -830,6 +874,7 @@ impl<'env> Driver<'env> {
             routine_port: None,
             winsock,
             watches: BySlot::new(capacity),
+            child_waits: BySlot::new(capacity),
             ready: VecDeque::with_capacity(capacity),
         }
     }
@@ -1499,8 +1544,69 @@ impl<'env> Driver<'env> {
         Some(Event::new(cookie, Ok(found)))
     }
 
+    fn start_wait_child(&mut self, cookie: CompletionCookie, handle: BorrowedHandle<'_>) -> Start {
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
+        };
+
+        let port = match self.routine_port() {
+            Ok(port) => port,
+            Err(error) => return Start::Rejected(error),
+        };
+        let ctx = Box::into_raw(Box::new(ChildWaitCtx { port, cookie }));
+        let mut wait_handle: windows_sys::Win32::Foundation::HANDLE = ptr::null_mut();
+        // SAFETY: `handle` is owned by `ChildHandle` for the flight; `ctx`
+        // stays live until `ChildWait::drop` unregisters the wait.
+        let ok = unsafe {
+            RegisterWaitForSingleObject(
+                &raw mut wait_handle,
+                handle.as_raw_handle(),
+                Some(child_wait_callback),
+                ctx.cast(),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if check(ok).is_err() {
+            let err = Error::from_win32(last_error());
+            // SAFETY: registration failed so no callback was scheduled.
+            drop(unsafe { Box::from_raw(ctx) });
+            return Start::Rejected(err);
+        }
+        let wait = ChildWait { wait_handle, proc_handle: handle.as_raw_handle(), ctx };
+        if self.child_waits.insert(cookie, wait).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        Start::Accepted
+    }
+
+    fn finish_child_wait(&mut self, slot: u32, generation: u16, out: &mut VecDeque<Event>) {
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+        let Some(slot_u24) = arbitrary_int::u24::try_new(slot).ok() else {
+            return;
+        };
+        let cookie = CompletionCookie::for_slot(SyscallOpKind::WaitChild, slot_u24, generation);
+        let Some(wait) = self.child_waits.remove(cookie) else {
+            return;
+        };
+        let mut code = 0_u32;
+        // SAFETY: `proc_handle` is still live in `ChildHandle` until we report completion.
+        let result = match check(unsafe { GetExitCodeProcess(wait.proc_handle, &raw mut code) }) {
+            Ok(()) => Ok(crate::process::ExitStatus::Exited(code.cast_signed()).encode()),
+            Err(err) => Err(Error::from_win32(err)),
+        };
+        drop(wait);
+        out.push_back(Event::new(cookie, result));
+    }
+
     /// Turns one dequeued packet into an event, if it is one of ours.
     pub(crate) fn receive_packet(&mut self, packet: &PortPacket, out: &mut VecDeque<Event>) {
+        if packet.key == CHILD_WAIT_KEY {
+            let generation = u16::try_from(packet.address).unwrap_or(0);
+            self.finish_child_wait(packet.transferred, generation, out);
+            return;
+        }
         if packet.key == RESOLVE_KEY {
             // The routine passes Winsock's error as the byte count.
             let index = self.lookups.index_of(packet.address);
@@ -1701,11 +1807,15 @@ impl DriverTrait for Driver<'_> {
                 self.start_connect(cookie, target, address)
             }
             Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
+            Request::WaitChild { handle, .. } => self.start_wait_child(cookie, handle),
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
             // a Unix-domain connect has no route here.
-            Request::FsSync { .. }
+            Request::Pipe { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
+            | Request::FsSync { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
             | Request::RawUringCmd { .. }
@@ -1770,6 +1880,9 @@ impl DriverTrait for Driver<'_> {
             self.ready.push_back(Event::canceled(cookie));
         } else if let Some(waiter) = self.waiters.remove(cookie) {
             self.release(waiter.signals);
+            self.ready.push_back(Event::canceled(cookie));
+        } else if let Some(wait) = self.child_waits.remove(cookie) {
+            drop(wait);
             self.ready.push_back(Event::canceled(cookie));
         } else if let Some(lookup) = self.resolving.get(cookie) {
             // Winsock's handle lifetime ends at callback entry, which

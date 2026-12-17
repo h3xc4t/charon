@@ -24,7 +24,7 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
         EVFILT_SIGNAL => "yes | yes | yes | yes | yes | `SignalWait`",
         EVFILT_USER => "yes | yes | yes | yes | yes | Internal wakeup",
         EVFILT_AIO => "macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+",
-        EVFILT_PROC => "yes | yes | yes | yes | yes | Planned process wait route",
+        EVFILT_PROC => "yes | yes | yes | yes | yes | `WaitChild` (`NOTE_EXIT`)",
         EVFILT_FS [not(target_os = "openbsd")] => "yes | yes | yes | no | yes | System-wide mount/unmount filter (separate from per-descriptor `WatchVnode`)",
         EVFILT_EXCEPT [any(target_vendor = "apple", target_os = "openbsd", target_os = "dragonfly")] => "yes | no | no | yes | yes | Platform readiness extension requiring an operand contract",
         EVFILT_MACHPORT [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a Mach port ownership contract",

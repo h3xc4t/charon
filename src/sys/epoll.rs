@@ -85,6 +85,8 @@ pub(crate) struct Driver<'env> {
     timer_armed: bool,
     /// Readiness transfers, by engine slot.
     pending: BySlot<Pending<'env>>,
+    /// Child-process pidfd waits, by engine slot.
+    child_waits: BySlot<(OwnedFd, crate::process::WaitMode)>,
     timers: Timers,
     inotify: Option<super::inotify::Inotify>,
     capacity: usize,
@@ -132,6 +134,7 @@ impl<'env> Driver<'env> {
             timerfd: None,
             timer_armed: false,
             pending: BySlot::new(capacity),
+            child_waits: BySlot::new(capacity),
             timers: Timers::new(capacity),
             inotify: None,
             capacity,
@@ -234,6 +237,13 @@ impl<'env> Driver<'env> {
     }
 
     fn on_ready(&mut self, cookie: CompletionCookie, out: &mut VecDeque<Event>) {
+        if let Some((pidfd, mode)) = self.child_waits.remove(cookie) {
+            epoll::delete(&self.epoll, &pidfd).ok();
+            let result = super::unix::waitid_pidfd(pidfd.as_fd(), mode)
+                .map(crate::process::ExitStatus::encode);
+            out.push_back(Event::new(cookie, result));
+            return;
+        }
         let Some(pending) = self.pending.get(cookie) else {
             return;
         };
@@ -294,6 +304,28 @@ impl DriverTrait for Driver<'_> {
                 Err(err) => Start::Rejected(err),
             };
         }
+        if let Request::WaitChild { pidfd, mode, .. } = *request {
+            let dup = match pidfd.try_clone_to_owned() {
+                Ok(fd) => fd,
+                Err(err) => return Start::Rejected(err.into()),
+            };
+            let registered = epoll::add(
+                &self.epoll,
+                &dup,
+                EventData::new_u64(cookie.raw_value()),
+                EventFlags::IN | EventFlags::ONESHOT,
+            );
+            return match registered {
+                Ok(()) => match self.child_waits.insert(cookie, (dup, mode)) {
+                    Ok(()) => Start::Accepted,
+                    Err((dup, _)) => {
+                        epoll::delete(&self.epoll, &dup).ok();
+                        Start::Rejected(Error::new(ErrorKind::Busy))
+                    }
+                },
+                Err(errno) => Start::Rejected(errno.into()),
+            };
+        }
         let Some((target, attempt)) = request.readiness() else {
             return Start::Declined;
         };
@@ -340,6 +372,11 @@ impl DriverTrait for Driver<'_> {
     fn cancel(&mut self, cookie: CompletionCookie) {
         if let Some(event) = self.inotify.as_mut().and_then(|i| i.cancel(cookie)) {
             self.ready.push_back(event);
+            return;
+        }
+        if let Some((pidfd, _)) = self.child_waits.remove(cookie) {
+            epoll::delete(&self.epoll, &pidfd).ok();
+            self.ready.push_back(Event::canceled(cookie));
             return;
         }
         // A readiness transfer that has not happened yet, or a timer that
