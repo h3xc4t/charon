@@ -50,7 +50,6 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::MemCopy,
         K::Transfer,
         K::MemAdvise,
-        K::AsyncCancel,
         K::RawFcntl,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,

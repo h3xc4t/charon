@@ -242,9 +242,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // terminals) by attempting the transfer without waiting once ready.
         // `Inline` takes the proven never-blocking devices.
         K::Read | K::Write => B::FILE_DATA.union(B::ALL_READINESS).union(B::INLINE),
-        K::ReadFixed | K::WriteFixed => URING_OR_POOL.union(B::WIN_IORING),
         K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
-        K::ReadvFixed | K::WritevFixed => URING_OR_POOL,
         // libaio only works for O_DIRECT, so it appears only here.
         K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
         K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
@@ -335,13 +333,6 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             }
             mask
         }
-        K::MsgRing => B::LINUX_IO_URING // IORING_OP_MSG_RING
-            .union(B::LINUX_EPOLL) // eventfd
-            .union(B::WIN_IOCP) // PostQueuedCompletionStatus
-            .union(B::DARWIN_KQUEUE) // EVFILT_USER
-            .union(B::BSD_KQUEUE) // EVFILT_USER
-            .union(B::SOLARIS_EVENT_PORTS), // port_send
-
         // Timers, signals and synchronisation.
         K::Timeout => B::INLINE // zero duration only
             .union(B::LINUX_IO_URING) // IORING_OP_TIMEOUT, no fd
@@ -365,18 +356,6 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::DARWIN_KQUEUE) // EVFILT_SIGNAL
             .union(B::BSD_KQUEUE), // EVFILT_SIGNAL
         K::FutexWait | K::FutexWake => URING_OR_POOL,
-        // Every backend that has a way to stop an accepted operation:
-        // kernel cancellation, deregistering an unexecuted readiness
-        // attempt, or withdrawing a job that no worker has started.
-        K::AsyncCancel => B::LINUX_IO_URING
-            .union(B::LINUX_LIBAIO)
-            .union(B::WIN_IORING)
-            .union(B::WIN_IOCP)
-            .union(B::DARWIN_POSIX_AIO)
-            .union(B::BSD_KERNEL_AIO)
-            .union(B::POSIX_AIO)
-            .union(B::ALL_READINESS)
-            .union(B::BLOCKING_POOL),
 
         // Windows has an asynchronous, cancellable resolver
         // (`GetAddrInfoExW`); elsewhere only the pool resolves (Q5).

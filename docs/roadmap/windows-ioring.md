@@ -4,7 +4,7 @@ The `WinIoRing` secondary runs positioned transfers on files registered
 with `Engine::register_for_ioring` ([IoRing](../quirks.md#windows-ioring)).
 Planned:
 
-- [ ] `ReadFixed` and `WriteFixed` through `BuildIoRingRegisterBuffers`
+- [ ] Registered buffers through `BuildIoRingRegisterBuffers` (internal lowering of `Read`/`Write`)
   and `IORING_REF_REGISTERED` buffers, after single-shot ownership of
   registered buffers is pinned.
 - [ ] A storage-only engine without IOCP that waits on the
