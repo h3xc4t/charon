@@ -31,7 +31,7 @@ fn the_kqueue_inventory_in_the_docs_is_current() {
         EVFILT_VM [target_vendor = "apple"] => "yes | no | no | no | no | Platform extension requiring a VM notification contract",
         EVFILT_PROCDESC [target_os = "freebsd"] => "no | yes | no | no | no | Planned process descriptor wait route",
         EVFILT_LIO [target_os = "freebsd"] => "verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion",
-        EVFILT_SENDFILE [target_os = "freebsd"] => "no | yes | no | no | no | Planned transfer route",
+        EVFILT_SENDFILE [target_os = "freebsd"] => "no | yes | no | no | no | Refused for `SendZeroCopy` (file-to-socket `sendfile(2)` notification only)",
         EVFILT_EMPTY [any(target_os = "freebsd", target_os = "netbsd")] => "no | yes | yes | no | no | Platform readiness extension requiring a drain contract",
         EVFILT_DEVICE [target_os = "openbsd"] => "no | no | no | yes | no | Device extension requiring an operand contract",
     ];

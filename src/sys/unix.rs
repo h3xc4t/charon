@@ -1105,6 +1105,7 @@ pub(crate) fn perform_blocking(
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
@@ -2881,6 +2882,7 @@ pub(crate) fn perform_ready(
         | Request::Accept { .. }
         | Request::AcceptMultishot { .. }
         | Request::RecvMultishot { .. }
+        | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Bind { .. }
         | Request::Listen { .. }

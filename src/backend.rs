@@ -290,7 +290,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Networking.
         // `Inline` creates the sockets that come with a setup.
         K::Socket => URING_OR_POOL.union(B::INLINE),
-        K::Accept | K::AcceptMultishot | K::Connect => NET,
+        K::Accept | K::AcceptMultishot | K::ReadMultishot | K::Connect => NET,
         // `bind` and `listen` on an IP or Unix-domain socket never wait,
         // so `Inline` runs them, except a bind that creates a socket file,
         // which the pool runs; `IORING_OP_BIND` and `IORING_OP_LISTEN`

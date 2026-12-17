@@ -265,6 +265,14 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        if matches!(
+            kind,
+            SyscallOpKind::AcceptMultishot
+                | SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+        ) {
+            return false;
+        }
         coverage::native(Backend::LinuxEpoll, Os::Linux).contains(kind)
     }
 

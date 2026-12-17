@@ -1903,6 +1903,7 @@ impl Expect {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
@@ -2077,8 +2078,31 @@ const fn stream_cookie_kind(kind: StreamKind, mode: StreamMode) -> SyscallOpKind
     match (kind, mode) {
         (StreamKind::Accept, StreamMode::NativeAccept) => SyscallOpKind::AcceptMultishot,
         (StreamKind::Recv, StreamMode::NativeRecv) => SyscallOpKind::RecvMultishot,
+        (StreamKind::Read, StreamMode::NativeRecv) => SyscallOpKind::ReadMultishot,
         (StreamKind::Accept, _) => SyscallOpKind::Accept,
         (StreamKind::Recv, _) => SyscallOpKind::Recv,
+        (StreamKind::Read, _) => SyscallOpKind::Read,
+    }
+}
+
+const fn fallback_data_op_kind(kind: StreamKind) -> SyscallOpKind {
+    match kind {
+        StreamKind::Read => SyscallOpKind::Read,
+        StreamKind::Accept | StreamKind::Recv => SyscallOpKind::Recv,
+    }
+}
+
+const fn fallback_data_request(kind: StreamKind, target: Target<'_>, buf: RawBuf) -> Request<'_> {
+    match kind {
+        StreamKind::Read => Request::Read { target, buf, offset: None },
+        StreamKind::Accept | StreamKind::Recv => Request::Recv { target, buf },
+    }
+}
+
+const fn native_data_request(kind: StreamKind, target: Target<'_>, bgid: u16) -> Request<'_> {
+    match kind {
+        StreamKind::Read => Request::ReadMultishot { target, bgid },
+        StreamKind::Accept | StreamKind::Recv => Request::RecvMultishot { target, bgid },
     }
 }
 
@@ -3152,6 +3176,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 && self.drivers.primary().pbuf_bgid().is_some())
                 || (self.stream_pool.is_some()
                     && self.drivers.primary().supports(SyscallOpKind::Recv));
+        }
+        if kind == SyscallOpKind::ReadMultishot {
+            return (self.drivers.primary().supports(SyscallOpKind::ReadMultishot)
+                && self.drivers.primary().pbuf_bgid().is_some())
+                || (self.stream_pool.is_some()
+                    && self.drivers.primary().supports(SyscallOpKind::Read));
         }
         candidates(kind, self.active).any(|backend| {
             match Lane::of(backend, self.drivers.has_secondary(backend)) {
@@ -5273,7 +5303,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 else {
                     return Err(Error::new(ErrorKind::BadDescriptor));
                 };
-                if state.kind != StreamKind::Recv || state.canceling {
+                if !matches!(state.kind, StreamKind::Recv | StreamKind::Read) || state.canceling {
                     return Err(Error::new(ErrorKind::InvalidInput));
                 }
                 // A repeater holds the stream's items, for its own instances.
@@ -6680,9 +6710,46 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         target: TargetDescriptor<'env, 'fd>,
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
-        let try_native = self.drivers.primary().supports(SyscallOpKind::RecvMultishot)
+        self.submit_data_stream(target, StreamKind::Recv)
+    }
+
+    /// Starts a bounded multishot read stream on a pollable `target` (such as a
+    /// pipe, FIFO or socket) backed by the engine's provided buffer pool.
+    ///
+    /// On Linux `io_uring` (6.7+) with a kernel provided buffer ring, uses
+    /// `IORING_OP_READ_MULTISHOT`; on earlier kernels and readiness/IOCP
+    /// primaries, falls back transparently to bounded single-shot `Read`
+    /// re-arming with the same buffer lease and termination contract.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorKind::Unsupported`] if the primary driver supports neither
+    ///   multishot nor single-shot reads (for example, a pool-only engine).
+    /// * [`ErrorKind::InvalidInput`] if [`Config::stream_buffers`] is `0`.
+    /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
+    /// * [`ErrorKind::Busy`] if the slot table, stream buffer pool, or CQ headroom
+    ///   is exhausted.
+    pub fn submit_read_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        self.submit_data_stream(target, StreamKind::Read)
+    }
+
+    fn submit_data_stream<'fd>(
+        &mut self,
+        target: TargetDescriptor<'env, 'fd>,
+        kind: StreamKind,
+    ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
+        let (native_kind, single_kind) = match kind {
+            StreamKind::Read => (SyscallOpKind::ReadMultishot, SyscallOpKind::Read),
+            StreamKind::Accept | StreamKind::Recv => {
+                (SyscallOpKind::RecvMultishot, SyscallOpKind::Recv)
+            }
+        };
+        let try_native = self.drivers.primary().supports(native_kind)
             && self.drivers.primary().pbuf_bgid().is_some();
-        if !try_native && !self.drivers.primary().supports(SyscallOpKind::Recv) {
+        if !try_native && !self.drivers.primary().supports(single_kind) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
@@ -6713,25 +6780,27 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if try_native && let Some(bgid) = self.drivers.primary().pbuf_bgid() {
             let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
             let stream_target = Target { descriptor: held.borrow(), registered };
-            let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
-            match self
-                .drivers
-                .primary_mut()
-                .start(cookie, &Request::RecvMultishot { target: stream_target, bgid })
-            {
+            let cookie = CompletionCookie::for_slot(native_kind, slot, generation);
+            let request = match kind {
+                StreamKind::Read => Request::ReadMultishot { target: stream_target, bgid },
+                StreamKind::Accept | StreamKind::Recv => {
+                    Request::RecvMultishot { target: stream_target, bgid }
+                }
+            };
+            match self.drivers.primary_mut().start(cookie, &request) {
                 Start::Accepted => mode = Some(StreamMode::NativeRecv),
                 Start::Declined => {}
                 Start::Rejected(error) => return Err(error),
             }
         }
         if mode.is_none() {
-            mode = Some(self.start_fallback_recv_stream(slot, generation, &held, reg_id)?);
+            mode = Some(self.start_fallback_recv_stream(kind, slot, generation, &held, reg_id)?);
         }
         let Some(mode) = mode else {
             return Err(Error::new(ErrorKind::Unsupported));
         };
         let per_kind = (None, zero_read);
-        self.insert_stream_slot(StreamKind::Recv, mode, held, reg_id, per_kind, (index, generation))
+        self.insert_stream_slot(kind, mode, held, reg_id, per_kind, (index, generation))
     }
 
     /// Requests cancellation of an active multishot stream.
@@ -6809,6 +6878,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn start_fallback_recv_stream(
         &mut self,
+        kind: StreamKind,
         slot: u24,
         generation: u16,
         held: &HeldDescriptor,
@@ -6826,12 +6896,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
         let stream_target = Target { descriptor: held.borrow(), registered };
-        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-        match self
-            .drivers
-            .primary_mut()
-            .start(cookie, &Request::Recv { target: stream_target, buf: raw })
-        {
+        let cookie = CompletionCookie::for_slot(fallback_data_op_kind(kind), slot, generation);
+        let request = fallback_data_request(kind, stream_target, raw);
+        match self.drivers.primary_mut().start(cookie, &request) {
             Start::Accepted => {
                 Ok(StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false })
             }
@@ -7042,8 +7109,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Ok((buf_id, raw)) = pool.stage_recv() else {
             return;
         };
-        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-        let started = {
+        let (cookie, started) = {
             let Some(flight) = self.slots.get(index, generation) else {
                 pool.abort_staged(buf_id).ok();
                 return;
@@ -7052,10 +7118,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 pool.abort_staged(buf_id).ok();
                 return;
             };
+            let cookie =
+                CompletionCookie::for_slot(fallback_data_op_kind(state.kind), slot, generation);
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
+            let request = fallback_data_request(state.kind, target, raw);
+            (cookie, self.drivers.primary_mut().start(cookie, &request))
         };
         match started {
             Start::Accepted
@@ -7323,21 +7392,29 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(slot) = u24::try_new(index).ok() else {
             return;
         };
-        let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
-        let started = match self.drivers.primary().pbuf_bgid() {
-            Some(bgid) => {
-                let Some(flight) = self.slots.get(index, generation) else {
-                    return;
-                };
-                let FlightPhase::Stream(ref state) = flight.phase else {
-                    return;
-                };
-                let registered =
-                    state.registered.and_then(|id| self.files.get(id.index, id.generation));
-                let target = Target { descriptor: state.target.borrow(), registered };
-                self.drivers.primary_mut().start(cookie, &Request::RecvMultishot { target, bgid })
-            }
-            None => Start::Declined,
+        let (cookie, started) = {
+            let Some(flight) = self.slots.get(index, generation) else {
+                return;
+            };
+            let FlightPhase::Stream(ref state) = flight.phase else {
+                return;
+            };
+            let native_kind = match state.kind {
+                StreamKind::Read => SyscallOpKind::ReadMultishot,
+                StreamKind::Accept | StreamKind::Recv => SyscallOpKind::RecvMultishot,
+            };
+            let cookie = CompletionCookie::for_slot(native_kind, slot, generation);
+            let started = match self.drivers.primary().pbuf_bgid() {
+                Some(bgid) => {
+                    let registered =
+                        state.registered.and_then(|id| self.files.get(id.index, id.generation));
+                    let target = Target { descriptor: state.target.borrow(), registered };
+                    let request = native_data_request(state.kind, target, bgid);
+                    self.drivers.primary_mut().start(cookie, &request)
+                }
+                None => Start::Declined,
+            };
+            (cookie, started)
         };
         let error = match started {
             Start::Accepted => return,
@@ -7532,8 +7609,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             pool.abort_staged(next_buf).ok();
             return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: true };
         };
-        let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-        let started = {
+        let (cookie, started) = {
             let Some(flight) = self.slots.get(index, generation) else {
                 pool.abort_staged(next_buf).ok();
                 return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
@@ -7542,10 +7618,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 pool.abort_staged(next_buf).ok();
                 return StreamMode::FallbackRecv { staged_buf: None, needs_rearm: false };
             };
+            let cookie =
+                CompletionCookie::for_slot(fallback_data_op_kind(state.kind), slot, generation);
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
+            let request = fallback_data_request(state.kind, target, raw);
+            (cookie, self.drivers.primary_mut().start(cookie, &request))
         };
         match started {
             Start::Accepted => {
@@ -7619,8 +7698,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
+            let cookie =
+                CompletionCookie::for_slot(fallback_data_op_kind(state.kind), slot, generation);
+            let request = fallback_data_request(state.kind, target, raw);
+            self.drivers.primary_mut().start(cookie, &request)
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
@@ -8618,6 +8699,7 @@ const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a Registere
         | Request::Accept { target }
         | Request::AcceptMultishot { target }
         | Request::RecvMultishot { target, .. }
+        | Request::ReadMultishot { target, .. }
         | Request::Connect { target, .. }
         | Request::Bind { target, .. }
         | Request::Listen { target, .. }

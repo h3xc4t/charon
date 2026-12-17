@@ -603,6 +603,14 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        if matches!(
+            kind,
+            SyscallOpKind::AcceptMultishot
+                | SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+        ) {
+            return false;
+        }
         // Older Apple deployment ABIs cannot suppress SIGPIPE on a send.
         if matches!(kind, SyscallOpKind::Send | SyscallOpKind::SendMsg | SyscallOpKind::SendHandles)
             && cfg!(all(target_vendor = "apple", not(darwin_msg_nosignal)))

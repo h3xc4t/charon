@@ -2372,3 +2372,83 @@ fn windows_watch_vnode_monitors_directory_changes_and_cancels() {
         drop(owned);
     });
 }
+
+#[test]
+fn windows_buffered_readv_and_writev_handle_positioned_and_short_transfers() {
+    use std::os::windows::io::AsHandle as _;
+
+    each(&ALL, |engine| {
+        assert!(engine.supports(SyscallOpKind::Readv));
+        assert!(engine.supports(SyscallOpKind::Writev));
+
+        let file = scratch_file("readv-buf", 0);
+        let mut a = IoBuf::new(Heap::new(5));
+        a.fill_from(b"hello");
+        let mut b = IoBuf::new(Heap::new(6));
+        b.fill_from(b"-world");
+        let write_vecs = vectored_vec([a, b]);
+
+        let _wt = engine
+            .submit(SyscallOp::Writev {
+                target: file.as_handle().into(),
+                bufs: write_vecs,
+                offset: Some(0),
+            })
+            .expect("submit Writev");
+        let wdone = only(engine);
+        assert_eq!(wdone.outcome, TerminalOutcome::Completed(11));
+
+        // Positioned Readv across three buffers, with the third hitting EOF (short read).
+        let read_vecs = vectored_vec([
+            IoBuf::new(Heap::new(4)),
+            IoBuf::new(Heap::new(4)),
+            IoBuf::new(Heap::new(8)),
+        ]);
+
+        let _rt = engine
+            .submit(SyscallOp::Readv {
+                target: file.as_handle().into(),
+                bufs: read_vecs,
+                offset: Some(0),
+            })
+            .expect("submit Readv");
+        let rdone = only(engine);
+        assert_eq!(rdone.outcome, TerminalOutcome::Completed(11));
+        let Done::Readv(vecs) = rdone.done else { panic!("expected Done::Readv") };
+        let combined: Vec<u8> =
+            vecs.iter().flat_map(|buf| buf.as_slice().iter().copied()).collect();
+        assert_eq!(combined, b"hello-world");
+    });
+}
+
+#[test]
+fn windows_read_stream_delivers_chunks_eof_and_cancels() {
+    use crate::stream::{StreamItem, StreamKind};
+    use std::io::Write as _;
+
+    let cfg = config(IOCP).with_stream_buffers(4).with_stream_buffer_size(64);
+    Engine::<Heap>::scope(&PCB, &cfg, |engine| {
+        assert!(engine.supports(SyscallOpKind::ReadMultishot));
+        let (rx, mut tx) = tcp_pair(LOOPBACKS[0]);
+        let rx_id = engine.register(rx).expect("register rx").id();
+        let ticket = engine.submit_read_stream(rx_id.into()).expect("read stream");
+        assert_eq!(ticket.kind(), StreamKind::Read);
+
+        tx.write_all(b"ping").expect("write 1");
+        {
+            let ev1 = engine.wait_stream_event().expect("wait 1").expect("ev 1");
+            assert!(ev1.more);
+            let StreamItem::Recv(buf1) = ev1.item else { panic!("expected chunk") };
+            assert_eq!(buf1.as_slice(), b"ping");
+        }
+
+        drop(tx);
+        {
+            let eof = engine.wait_stream_event().expect("wait eof").expect("eof");
+            assert!(!eof.more);
+            assert_eq!(eof.terminal, Some(TerminalOutcome::Completed(0)));
+        }
+        drop(engine.unregister(rx_id).expect("unregister rx"));
+    })
+    .expect("engine");
+}
