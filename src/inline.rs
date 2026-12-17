@@ -106,6 +106,15 @@ impl Inline {
             | Request::Close { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::Truncate { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::FileAdvise { .. }
+            | Request::SyncFileRange { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
+            | Request::FGetXattr { .. }
+            | Request::FSetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => false,
         }
@@ -253,6 +262,10 @@ impl Driver for Inline {
             && (kind != SyscallOpKind::SetOption || options::TYPED_TCP_SETUP)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per request kind: exhaustive match (AGENTS.md §7)"
+    )]
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         let (target, buf) = match *request {
             #[cfg(any(unix, windows))]
@@ -342,6 +355,15 @@ impl Driver for Inline {
             | Request::Close { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::Truncate { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::FileAdvise { .. }
+            | Request::SyncFileRange { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
+            | Request::FGetXattr { .. }
+            | Request::FSetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. } => return Start::Declined,
         };

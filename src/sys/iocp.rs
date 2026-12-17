@@ -1591,6 +1591,15 @@ impl DriverTrait for Driver<'_> {
             | Request::Close { .. }
             | Request::Statx { .. }
             | Request::MkdirAt { .. }
+            | Request::Truncate { .. }
+            | Request::SymlinkAt { .. }
+            | Request::LinkAt { .. }
+            | Request::FileAdvise { .. }
+            | Request::SyncFileRange { .. }
+            | Request::GetXattr { .. }
+            | Request::SetXattr { .. }
+            | Request::FGetXattr { .. }
+            | Request::FSetXattr { .. }
             | Request::UnlinkAt { .. }
             | Request::RenameAt { .. }
             // Only io_uring links operations; cached vectored I/O is Unix-only.

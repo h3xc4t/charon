@@ -341,14 +341,658 @@ pub(crate) fn is_disk(handle: BorrowedHandle<'_>) -> Result<bool, Error> {
     Ok(unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_DISK)
 }
 
-/// Win32 `CreateFileW` flags and attributes corresponding to [`OpenSetup`].
-#[expect(dead_code, reason = "Windows OpenAt is planned; encodes FILE_FLAG_NO_BUFFERING")]
-pub(crate) const fn open_flags(setup: crate::options::OpenSetup) -> u32 {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
-    match setup.cache {
-        crate::options::CacheMode::Cached => FILE_FLAG_OVERLAPPED,
-        crate::options::CacheMode::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+/// A single Windows child name, in UTF-8 and at most 255 UTF-16 units.
+fn child_name(path: &core::ffi::CStr) -> Result<&str, Error> {
+    let invalid = Error::new(ErrorKind::InvalidInput);
+    if path.to_bytes().len() > 255 * 3 {
+        return Err(invalid);
     }
+    let name = path.to_str().map_err(|_| invalid)?;
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.bytes().any(|byte| byte < b' ')
+        || name.encode_utf16().count() > 255
+    {
+        return Err(invalid);
+    }
+    Ok(name)
+}
+
+/// Refuses unanchored paths, namespace syntax and non-disk handles.
+pub(crate) fn validate_child(
+    dir: Option<super::Target<'_>>,
+    path: &crate::path::KernelPath,
+) -> Result<(), Error> {
+    let dir = dir.ok_or_else(|| Error::new(ErrorKind::Unsupported))?;
+    child_name(path.as_c_str())?;
+    if !is_disk(dir.descriptor)? {
+        return Err(Error::new(ErrorKind::BadDescriptor));
+    }
+    Ok(())
+}
+
+/// Validates a `Statx` target: empty path describes `dir` itself; non-empty
+/// path must be a single valid child name on a disk directory handle.
+pub(crate) fn validate_stat_target(
+    dir: Option<super::Target<'_>>,
+    path: &crate::path::KernelPath,
+) -> Result<(), Error> {
+    let dir = dir.ok_or_else(|| Error::new(ErrorKind::Unsupported))?;
+    if !path.as_c_str().to_bytes().is_empty() {
+        child_name(path.as_c_str())?;
+    }
+    if !is_disk(dir.descriptor)? {
+        return Err(Error::new(ErrorKind::BadDescriptor));
+    }
+    Ok(())
+}
+
+/// Rejects network redirectors and non-filesystem disk objects.
+fn require_local_volume(directory: BorrowedHandle<'_>) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileFsDeviceInformation, NtQueryVolumeInformationFile,
+    };
+    use windows_sys::Wdk::System::SystemServices::{
+        FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE, FILE_REMOTE_DEVICE_VSMB,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::FILE_DEVICE_DISK;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::Ioctl::FILE_DEVICE_DISK_FILE_SYSTEM;
+
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut device = FILE_FS_DEVICE_INFORMATION::default();
+    let size = u32::try_from(size_of::<FILE_FS_DEVICE_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: the live directory is borrowed, and both output objects are writable.
+    let result = unsafe {
+        NtQueryVolumeInformationFile(
+            directory.as_raw_handle(),
+            &raw mut status,
+            (&raw mut device).cast(),
+            size,
+            FileFsDeviceInformation,
+        )
+    };
+    if result < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(result) }));
+    }
+    if !matches!(device.DeviceType, FILE_DEVICE_DISK | FILE_DEVICE_DISK_FILE_SYSTEM)
+        || device.Characteristics & (FILE_REMOTE_DEVICE | FILE_REMOTE_DEVICE_VSMB) != 0
+    {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(())
+}
+
+/// Opens a child on a local disk without waiting for an oplock owner to
+/// acknowledge a break. When `follow_reparse` is false, reparse points are
+/// not traversed (`OBJ_DONT_REPARSE`).
+fn open_child_mode(
+    directory: BorrowedHandle<'_>,
+    path: &core::ffi::CStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    follow_reparse: bool,
+) -> Result<OwnedHandle, Error> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_COMPLETE_IF_OPLOCKED, NtCreateFile};
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    require_local_volume(directory)?;
+    let name = child_name(path)?;
+    let mut wide = [0; 255];
+    for (unit, out) in name.encode_utf16().zip(&mut wide) {
+        *out = unit;
+    }
+    let len = u16::try_from(name.encode_utf16().count())
+        .ok()
+        .and_then(|len| len.checked_mul(2))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: wide.as_mut_ptr() };
+    let obj_flags = OBJ_CASE_INSENSITIVE | if follow_reparse { 0 } else { OBJ_DONT_REPARSE };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput))?,
+        RootDirectory: directory.as_raw_handle(),
+        ObjectName: &raw const name,
+        Attributes: obj_flags,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut handle = ptr::null_mut();
+    // SAFETY: the attributes borrow the directory and UTF-16 buffer for
+    // this call. Both output objects are writable. No optional buffers
+    // are supplied.
+    let result = unsafe {
+        NtCreateFile(
+            &raw mut handle,
+            access,
+            &raw const attributes,
+            &raw mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            disposition,
+            options | FILE_COMPLETE_IF_OPLOCKED,
+            ptr::null(),
+            0,
+        )
+    };
+    if result < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(result) }));
+    }
+    // SAFETY: a successful NtCreateFile returned a new owned handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Opens a child on a local disk without following a reparse point or
+/// waiting for an oplock owner to acknowledge a break.
+fn open_child(
+    directory: BorrowedHandle<'_>,
+    path: &core::ffi::CStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<OwnedHandle, Error> {
+    open_child_mode(directory, path, access, disposition, options, false)
+}
+
+/// Creates a directory with inherited security. `FILE_CREATE` makes an
+/// existing entry a collision, including a reparse point.
+pub(crate) fn mkdir_at(directory: BorrowedHandle<'_>, path: &core::ffi::CStr) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    open_child(
+        directory,
+        path,
+        SYNCHRONIZE,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+    )
+    .map(drop)
+}
+
+/// Opens or creates a file with an overlapped, non-inheritable handle.
+pub(crate) fn open_at(
+    directory: BorrowedHandle<'_>,
+    path: &core::ffi::CStr,
+    access: crate::op::FileAccess,
+    disposition: crate::op::Disposition,
+    setup: crate::options::OpenSetup,
+) -> Result<u32, Error> {
+    use std::os::windows::io::IntoRawHandle as _;
+
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_NO_INTERMEDIATE_BUFFERING, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF,
+    };
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+
+    use crate::op::{Disposition, FileAccess};
+    use crate::options::CacheMode;
+
+    let access = match access {
+        FileAccess::Read => GENERIC_READ,
+        FileAccess::Write => GENERIC_WRITE,
+        FileAccess::ReadWrite => GENERIC_READ | GENERIC_WRITE,
+    };
+    let create_disp = match disposition {
+        Disposition::OpenExisting => FILE_OPEN,
+        Disposition::OpenOrCreate => FILE_OPEN_IF,
+        Disposition::CreateNew => FILE_CREATE,
+        Disposition::TruncateExisting => FILE_OVERWRITE,
+        Disposition::CreateOrTruncate => FILE_OVERWRITE_IF,
+    };
+    let options = FILE_NON_DIRECTORY_FILE
+        | match setup.cache {
+            CacheMode::Cached => 0,
+            CacheMode::Direct => FILE_NO_INTERMEDIATE_BUFFERING,
+        };
+    let handle = open_child(directory, path, access, create_disp, options)?;
+    // Normal file handles fit in the driver's existing 32-bit result.
+    // Keep ownership until the conversion succeeds.
+    let encoded = u32::try_from(handle.as_raw_handle().addr())
+        .map_err(|_| Error::new(ErrorKind::Unsupported))?;
+    let _raw = handle.into_raw_handle();
+    Ok(encoded)
+}
+
+/// Raw NTFS metadata collected by [`statx`] and decoded by [`decode_metadata`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WinStat {
+    file_attributes: u32,
+    reparse_tag: u32,
+    end_of_file: i64,
+    number_of_links: u32,
+    index_number: i64,
+    last_write_time: i64,
+}
+
+/// Queries basic, standard, internal and optional reparse-tag metadata on `handle`.
+fn query_win_stat(handle: BorrowedHandle<'_>) -> Result<WinStat, Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_BASIC_INFORMATION, FILE_INTERNAL_INFORMATION, FILE_STANDARD_INFORMATION,
+        FileBasicInformation, FileInternalInformation, FileStandardInformation,
+        NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+        GetFileInformationByHandleEx,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let raw = handle.as_raw_handle();
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut basic = FILE_BASIC_INFORMATION::default();
+    let basic_len = u32::try_from(size_of::<FILE_BASIC_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `raw` is borrowed live; `status` and `basic` are writable.
+    let res = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut basic).cast(),
+            basic_len,
+            FileBasicInformation,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    let mut standard = FILE_STANDARD_INFORMATION::default();
+    let std_len = u32::try_from(size_of::<FILE_STANDARD_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `raw` is borrowed live; `status` and `standard` are writable.
+    let res = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut standard).cast(),
+            std_len,
+            FileStandardInformation,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    let mut internal = FILE_INTERNAL_INFORMATION::default();
+    let int_len = u32::try_from(size_of::<FILE_INTERNAL_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `raw` is borrowed live; `status` and `internal` are writable.
+    let res = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut internal).cast(),
+            int_len,
+            FileInternalInformation,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    let mut reparse_tag = 0;
+    if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        let tag_len = u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+        // SAFETY: `raw` is borrowed live; `tag` is writable for `tag_len` bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(raw, FileAttributeTagInfo, (&raw mut tag).cast(), tag_len)
+        };
+        if ok != 0 {
+            reparse_tag = tag.ReparseTag;
+        }
+    }
+    Ok(WinStat {
+        file_attributes: basic.FileAttributes,
+        reparse_tag,
+        end_of_file: standard.EndOfFile,
+        number_of_links: standard.NumberOfLinks,
+        index_number: internal.IndexNumber,
+        last_write_time: basic.LastWriteTime,
+    })
+}
+
+/// Queries metadata for `directory` (when `path` is empty) or a child entry.
+pub(crate) fn statx(
+    directory: BorrowedHandle<'_>,
+    path: &core::ffi::CStr,
+    symlinks: crate::op::Symlinks,
+) -> Result<WinStat, Error> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+
+    require_local_volume(directory)?;
+    if path.to_bytes().is_empty() {
+        return query_win_stat(directory);
+    }
+    let follow = matches!(symlinks, crate::op::Symlinks::Follow);
+    let options = if follow { 0 } else { FILE_OPEN_REPARSE_POINT };
+    let handle = open_child_mode(
+        directory,
+        path,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN,
+        options,
+        follow,
+    )?;
+    query_win_stat(handle.as_handle())
+}
+
+/// Removes a child entry under `directory` using POSIX unlink semantics.
+pub(crate) fn unlink_at(
+    directory: BorrowedHandle<'_>,
+    path: &core::ffi::CStr,
+    kind: crate::op::UnlinkKind,
+) -> Result<(), Error> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DISPOSITION_DELETE, FILE_DISPOSITION_INFORMATION_EX, FILE_DISPOSITION_POSIX_SEMANTICS,
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FileDispositionInformationEx, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let handle = open_child(
+        directory,
+        path,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT,
+    )?;
+    let stat = query_win_stat(handle.as_handle())?;
+    let is_dir = (stat.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+        && (stat.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    match kind {
+        crate::op::UnlinkKind::Directory if !is_dir => {
+            return Err(Error::new(ErrorKind::NotADirectory));
+        }
+        crate::op::UnlinkKind::File if is_dir => {
+            return Err(Error::new(ErrorKind::IsADirectory));
+        }
+        crate::op::UnlinkKind::Directory | crate::op::UnlinkKind::File => {}
+    }
+    let info = FILE_DISPOSITION_INFORMATION_EX {
+        Flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+    };
+    let len = u32::try_from(size_of::<FILE_DISPOSITION_INFORMATION_EX>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` is live; `status` is writable and `info` is valid for `len` bytes.
+    let res = unsafe {
+        NtSetInformationFile(
+            handle.as_raw_handle(),
+            &raw mut status,
+            (&raw const info).cast(),
+            len,
+            FileDispositionInformationEx,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    Ok(())
+}
+
+/// Renames a child entry from `from_dir/from` to `to_dir/to` using POSIX rename semantics.
+pub(crate) fn rename_at(
+    from_dir: BorrowedHandle<'_>,
+    from: &core::ffi::CStr,
+    to_dir: BorrowedHandle<'_>,
+    to: &core::ffi::CStr,
+) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+        FILE_RENAME_REPLACE_IF_EXISTS, FileRenameInformationEx, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, SYNCHRONIZE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    const NAME_OFFSET: usize = core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    #[repr(C, align(8))]
+    struct RenameBuf {
+        bytes: [u8; NAME_OFFSET + 255 * 2],
+    }
+
+    require_local_volume(from_dir)?;
+    require_local_volume(to_dir)?;
+    let to_name = child_name(to)?;
+    let handle =
+        open_child(from_dir, from, DELETE | SYNCHRONIZE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+
+    let mut buf = RenameBuf { bytes: [0u8; NAME_OFFSET + 255 * 2] };
+    let mut units: u32 = 0;
+    let Some(name_dst) = buf.bytes.get_mut(NAME_OFFSET..) else {
+        return Err(Error::new(ErrorKind::InvalidInput));
+    };
+    let (chunks, _) = name_dst.as_chunks_mut::<2>();
+    for (unit, chunk) in to_name.encode_utf16().zip(chunks) {
+        *chunk = unit.to_ne_bytes();
+        units = units.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    }
+    let name_bytes = units.checked_mul(2).ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    let header = FILE_RENAME_INFORMATION {
+        Anonymous: windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION_0 {
+            Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        },
+        RootDirectory: to_dir.as_raw_handle(),
+        FileNameLength: name_bytes,
+        FileName: [0],
+    };
+    // SAFETY: `RenameBuf` is 8-byte aligned and holds `NAME_OFFSET` header bytes
+    // before the UTF-16 `FileName` payload. Copying `NAME_OFFSET` bytes writes
+    // only the fixed header fields without overwriting the UTF-16 name.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&raw const header).cast::<u8>(),
+            buf.bytes.as_mut_ptr(),
+            NAME_OFFSET,
+        );
+    }
+    let total_len = u32::try_from(NAME_OFFSET)
+        .ok()
+        .and_then(|off| off.checked_add(name_bytes))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` is live, `status` is writable, and `buf` holds at least `total_len` bytes.
+    let res = unsafe {
+        NtSetInformationFile(
+            handle.as_raw_handle(),
+            &raw mut status,
+            buf.bytes.as_ptr().cast(),
+            total_len,
+            FileRenameInformationEx,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    Ok(())
+}
+
+fn set_file_allocation(raw: RawHandle, new_alloc: i64) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_ALLOCATION_INFORMATION, FileAllocationInformation, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let info = FILE_ALLOCATION_INFORMATION { AllocationSize: new_alloc };
+    let info_len = u32::try_from(size_of::<FILE_ALLOCATION_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: `raw` is borrowed live; `iosb` is writable and `info` is valid for `info_len`.
+    let r = unsafe {
+        NtSetInformationFile(
+            raw,
+            &raw mut iosb,
+            (&raw const info).cast(),
+            info_len,
+            FileAllocationInformation,
+        )
+    };
+    if r < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(r) }));
+    }
+    Ok(())
+}
+
+fn set_file_eof(raw: RawHandle, new_eof: i64) -> Result<(), Error> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_END_OF_FILE_INFO, FileEndOfFileInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_END_OF_FILE_INFO { EndOfFile: new_eof };
+    let info_len = u32::try_from(size_of::<FILE_END_OF_FILE_INFO>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `raw` is borrowed live and `info` is valid for `info_len` bytes.
+    check(unsafe {
+        SetFileInformationByHandle(raw, FileEndOfFileInfo, (&raw const info).cast(), info_len)
+    })
+    .map_err(Error::from_win32)
+}
+
+fn zero_file_range(raw: RawHandle, from: i64, beyond: i64) -> Result<(), Error> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+
+    let range = FILE_ZERO_DATA_INFORMATION { FileOffset: from, BeyondFinalZero: beyond };
+    let range_len = u32::try_from(size_of::<FILE_ZERO_DATA_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let mut returned = 0u32;
+    // SAFETY: `raw` is borrowed live; `range` is valid for `range_len` and `returned` is writable.
+    check(unsafe {
+        DeviceIoControl(
+            raw,
+            FSCTL_SET_ZERO_DATA,
+            (&raw const range).cast(),
+            range_len,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            ptr::null_mut(),
+        )
+    })
+    .map_err(Error::from_win32)
+}
+
+/// Allocates or zeroes a range on a local disk file without shrinking EOF.
+fn fallocate(
+    handle: BorrowedHandle<'_>,
+    offset: u64,
+    len: core::num::NonZeroU64,
+    mode: crate::op::Allocation,
+) -> Result<(), Error> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_STANDARD_INFORMATION, FileStandardInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    require_local_volume(handle)?;
+    let start = i64::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    let end = offset
+        .checked_add(len.get())
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput))?;
+    let raw = handle.as_raw_handle();
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut standard = FILE_STANDARD_INFORMATION::default();
+    let std_len = u32::try_from(size_of::<FILE_STANDARD_INFORMATION>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+    // SAFETY: `raw` is borrowed live; `status` and `standard` are writable.
+    let res = unsafe {
+        NtQueryInformationFile(
+            raw,
+            &raw mut status,
+            (&raw mut standard).cast(),
+            std_len,
+            FileStandardInformation,
+        )
+    };
+    if res < 0 {
+        // SAFETY: pure translation of a returned NT status.
+        return Err(Error::from_win32(unsafe { RtlNtStatusToDosError(res) }));
+    }
+    let current_eof = standard.EndOfFile;
+    let current_alloc = standard.AllocationSize;
+
+    match mode {
+        crate::op::Allocation::Reserve => {
+            // Never shrink AllocationSize below EndOfFile or current allocation.
+            let target_alloc = current_alloc.max(current_eof).max(end);
+            if target_alloc > current_alloc {
+                set_file_allocation(raw, target_alloc)?;
+            }
+            if end > current_eof {
+                set_file_eof(raw, end)?;
+            }
+            Ok(())
+        }
+        crate::op::Allocation::ReserveKeepSize => {
+            let target_alloc = current_alloc.max(current_eof).max(end);
+            if target_alloc > current_alloc {
+                set_file_allocation(raw, target_alloc)?;
+            }
+            Ok(())
+        }
+        crate::op::Allocation::ZeroRange => {
+            if end > current_eof {
+                set_file_eof(raw, end)?;
+            }
+            zero_file_range(raw, start, end)
+        }
+        crate::op::Allocation::PunchHole => {
+            let meta = query_win_stat(handle)?;
+            if meta.file_attributes & FILE_ATTRIBUTE_SPARSE_FILE == 0 {
+                return Err(Error::new(ErrorKind::Unsupported));
+            }
+            if start < current_eof {
+                zero_file_range(raw, start, end.min(current_eof))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Takes the file handle reported by a successful `OpenAt`.
+///
+/// # Safety
+///
+/// `raw` represents a live file handle from `open_at` which has no other owner.
+pub(crate) unsafe fn adopt_file(raw: u32) -> crate::op::OwnedDescriptor {
+    // SAFETY: the caller takes this handle's single ownership.
+    crate::op::OwnedDescriptor::Handle(unsafe {
+        OwnedHandle::from_raw_handle(ptr::without_provenance_mut(usize_from(raw)))
+    })
 }
 
 /// Probes whether `handle` was opened with `FILE_FLAG_NO_BUFFERING`
@@ -613,6 +1257,16 @@ pub(crate) fn perform_blocking(
             check(unsafe { FlushFileBuffers(raw) }).map_err(Error::from_win32)?;
             Ok(0)
         }
+        Request::Fallocate { offset, len, mode, .. } => {
+            fallocate(handle, offset, len, mode)?;
+            Ok(0)
+        }
+        Request::Truncate { len, .. } => {
+            require_local_volume(handle)?;
+            let new_eof = i64::try_from(len).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
+            set_file_eof(raw, new_eof)?;
+            Ok(0)
+        }
         #[cfg(all(windows, charon_hazmat))]
         Request::DeviceIoControl { .. } => Err(Error::new(ErrorKind::Unsupported)),
         // No `fcntl(2)` on Windows: refused at submit (the table is empty).
@@ -628,7 +1282,6 @@ pub(crate) fn perform_blocking(
         | Request::SignalWait { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. }
-        | Request::Fallocate { .. }
         | Request::Splice { .. }
         | Request::Tee { .. }
         | Request::CopyFileRange { .. }
@@ -657,6 +1310,14 @@ pub(crate) fn perform_blocking(
         | Request::Close { .. }
         | Request::Statx { .. }
         | Request::MkdirAt { .. }
+        | Request::SymlinkAt { .. }
+        | Request::LinkAt { .. }
+        | Request::FileAdvise { .. }
+        | Request::SyncFileRange { .. }
+        | Request::GetXattr { .. }
+        | Request::SetXattr { .. }
+        | Request::FGetXattr { .. }
+        | Request::FSetXattr { .. }
         | Request::UnlinkAt { .. }
         | Request::RenameAt { .. } => Err(Error::new(ErrorKind::InvalidInput)),
     }
@@ -669,25 +1330,96 @@ pub(crate) const fn probe_descriptor_tls(
     crate::graph::KernelTls::Off
 }
 
-/// No backend fills a metadata buffer on Windows yet.
+/// Decodes NTFS metadata written by [`statx`].
 ///
 /// # Safety
 ///
-/// None needed; `unsafe` only to match Linux.
-pub(crate) const unsafe fn decode_metadata(
-    _buf: &crate::path::MetadataBuf,
+/// `buf` was filled by a completed `Statx` operation and is no longer
+/// written by any worker.
+#[expect(clippy::unnecessary_wraps, reason = "signature matches Unix targets")]
+pub(crate) unsafe fn decode_metadata(
+    buf: &crate::path::MetadataBuf,
 ) -> Option<crate::op::Metadata> {
-    None
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    // `IO_REPARSE_TAG_SYMLINK` from `winnt.h`.
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    // 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
+    const EPOCH_DIFF_TICKS: i64 = 116_444_736_000_000_000;
+    const TICKS_PER_SEC: i64 = 10_000_000;
+
+    // SAFETY: forwarded from the caller.
+    let raw = unsafe { buf.read() };
+    let kind = if raw.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if raw.reparse_tag == IO_REPARSE_TAG_SYMLINK {
+            crate::op::FileKind::Symlink
+        } else {
+            crate::op::FileKind::Other
+        }
+    } else if raw.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        crate::op::FileKind::Directory
+    } else {
+        crate::op::FileKind::File
+    };
+    let modified = (raw.last_write_time != 0)
+        .then(|| raw.last_write_time.checked_sub(EPOCH_DIFF_TICKS))
+        .flatten()
+        .map(|unix_ticks| {
+            let seconds = unix_ticks.div_euclid(TICKS_PER_SEC);
+            let rem = unix_ticks.rem_euclid(TICKS_PER_SEC);
+            let nanoseconds =
+                rem.checked_mul(100).and_then(|ns| u32::try_from(ns).ok()).unwrap_or(0);
+            crate::op::Timestamp { seconds, nanoseconds }
+        });
+    Some(crate::op::Metadata {
+        kind: Some(kind),
+        permissions: None,
+        size: u64::try_from(raw.end_of_file).ok(),
+        links: Some(raw.number_of_links),
+        inode: Some(u64::from_ne_bytes(raw.index_number.to_ne_bytes())),
+        modified,
+    })
 }
 
-/// A handle's value, for an operation that takes over its ownership.
-pub(crate) fn raw(descriptor: &crate::op::OwnedDescriptor) -> super::RawDescriptor {
-    descriptor.as_handle().as_raw_handle()
+/// Admits an owned disk handle for closing on the pool.
+pub(crate) fn close_target(
+    descriptor: &crate::op::OwnedDescriptor,
+) -> Result<super::RawDescriptor, Error> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_PROTECT_FROM_CLOSE};
+
+    let crate::op::OwnedDescriptor::Handle(handle) = descriptor else {
+        return Err(Error::new(ErrorKind::Unsupported));
+    };
+    if !is_disk(handle.as_handle())? {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let raw = handle.as_raw_handle();
+    let mut flags = 0;
+    // SAFETY: the owner keeps the handle live and flags is writable.
+    check(unsafe { GetHandleInformation(raw, &raw mut flags) }).map_err(Error::from_win32)?;
+    if flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    Ok(raw)
+}
+
+/// Releases an admitted NT disk handle. On failure it remains owned by the caller.
+///
+/// # Safety
+///
+/// The handle is live and exclusively owned. A successful close consumes it.
+pub(crate) unsafe fn close(handle: super::RawDescriptor) -> Result<(), Error> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    // SAFETY: the caller passes a uniquely owned handle, and stops using it
+    // after success.
+    check(unsafe { CloseHandle(handle) }).map_err(Error::from_win32)
 }
 
 /// Takes ownership of a socket an operation created, which a driver
-/// reported as its result ([`release`]). Only sockets are created on
-/// Windows: `OpenAt` has no route here.
+/// reported as its result ([`release`]). File handles use [`adopt_file`].
 ///
 /// # Safety
 ///

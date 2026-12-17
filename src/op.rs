@@ -157,6 +157,24 @@ flat_enum! {
         RenameAt,
         /// Create a directory.
         MkdirAt,
+        /// Resize a file to a given byte length.
+        Truncate,
+        /// Create a symbolic link.
+        SymlinkAt,
+        /// Create a hard link.
+        LinkAt,
+        /// Advise the kernel about expected file access patterns.
+        FileAdvise,
+        /// Initiate or wait for page-cache range writeback (not durable sync).
+        SyncFileRange,
+        /// Read an extended attribute by path.
+        GetXattr,
+        /// Set an extended attribute by path.
+        SetXattr,
+        /// Read an extended attribute on an open descriptor.
+        FGetXattr,
+        /// Set an extended attribute on an open descriptor.
+        FSetXattr,
         /// Watch a file or directory for changes.
         WatchVnode,
         /// Create a socket.
@@ -727,6 +745,50 @@ pub enum UnlinkKind {
     File,
     /// An empty directory (`rmdir`).
     Directory,
+}
+
+/// Access-pattern hint for [`SyscallOp::FileAdvise`] (`posix_fadvise(2)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileAdvice {
+    /// No special access pattern (`POSIX_FADV_NORMAL`).
+    Normal,
+    /// Random access order (`POSIX_FADV_RANDOM`).
+    Random,
+    /// Sequential access from lower to higher offsets (`POSIX_FADV_SEQUENTIAL`).
+    Sequential,
+    /// Expect the range to be accessed soon (`POSIX_FADV_WILLNEED`).
+    WillNeed,
+    /// Expect the range not to be accessed soon (`POSIX_FADV_DONTNEED`).
+    DontNeed,
+    /// Expect the range to be accessed only once (`POSIX_FADV_NOREUSE`).
+    NoReuse,
+}
+
+bitflags::bitflags! {
+    /// Writeback control flags for [`SyscallOp::SyncFileRange`]
+    /// (`sync_file_range(2)`). This controls page-cache writeback only and
+    /// does not provide the durability guarantees of [`SyscallOp::FsSync`].
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SyncRangeFlags: u32 {
+        /// Wait for in-flight writeback on the range before starting new writes.
+        const WAIT_BEFORE = 1;
+        /// Initiate asynchronous writeback of dirty pages in the range.
+        const WRITE = 2;
+        /// Wait for writeback of pages in the range after initiating writes.
+        const WAIT_AFTER = 4;
+    }
+}
+
+/// Creation policy for [`SyscallOp::SetXattr`] and [`SyscallOp::FSetXattr`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum XattrFlags {
+    /// Create the attribute if absent, or replace it if present.
+    #[default]
+    ReplaceOrCreate,
+    /// Create only; fail with [`ErrorKind::AlreadyExists`] if present (`XATTR_CREATE`).
+    Create,
+    /// Replace only; fail if the attribute does not exist (`XATTR_REPLACE`).
+    Replace,
 }
 
 /// What an operation acts on.
@@ -1442,7 +1504,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// file before returning `EMFILE`, so those dispositions require
     /// [`Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT`](crate::quirks::Quirks::OPEN_MAY_MODIFY_AT_FD_LIMIT)
     /// there and report [`FailureEffect::Uncertain`] on `EMFILE`.
-    /// Unix only so far.
+    /// On Windows, the blocking pool opens or creates a single UTF-8 child
+    /// name under a live local directory handle without following reparse
+    /// points, returning an overlapped non-inheritable handle.
     ///
     /// Rejected with [`ErrorKind::InvalidInput`] if the disposition
     /// truncates but `access` is [`FileAccess::Read`].
@@ -1458,11 +1522,12 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Typed open options such as [`OpenSetup::direct`].
         setup: OpenSetup,
     },
-    /// Close `descriptor`. The engine owns it from submission: a
-    /// cancellation that stopped the close first hands it back in
-    /// [`Done::Close`]; any other outcome, including a failure, leaves it
-    /// closed (on Linux `close` releases the descriptor even when it
-    /// reports an error). Unix only so far.
+    /// Close `descriptor`. The engine owns it after admission. Cancellation
+    /// before the native close returns it in [`Done::Close`]. On Unix an
+    /// attempted close consumes the descriptor even if it reports an error.
+    /// On Windows the blocking pool accepts disk handles and returns the
+    /// handle if the native close fails. Handles protected from close,
+    /// sockets, pipes and other non-disk handles are refused at submission.
     Close {
         /// The descriptor to close.
         descriptor: OwnedDescriptor,
@@ -1471,7 +1536,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// itself, or the current directory (`AT_EMPTY_PATH`). `dir` is a
     /// directory, so describing an open file of another kind this way is
     /// not possible yet. The result comes back in
-    /// [`Done::Statx`]. Available on Linux and the kqueue targets.
+    /// [`Done::Statx`]. Available on Linux, kqueue targets and Windows
+    /// (where `dir` is required and `permissions` is `None`).
     Statx {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -1482,8 +1548,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the kernel writes. Comes back in [`Done::Statx`].
         buf: MetadataBuf,
     },
-    /// Create the directory `path` (mode `0o777`, less the process's
-    /// umask). Unix only so far.
+    /// Create the directory `path`. On Unix the mode is `0o777` less the
+    /// process umask. On Windows the blocking pool creates one UTF-8 child
+    /// name relative to an open local directory, with inherited security.
+    /// Windows requires `dir`, refuses separators, stream names and
+    /// trailing dots or spaces, and does not follow a final reparse point.
     MkdirAt {
         /// The directory a relative `path` is resolved in, or `None` for
         /// the process's current directory when the operation runs.
@@ -1491,7 +1560,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// The directory to create. Comes back in [`Done::MkdirAt`].
         path: KernelPath,
     },
-    /// Remove the directory entry `path`. Unix only so far.
+    /// Remove the directory entry `path`. On Windows, requires a live local
+    /// directory handle and uses NTFS POSIX unlink semantics.
     UnlinkAt {
         /// As for [`MkdirAt`](Self::MkdirAt).
         dir: Option<DirectoryDescriptor<'e, 'fd>>,
@@ -1501,7 +1571,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         kind: UnlinkKind,
     },
     /// Rename `from` to `to`, replacing what `to` names, as `rename(2)`
-    /// does. Unix only so far.
+    /// does. On Windows, requires live local directory handles for both
+    /// `from_dir` and `to_dir` and uses NTFS POSIX rename semantics.
     RenameAt {
         /// The directory a relative `from` is resolved in, as for
         /// [`MkdirAt`](Self::MkdirAt).
@@ -1512,6 +1583,103 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         to_dir: Option<DirectoryDescriptor<'e, 'fd>>,
         /// Its new name.
         to: KernelPath,
+    },
+    /// Resize `target` to `len` bytes (`ftruncate(2)` on Unix,
+    /// `FileEndOfFileInfo` on Windows). Rejects lengths above `i64::MAX`
+    /// with [`ErrorKind::InvalidInput`].
+    Truncate {
+        /// The file to resize.
+        target: TargetDescriptor<'e, 'fd>,
+        /// New file size in bytes.
+        len: u64,
+    },
+    /// Create a symbolic link at `link` pointing to `target` (`symlinkat(2)`).
+    SymlinkAt {
+        /// Link target text stored in the symlink.
+        target: KernelPath,
+        /// Directory for resolving a relative `link`, or `None` for cwd.
+        dir: Option<DirectoryDescriptor<'e, 'fd>>,
+        /// Path of the symbolic link to create.
+        link: KernelPath,
+    },
+    /// Create a hard link at `new_path` referring to `old_path` (`linkat(2)`).
+    LinkAt {
+        /// Directory for resolving a relative `old_path`, or `None` for cwd.
+        old_dir: Option<DirectoryDescriptor<'e, 'fd>>,
+        /// Existing entry to link to.
+        old_path: KernelPath,
+        /// Directory for resolving a relative `new_path`, or `None` for cwd.
+        new_dir: Option<DirectoryDescriptor<'e, 'fd>>,
+        /// Path of the new hard link.
+        new_path: KernelPath,
+        /// Whether a symbolic link at `old_path` is followed (`AT_SYMLINK_FOLLOW`).
+        symlinks: Symlinks,
+    },
+    /// Advise the kernel about expected access to `[offset, offset + len)`
+    /// (`posix_fadvise(2)` / `IORING_OP_FADVISE`). `len == 0` means to EOF.
+    FileAdvise {
+        /// The file to advise on.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Starting byte offset.
+        offset: u64,
+        /// Length in bytes (`0` means to end of file).
+        len: u64,
+        /// Access hint.
+        advice: FileAdvice,
+    },
+    /// Initiate or wait for page-cache writeback on `[offset, offset + len)`
+    /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). Distinct from
+    /// durable [`FsSync`](Self::FsSync): this does not flush disk write caches
+    /// or metadata barriers. Linux only.
+    SyncFileRange {
+        /// The file whose dirty pages to write back.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Starting byte offset.
+        offset: u64,
+        /// Length in bytes (`0` means to end of file).
+        len: u64,
+        /// Writeback control flags.
+        flags: SyncRangeFlags,
+    },
+    /// Read extended attribute `name` on `path` into `buf`.
+    GetXattr {
+        /// Path to the file.
+        path: KernelPath,
+        /// Extended attribute name.
+        name: KernelPath,
+        /// Buffer receiving the attribute value.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Set extended attribute `name` on `path` to `value`.
+    SetXattr {
+        /// Path to the file.
+        path: KernelPath,
+        /// Extended attribute name.
+        name: KernelPath,
+        /// Attribute value bytes.
+        value: IoBuf<S, Unsubmitted>,
+        /// Create/replace policy.
+        flags: XattrFlags,
+    },
+    /// Read extended attribute `name` on open descriptor `target` into `buf`.
+    FGetXattr {
+        /// Open file descriptor.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Extended attribute name.
+        name: KernelPath,
+        /// Buffer receiving the attribute value.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Set extended attribute `name` on open descriptor `target` to `value`.
+    FSetXattr {
+        /// Open file descriptor.
+        target: TargetDescriptor<'e, 'fd>,
+        /// Extended attribute name.
+        name: KernelPath,
+        /// Attribute value bytes.
+        value: IoBuf<S, Unsubmitted>,
+        /// Create/replace policy.
+        flags: XattrFlags,
     },
     /// Flush to stable storage. On Apple systems the backing filesystem
     /// must support `F_FULLFSYNC`.
@@ -2486,6 +2654,52 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RenameAt { from_dir: f, from, to_dir: t, to }
             }
+            Self::Truncate { target, len } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::Truncate { target, len });
+                };
+                SyscallOp::Truncate { target: t, len }
+            }
+            Self::SymlinkAt { target, dir, link } => {
+                let Ok(d) = mapped_dir(dir, &map) else {
+                    return Err(Self::SymlinkAt { target, dir, link });
+                };
+                SyscallOp::SymlinkAt { target, dir: d, link }
+            }
+            Self::LinkAt { old_dir, old_path, new_dir, new_path, symlinks } => {
+                let (Ok(o), Ok(n)) = (mapped_dir(old_dir, &map), mapped_dir(new_dir, &map)) else {
+                    return Err(Self::LinkAt { old_dir, old_path, new_dir, new_path, symlinks });
+                };
+                SyscallOp::LinkAt { old_dir: o, old_path, new_dir: n, new_path, symlinks }
+            }
+            Self::FileAdvise { target, offset, len, advice } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::FileAdvise { target, offset, len, advice });
+                };
+                SyscallOp::FileAdvise { target: t, offset, len, advice }
+            }
+            Self::SyncFileRange { target, offset, len, flags } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::SyncFileRange { target, offset, len, flags });
+                };
+                SyscallOp::SyncFileRange { target: t, offset, len, flags }
+            }
+            Self::GetXattr { path, name, buf } => SyscallOp::GetXattr { path, name, buf },
+            Self::SetXattr { path, name, value, flags } => {
+                SyscallOp::SetXattr { path, name, value, flags }
+            }
+            Self::FGetXattr { target, name, buf } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::FGetXattr { target, name, buf });
+                };
+                SyscallOp::FGetXattr { target: t, name, buf }
+            }
+            Self::FSetXattr { target, name, value, flags } => {
+                let Some(t) = mapped_target(target, &map) else {
+                    return Err(Self::FSetXattr { target, name, value, flags });
+                };
+                SyscallOp::FSetXattr { target: t, name, value, flags }
+            }
             Self::FsSync { target, data_only } => {
                 let Some(t) = mapped_target(target, &map) else {
                     return Err(Self::FsSync { target, data_only });
@@ -2589,10 +2803,21 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::Splice { from, .. }
             | Self::Tee { from, .. }
             | Self::CopyFileRange { from, .. } => Some(*from),
-            Self::RenameAt { to_dir: Some(dir), .. } => Some(dir.as_target()),
+            Self::RenameAt { to_dir: Some(dir), .. } | Self::LinkAt { new_dir: Some(dir), .. } => {
+                Some(dir.as_target())
+            }
             // Returned above.
             Self::Transfer { .. }
             | Self::RenameAt { to_dir: None, .. }
+            | Self::LinkAt { new_dir: None, .. }
+            | Self::Truncate { .. }
+            | Self::SymlinkAt { .. }
+            | Self::FileAdvise { .. }
+            | Self::SyncFileRange { .. }
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
+            | Self::FGetXattr { .. }
+            | Self::FSetXattr { .. }
             | Self::Read { .. }
             | Self::Write { .. }
             | Self::ReadDirect { .. }
@@ -2677,6 +2902,11 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             | Self::Shutdown { target, .. }
             | Self::WatchVnode { target, .. }
             | Self::FsSync { target, .. }
+            | Self::Truncate { target, .. }
+            | Self::FileAdvise { target, .. }
+            | Self::SyncFileRange { target, .. }
+            | Self::FGetXattr { target, .. }
+            | Self::FSetXattr { target, .. }
             | Self::RawFcntl { target, .. }
             | Self::RawIoctl { target, .. }
             | Self::RawUringCmd { target, .. }
@@ -2689,14 +2919,17 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::OpenAt { dir, .. }
             | Self::Statx { dir, .. }
             | Self::MkdirAt { dir, .. }
-            | Self::UnlinkAt { dir, .. } => match dir {
+            | Self::UnlinkAt { dir, .. }
+            | Self::SymlinkAt { dir, .. } => match dir {
                 Some(dir) => Some(dir.as_target()),
                 None => None,
             },
-            Self::RenameAt { from_dir, .. } => match from_dir {
-                Some(dir) => Some(dir.as_target()),
-                None => None,
-            },
+            Self::RenameAt { from_dir, .. } | Self::LinkAt { old_dir: from_dir, .. } => {
+                match from_dir {
+                    Some(dir) => Some(dir.as_target()),
+                    None => None,
+                }
+            }
             // The destination's descriptor, else the source's.
             Self::Transfer { from, to, .. } => match to.registration() {
                 Some(id) => Some(TargetDescriptor::Registered(id)),
@@ -2710,6 +2943,8 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             // A descriptor being closed is owned, not targeted.
             Self::Socket { .. }
             | Self::Close { .. }
+            | Self::GetXattr { .. }
+            | Self::SetXattr { .. }
             | Self::MemAdvise { .. }
             | Self::VmCommit { .. }
             | Self::VmDecommit { .. }
@@ -2764,6 +2999,15 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
             Self::MkdirAt { .. } => SyscallOpKind::MkdirAt,
             Self::UnlinkAt { .. } => SyscallOpKind::UnlinkAt,
             Self::RenameAt { .. } => SyscallOpKind::RenameAt,
+            Self::Truncate { .. } => SyscallOpKind::Truncate,
+            Self::SymlinkAt { .. } => SyscallOpKind::SymlinkAt,
+            Self::LinkAt { .. } => SyscallOpKind::LinkAt,
+            Self::FileAdvise { .. } => SyscallOpKind::FileAdvise,
+            Self::SyncFileRange { .. } => SyscallOpKind::SyncFileRange,
+            Self::GetXattr { .. } => SyscallOpKind::GetXattr,
+            Self::SetXattr { .. } => SyscallOpKind::SetXattr,
+            Self::FGetXattr { .. } => SyscallOpKind::FGetXattr,
+            Self::FSetXattr { .. } => SyscallOpKind::FSetXattr,
             Self::FsSync { .. } => SyscallOpKind::FsSync,
             Self::RawFcntl { .. } => SyscallOpKind::RawFcntl,
             #[cfg(all(windows, charon_hazmat))]
@@ -2898,8 +3142,8 @@ pub enum Done<S: KernelSource> {
         /// The path.
         path: KernelPath,
     },
-    /// The descriptor, if a cancellation stopped the close before it
-    /// happened; `None` once it is closed.
+    /// The descriptor after cancellation before the native close or a failed
+    /// Windows close. Otherwise `None`.
     Close(Option<OwnedDescriptor>),
     /// What was found out, or `None` if the operation failed or was
     /// cancelled, and the path and buffer, for reuse.
@@ -2921,6 +3165,58 @@ pub enum Done<S: KernelSource> {
         from: KernelPath,
         /// The new name.
         to: KernelPath,
+    },
+    /// Nothing to return.
+    Truncate,
+    /// The paths, for reuse.
+    SymlinkAt {
+        /// The link target text.
+        target: KernelPath,
+        /// The created link path.
+        link: KernelPath,
+    },
+    /// The paths, for reuse.
+    LinkAt {
+        /// The existing entry path.
+        old_path: KernelPath,
+        /// The new hard link path.
+        new_path: KernelPath,
+    },
+    /// Nothing to return.
+    FileAdvise,
+    /// Nothing to return.
+    SyncFileRange,
+    /// The path, attribute name and buffer (advanced to bytes read on success).
+    GetXattr {
+        /// The file path.
+        path: KernelPath,
+        /// The attribute name.
+        name: KernelPath,
+        /// The buffer holding the attribute value.
+        buf: IoBuf<S, Completed>,
+    },
+    /// The path, attribute name and value buffer, for reuse.
+    SetXattr {
+        /// The file path.
+        path: KernelPath,
+        /// The attribute name.
+        name: KernelPath,
+        /// The value buffer.
+        value: IoBuf<S, Completed>,
+    },
+    /// The attribute name and buffer (advanced to bytes read on success).
+    FGetXattr {
+        /// The attribute name.
+        name: KernelPath,
+        /// The buffer holding the attribute value.
+        buf: IoBuf<S, Completed>,
+    },
+    /// The attribute name and value buffer, for reuse.
+    FSetXattr {
+        /// The attribute name.
+        name: KernelPath,
+        /// The value buffer.
+        value: IoBuf<S, Completed>,
     },
     /// Nothing to return.
     FsSync,

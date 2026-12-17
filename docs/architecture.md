@@ -39,6 +39,23 @@ io_uring's current-position sentinel. Staging leaves the cursor untouched.
 Linked operations that use the cursor observe the preceding links'
 position updates when the backend supports linked execution.
 
+### Filesystem operations on Windows
+
+The blocking pool routes handle-relative `OpenAt`, `Statx`, `MkdirAt`,
+`UnlinkAt`, `RenameAt` and descriptor `Fallocate` on local disk volumes.
+Path operations require a live local directory handle (`dir: Some(...)`)
+and a single UTF-8 child name (or an empty path for `Statx` on `dir`),
+retaining the directory handle until completion so lookups follow directory
+identity across renames. Unanchored paths, separators, stream syntax and
+trailing dots or spaces are rejected before side effects. `OpenAt`,
+`MkdirAt`, `UnlinkAt` and `RenameAt` do not follow a final reparse point;
+`Statx` honors `Symlinks::Follow` vs `Symlinks::DoNotFollow` and leaves
+POSIX `permissions` as `None`. `UnlinkAt` and `RenameAt` use POSIX
+semantics on NTFS (`FileDispositionInformationEx` and
+`FileRenameInformationEx`). `Fallocate` never shortens EOF on
+`Reserve` or `ReserveKeepSize`, zeroes ranges via `FSCTL_SET_ZERO_DATA`
+for `ZeroRange`, and requires a sparse file for `PunchHole`.
+
 ### Outcomes and limits
 
 `TerminalOutcome` distinguishes success, cancellation and failure. Preserve the
@@ -343,7 +360,10 @@ each other. It completes with the requested events seen, plus `REVOKE`. This
 route runs on macOS and FreeBSD. See [vnode watches](quirks.md#vnode-watches).
 
 Apple `FsSync` requests `F_FULLFSYNC`, including data-only sync. A failed
-flush has uncertain effect. Kqueue targets obtain basic metadata through
+flush has uncertain effect. Windows runs `FlushFileBuffers` on a pool worker
+for both sync modes. Windows also closes owned disk handles on that pool.
+A refused close keeps the input intact, and a failed native close returns
+the open handle in `Done::Close`. Kqueue targets obtain basic metadata through
 `fstatat`, or `fstat` for an empty path naming the descriptor. Linux `Statx`
 decodes only fields marked valid by the kernel.
 

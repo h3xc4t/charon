@@ -41,6 +41,9 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::UnlinkAt,
         K::RenameAt,
         K::MkdirAt,
+        K::Truncate,
+        K::SymlinkAt,
+        K::LinkAt,
         K::Socket,
         K::Bind,
         K::Shutdown,
@@ -51,6 +54,16 @@ fn supported_kinds_follow_the_kqueue_configuration() {
         K::RawFcntl,
         #[cfg(target_os = "freebsd")]
         K::CopyFileRange,
+        #[cfg(target_os = "freebsd")]
+        K::FileAdvise,
+        #[cfg(target_vendor = "apple")]
+        K::GetXattr,
+        #[cfg(target_vendor = "apple")]
+        K::SetXattr,
+        #[cfg(target_vendor = "apple")]
+        K::FGetXattr,
+        #[cfg(target_vendor = "apple")]
+        K::FSetXattr,
         #[cfg(feature = "crypto")]
         K::AeadEncrypt,
         #[cfg(feature = "crypto")]
