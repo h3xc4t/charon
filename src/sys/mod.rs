@@ -873,6 +873,24 @@ pub(crate) enum Request<'a> {
         target: Target<'a>,
         how: std::net::Shutdown,
     },
+    /// `ConnectNamedPipe` on a registered server end.
+    PipeConnect {
+        target: Target<'a>,
+    },
+    /// `DisconnectNamedPipe` on a server end.
+    PipeDisconnect {
+        target: Target<'a>,
+    },
+    LockFile {
+        target: Target<'a>,
+        mode: crate::op::LockMode,
+        range: crate::op::LockRange,
+        wait: crate::op::LockWait,
+    },
+    UnlockFile {
+        target: Target<'a>,
+        range: crate::op::LockRange,
+    },
     WatchVnode {
         target: Target<'a>,
         #[cfg_attr(
@@ -1376,6 +1394,10 @@ impl<'a> Request<'a> {
             | Self::Listen { .. }
             | Self::SetOption { .. }
             | Self::Shutdown { .. }
+            | Self::PipeConnect { .. }
+            | Self::PipeDisconnect { .. }
+            | Self::LockFile { .. }
+            | Self::UnlockFile { .. }
             | Self::WatchVnode { .. }
             | Self::OpenAt { .. }
             | Self::Close { .. }
@@ -1458,6 +1480,10 @@ impl<'a> Request<'a> {
             Self::Listen { .. } => SyscallOpKind::Listen,
             Self::SetOption { .. } => SyscallOpKind::SetOption,
             Self::Shutdown { .. } => SyscallOpKind::Shutdown,
+            Self::PipeConnect { .. } => SyscallOpKind::PipeConnect,
+            Self::PipeDisconnect { .. } => SyscallOpKind::PipeDisconnect,
+            Self::LockFile { .. } => SyscallOpKind::LockFile,
+            Self::UnlockFile { .. } => SyscallOpKind::UnlockFile,
             Self::WatchVnode { .. } => SyscallOpKind::WatchVnode,
             Self::OpenAt { .. } => SyscallOpKind::OpenAt,
             Self::Close { .. } => SyscallOpKind::Close,

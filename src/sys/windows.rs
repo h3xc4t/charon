@@ -1315,6 +1315,10 @@ pub(crate) fn perform_blocking(
         | Request::Listen { .. }
         | Request::SetOption { .. }
         | Request::Shutdown { .. }
+        | Request::PipeConnect { .. }
+        | Request::PipeDisconnect { .. }
+        | Request::LockFile { .. }
+        | Request::UnlockFile { .. }
         | Request::OpenAt { .. }
         | Request::Close { .. }
         | Request::Statx { .. }
@@ -2108,4 +2112,43 @@ fn transferv(
         Ok(()) => Ok(transferred),
         Err(code) => eof_as_zero(code),
     }
+}
+
+/// The `(offset, length)` a lock range covers on Windows: the whole file is
+/// bytes `0..u64::MAX`, which `LockFileEx` and `UnlockFileEx` accept.
+pub(crate) const fn lock_span(range: crate::op::LockRange) -> (u64, u64) {
+    match range {
+        crate::op::LockRange::WholeFile => (0, u64::MAX),
+        crate::op::LockRange::Bytes { offset, len } => (offset, len.get()),
+    }
+}
+
+/// `UnlockFileEx` on `range`. `NtUnlockFile` takes no event or completion
+/// context, so the call returns synchronously and queues no completion
+/// packet, even on a handle associated with a port.
+pub(crate) fn unlock_file(
+    handle: BorrowedHandle<'_>,
+    range: crate::op::LockRange,
+) -> Result<u32, Error> {
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    let (offset, len) = lock_span(range);
+    let (low, high) = split_offset(offset);
+    let (len_low, len_high) = split_offset(len);
+    let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = low;
+    overlapped.Anonymous.Anonymous.OffsetHigh = high;
+    // SAFETY: the handle is open for the call; `overlapped` lives on this
+    // stack frame through a call that only reads its offset.
+    let ok =
+        unsafe { UnlockFileEx(handle.as_raw_handle(), 0, len_low, len_high, &raw mut overlapped) };
+    check(ok).map(|()| 0).map_err(Error::from_win32)
+}
+
+/// `DisconnectNamedPipe`: synchronous, it discards unread data and ends the
+/// client's connection without waiting for it.
+pub(crate) fn disconnect_pipe(handle: BorrowedHandle<'_>) -> Result<u32, Error> {
+    use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+    // SAFETY: the handle is open for the call.
+    let ok = unsafe { DisconnectNamedPipe(handle.as_raw_handle()) };
+    check(ok).map(|()| 0).map_err(Error::from_win32)
 }

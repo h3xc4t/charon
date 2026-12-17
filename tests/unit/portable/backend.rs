@@ -98,6 +98,10 @@ fn io_uring_only() {
                 | K::AeadEncrypt
                 | K::AeadDecrypt
                 | K::Hash
+                | K::LockFile
+                | K::UnlockFile
+                | K::PipeConnect
+                | K::PipeDisconnect
         );
         let expected = (!other_backends).then_some(Backend::LinuxIoUring);
         assert_eq!(select(kind, BackendMask::LINUX_IO_URING), expected, "{kind:?}");
@@ -150,11 +154,11 @@ fn unroutable_operations_are_known() {
     };
 
     // `Inline` is active unless the caller forbids it. `RawUringCmd`
-    // is io_uring's only.
-    assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), []);
+    // is io_uring's only and `PipeConnect` the completion port's.
+    assert_eq!(unroutable(B::LINUX_IO_URING | B::BLOCKING_POOL | B::INLINE), [K::PipeConnect]);
     assert_eq!(
         unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL | B::INLINE),
-        [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+        [K::SendMsgZeroCopy, K::PipeConnect, K::LinkTimeout, K::RawUringCmd]
     );
     assert_eq!(
         unroutable(B::WIN_IOCP | B::BLOCKING_POOL | B::INLINE),
@@ -166,18 +170,30 @@ fn unroutable_operations_are_known() {
     );
     assert_eq!(
         unroutable(B::DARWIN_KQUEUE | B::BLOCKING_POOL | B::INLINE),
-        [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+        [K::SendMsgZeroCopy, K::PipeConnect, K::LinkTimeout, K::RawUringCmd]
     );
     // Without it, nothing sets up a socket on a readiness primary.
     assert_eq!(
         unroutable(B::LINUX_EPOLL | B::BLOCKING_POOL),
-        [K::Listen, K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd, K::SetOption]
+        [
+            K::LockFile,
+            K::UnlockFile,
+            K::Listen,
+            K::SendMsgZeroCopy,
+            K::PipeConnect,
+            K::PipeDisconnect,
+            K::LinkTimeout,
+            K::RawUringCmd,
+            K::SetOption,
+        ]
     );
     // The pool alone: data transfer, metadata and DNS, but nothing that
     // needs a poller or a kernel timer.
     assert_eq!(
         unroutable(B::BLOCKING_POOL),
         [
+            K::LockFile,
+            K::UnlockFile,
             K::WatchVnode,
             K::Accept,
             K::AcceptMultishot,
@@ -192,6 +208,8 @@ fn unroutable_operations_are_known() {
             K::SendMsgZeroCopy,
             K::SendHandles,
             K::RecvHandles,
+            K::PipeConnect,
+            K::PipeDisconnect,
             K::Timeout,
             K::LinkTimeout,
             K::SignalWait,
@@ -202,7 +220,7 @@ fn unroutable_operations_are_known() {
     );
     assert_eq!(
         unroutable(B::BSD_KQUEUE | B::BSD_KERNEL_AIO | B::BLOCKING_POOL | B::INLINE),
-        [K::SendMsgZeroCopy, K::LinkTimeout, K::RawUringCmd]
+        [K::SendMsgZeroCopy, K::PipeConnect, K::LinkTimeout, K::RawUringCmd]
     );
     // `Inline` gives the pool zero-length timeouts and `bind` and
     // `listen` and typed socket options.
@@ -222,6 +240,7 @@ fn unroutable_operations_are_known() {
             K::SendMsgZeroCopy,
             K::SendHandles,
             K::RecvHandles,
+            K::PipeConnect,
             K::LinkTimeout,
             K::SignalWait,
             K::WaitChild,

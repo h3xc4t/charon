@@ -514,6 +514,10 @@ impl DriverTrait for Driver<'_> {
             | Request::WaitChild { .. }
             | Request::FutexWait { .. }
             | Request::FutexWake { .. }
+            | Request::PipeConnect { .. }
+            | Request::PipeDisconnect { .. }
+            | Request::LockFile { .. }
+            | Request::UnlockFile { .. }
             | Request::ResolveDns { .. } => return Start::Declined,
         };
         match target.registered.map(|registered| registered.attachment) {
