@@ -2452,3 +2452,53 @@ fn windows_read_stream_delivers_chunks_eof_and_cancels() {
     })
     .expect("engine");
 }
+
+#[test]
+fn windows_pipe_and_wait_child_observe_reap_and_cancel() {
+    use crate::process::{ChildHandle, ExitStatus, PipeSetup, WaitMode};
+
+    each(&ALL, |engine| {
+        for inherit in [false, true] {
+            let _t = engine
+                .submit(SyscallOp::Pipe { setup: PipeSetup::new().with_inherit(inherit) })
+                .expect("submit Pipe");
+            let done = only(engine);
+            assert_eq!(done.outcome, TerminalOutcome::Completed(0));
+            let Done::Pipe(Some((read_end, write_end))) = done.done else {
+                panic!("expected Done::Pipe");
+            };
+            drop(read_end);
+            drop(write_end);
+        }
+    });
+
+    each(&[IOCP], |engine| {
+        let child =
+            std::process::Command::new("cmd").args(["/C", "exit 5"]).spawn().expect("spawn cmd");
+        let handle = ChildHandle::from_child(child).expect("from_child");
+        let _t = engine
+            .submit(SyscallOp::WaitChild { child: handle, mode: WaitMode::Observe })
+            .expect("submit Observe");
+        let done = only(engine);
+        let Done::WaitChild { child, status } = done.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(5)));
+        assert!(!child.is_reaped());
+
+        let _t2 = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect("submit Reap");
+        let done2 = only(engine);
+        let Done::WaitChild { child, status } = done2.done else {
+            panic!("expected Done::WaitChild");
+        };
+        assert_eq!(status, Some(ExitStatus::Exited(5)));
+        assert!(child.is_reaped());
+
+        let dup = engine
+            .submit(SyscallOp::WaitChild { child, mode: WaitMode::Reap })
+            .expect_err("duplicate reap refused");
+        assert_eq!(dup.error.kind(), ErrorKind::InvalidInput);
+    });
+}

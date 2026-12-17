@@ -355,7 +355,14 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
             .union(B::WIN_IOCP) // console handler posting to the port
             .union(B::DARWIN_KQUEUE) // EVFILT_SIGNAL
             .union(B::BSD_KQUEUE), // EVFILT_SIGNAL
-        K::FutexWait | K::FutexWake => URING_OR_POOL,
+        K::Pipe => B::INLINE.union(B::LINUX_IO_URING).union(B::BLOCKING_POOL),
+        K::WaitChild => B::LINUX_IO_URING
+            .union(B::LINUX_EPOLL)
+            .union(B::WIN_IOCP)
+            .union(B::DARWIN_KQUEUE)
+            .union(B::BSD_KQUEUE),
+        K::FutexWait => URING_OR_POOL,
+        K::FutexWake => B::INLINE.union(URING_OR_POOL),
 
         // Windows has an asynchronous, cancellable resolver
         // (`GetAddrInfoExW`); elsewhere only the pool resolves (Q5).

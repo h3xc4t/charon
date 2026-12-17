@@ -8,34 +8,30 @@ use crate::op::SyscallOpKind as K;
 #[derive(Clone, Copy)]
 enum Disposition {
     Operation(K),
-    PlannedOperation,
     PlannedRoute,
     Internal,
     Gated(K),
-    Withheld(K),
 }
 
 impl Disposition {
     const fn kind(self) -> Option<K> {
         match self {
-            Self::Operation(kind) | Self::Gated(kind) | Self::Withheld(kind) => Some(kind),
-            Self::Internal | Self::PlannedOperation | Self::PlannedRoute => None,
+            Self::Operation(kind) | Self::Gated(kind) => Some(kind),
+            Self::Internal | Self::PlannedRoute => None,
         }
     }
 
     const fn label(self) -> &'static str {
         match self {
             Self::Operation(_) => "Public operation route",
-            Self::PlannedOperation => "Planned operation",
             Self::PlannedRoute => "Planned route",
             Self::Internal => "Internal",
             Self::Gated(_) => "Gated extension",
-            Self::Withheld(_) => "Refused pending contract",
         }
     }
 }
 
-use Disposition::{Gated, Internal, Operation, PlannedOperation, PlannedRoute, Withheld};
+use Disposition::{Gated, Internal, Operation, PlannedRoute};
 
 /// Each pinned opcode has an explicit disposition and a description.
 const OPCODES: [(Op, Disposition, &str); 63] = [
@@ -93,9 +89,9 @@ const OPCODES: [(Op, Disposition, &str); 63] = [
         Operation(K::ReadMultishot),
         "repeated reads into provided buffers",
     ),
-    (Op::IORING_OP_WAITID, PlannedOperation, "wait for a child process"),
-    (Op::IORING_OP_FUTEX_WAIT, Withheld(K::FutexWait), "wait on a futex"),
-    (Op::IORING_OP_FUTEX_WAKE, Withheld(K::FutexWake), "wake futex waiters"),
+    (Op::IORING_OP_WAITID, Operation(K::WaitChild), "wait for a child process"),
+    (Op::IORING_OP_FUTEX_WAIT, Operation(K::FutexWait), "wait on a futex"),
+    (Op::IORING_OP_FUTEX_WAKE, Operation(K::FutexWake), "wake futex waiters"),
     (Op::IORING_OP_FUTEX_WAITV, PlannedRoute, "wait on several futexes"),
     (Op::IORING_OP_FIXED_FD_INSTALL, Internal, "turn a registered file into a descriptor"),
     (Op::IORING_OP_FTRUNCATE, Operation(K::Truncate), "truncate a file"),
@@ -105,7 +101,7 @@ const OPCODES: [(Op, Disposition, &str); 63] = [
     (Op::IORING_OP_EPOLL_WAIT, Internal, "wait on an epoll set"),
     (Op::IORING_OP_READV_FIXED, Internal, "vectored read into registered buffers"),
     (Op::IORING_OP_WRITEV_FIXED, Internal, "vectored write from registered buffers"),
-    (Op::IORING_OP_PIPE, PlannedOperation, "create a pipe"),
+    (Op::IORING_OP_PIPE, Operation(K::Pipe), "create a pipe"),
 ];
 
 #[expect(clippy::as_conversions, reason = "repr(u32) discriminant of a C enum")]

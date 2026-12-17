@@ -105,6 +105,9 @@ const OP_READV_FIXED: u8 = 60;
 /// `IORING_OP_WRITEV_FIXED` (Linux 6.15).
 const OP_WRITEV_FIXED: u8 = 61;
 
+/// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE` from Linux `<linux/futex.h>`.
+const FUTEX2_U32_PRIVATE: i32 = 0x02 | 0x80;
+
 /// Mixed-width SQE constants from Linux's `include/uapi/linux/io_uring.h`.
 const SQE_MIXED: IoringSetupFlags = IoringSetupFlags::from_bits_retain(1 << 19);
 const OP_URING_CMD128: u8 = 64;
@@ -693,6 +696,10 @@ pub(crate) struct Driver<'env> {
     timespecs: Box<[UnsafeCell<KernelTimespec>]>,
     /// One `open_how` per engine slot for `IORING_OP_OPENAT2`.
     open_hows: Box<[UnsafeCell<super::unix::OpenHow>]>,
+    /// One `siginfo_t` per slot for `IORING_OP_WAITID`.
+    siginfos: Box<[UnsafeCell<libc::siginfo_t>]>,
+    /// Heap-pinned futex words held alive across in-flight `FutexWait` / `FutexWake`.
+    futexes: BySlot<alloc::sync::Arc<crate::process_ops::KernelAtomicU32>>,
     /// One native address per slot. Connect and sends read it. Message
     /// receives write it and leave it live through the terminal CQE.
     addresses: Box<[UnsafeCell<MaybeUninit<SocketAddrStorage>>]>,
@@ -786,6 +793,11 @@ impl<'env> Driver<'env> {
             ready: VecDeque::new(),
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             open_hows: (0..capacity).map(|_| UnsafeCell::default()).collect(),
+            // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+            siginfos: (0..capacity)
+                .map(|_| UnsafeCell::new(unsafe { core::mem::zeroed() }))
+                .collect(),
+            futexes: BySlot::new(usize_from(capacity)),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
             iovecs: (0..capacity)
                 .map(|_| {
@@ -1291,7 +1303,47 @@ impl<'env> Driver<'env> {
             // `fcntl(2)` has no opcode.
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => return Err(Start::Declined),
-            Request::ResolveDns { .. }
+            Request::WaitChild { pidfd, mode, .. } => {
+                let Some(cell) = self.siginfos.get(usize_from(cookie.slot().value())) else {
+                    return Err(Start::Rejected(Errno::BUSY.into()));
+                };
+                // SAFETY: `siginfo_t` is a plain C struct where all-zero is valid.
+                let zero: libc::siginfo_t = unsafe { core::mem::zeroed() };
+                // SAFETY: slot is exclusive to this in-flight `WaitChild`.
+                unsafe { cell.get().write(zero) };
+                let held_fd = pidfd.try_clone_to_owned().map_err(|e| Start::Rejected(e.into()))?;
+                let raw_fd = held_fd.as_raw_fd();
+                dirs[0] = Some(HeldDescriptor::Owned {
+                    descriptor: crate::op::OwnedDescriptor::from(held_fd),
+                    _registration: None,
+                });
+                let mut options = libc::WEXITED;
+                if matches!(mode, crate::process::WaitMode::Observe) {
+                    options |= libc::WNOWAIT;
+                }
+                sqe.opcode = IoringOp::Waitid;
+                sqe.fd = raw_fd;
+                sqe.len.len = libc::P_PIDFD;
+                sqe.splice_fd_in_or_file_index_or_addr_len.file_index =
+                    u32::try_from(options).map_err(|_| Start::Rejected(Errno::INVAL.into()))?;
+                sqe.off_or_addr2.addr2 = io_uring_ptr::new(cell.get().cast());
+            }
+            Request::FutexWait { word, expected } => {
+                sqe.opcode = IoringOp::FutexWait;
+                sqe.fd = FUTEX2_U32_PRIVATE;
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(word.as_ptr().cast_mut().cast());
+                sqe.off_or_addr2.off = u64::from(expected);
+                sqe.addr3_or_cmd.addr3.addr3 = u64::from(u32::MAX);
+            }
+            Request::FutexWake { word, max_waiters } => {
+                sqe.opcode = IoringOp::FutexWake;
+                sqe.fd = FUTEX2_U32_PRIVATE;
+                sqe.addr_or_splice_off_in.addr = io_uring_ptr::new(word.as_ptr().cast_mut().cast());
+                sqe.off_or_addr2.off = u64::from(max_waiters);
+                sqe.addr3_or_cmd.addr3.addr3 = u64::from(u32::MAX);
+            }
+            Request::Pipe { .. }
+            | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::RawFcntl { .. }
             | Request::RawIoctl { .. }
@@ -1572,6 +1624,12 @@ impl<'env> Driver<'env> {
                 .insert(cookie, ())
                 .map_err(|()| Start::Rejected(Errno::BUSY.into()));
         }
+        if let Request::FutexWait { word, .. } | Request::FutexWake { word, .. } = *request {
+            return self
+                .futexes
+                .insert(cookie, word.share())
+                .map_err(|_| Start::Rejected(Errno::BUSY.into()));
+        }
         Ok(())
     }
 
@@ -1714,6 +1772,7 @@ impl<'env> Driver<'env> {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
                 self.tls_rx.remove(cookie);
+                self.futexes.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -1916,6 +1975,7 @@ impl DriverTrait for Driver<'_> {
                 self.dirs.remove(cookie);
                 self.waits.remove(cookie);
                 self.tls_rx.remove(cookie);
+                self.futexes.remove(cookie);
                 Start::Rejected(errno.into())
             }
         }
@@ -2083,7 +2143,20 @@ impl Driver<'_> {
         let result = self.signal_retry(cookie, res)?;
         // The matching held descriptor also guards against stale cookies.
         let held = self.dirs.remove(cookie);
+        self.futexes.remove(cookie);
         let index = usize_from(cookie.slot().value());
+        if cookie.kind() == Some(SyscallOpKind::WaitChild)
+            && held.is_some()
+            && result.is_ok()
+            && let Some(cell) = self.siginfos.get(index)
+        {
+            // SAFETY: terminal CQE for `IORING_OP_WAITID` published `siginfo_t`.
+            let info = unsafe { *cell.get() };
+            // SAFETY: `si_status()` reads the completed child status field.
+            let si_status = unsafe { info.si_status() };
+            let status = crate::process::ExitStatus::from_siginfo(info.si_code, si_status);
+            return Some(Event::new(cookie, Ok(status.encode())));
+        }
         if self.tls_rx.remove(cookie).is_some()
             && let (Some(_descriptor), Ok(n)) = (held.as_ref(), result)
             && let Some(slot) = self.tls_slots.get(index)
@@ -2215,6 +2288,9 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         | Request::ReadMultishot { .. }
         | Request::Connect { .. }
         | Request::Close { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::Timeout { .. } => true,
         // `io_openat_force_async`: creating or truncating forces a worker.
         Request::OpenAt { disposition, .. } => !disposition.modifies(),
@@ -2253,6 +2329,7 @@ pub(crate) const fn bounds(request: &Request<'_>) -> bool {
         // Never linked: `submit_chain` refuses it, since `terminal` may
         // submit it again, or because a multishot stream stays armed.
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => false,
     }
@@ -2303,9 +2380,11 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
         K::WatchVnode => Some(IoringOp::PollAdd),
+        K::WaitChild => Some(IoringOp::Waitid),
+        K::FutexWait => Some(IoringOp::FutexWait),
+        K::FutexWake => Some(IoringOp::FutexWake),
         K::RecvZeroCopy
-        | K::FutexWait
-        | K::FutexWake
+        | K::Pipe
         | K::ResolveDns
         // No opcode for changing protection; the pool does it.
         | K::VmCommit
@@ -2486,6 +2565,10 @@ fn set_path_op(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs, St
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }
@@ -2585,6 +2668,10 @@ fn set_kernel_copy(sqe: &mut io_uring_sqe, request: &Request<'_>) -> Result<Dirs
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::Pipe { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return Err(Start::Declined),
     }

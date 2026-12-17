@@ -4,6 +4,7 @@
 
 use crate::error::Error;
 use crate::op::SignalSet;
+pub use crate::process_ops::{ChildHandle, ExitStatus, FutexWord, PipeSetup, WaitMode};
 
 /// The state that belongs to the process rather than to one engine.
 ///

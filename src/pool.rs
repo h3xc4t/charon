@@ -266,6 +266,10 @@ enum Work {
         domain: SocketDomain,
         kind: SocketType,
     },
+    Pipe {
+        setup: crate::process::PipeSetup,
+        out: sys::RawPipeOut,
+    },
     /// `bind(2)` to a Unix-domain path creates the socket file, as
     /// `mknod` would: filesystem work that terminates.
     #[cfg(unix)]
@@ -447,6 +451,12 @@ impl Work {
         match *self {
             #[cfg(unix)]
             Self::Socket { domain, kind } => sys::os::create_socket(domain, kind),
+            Self::Pipe { setup, out } => {
+                let pair = sys::os::create_pipe(setup)?;
+                // SAFETY: `out` belongs exclusively to this in-flight `Pipe` job.
+                unsafe { out.write(pair) };
+                Ok(0)
+            }
             #[cfg(unix)]
             Self::OpenAt { ref dir, path, access, disposition, setup } => {
                 // SAFETY: the engine keeps the path until this job's result
@@ -723,6 +733,7 @@ impl Work {
                 (descriptor, Request::RawIoctl { target: target(descriptor), call })
             }
             Self::Close { .. }
+            | Self::Pipe { .. }
             | Self::MkdirAt { .. }
             | Self::OpenAt { .. }
             | Self::UnlinkAt { .. }
@@ -857,6 +868,7 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         #[cfg(any(unix, windows))]
         Request::SendHandles { .. } | Request::RecvHandles { .. } => return None,
         Request::Socket { domain, kind, setup: None } => Ok(Work::Socket { domain, kind }),
+        Request::Pipe { setup, out } => Ok(Work::Pipe { setup, out }),
         // `Inline` creates a socket with a setup, before anything sees it.
         Request::Socket { setup: Some(_), .. } => return None,
         Request::Shutdown { target, how } => {
@@ -958,6 +970,9 @@ fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
         | Request::Timeout { .. }
         | Request::LinkTimeout { .. }
         | Request::SignalWait { .. }
+        | Request::WaitChild { .. }
+        | Request::FutexWait { .. }
+        | Request::FutexWake { .. }
         | Request::ResolveDns { .. }
         | Request::WatchVnode { .. } => return None,
     };
@@ -984,7 +999,9 @@ fn copy_work(
 
 #[cfg(windows)]
 fn bounded_work(request: &Request<'_>) -> Option<Result<Work, Error>> {
-    if let Request::Close { descriptor } = *request {
+    if let Request::Pipe { setup, out } = *request {
+        Some(Ok(Work::Pipe { setup, out }))
+    } else if let Request::Close { descriptor } = *request {
         Some(Ok(Work::Close { descriptor }))
     } else if let Request::MkdirAt { dir: Some(dir), path } = *request {
         Some(dir.persist().map(|dir| Work::MkdirAt { dir, path }))
@@ -1601,7 +1618,8 @@ impl Driver for Pool {
             | Request::GetXattr { .. }
             | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
-            | Request::RenameAt { .. } => return self.offer(cookie, bounded_work(request)),
+            | Request::RenameAt { .. }
+            | Request::Pipe { .. } => return self.offer(cookie, bounded_work(request)),
             #[cfg(any(target_os = "linux", kqueue))]
             Request::ResolveDns { host, port, family, out } if self.resolves() => {
                 return self.enqueue(cookie, Work::ResolveDns { host, port, family, out });
@@ -1613,6 +1631,9 @@ impl Driver for Pool {
             | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
@@ -1718,6 +1739,9 @@ impl Driver for Pool {
             | Request::Timeout { .. }
             | Request::LinkTimeout { .. }
             | Request::SignalWait { .. }
+            | Request::WaitChild { .. }
+            | Request::FutexWait { .. }
+            | Request::FutexWake { .. }
             | Request::ResolveDns { .. }
             | Request::WatchVnode { .. }
             | Request::Recv { .. }
@@ -1745,7 +1769,8 @@ impl Driver for Pool {
             | Request::GetXattr { .. }
             | Request::SetXattr { .. }
             | Request::UnlinkAt { .. }
-            | Request::RenameAt { .. } => {
+            | Request::RenameAt { .. }
+            | Request::Pipe { .. } => {
                 return Start::Declined;
             }
         };
