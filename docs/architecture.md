@@ -512,6 +512,8 @@ Use loom for concurrent state and Miri for Rust-side memory safety. See
 
 ## Open work
 
+See the [implementation order](roadmap/README.md) for active plans and dependencies.
+
 [Native runs](native-runs.md) records completed platform runs and
 [native kernel verification](native-kernel-verification.md) tracks remaining
 native host checks (including Windows IOCP DNS cancellation, FreeBSD kTLS,
