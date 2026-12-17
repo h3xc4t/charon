@@ -154,7 +154,7 @@ fn named_opt_ins_are_classified() {
         cell(K::Fallocate, B::BlockingPool, Os::Bsd),
         Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
     );
-    assert_eq!(at(K::ReadFixed, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
+    assert_eq!(at(K::RecvZeroCopy, B::LinuxIoUring), Cell { route: Route::Planned, opt_in: None });
     assert_eq!(
         cell(K::SignalWait, B::DarwinKqueue, Os::Apple),
         Cell { route: Route::Refused, opt_in: Some(built(OptInTier::T1)) }
@@ -190,5 +190,4 @@ fn named_opt_ins_are_classified() {
     );
     assert_eq!(at(K::ReadDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
     assert_eq!(at(K::WriteDirect, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
-    assert_eq!(at(K::AsyncCancel, B::LinuxLibaio), Cell { route: Route::Native, opt_in: None });
 }

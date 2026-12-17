@@ -255,49 +255,31 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::LinkTimeout,
             K::MemAdvise,
             K::SignalWait,
-            K::AsyncCancel,
             K::RawUringCmd,
         ]),
-        (Backend::LinuxEpoll, Os::Linux) => READINESS.union(KindSet::of(&[
-            K::Send,
-            K::SendMsg,
-            K::RecvMsg,
-            K::SendHandles,
-            K::RecvHandles,
-            K::WatchVnode,
-            K::SignalWait,
-        ])),
-        (Backend::LinuxLibaio, Os::Linux) => {
-            KindSet::of(&[K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        (Backend::LinuxEpoll, Os::Linux) | (Backend::BsdKqueue, Os::Bsd) => {
+            READINESS.union(KindSet::of(&[
+                K::Send,
+                K::SendMsg,
+                K::RecvMsg,
+                K::SendHandles,
+                K::RecvHandles,
+                K::WatchVnode,
+                K::SignalWait,
+            ]))
         }
-        // FreeBSD supplies the datagram and vnode routes.
-        // The driver gates them on other BSD targets.
-        (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
-            K::Send,
-            K::SendMsg,
-            K::RecvMsg,
-            K::SendHandles,
-            K::RecvHandles,
-            K::WatchVnode,
-            K::SignalWait,
-            K::WatchVnode,
-        ])),
+        (Backend::LinuxLibaio, Os::Linux) => KindSet::of(&[K::ReadDirect, K::WriteDirect]),
         // FreeBSD and macOS 26 and later: positioned transfers and `fsync`
         // on registered regular files. Other BSD and Apple builds have no
         // driver, and older macOS fails its probe.
-        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => KindSet::of(&[
-            K::Read,
-            K::Write,
-            K::ReadDirect,
-            K::WriteDirect,
-            K::FsSync,
-            K::AsyncCancel,
-        ]),
+        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => {
+            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::FsSync])
+        }
         // Positioned transfers on overlapped disk files registered without
         // completion-port association. A flush blocks inside `SubmitIoRing`,
         // so `FsSync` stays with the pool.
         (Backend::WinIoRing, Os::Windows) => {
-            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect])
         }
         // `Send` and `Recv` from registered slabs on TCP sockets registered
         // with `register_for_rio`, which refuse ordinary transfers.
@@ -326,14 +308,12 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvMsg,
             K::SendHandles,
             K::RecvHandles,
-            K::WatchVnode,
             K::Accept,
             K::Connect,
             K::Shutdown,
             K::Timeout,
             K::SignalWait,
             K::ResolveDns,
-            K::AsyncCancel,
         ]),
         // Rayon's threads exist on every system (`rayon` feature).
         (Backend::CpuBound, _) => {
@@ -356,7 +336,6 @@ const fn lowered_pool(os: Os) -> KindSet {
         K::AeadEncrypt,
         K::AeadDecrypt,
         K::Hash,
-        K::AsyncCancel,
     ]);
     if !cfg!(target_os = "solaris") || !matches!(os, Os::Other) {
         set = set.union(KindSet::of(&[K::ReadvDirect, K::WritevDirect]));
@@ -443,7 +422,6 @@ const READINESS: KindSet = KindSet::of(&[
     SyscallOpKind::Accept,
     SyscallOpKind::Connect,
     SyscallOpKind::Timeout,
-    SyscallOpKind::AsyncCancel,
 ]);
 
 /// Backends with a driver in some build of this crate. Only they can be

@@ -59,10 +59,10 @@ pushed (docs/releasing.md).
   (`Engine::direct_align`), strict cached/direct mutual exclusion, and
   `io_uring` fixed-slab lowering.
   OpenBSD, illumos and Solaris refuse `CacheMode::Direct`.
-- Vectored I/O (`Readv`, `Writev`, `ReadvFixed`, `WritevFixed`,
-  `ReadvDirect`, `WritevDirect`), multi-slab buffer-set registration
-  (`Includes`, `Engine::register_slab` over `SlabSlice` buffer sets), and
-  automatic `OpGraph` linear chain merging for contiguous `Read`/`Write`/
+- Vectored I/O (`Readv`, `Writev`, `ReadvDirect`, `WritevDirect`),
+  multi-slab buffer-set registration (`Includes`, `Engine::register_slab`
+  over `SlabSlice` buffer sets), internal `io_uring` fixed-buffer lowering,
+  and automatic `OpGraph` linear chain merging for contiguous `Read`/`Write`/
   `ReadDirect`/`WriteDirect` runs with proven byte-conserving outcome
   splitting.
 - Multishot streams (`AcceptMultishot`, `RecvMultishot`, `StreamTicket`,
