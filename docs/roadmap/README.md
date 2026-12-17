@@ -7,7 +7,7 @@ the next PR's base and diff.
 
 | Work | Pull requests |
 |---|---|
-| Coverage and exposure | [#40](https://github.com/h3xc4t/charon/pull/40), [#59](https://github.com/h3xc4t/charon/pull/59) |
+| Coverage and exposure | [#59](https://github.com/h3xc4t/charon/pull/59) |
 | Filesystem, transfer and device operations | [#60](https://github.com/h3xc4t/charon/pull/60), [#61](https://github.com/h3xc4t/charon/pull/61), [#62](https://github.com/h3xc4t/charon/pull/62), [#63](https://github.com/h3xc4t/charon/pull/63), [#64](https://github.com/h3xc4t/charon/pull/64), [#84](https://github.com/h3xc4t/charon/pull/84), [#85](https://github.com/h3xc4t/charon/pull/85), [#86](https://github.com/h3xc4t/charon/pull/86) |
 | Setup, descriptor graphs and registered buffers | [#56](https://github.com/h3xc4t/charon/pull/56), [#65](https://github.com/h3xc4t/charon/pull/65), [#66](https://github.com/h3xc4t/charon/pull/66), [#67](https://github.com/h3xc4t/charon/pull/67) |
 | Socket messages and BSD notifications | [#58](https://github.com/h3xc4t/charon/pull/58), [#68](https://github.com/h3xc4t/charon/pull/68), [#69](https://github.com/h3xc4t/charon/pull/69) |
