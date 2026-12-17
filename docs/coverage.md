@@ -5,12 +5,11 @@ with the worst opt-in the cell offers, and how charon's operations measure
 against each system's full interface. The policy is `AGENTS.md` §18; the
 opt-ins are listed one by one in `docs/quirks.md`, "Opt-ins". Per-OS
 availability of socket families (`AF_*`) and socket types (`SOCK_*`) for
-the socket operations below is catalogued separately in
-`docs/sockets.md`. The matrix
-and the io_uring inventory are generated from `src/coverage.rs`, and the
-tests `the_matrix_in_the_docs_is_current` and
-`the_inventory_in_the_docs_is_current` fail until this file matches; on
-failure they print the text to paste between the markers.
+these operations is catalogued in [socket families](sockets.md).
+The matrix comes from `src/coverage.rs`. Inventory tests pin the io_uring,
+IoRing, RIO and kqueue tables to the corresponding Rust bindings and
+check the rendered rows. The Windows overlapped-call catalogue groups
+interfaces by subsystem and records their exposure separately.
 
 ## Reading a cell
 
@@ -247,15 +246,17 @@ FreeBSD kTLS (`SendMsg` / `RecvMsg` with typed record-type control messages)
 when installed via `Engine::enable_ktls` and fall back to the software AEAD
 route otherwise; see [crypto and direction-specific kTLS](architecture.md#crypto-and-direction-specific-ktls).
 
+The Solaris pool accepts stream-position vectored transfers on regular
+files. It declines positioned vectored transfers before submission to
+support Solaris releases without the corresponding libc entry points.
+
 ## Inventory
 
-The matrix's rows are charon's own operation kinds, so it cannot show what
-a system offers that charon has no kind for. The inventory lists each
-system's asynchronous interface in full, from the sources this build
-uses, with the kind that reaches each entry. "No kind yet" is a hole
-charon means to close, with an opt-in where the entry cannot keep the
-contract (`AGENTS.md` §18). A kind listed here may still be only planned
-on that backend; the matrix says which.
+The inventory classifies platform interfaces by caller-visible contract.
+A public operation route can still be planned on a particular backend.
+Internal machinery may have a diagnostic kind. Its presence does not
+grant a public submission API. Gated extensions require their documented
+opt-in. A refused entry needs a defined contract before it can be exposed.
 
 ### Linux: io_uring
 
@@ -277,73 +278,71 @@ it on `CpuBound` (rayon's global pool, `rayon` feature), or on the pool
 without it.
 
 <!-- uring:begin -->
-39 of 63 opcodes have a kind.
-
-| # | Opcode | Does | Kind |
-|---|---|---|---|
-| 0 | `IORING_OP_NOP` | no operation | no kind yet |
-| 1 | `IORING_OP_READV` | vectored read | `Readv` |
-| 2 | `IORING_OP_WRITEV` | vectored write | `Writev` |
-| 3 | `IORING_OP_FSYNC` | flush a file | `FsSync` |
-| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | `ReadFixed` |
-| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | `WriteFixed` |
-| 6 | `IORING_OP_POLL_ADD` | readiness wait | no kind yet |
-| 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | no kind yet |
-| 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | no kind yet |
-| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | `SendMsg` |
-| 10 | `IORING_OP_RECVMSG` | receive a message | `RecvMsg` |
-| 11 | `IORING_OP_TIMEOUT` | timer | `Timeout` |
-| 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | no kind yet |
-| 13 | `IORING_OP_ACCEPT` | accept a connection | `Accept` |
-| 14 | `IORING_OP_ASYNC_CANCEL` | cancel a request | `AsyncCancel` |
-| 15 | `IORING_OP_LINK_TIMEOUT` | timeout for a linked request | `LinkTimeout` |
-| 16 | `IORING_OP_CONNECT` | connect a socket | `Connect` |
-| 17 | `IORING_OP_FALLOCATE` | allocate file space | `Fallocate` |
-| 18 | `IORING_OP_OPENAT` | open a path | `OpenAt` |
-| 19 | `IORING_OP_CLOSE` | close a descriptor | `Close` |
-| 20 | `IORING_OP_FILES_UPDATE` | update registered files | no kind yet |
-| 21 | `IORING_OP_STATX` | file metadata | `Statx` |
-| 22 | `IORING_OP_READ` | read | `Read` |
-| 23 | `IORING_OP_WRITE` | write | `Write` |
-| 24 | `IORING_OP_FADVISE` | advise about file access | no kind yet |
-| 25 | `IORING_OP_MADVISE` | advise about memory | `MemAdvise` |
-| 26 | `IORING_OP_SEND` | send on a socket | `Send` |
-| 27 | `IORING_OP_RECV` | receive on a socket | `Recv` |
-| 28 | `IORING_OP_OPENAT2` | open a path with resolve flags | no kind yet |
-| 29 | `IORING_OP_EPOLL_CTL` | change an epoll set | no kind yet |
-| 30 | `IORING_OP_SPLICE` | move data through a pipe | `Splice` |
-| 31 | `IORING_OP_PROVIDE_BUFFERS` | provide buffers for selection | no kind yet |
-| 32 | `IORING_OP_REMOVE_BUFFERS` | remove provided buffers | no kind yet |
-| 33 | `IORING_OP_TEE` | duplicate pipe contents | `Tee` |
-| 34 | `IORING_OP_SHUTDOWN` | shut down a connection | `Shutdown` |
-| 35 | `IORING_OP_RENAMEAT` | rename a path | `RenameAt` |
-| 36 | `IORING_OP_UNLINKAT` | remove a path | `UnlinkAt` |
-| 37 | `IORING_OP_MKDIRAT` | create a directory | `MkdirAt` |
-| 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | no kind yet |
-| 39 | `IORING_OP_LINKAT` | create a hard link | no kind yet |
-| 40 | `IORING_OP_MSG_RING` | post to another ring | `MsgRing` |
-| 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | no kind yet |
-| 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | no kind yet |
-| 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | no kind yet |
-| 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | no kind yet |
-| 45 | `IORING_OP_SOCKET` | create a socket | `Socket` |
-| 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | `RawUringCmd` |
-| 47 | `IORING_OP_SEND_ZC` | zero-copy send | `SendZeroCopy` |
-| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | `SendMsgZeroCopy` |
-| 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | no kind yet |
-| 50 | `IORING_OP_WAITID` | wait for a child process | no kind yet |
-| 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | `FutexWait` |
-| 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | `FutexWake` |
-| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | no kind yet |
-| 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | no kind yet |
-| 55 | `IORING_OP_FTRUNCATE` | truncate a file | no kind yet |
-| 56 | `IORING_OP_BIND` | bind a socket | `Bind` |
-| 57 | `IORING_OP_LISTEN` | listen on a socket | `Listen` |
-| 58 | `IORING_OP_RECV_ZC` | zero-copy receive | `RecvZeroCopy` |
-| 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | no kind yet |
-| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | `ReadvFixed` |
-| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | `WritevFixed` |
-| 62 | `IORING_OP_PIPE` | create a pipe | no kind yet |
+| # | Opcode | Does | Disposition | Kind |
+|---|---|---|---|---|
+| 0 | `IORING_OP_NOP` | no operation | Internal | — |
+| 1 | `IORING_OP_READV` | vectored read | Public operation route | `Readv` |
+| 2 | `IORING_OP_WRITEV` | vectored write | Public operation route | `Writev` |
+| 3 | `IORING_OP_FSYNC` | flush a file | Public operation route | `FsSync` |
+| 4 | `IORING_OP_READ_FIXED` | read into a registered buffer | Internal | `ReadFixed` |
+| 5 | `IORING_OP_WRITE_FIXED` | write from a registered buffer | Internal | `WriteFixed` |
+| 6 | `IORING_OP_POLL_ADD` | readiness wait | Internal | — |
+| 7 | `IORING_OP_POLL_REMOVE` | remove a readiness wait | Internal | — |
+| 8 | `IORING_OP_SYNC_FILE_RANGE` | flush part of a file | Planned operation | — |
+| 9 | `IORING_OP_SENDMSG` | send a message (addresses, control data) | Public operation route | `SendMsg` |
+| 10 | `IORING_OP_RECVMSG` | receive a message | Public operation route | `RecvMsg` |
+| 11 | `IORING_OP_TIMEOUT` | timer | Public operation route | `Timeout` |
+| 12 | `IORING_OP_TIMEOUT_REMOVE` | remove or update a timer | Internal | — |
+| 13 | `IORING_OP_ACCEPT` | accept a connection | Public operation route | `Accept` |
+| 14 | `IORING_OP_ASYNC_CANCEL` | cancel a request | Internal | `AsyncCancel` |
+| 15 | `IORING_OP_LINK_TIMEOUT` | timeout for a linked request | Public operation route | `LinkTimeout` |
+| 16 | `IORING_OP_CONNECT` | connect a socket | Public operation route | `Connect` |
+| 17 | `IORING_OP_FALLOCATE` | allocate file space | Public operation route | `Fallocate` |
+| 18 | `IORING_OP_OPENAT` | open a path | Public operation route | `OpenAt` |
+| 19 | `IORING_OP_CLOSE` | close a descriptor | Public operation route | `Close` |
+| 20 | `IORING_OP_FILES_UPDATE` | update registered files | Internal | — |
+| 21 | `IORING_OP_STATX` | file metadata | Public operation route | `Statx` |
+| 22 | `IORING_OP_READ` | read | Public operation route | `Read` |
+| 23 | `IORING_OP_WRITE` | write | Public operation route | `Write` |
+| 24 | `IORING_OP_FADVISE` | advise about file access | Planned operation | — |
+| 25 | `IORING_OP_MADVISE` | advise about memory | Public operation route | `MemAdvise` |
+| 26 | `IORING_OP_SEND` | send on a socket | Public operation route | `Send` |
+| 27 | `IORING_OP_RECV` | receive on a socket | Public operation route | `Recv` |
+| 28 | `IORING_OP_OPENAT2` | open a path with resolve flags | Planned route | — |
+| 29 | `IORING_OP_EPOLL_CTL` | change an epoll set | Internal | — |
+| 30 | `IORING_OP_SPLICE` | move data through a pipe | Public operation route | `Splice` |
+| 31 | `IORING_OP_PROVIDE_BUFFERS` | provide buffers for selection | Internal | — |
+| 32 | `IORING_OP_REMOVE_BUFFERS` | remove provided buffers | Internal | — |
+| 33 | `IORING_OP_TEE` | duplicate pipe contents | Public operation route | `Tee` |
+| 34 | `IORING_OP_SHUTDOWN` | shut down a connection | Public operation route | `Shutdown` |
+| 35 | `IORING_OP_RENAMEAT` | rename a path | Public operation route | `RenameAt` |
+| 36 | `IORING_OP_UNLINKAT` | remove a path | Public operation route | `UnlinkAt` |
+| 37 | `IORING_OP_MKDIRAT` | create a directory | Public operation route | `MkdirAt` |
+| 38 | `IORING_OP_SYMLINKAT` | create a symbolic link | Planned operation | — |
+| 39 | `IORING_OP_LINKAT` | create a hard link | Planned operation | — |
+| 40 | `IORING_OP_MSG_RING` | post to another ring | Internal | `MsgRing` |
+| 41 | `IORING_OP_FSETXATTR` | set an extended attribute (descriptor) | Planned operation | — |
+| 42 | `IORING_OP_SETXATTR` | set an extended attribute (path) | Planned operation | — |
+| 43 | `IORING_OP_FGETXATTR` | read an extended attribute (descriptor) | Planned operation | — |
+| 44 | `IORING_OP_GETXATTR` | read an extended attribute (path) | Planned operation | — |
+| 45 | `IORING_OP_SOCKET` | create a socket | Public operation route | `Socket` |
+| 46 | `IORING_OP_URING_CMD` | driver-specific command (NVMe, sockets) | Gated extension | `RawUringCmd` |
+| 47 | `IORING_OP_SEND_ZC` | zero-copy send | Public operation route | `SendZeroCopy` |
+| 48 | `IORING_OP_SENDMSG_ZC` | zero-copy message send | Public operation route | `SendMsgZeroCopy` |
+| 49 | `IORING_OP_READ_MULTISHOT` | repeated reads into provided buffers | Planned route | — |
+| 50 | `IORING_OP_WAITID` | wait for a child process | Planned operation | — |
+| 51 | `IORING_OP_FUTEX_WAIT` | wait on a futex | Refused pending contract | `FutexWait` |
+| 52 | `IORING_OP_FUTEX_WAKE` | wake futex waiters | Refused pending contract | `FutexWake` |
+| 53 | `IORING_OP_FUTEX_WAITV` | wait on several futexes | Planned route | — |
+| 54 | `IORING_OP_FIXED_FD_INSTALL` | turn a registered file into a descriptor | Internal | — |
+| 55 | `IORING_OP_FTRUNCATE` | truncate a file | Planned operation | — |
+| 56 | `IORING_OP_BIND` | bind a socket | Public operation route | `Bind` |
+| 57 | `IORING_OP_LISTEN` | listen on a socket | Public operation route | `Listen` |
+| 58 | `IORING_OP_RECV_ZC` | zero-copy receive | Public operation route | `RecvZeroCopy` |
+| 59 | `IORING_OP_EPOLL_WAIT` | wait on an epoll set | Internal | — |
+| 60 | `IORING_OP_READV_FIXED` | vectored read into registered buffers | Internal | `ReadvFixed` |
+| 61 | `IORING_OP_WRITEV_FIXED` | vectored write from registered buffers | Internal | `WritevFixed` |
+| 62 | `IORING_OP_PIPE` | create a pipe | Planned operation | — |
 <!-- uring:end -->
 
 On Linux, registered TCP `ConnectWithSetup` uses the io_uring or epoll
@@ -356,36 +355,47 @@ can create an `IORING_SETUP_SQE_MIXED` ring and probe the opcode.
 
 ### Windows
 
-Taken from `windows-sys` 0.61.2: the `IORING_OP_CODE` values, the
-`RIO_EXTENSION_FUNCTION_TABLE`, and every function or extension pointer
-whose signature takes an `OVERLAPPED` (found with
-`grep -E 'fn [A-Za-z0-9]+\([^)]*OVERLAPPED'` over its `src/Windows/Win32`).
-Not checked by a test: no Windows test runs here.
+The inventory uses `windows-sys` 0.101.0 for the `IORING_OP_CODE` values,
+`RIO_EXTENSION_FUNCTION_TABLE` and overlapped function signatures.
+Native tests verify implemented routes.
 
 Registered TCP `ConnectWithSetup` uses the IOCP `ConnectEx` route, sets
 `SO_UPDATE_CONNECT_CONTEXT`, then applies its
 [supported options](options.md#after-creation) before success.
 
-**IoRing** (`WinIoRing`), 7 operations:
+**IoRing** (`WinIoRing`)
 
-| Operation | Kind |
+<!-- win-ioring:begin -->
+| Operation | Disposition |
 |---|---|
-| `IORING_OP_NOP` | no kind yet |
+| `IORING_OP_NOP` | Internal |
 | `IORING_OP_READ` | `Read` |
+| `IORING_OP_REGISTER_FILES` | Internal registration |
+| `IORING_OP_REGISTER_BUFFERS` | Internal registration |
+| `IORING_OP_CANCEL` | Internal cancellation (`AsyncCancel`) |
 | `IORING_OP_WRITE` | `Write` |
-| `IORING_OP_FLUSH` | none: blocks inside `SubmitIoRing`; `FsSync` uses the pool |
-| `IORING_OP_CANCEL` | `AsyncCancel` |
-| `IORING_OP_REGISTER_FILES` | no kind yet (registration) |
-| `IORING_OP_REGISTER_BUFFERS` | no kind yet (registration) |
+| `IORING_OP_FLUSH` | Refused. Flush blocks inside `SubmitIoRing`. `FsSync` uses the pool |
+<!-- win-ioring:end -->
 
-**Registered I/O** (`WinRio`), 13 functions: `RIOSend` (`Send`),
-`RIOReceive` (`Recv`); `RIOSendEx` and `RIOReceiveEx` (addresses and
-control data) have no kind yet; the driver uses seven of the other nine
-to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
-`RIOCreateRequestQueue`, `RIOCloseCompletionQueue`,
-`RIODequeueCompletion`, `RIONotify`, `RIORegisterBuffer`,
-`RIODeregisterBuffer`); `RIOResizeCompletionQueue` and
-`RIOResizeRequestQueue` are unused.
+**Registered I/O** (`WinRio`)
+
+<!-- win-rio:begin -->
+| Function | Disposition |
+|---|---|
+| `RIOReceive` | `Recv` |
+| `RIOReceiveEx` | Planned `RecvMsg` route |
+| `RIOSend` | `Send` |
+| `RIOSendEx` | Planned `SendMsg` route |
+| `RIOCloseCompletionQueue` | Internal queue management |
+| `RIOCreateCompletionQueue` | Internal queue management |
+| `RIOCreateRequestQueue` | Internal queue management |
+| `RIODequeueCompletion` | Internal completion drain |
+| `RIODeregisterBuffer` | Internal registration |
+| `RIONotify` | Internal wakeup |
+| `RIORegisterBuffer` | Internal registration |
+| `RIOResizeCompletionQueue` | Unused internal queue management |
+| `RIOResizeRequestQueue` | Unused internal queue management |
+<!-- win-rio:end -->
 
 **Completion ports** (`WinIocp`): the calls in `kernel32`, `ws2_32` and
 `mswsock`, and the Winsock extension pointers.
@@ -400,35 +410,37 @@ to set up and drain queues and buffers (`RIOCreateCompletionQueue`,
 | `ConnectEx` (`LPFN_CONNECTEX`) | `Connect` (binds a socket never bound first) |
 | `shutdown` (synchronous) | `Shutdown` |
 | `TransmitFile` (`LPFN_TRANSMITFILE`) | `SendZeroCopy` (routing lists it; not built) |
-| `ReadDirectoryChangesW` | `WatchVnode` |
-| `PostQueuedCompletionStatus` | `MsgRing` |
-| `CancelIoEx` | `AsyncCancel` |
+| `ReadDirectoryChangesW` | Planned `WatchVnode` route |
+| `PostQueuedCompletionStatus` | Internal wakeup (`MsgRing`) |
+| `CancelIoEx` | Internal cancellation (`AsyncCancel`) |
 | `GetAddrInfoExW` | `ResolveDns` (its completion routine posts to the port; canceled pending lookups discard their results) |
-| `ReadDirectoryChangesExW` | no kind yet |
-| `ReadFileScatter`, `WriteFileGather` | no kind yet |
-| `ReadFileEx`, `WriteFileEx` | no kind yet (alertable I/O, `WinApc`) |
+| `ReadDirectoryChangesExW` | Planned `WatchVnode` route |
+| `ReadFileScatter`, `WriteFileGather` | Planned vectored I/O route |
+| `ReadFileEx`, `WriteFileEx` | Planned route via alertable I/O (`WinApc`) |
 | `DeviceIoControl` | `RawIoctl` (T3, `FSCTL_GET_COMPRESSION` through `SyscallOp::DeviceIoControl`) |
-| `LockFileEx`, `UnlockFileEx` | no kind yet |
-| `ConnectNamedPipe`, `TransactNamedPipe` | no kind yet |
-| `WaitCommEvent` | no kind yet |
-| `WSARecvFrom`, `WSASendTo` | no kind yet |
+| `LockFileEx`, `UnlockFileEx` | Planned file lock operations |
+| `ConnectNamedPipe`, `TransactNamedPipe` | Planned named pipe operations |
+| `WaitCommEvent` | Planned [serial line events](https://github.com/h3xc4t/charon/pull/84) |
+| `WSARecvFrom`, `WSASendTo` | Planned `RecvMsg` and `SendMsg` routes |
 | `WSASendMsg` (`LPFN_WSASENDMSG`) | `SendMsg` |
 | `LPFN_WSARECVMSG` | `RecvMsg` |
-| `LPFN_DISCONNECTEX` | no kind yet |
-| `LPFN_TRANSMITPACKETS` | no kind yet |
-| `WSAIoctl` | no kind yet |
-| `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | no kind yet |
-| `WSAProviderConfigChange` | no kind yet |
-| `GetAddrInfoExA`, `SetAddrInfoExA`, `SetAddrInfoExW` | no kind yet |
+| `LPFN_DISCONNECTEX` | Planned disconnect and reuse contract |
+| `LPFN_TRANSMITPACKETS` | Planned transfer route |
+| `WSAIoctl` | Gated extension for arbitrary controls. Internal for extension discovery |
+| `WSASetSocketSecurity`, `WSAQuerySocketSecurity`, `WSASetSocketPeerTargetName`, `WSADeleteSocketPeerTargetName` | Socket security extensions require an option and privilege contract |
+| `WSAConnectByList`, `WSAConnectByNameA`, `WSAConnectByNameW` | Compositions of address resolution and connection |
+| `WSAProviderConfigChange` | Planned provider notification |
+| `GetAddrInfoExA`, `SetAddrInfoExA`, `SetAddrInfoExW` | `GetAddrInfoExA` duplicates the Unicode resolver route. Namespace updates need a separate contract |
 | `GetQueuedCompletionStatus`, `GetQueuedCompletionStatusEx`, `GetOverlappedResult`, `GetOverlappedResultEx`, `WSAGetOverlappedResult`, `GetAddrInfoExOverlappedResult`, `BindIoCompletionCallback`, `ProcessSocketNotifications`, `WPUCompleteOverlappedRequest` | machinery, not operations |
 
-Other libraries whose calls take an `OVERLAPPED`, none with a kind yet:
+Additional Windows libraries with overlapped calls require a separate
+caller contract before exposure:
 `cldapi` (cloud-file placeholders, 6), `clfsw32` (the Common Log File
-System, 14), `fltlib` (`FilterGetMessage`), `fwpuclnt` (socket security,
-4), `httpapi` (the kernel HTTP server, 17), `iphlpapi` (address and route
-change notifications, 7), `ktmw32` (1), `mqrt` (Message Queuing, 3),
+System, 14), `fltlib` (`FilterGetMessage`), `httpapi` (the kernel HTTP
+server, 17), `iphlpapi` (address and route change notifications, 7),
+`ktmw32` (`GetNotificationResourceManagerAsync`), `mqrt` (Message Queuing, 3),
 `peerdist` (BranchCache, 14), `qwave` (quality of service, 4), `virtdisk`
-(virtual disks, 9), `wnvapi` (1).
+(virtual disks, 9), `winusb` (8) and `wnvapi` (1).
 
 ### kqueue
 
@@ -463,24 +475,27 @@ the driver's readiness, timer and opted-in signal paths. This inventory
 also lists filters that charon has yet to use. The Apple AIO entry records
 macOS kernel support for the filter in addition to the ABI constant.
 
+<!-- kqueue:begin -->
 | Filter | Apple | FreeBSD | NetBSD | OpenBSD | DragonFly | Kind |
 |---|---|---|---|---|---|---|
 | `EVFILT_READ` | yes | yes | yes | yes | yes | `Read`, `Recv`, `Accept` |
 | `EVFILT_WRITE` | yes | yes | yes | yes | yes | `Write`, `Send`, `Connect` |
 | `EVFILT_TIMER` | yes | yes | yes | yes | yes | `Timeout` |
-| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` |
+| `EVFILT_VNODE` | yes | yes | yes | yes | yes | `WatchVnode` on macOS and FreeBSD |
 | `EVFILT_SIGNAL` | yes | yes | yes | yes | yes | `SignalWait` |
-| `EVFILT_USER` | yes | yes | yes | yes | yes | `MsgRing` |
+| `EVFILT_USER` | yes | yes | yes | yes | yes | Internal wakeup (`MsgRing`) |
 | `EVFILT_AIO` | macOS 26+ | yes | constant only | constant only | constant only | `Read`, `Write`, `ReadDirect`, `WriteDirect` and `FsSync` through `BsdKernelAio` on FreeBSD and `DarwinPosixAio` on macOS 26+ |
-| `EVFILT_PROC` | yes | yes | yes | yes | yes | no kind yet |
-| `EVFILT_FS` | yes | yes | yes | no | yes | no kind yet |
-| `EVFILT_EXCEPT` | yes | no | no | yes | yes | no kind yet |
-| `EVFILT_MACHPORT` | yes | no | no | no | no | no kind yet |
-| `EVFILT_VM` | yes | no | no | no | no | no kind yet |
-| `EVFILT_PROCDESC` | no | yes | no | no | no | no kind yet |
-| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | no kind yet (list AIO completions) |
-| `EVFILT_SENDFILE` | no | yes | no | no | no | no kind yet |
-| `EVFILT_EMPTY` | no | yes | yes | no | no | no kind yet |
+| `EVFILT_PROC` | yes | yes | yes | yes | yes | Planned process wait route |
+| `EVFILT_FS` | yes | yes | yes | no | yes | Planned filesystem notification |
+| `EVFILT_EXCEPT` | yes | no | no | yes | yes | Platform readiness extension requiring an operand contract |
+| `EVFILT_MACHPORT` | yes | no | no | no | no | Platform extension requiring a Mach port ownership contract |
+| `EVFILT_VM` | yes | no | no | no | no | Platform extension requiring a VM notification contract |
+| `EVFILT_PROCDESC` | no | yes | no | no | no | Planned process descriptor wait route |
+| `EVFILT_LIO` | verified on macOS 27.2.1 | yes | no | no | no | Planned internal group completion |
+| `EVFILT_SENDFILE` | no | yes | no | no | no | Planned transfer route |
+| `EVFILT_EMPTY` | no | yes | yes | no | no | Platform readiness extension requiring a drain contract |
+| `EVFILT_DEVICE` | no | no | no | yes | no | Device extension requiring an operand contract |
+<!-- kqueue:end -->
 
 ### Socket families and message I/O
 

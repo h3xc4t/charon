@@ -216,7 +216,7 @@ flat_enum! {
         MemMap,
         /// Take a file's mapping out of granules of a reservation.
         MemUnmap,
-        /// Post a completion to another ring or thread.
+        /// Diagnostic kind for internal cross-ring or cross-thread wakeups.
         MsgRing,
         /// Complete after a duration.
         Timeout,
@@ -228,7 +228,7 @@ flat_enum! {
         FutexWait,
         /// Wake futex waiters.
         FutexWake,
-        /// Cancel an in-flight operation.
+        /// Diagnostic kind for cancellation through a ticket or stream.
         AsyncCancel,
         /// Resolve a host name.
         ResolveDns,

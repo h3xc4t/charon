@@ -11,24 +11,20 @@ integration commit.
 | Kernel | Local access | Standard GitHub-hosted CI |
 |---|---|---|
 | Linux | Linux workstation. The MacBook also has an arm64 Linux VM for a second architecture. | Ubuntu x64 and arm64. Slim is used for formatting. |
-| NT | Windows Server VM. Record the build and architecture. Windows client and ARM64 coverage require an appropriate guest or hosted image. | Windows Server x64 and Windows 11 ARM64. |
-| XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
-| FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
-| NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
-| OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
-| DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
-| illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
-| Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
+| NT | Windows 11 ARM64 QEMU guest on the MacBook and Windows Server VM. | Windows Server x64 and Windows 11 ARM64. |
+| XNU | Apple Silicon MacBook. Intel requires a compatible Mac or hosted image. | macOS arm64 and Intel. |
+| FreeBSD | FreeBSD 15.2 arm64 QEMU guest. Use UFS and ZFS fixtures. | None. |
+| NetBSD | NetBSD 11.1 amd64 QEMU guest ([native runs](native-runs.md#netbsd-vm)). | None. |
+| OpenBSD | OpenBSD 8.0 arm64 QEMU guest. The packaged Rust is below the MSRV. | None. |
+| DragonFly BSD | DragonFly BSD 6.4.2 amd64 QEMU guest. The packaged Rust is below the MSRV. | None. |
+| illumos | OmniOS r151060 amd64 QEMU guest ([native runs](native-runs.md#illumos-vm)). | None. |
+| Oracle Solaris | Deferred. The installer requires an Oracle account. | None. |
 
-Linux, NT and XNU are available on the named machines. BSD, illumos and
-Solaris require booting the target kernel in a guest or on a separate host.
-FreeBSD has a prior local guest. The other four currently have no confirmed
-local execution path. Hosted Intel and ARM64 lanes cover architectures the
-named machines may lack, subject to Actions quota. CI selects one label
-per distinct standard image. Ubuntu 24.04 x64 and macOS 15 arm64 run the
-full CI gates. Other full VM images run Clippy and both test profiles in
-one job each. Ubuntu Slim runs formatting. Larger paid pools stay outside
-the matrix. [GitHub standard runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
+On the MacBook, QEMU accelerates ARM64 guests with HVF and emulates amd64
+guests with TCG. Hosted lanes cover additional architectures and images,
+subject to Actions quota. Ubuntu 24.04 x64 and macOS 15 arm64 run the
+full CI gates. Other full VM images run Clippy and both test profiles.
+Ubuntu Slim runs formatting. [GitHub standard runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-private-repositories)
 
 ## How to hand off a run
 
@@ -69,9 +65,11 @@ summary checklist in the PR body to record sign-off.
   `uring_mixed_width_commands_keep_their_own_completions` on Linux 7.3+ and
   intact refusal on Linux 6.1). Done on Linux 7.3 / 6.1 x86_64 and Linux 6.8
   arm64 in debug and release.
-- [ ] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
+- [x] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
   Unix datagrams carrying rights, and dedicated `SCM_RIGHTS` receipt with
   atomic close-on-exec and descriptor-count checks across hosted Linux images.
+  Done: every hosted Ubuntu x64 and arm64 image passed both profiles in
+  [run 49678599890](https://github.com/h3xc4t/charon/actions/runs/49678599890) at `cf8bd05`.
 - [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
   hosted images, then AF_XDP and RDMA capability and refusal on their scoped
   hardware. Record each probe and run independently.
@@ -107,8 +105,9 @@ summary checklist in the PR body to record sign-off.
 - [ ] Verify vnode rename, delete and content changes. Pin duplicate key
   refusal, cancellation isolation and reuse after terminal cleanup.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
-- [ ] Verify typed datagram ancillary data, default refusal of non-atomic
+- [x] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
+  Done on macOS 27.2.1 arm64 at `53ca91c` in both profiles.
   [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
 - [x] On macOS 27.3 arm64, `test --lib -- kernel_aio` passes in both
   profiles with `DarwinPosixAio` active. Covered transfers, EOF, declines,
@@ -119,9 +118,11 @@ summary checklist in the PR body to record sign-off.
 
 ## FreeBSD
 
-- [ ] Boot the native guest, record the setup and recreate UFS and ZFS
+- [x] Boot the native guest, record the setup and recreate UFS and ZFS
   fixtures. Run kqueue and pool-only, including raw-control, signal and
   limit tests. Verify the file reservation behavior on both filesystems.
+  Done on FreeBSD 15.1 arm64 and amd64, both filesystems and both profiles
+  ([native runs](native-runs.md#recorded-runs)).
   [Fallocate](https://github.com/h3xc4t/charon/pull/13)
 - [ ] Verify file-range copy short counts and failure effects, vnode
   duplicate and cancellation behavior, and thread-directed and queued
@@ -158,18 +159,37 @@ summary checklist in the PR body to record sign-off.
 
 - [x] Provision native access and run kqueue and pool-only, in both
   profiles, with packaged Rust below the MSRV.
-- [ ] Find the cause of the intermittent single-test failures (about one
-  full library run in five, a different test each time), and repeat at the
-  MSRV once DragonFly packages it.
+- [x] Find the cause of the intermittent single-test failures.
+  `a_refused_connect_fails` connected to a freed ephemeral port that a
+  parallel test could take; it now holds the port with a bound socket that
+  never listens (15 of 15 debug runs clean, against 2 failures in 10).
+  `kqueue_file_mapping_round_trip` sees `MemUnmap` fail with `ENOMEM`
+  (`OutOfMemory`, effect `Uncertain`) in about one release run in five
+  under the parallel suite: the fixed-replacement `mmap` is refused by the
+  kernel, and the engine reports it as [Q7](quirks.md) requires.
+- [ ] Find why fixed replacement fails with `ENOMEM` on DragonFly under
+  load, and decide whether the unmap should retry. It needs the kqueue
+  tests running in parallel: alone the test passed 40 of 40, the module
+  serially 15 of 15, and the module in parallel failed about one run in
+  ten. A C reproducer of `MAP_FIXED` replacement over a shared file
+  mapping, with mapped I/O and concurrent mappings or fixed replacements
+  on other threads, did not fail in 50,000 rounds, and no failure
+  occurred in 30 runs under `ktrace`. Reproduce
+  `a_cancelled_close_hands_the_descriptor_back` (not seen in 25 runs).
+  Repeat at the MSRV once DragonFly packages it.
 
 ## illumos
 
-- [ ] Provision native access and establish a build plus event-port and
-  `/dev/poll` probes. Pin notification, rearm and hangup behavior.
+- [x] Provision native access and establish a build: the pool-only engine
+  builds and is Clippy-clean on OmniOS r151060 at the MSRV, and the
+  library tests pass ([native runs](native-runs.md#recorded-runs)).
+- [ ] Add event-port and `/dev/poll` probes. Pin notification, rearm and
+  hangup behavior. Until a readiness driver ships, the pool declines pipes
+  and sockets, so the two pipe doctests fail with `Unsupported`.
 - [ ] Verify the scoped pipe and socket routes for capacity, stale events,
   cancellation, wakeup and teardown. Record a narrow `/dev/poll` result
   separately from event ports.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
 
 ## Oracle Solaris
 
@@ -177,7 +197,7 @@ summary checklist in the PR body to record sign-off.
   toolchain and native build and probe event ports and `/dev/poll`.
 - [ ] Verify the scoped pipe and socket routes for rearm, capacity, stale
   events, cancellation, wakeup and teardown on Solaris itself.
-  [Readiness backends](https://github.com/h3xc4t/charon/pull/38)
+  [Readiness backends](https://github.com/h3xc4t/charon/pull/54)
 
 ## CI and sign-off
 

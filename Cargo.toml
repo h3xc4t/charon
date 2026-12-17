@@ -309,7 +309,9 @@ rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 # signal-mask query or sigtimedwait. Also getaddrinfo(3) for `ResolveDns`:
 # rustix has no resolver, and std's merges its errors into one. The
 # targets are those of `build.rs`'s
-# `cfg(kqueue)` and Linux; already in the tree through rustix, at the same
+# `cfg(kqueue)` and Linux, plus illumos and Solaris, where `sys/unix.rs`
+# calls `sysconf(3C)` and the vectored and positioned file calls through
+# `libc` as on every Unix. Already in the tree through rustix, at the same
 # version.
-[target."cfg(any(target_os = \"linux\", target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\", target_os = \"netbsd\", target_os = \"openbsd\"))".dependencies]
+[target."cfg(any(target_os = \"linux\", target_vendor = \"apple\", target_os = \"freebsd\", target_os = \"dragonfly\", target_os = \"netbsd\", target_os = \"openbsd\", target_os = \"illumos\", target_os = \"solaris\"))".dependencies]
 libc = { version = "0.2.191", default-features = false }

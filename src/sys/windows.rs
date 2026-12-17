@@ -1,8 +1,7 @@
 //! Direct Win32 calls: shared helpers, and the operations blocking-pool
 //! workers perform.
 //!
-//! Type-checked for Windows; not executed by the test suite, which runs on
-//! Linux.
+//! Run by the native Windows suites (`docs/native-runs.md`).
 #![allow(unsafe_code, reason = "Win32 system calls")]
 
 use core::ptr::{self, NonNull};

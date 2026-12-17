@@ -214,8 +214,8 @@ impl RawBufs {
 /// Which way a transfer moves data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
-    not(any(target_os = "linux", kqueue, windows)),
-    expect(dead_code, reason = "readiness and Win32 scatter/gather drivers name a direction")
+    not(any(unix, windows)),
+    expect(dead_code, reason = "Unix and Win32 scatter/gather name a direction")
 )]
 pub(crate) enum Direction {
     Read,
@@ -1446,6 +1446,10 @@ pub(crate) enum Wait {
 /// What every driver implements.
 pub(crate) trait Driver {
     /// The backend this driver implements.
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(dead_code, reason = "no driver is built for this target")
+    )]
     fn backend(&self) -> Backend;
 
     /// Whether this driver can run `kind` at all in this process.
@@ -1479,6 +1483,14 @@ pub(crate) enum Notifier {
     Port(std::os::windows::io::OwnedHandle),
 }
 
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "keeps the driver signatures where no primary is built"
+    )
+)]
 impl Notifier {
     /// A second handle to the same notifier, owned, so it can outlive the
     /// engine's scope (a [`Remote`](crate::engine::Remote) inside a
@@ -1542,6 +1554,14 @@ pub(crate) enum Primary<'env> {
     _Phantom(core::marker::PhantomData<&'env ()>, core::convert::Infallible),
 }
 
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "keeps the driver signatures where no primary is built"
+    )
+)]
 impl Primary<'_> {
     pub(crate) fn wait_source(
         &self,
@@ -1599,6 +1619,14 @@ macro_rules! with_primary {
     };
 }
 
+#[cfg_attr(
+    not(any(target_os = "linux", kqueue, windows)),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "keeps the driver signatures where no primary is built"
+    )
+)]
 impl<'env> Primary<'env> {
     /// Creates the platform's notifier for the allowed primaries.
     ///
@@ -1637,6 +1665,10 @@ impl<'env> Primary<'env> {
             expect(unused_variables, reason = "every driver but the pool reads it")
         )]
         config: &crate::engine::Config,
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "only the native drivers size per-slot state")
+        )]
         capacity: usize,
         notifier: &'env Notifier,
         #[cfg_attr(
@@ -1815,14 +1847,29 @@ impl<'env> Primary<'env> {
         }
     }
 
-    pub(crate) fn supports(&self, kind: SyscallOpKind) -> bool {
+    pub(crate) fn supports(
+        &self,
+        #[cfg_attr(
+            not(any(target_os = "linux", kqueue, windows)),
+            expect(unused_variables, reason = "no primary is built for this target")
+        )]
+        kind: SyscallOpKind,
+    ) -> bool {
         with_primary!(self, driver => driver.supports(kind), None => false)
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(unused_variables, reason = "no primary is built for this target")
+    )]
     pub(crate) fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
         with_primary!(self, driver => driver.start(cookie, request), None => Start::Declined)
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(unused_variables, reason = "no primary is built for this target")
+    )]
     pub(crate) fn cancel(&mut self, cookie: CompletionCookie) {
         with_primary!(self, driver => driver.cancel(cookie), None => ());
     }
@@ -1903,6 +1950,10 @@ impl<'env> Primary<'env> {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "linux", kqueue, windows)),
+        expect(unused_variables, reason = "no primary is built for this target")
+    )]
     pub(crate) fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
         with_primary!(self, driver => driver.poll(out, wait), None => Ok(()))
     }

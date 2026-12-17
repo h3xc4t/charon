@@ -38,11 +38,14 @@ Missing backends are skipped without an error.
 | Platform | Primary | Also |
 |---|---|---|
 | Linux | io_uring, or epoll when io_uring is refused | `LinuxLibaio` (`O_DIRECT` files), blocking pool, `CpuBound` (`rayon`), `Inline` for proven never-blocking work |
-| macOS, FreeBSD, NetBSD (OpenBSD and DragonFly build the same driver, unchecked) | kqueue | Kernel AIO for registered files on FreeBSD and macOS 26, blocking pool, `CpuBound` (`rayon`), `Inline` |
+| macOS, FreeBSD, NetBSD, OpenBSD, DragonFly | kqueue | Kernel AIO for registered files on FreeBSD, macOS 26 and NetBSD (with a claimed signal), blocking pool, `CpuBound` (`rayon`), `Inline` |
+| illumos, Solaris | none yet (pool-only) | Blocking pool, `CpuBound` (`rayon`), `Inline`; pipes and sockets wait for a readiness driver |
 | Windows | I/O completion port | Blocking pool, `CpuBound` (`rayon`), `Inline` |
 
 The suite runs natively on Linux (io_uring, epoll, native AIO and pool-only),
-macOS, FreeBSD and NetBSD (kqueue and pool-only), and Windows (IOCP and pool-only).
+macOS, FreeBSD, NetBSD, OpenBSD and DragonFly (kqueue and pool-only), Windows
+(IOCP and pool-only), and illumos (pool-only library tests). OpenBSD and
+DragonFly ran on packaged Rust below the MSRV ([native runs](docs/native-runs.md)).
 [`docs/coverage.md`](docs/coverage.md) shows, for each operation and backend,
 whether it runs natively, needs an opt-in, is planned, or has no mechanism
 there. Socket operations cover IPv4/IPv6 and Unix-domain stream and datagram
@@ -66,11 +69,13 @@ use charon::process::ProcessControlBlock;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The process's state; every engine of the process gets the same one.
     let pcb = ProcessControlBlock::new();
-    let (reader, writer) = std::io::pipe()?;
+    let path = std::env::temp_dir().join(format!("charon-example-{}", std::process::id()));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    std::fs::remove_file(path)?;
     Engine::<Heap>::scope(&pcb, &Config::default(), |engine| {
         let mut buf = IoBuf::new(Heap::new(16));
         buf.fill_from(b"obol");
-        let op = SyscallOp::Write { target: writer.as_fd().into(), buf, offset: None };
+        let op = SyscallOp::Write { target: file.as_fd().into(), buf, offset: Some(0) };
         let ticket = engine.submit(op).map_err(|rejected| rejected.error)?;
 
         let completion = engine.wait()?.expect("one operation is in flight");
@@ -79,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // The buffer comes back, ready to be reused.
         let Done::Write(buf) = completion.done else { unreachable!() };
-        let op = SyscallOp::Read { target: reader.as_fd().into(), buf: buf.reset(), offset: None };
+        let op = SyscallOp::Read { target: file.as_fd().into(), buf: buf.reset(), offset: Some(0) };
         let _ticket = engine.submit(op).map_err(|rejected| rejected.error)?;
         let Done::Read(buf) = engine.wait()?.expect("in flight").done else { unreachable!() };
         assert_eq!(buf.as_slice(), b"obol");
