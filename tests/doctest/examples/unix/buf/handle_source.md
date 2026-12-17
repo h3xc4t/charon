@@ -11,6 +11,7 @@ struct FileRange { file: File, offset: u64, len: usize }
 // open and names the same file; the range never changes.
 unsafe impl OpaqueSource for FileRange {
     fn capacity(&self) -> usize { self.len }
+    fn initially_initialized(&self) -> usize { self.len }
 }
 // SAFETY: as above.
 unsafe impl HandleSource for FileRange {

@@ -14,8 +14,9 @@ integration commit.
 | NT | Windows Server VM. Record the build and architecture. Windows client and ARM64 coverage require an appropriate guest or hosted image. | Windows Server x64 and Windows 11 ARM64. |
 | XNU | Apple Silicon MacBook for macOS arm64. Intel execution needs an Intel Mac or hosted Intel image. | macOS arm64 and Intel. |
 | FreeBSD | An arm64 FreeBSD guest was used from the MacBook. Reuse it, including UFS and ZFS fixtures, after confirming it still boots. | None. |
-| NetBSD | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
-| DragonFly BSD | No provisioned guest or host confirmed. Needs an x86-64 guest or a collaborator. | None. |
+| NetBSD | amd64 KVM guest from the NetBSD 11.1 live image ([native runs](native-runs.md#netbsd-vm)). | None. |
+| OpenBSD | amd64 KVM guest from a snapshot install image ([native runs](native-runs.md#openbsd-vm)). Packaged Rust is below the MSRV. | None. |
+| DragonFly BSD | amd64 KVM guest from the 6.4.2 live image ([native runs](native-runs.md#dragonfly-bsd-vm)). Packaged Rust is below the MSRV. | None. |
 | illumos | No provisioned guest or host confirmed. Needs its own guest or a collaborator. | None. |
 | Oracle Solaris | No provisioned guest or host confirmed. Needs a separate Solaris guest or a collaborator. | None. |
 
@@ -58,33 +59,40 @@ summary checklist in the PR body to record sign-off.
   disposable kernel, have root lower `fs.file-max` just above
   `fs.file-nr`, then run `tests/process/portable/limits.rs` unprivileged with
   `CHARON_TEST_SYSTEM_FILE_LIMIT=1` and a raised `ulimit -n`.
-- [ ] On PR #19, verify TCP setup success, rejection before side effects,
-  graph ordering and raw TCP rejection with `CAP_NET_RAW`. Run io_uring
-  staging and padding tests and exercise the wide command on a kernel that
-  probes both mixed-width SQEs and its opcode. Verify intact refusal on an
-  older kernel. [Linux and IOCP work](https://github.com/h3xc4t/charon/pull/19)
+- [x] Verify TCP connect setup (`registered_connect_applies_setup_before_completion`,
+  `connect_setup_refuses_unsupported_options_before_connect`,
+  `connect_setup_failure_reports_the_live_connection`,
+  `canceled_connect_setup_only_applies_on_success`,
+  `graph_waits_for_connect_setup_before_starting_dependents`, and
+  `connect_setup_refuses_raw_tcp_before_connect` with `CAP_NET_RAW`) and
+  mixed-width `uring_cmd128` (`mixed_width_staging_keeps_all_bytes_and_filters_failed_padding`,
+  `uring_mixed_width_commands_keep_their_own_completions` on Linux 7.3+ and
+  intact refusal on Linux 6.1). Done on Linux 7.3 / 6.1 x86_64 and Linux 6.8
+  arm64 in debug and release.
 - [ ] Verify ordinary IPv4 and IPv6 ancillary receipt, intact refusal for
   Unix datagrams carrying rights, and dedicated `SCM_RIGHTS` receipt with
-  atomic close-on-exec and descriptor-count checks.
-  [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
-- [ ] On native fixtures, verify direct-file AIO alignment, short I/O,
-  saturation and teardown, then AF_XDP and RDMA capability and refusal
-  on their scoped hardware. Record each probe and run independently.
-  [AIO](https://github.com/h3xc4t/charon/pull/32) · [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
+  atomic close-on-exec and descriptor-count checks across hosted Linux images.
+- [ ] On native fixtures, verify direct-file AIO (`LinuxLibaio`) across
+  hosted images, then AF_XDP and RDMA capability and refusal on their scoped
+  hardware. Record each probe and run independently.
+  [AF_XDP](https://github.com/h3xc4t/charon/pull/36) · [RDMA](https://github.com/h3xc4t/charon/pull/37)
 
 ## NT
 
 - [ ] On the Server VM and hosted x64/ARM64, run the IOCP baseline.
   Exercise registered overlapped pipes or files, socket lifetime, console
   signal delivery, cancellation and teardown. Record the native Rust host.
-- [ ] On PR #19, run `pending_lookup_cancellation_discards_only_its_own_result`
-  and `canceled_lookup_cannot_discard_another_slots_result`. Verify delayed
-  callbacks, empty canceled output, slot reuse and teardown.
-  [IOCP DNS](https://github.com/h3xc4t/charon/pull/19)
+- [ ] On Windows, run IOCP DNS cancellation tests:
+  `pending_lookup_cancellation_discards_only_its_own_result`,
+  `canceled_lookup_cannot_discard_another_slots_result`,
+  `queued_callback_is_discarded_and_its_slot_reused`,
+  `provider_abort_fails_as_a_timeout` (confirm the exact Winsock error code
+  returned on an expired provider wait; test assumes `WSA_E_CANCELLED`), and
+  `teardown_leaves_a_pending_lookup_its_record_and_port`. Also observe a
+  synchronous `GetAddrInfoExW` return natively.
 - [ ] Verify read-only `FSCTL_GET_COMPRESSION` on NTFS and intact refusal
-  on unsupported handles. Exercise native socket setup and both Windows
-  handle-transfer routes with their ownership gates.
-  [RawIoctl](https://github.com/h3xc4t/charon/pull/20) · [Sockets](https://github.com/h3xc4t/charon/pull/22) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+  on unsupported handles, native socket setup and both Windows handle-transfer
+  routes across hosted Windows images (x64 and ARM64).
 - [ ] Probe IoRing and registered socket I/O on capable builds. Exercise
   completion coexistence, registration lifetime and refusal when absent.
   Verify that an in-flight RIO send excludes disjoint slices of its own
@@ -102,6 +110,12 @@ summary checklist in the PR body to record sign-off.
 - [ ] Verify typed datagram ancillary data, default refusal of non-atomic
   handle receipt, T1 opt-in delivery and descriptor cleanup on truncation.
   [Ancillary messages](https://github.com/h3xc4t/charon/pull/23) · [Handle transfer](https://github.com/h3xc4t/charon/pull/24)
+- [x] On macOS 27.3 arm64, `test --lib -- kernel_aio` passes in both
+  profiles with `DarwinPosixAio` active. Covered transfers, EOF, declines,
+  completion after cancellation, and teardown. See
+  [recorded runs](native-runs.md#recorded-runs).
+- [ ] On macOS 15, run the same filter in both profiles with the driver
+  inactive.
 
 ## FreeBSD
 
@@ -113,26 +127,40 @@ summary checklist in the PR body to record sign-off.
   duplicate and cancellation behavior, and thread-directed and queued
   real-time signal delivery.
   [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
-- [ ] Verify kernel AIO capacity, alignment, cancel, notification and
-  teardown. Check native close-on-exec and descriptor cleanup for handle
-  receipt. [AIO](https://github.com/h3xc4t/charon/pull/34) · [Handles](https://github.com/h3xc4t/charon/pull/24)
+- [x] Verify kernel AIO capacity, cancel, notification and teardown on
+  amd64, ZFS and UFS. [AIO](https://github.com/h3xc4t/charon/pull/34)
+- [ ] Repeat kernel AIO on arm64. Check native close-on-exec and
+  descriptor cleanup for handle receipt. [Handles](https://github.com/h3xc4t/charon/pull/24)
 
 ## NetBSD
 
-- [ ] Provision native access and establish the toolchain, kqueue build
+- [x] Provision native access and establish the toolchain, kqueue build
   and runtime probe. Pin notifier behavior, fd identity, signals and
-  supported filters before enabling coverage.
-- [ ] Run kqueue and pool-only smoke tests for pipes and sockets, timer
-  and signal wakeups, cancellation, stale events and teardown.
-  [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)
+  supported filters. [Additional kqueue targets](https://github.com/h3xc4t/charon/pull/39)
+- [x] Run kqueue and pool-only tests for pipes and sockets, timer and
+  signal wakeups, cancellation, stale events and teardown, in both
+  profiles.
+- [x] Pin UDP packet information, source selection and truncation, then
+  route `SendMsg` and `RecvMsg` (also on OpenBSD).
+- [x] Run the `fcntl` command table (`raw_fcntl`) natively.
+- [x] Run `test --lib -- kernel_aio` with a claimed signal in both
+  profiles: `BsdKernelAio` activates and passes transfers, EOF, declines,
+  cancellation and teardown.
+
+## OpenBSD
+
+- [x] Run the NetBSD checks on a guest, in both profiles, with packaged
+  Rust below the MSRV. `EVFILT_USER`, `sigwait`-based signal waits (Q2),
+  `raw_fcntl` and the resolver codes pass.
+- [ ] Repeat at the MSRV once OpenBSD packages it.
 
 ## DragonFly BSD
 
-- [ ] Provision native access and build the existing kqueue and pool-only
-  routes. Record runtime support and unsupported operations.
-- [ ] Run native file and socket I/O, readiness, wakeups, signals,
-  cancellation and teardown. Update coverage from the observed results.
-  [BSD follow-up](https://github.com/h3xc4t/charon/pull/18)
+- [x] Provision native access and run kqueue and pool-only, in both
+  profiles, with packaged Rust below the MSRV.
+- [ ] Find the cause of the intermittent single-test failures (about one
+  full library run in five, a different test each time), and repeat at the
+  MSRV once DragonFly packages it.
 
 ## illumos
 
@@ -154,12 +182,10 @@ summary checklist in the PR body to record sign-off.
 ## CI and sign-off
 
 - [ ] Validate the workflow locally with `actionlint` and confirm
-  the main-only CI triggers and release check. Verify that PR merge
-  rules do not depend on checks that now run after merge.
-- [ ] After hosted quota returns, link successful runs of every configured
-  image on the main-only workflow. To verify the draft before merge, use
-  a separate authorized validation repository with a `main` branch, or
-  attach evidence from a prior main change containing the same workflow.
-- [ ] Verify the release guard accepts a tag whose commit has successful
-  main push CI and refuses a commit without it. Link the evidence and
-  confirm every kernel above has completed native sign-off.
+  the dispatch-only CI trigger and release check. Verify that PR merge
+  rules do not require CI, which never starts by itself.
+- [ ] After hosted quota returns, link a successful run of every configured
+  image, dispatched on the PR branch.
+- [ ] Verify the release guard accepts a tag whose commit has a
+  successful CI run dispatched on main and refuses a commit without one.
+  Link the evidence and confirm every kernel above has completed native sign-off.

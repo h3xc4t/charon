@@ -18,7 +18,9 @@ pinning tests yet; until it lands, its route is refused as described.
 | Opt-in | Tier | Gives up | Status |
 |---|---|---|---|
 | Leak zero-copy buffers a stalled peer never releases (Q1) | T1 | P4 (teardown returns before the kernel's release; buffers leaked, never freed) | `Quirks::LEAK_UNRELEASED_ZERO_COPY` |
-| `SignalWait` on Apple systems, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| `SignalWait` on Apple systems and OpenBSD, taking the signal with `sigpending` and `sigwait` (Q2) | T1 | P6 (the engine thread blocks if another thread takes the signal first); the sender is not reported | `Quirks::SIGNAL_WAIT_MAY_BLOCK`; both sides verified on macOS |
+| NetBSD kernel AIO through a claimed real-time signal (`BsdKernelAio`) | T2 | P10 (the signal becomes dedicated to AIO and ignored for the rest of the process) | `unsafe ProcessControlBlock::claim_aio_signal`; without it the driver does not start. Verified natively on NetBSD 11.1 ([kernel AIO](#kernel-aio)) |
+| Darwin POSIX AIO via a reserved process signal | T1 for an enforced reservation or T2 for a caller state obligation | P10 (the signal becomes dedicated to AIO) | Planned, default off. [Darwin file I/O](darwin-file-io.md#posix-aio-completion-paths) |
 | `SignalWait` for `Hangup` or `Terminate` on Windows: console close, log-off and shutdown reported, not taken (Q3) | T1 | P10 (the wait reports a signal it cannot take: the process still ends); the console handler's thread parks until it does | `Quirks::CONSOLE_END_NOTIFY_ONLY`; built, untested on both sides (no Windows run) |
 | `SignalWait` for `Interrupt` on Windows, where Ctrl-C may be disabled unseen (Q4) | T1 | P10 (a wait accepted for an event the process may never get: it ends only when cancelled) | `Quirks::CONSOLE_INTERRUPT_MAY_NEVER_COME`; built, untested on both sides (no Windows run) |
 | `ResolveDns` on the blocking pool, through the system resolver, which may wait without bound (Q5) | T1 | P8 (a worker blocks until the resolver returns; a running lookup cannot be cancelled; teardown waits for it) | `Quirks::DNS_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), both sides tested on Linux; Windows needs none (IOCP resolves natively, pending native Windows verification); its pool does not resolve |
@@ -49,8 +51,8 @@ pinning tests yet; until it lands, its route is refused as described.
 | `RawFcntl` with a command that can wait (`F_SETLKW`, `F_OFD_SETLKW`, `F_FULLFSYNC`, any command outside the table) and `RawIoctl` on the blocking pool (Q11) | T1 | P8 (a worker blocks until another holder releases its lock; a running command cannot be cancelled; teardown waits for it) | `Quirks::RAW_CONTROL_MAY_BLOCK`; built on the Unix pool (with a shared pool, only on `Config::local_workers`), registered targets only; both sides tested on Linux (`commands_that_can_wait_need_the_opt_in`) |
 | `RawFcntl` with a command charon does not know | T3 | P1, unverified: the command's use of its argument | `charon::hazmat::unchecked_fcntl` (`unsafe`, `--cfg charon_hazmat`); taken to wait, so pool only behind Q11, on a registered target; tested on every Linux primary (`hazmat`) |
 | `RawIoctl` on a registered socket or file | T3 | P1, unverified: the driver touches only the memory the request names and keeps no pointer; engine-owned state (`FIONBIO`) left alone is the caller's obligation | `charon::hazmat::ioctl` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawIoctl`; pool only behind Q11, on a registered target; built on Unix, tested on every Linux primary (`hazmat`) |
-| `DeviceIoControl` on an IOCP-associated overlapped disk handle | T3 | P1, unverified: the driver obeys the buffered control and terminal IOCP contracts, and aliases leave completion mode and the outstanding request alone | `charon::hazmat::device_io_control` (`unsafe`, `--cfg charon_hazmat`), `FSCTL_GET_COMPRESSION` only. See [admission and verification](windows-raw-ioctl-plan.md). |
-| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` or `uring_cmd128` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: 16 or 80 command bytes, plus an optional writable buffer held until terminal completion. Wide commands require probed mixed-width io_uring support. Both are exercised by native `SOCKET_URING_OP_SIOCINQ` test fixtures. |
+| `DeviceIoControl` on an IOCP-associated overlapped disk handle | T3 | P1, unverified: the driver obeys the buffered control and terminal IOCP contracts, and aliases leave completion mode and the outstanding request alone | `charon::hazmat::device_io_control` (`unsafe`, `--cfg charon_hazmat`), `FSCTL_GET_COMPRESSION` only. See [raw controls](options.md#raw-controls) and [native runs](native-runs.md). |
+| `RawUringCmd` (`IORING_OP_URING_CMD`) | T3 | P1, unverified: the driver touches only the memory the command names, and none after it completes | `charon::hazmat::uring_cmd` or `uring_cmd128` (`unsafe`, `--cfg charon_hazmat`) on `SyscallOp::RawUringCmd`: 16 or 80 command bytes, plus an optional writable, fully initialised buffer held until terminal completion. Wide commands require probed mixed-width io_uring support. Both are exercised by native `SOCKET_URING_OP_SIOCINQ` test fixtures. |
 
 The partial-page `DontNeed` case is T2 because it zeroes memory charon
 does not own, which may be a live Rust value. The pinned-slab case is T2
@@ -58,6 +60,140 @@ as well, although no memory is freed early: pinning says the pages are
 needed, and `DontNeed` says they are not, so the request contradicts a
 state the caller set up through the type system, and only the caller can
 say which one holds.
+
+## Linux native AIO
+
+The `LinuxLibaio` secondary runs only `ReadDirect` and `WriteDirect` on
+registered regular files opened with `O_DIRECT`. It shares the active
+io_uring or epoll primary's eventfd and does not create a worker or wait
+thread. Block devices, vectored direct I/O, and buffered files are refused
+by this route; the router can use another active backend. A failed
+`io_setup` probe leaves native AIO inactive. The Linux kernel tests in
+`tests/kernel/linux/engine/libaio.rs` cover direct reads and writes, EOF,
+cancellation races, borrowed/buffered/pipe fallback, `detach`/`adopt`,
+`io_uring` coexistence, capacity clamping, multi-op batches, saturation, and
+teardown.
+
+## Kernel AIO
+
+The `BsdKernelAio` (FreeBSD) and `DarwinPosixAio` (macOS 26 and later)
+secondaries share one driver. On FreeBSD it submits `aio_read`, `aio_write` and
+`aio_fsync` with `SIGEV_KEVENT` naming its own kqueue, and the kqueue
+primary watches that queue with a level `EVFILT_READ`. The kernel's
+one-shot `EVFILT_AIO` event carries the `aiocb` address as its identifier
+and the engine slot as `udata`; both are checked before the slot is
+released. FreeBSD finds a job by its `aiocb` address, so `aio_error` and
+`aio_return` run on the control block in its slot, and `aio_return` runs
+exactly once. A canceled request still posts its event, with `ECANCELED`,
+so the slot keeps the control block, buffer and descriptor until then.
+
+`pwrite` ignores the offset on an `O_APPEND` descriptor; such writes, and
+stream-position transfers, are declined to the pool, which keeps the
+position semantics. `EAGAIN` at submission (`vfs.aio.max_aio_queue_per_proc`,
+256 by default and shared by every engine in the process) is `Busy`, and
+`EOPNOTSUPP` (a type needing `vfs.aio.enable_unsafe`) declines. NetBSD has no `SIGEV_KEVENT` and gives `EVFILT_AIO` no filter
+operations, so there each request raises the real-time signal claimed
+with the unsafe `ProcessControlBlock::claim_aio_signal` (T2), whose
+disposition becomes `SIG_IGN`. The driver's kqueue watches it with
+`EVFILT_SIGNAL`, which NetBSD 11.1 reports even for an ignored signal
+(native probe), plus an `EVFILT_USER` trigger fired after `aio_cancel`.
+Each drain empties that queue, then completes every request `aio_error`
+no longer reports in progress; a completion after the scan raises the
+signal again. The caller keeps the signal from handlers, waiters and
+senders for the rest of the process; one stray signal only causes an
+extra scan, but a waiter could consume the wakeups. Without a claim the
+driver does not start, and file I/O stays on the pool. The shared
+`kernel_aio` tests pass on NetBSD 11.1 amd64 FFS in both profiles, and
+30 repeats in release. The shared kernel AIO tests in
+`tests/kernel/kqueue/engine/kernel_aio.rs`, and every shared engine test
+on a kqueue + AIO engine, ran on FreeBSD 15.1 amd64 with
+`TMPDIR` on ZFS and on UFS, in both profiles.
+
+XNU reports completion differently. It consumes the job while reporting the event
+and puts the errno and result in `ext[0]` and `ext[1]`, so the AIO queue
+is drained only with `kevent64` and `aio_return` is never called. A
+kqueue's event ABI is fixed by its first use, which is why the AIO queue
+is separate from the primary. XNU before macOS 26 refuses `SIGEV_KEVENT`
+with `EINVAL`, and it checks the sigevent before the descriptor, so the
+driver probes with descriptor -1 and a nonnull buffer. `EBADF` activates it
+and `EINVAL` leaves file I/O on the pool. Neither result queues a request.
+On macOS 27.3, `aio_cancel` can return `AIO_CANCELED` without posting
+`EVFILT_AIO`. Darwin leaves submitted requests in flight after cancellation
+is requested and reports the normal outcome. The engine retains the buffer
+and descriptor until that event.
+`kern.aioprocmax` caps a process's requests, and
+`EAGAIN` beyond it is `Busy`. The Darwin route has cross-target checks
+only; the same test file runs natively on macOS once the
+[native checklist](native-kernel-verification.md) item is done. See
+[XNU `kern_aio.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.1.9/bsd/kern/kern_aio.c).
+
+## Windows IoRing
+
+The `WinIoRing` secondary loads the IoRing API at engine startup
+(`api-ms-win-core-ioring-l1-1-0.dll` from `System32`, with `kernel32` for
+`BuildIoRingWriteFile`), so the binary still loads on Windows without it;
+there the probe fails and IOCP keeps every route. The ring's completion
+event wakes the engine through a thread-pool wait that posts the IOCP
+primary's ordinary wakeup packet.
+
+Windows Server 2025 (build 26100, IoRing version 4) showed three
+conflicts with the IOCP route:
+
+| Behaviour | Effect | Default | Alternative |
+|---|---|---|---|
+| A read or write on a handle associated with a completion port fails with `E_INVALIDARG` (`0x80070057`), also through `IORING_REF_REGISTERED` | IoRing cannot serve a file IOCP serves | `register` associates; IoRing declines | `Engine::register_for_ioring` leaves an overlapped disk file unassociated: IoRing takes its positioned transfers, the pool every other kind |
+| A flush runs to completion inside `SubmitIoRing` (400–600 ms with 512 MiB dirty) | Submitting would block the engine thread | `FsSync` never uses IoRing | none |
+| On a synchronous handle, reads complete inside `SubmitIoRing` | Same | `register_for_ioring` registers it normally | none |
+
+The opt-in keeps P1–P10: the pool runs the opted-in file's other kinds
+with an `OVERLAPPED` and an event it waits on. The file loses the IOCP
+routes for those kinds, `ReadvDirect` and `WritevDirect` included. A
+parcel adopted by another engine is associated there again. On the
+emulated disk tested, an IoRing write returned from `SubmitIoRing` about
+as late as an overlapped `WriteFile` finished (1 to 256 MiB), so charon
+claims no speed-up. `tests/kernel/windows/engine/ioring.rs` covers
+transfers, EOF, the pool's share, ordinary registration, declines,
+cancellation, teardown and a task waiting in `Readiness`.
+
+## Windows RIO
+
+The `WinRio` secondary reads the RIO function table at engine startup
+(`SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER` on a temporary socket) and
+creates one completion queue that posts to the IOCP primary's port with
+the ordinary wake key, so the engine drains it on its next turn. It serves
+only sockets registered with `Engine::register_for_rio`: IPv4 or IPv6 TCP
+streams created with `WSA_FLAG_REGISTERED_IO`.
+
+Windows Server 2025 (build 26100) showed these conflicts with the IOCP
+route:
+
+| Behaviour | Effect | Default | Alternative |
+|---|---|---|---|
+| A socket needs `WSA_FLAG_REGISTERED_IO` for a request queue (`WSAEOPNOTSUPP` without it), and with it `WSASend`, `WSARecv` and `send` fail with `WSAENOTSOCK`. `ConnectEx`, `setsockopt` and `shutdown` still work | One socket cannot use both routes | `register` keeps every socket on IOCP | `register_for_rio`: RIO serves `Send` and `Recv`; IOCP, `Inline` and the pool serve `Connect`, `Shutdown`, `SetOption` and `Bind`; every other kind is `Unsupported` before any syscall |
+| A request queue cannot be replaced or removed (a second one fails with `WSAEFAULT`); a queue whose completion queue closed still accepts sends and loses their completions | The socket cannot go back to IOCP or move to another engine | — | `unregister` and `detach` are `Unsupported`; `unregister_rio` closes the socket |
+| A pending receive ignores `CancelIoEx` (`ERROR_NOT_FOUND`) and `shutdown(SD_BOTH)`; only `closesocket` ends it (`WSAECONNABORTED`) | No request can be cancelled alone | — | Any cancel of a RIO operation (explicit, a dropped task future, teardown) closes the socket; the cancelled operation ends `Canceled`, its siblings with `ConnectionAborted`, and the id goes stale. Deadlines and kernel links, which cancel elsewhere, do not exist on Windows |
+| On loopback a send completes only once the peer reads, about 1 s later with an idle peer | Completion order follows the peer | — | none |
+
+The opt-in keeps P1–P10 for the kinds it serves; the cost is the
+lifetime above. Buffers must lie in a slab registered with
+`Engine::register_slab`; others are `Unsupported`. A send reserves its
+whole slab registration: it is `Busy` while any receive or send is
+outstanding on that slab, and a receive is `Busy` while a send is.
+Each socket's request queue holds 4 receives and 4 sends; past that, or
+when the completion queue has no room for another socket, the result is
+`Busy`. Each socket takes 8 of the completion queue's entries, which
+number twice the engine's capacity. A closed socket's entries come back
+shortly after the close, not at once: on Server 2025 a registration
+right after a close was `Busy` in 6 of 400 rounds, for at most four
+thread yields. While a `Connect` holds the socket, a cancel closes it
+only once the connect ends. `tests/kernel/windows/engine/rio.rs` covers
+transfers, the slab reservation, refusals, a full request queue, a full
+completion queue and its room coming back, cancel and unregister
+closing the socket, connecting after registration, and teardown.
+`AcceptEx` into a flagged socket is not verified. See
+[RIOSend](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riosend)
+and
+[RIOCreateCompletionQueue](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_riocreatecompletionqueue).
 
 ## Q1: a zero-copy send's buffer is released by the peer
 
@@ -81,6 +217,12 @@ peer, default teardown, grace expiry and teardown immediately after release.
 Apple kqueue reports signal delivery without consuming it. A competing
 waiter can consume a pending signal between `sigpending` and `sigwait`,
 blocking the engine. Assign one waiter per signal when opting in.
+
+OpenBSD has no `sigtimedwait`, so its kqueue driver takes signals the same
+way behind the same opt-in and refuses `SignalWait` without it. The 10 ms
+recheck answers an Apple gap (`pthread_kill` does not wake kqueue) and is
+not applied there. OpenBSD's route passes the native signal tests on an
+OpenBSD 8.0 snapshot.
 
 | Choice | Behaviour | Cost |
 |---|---|---|
@@ -223,7 +365,8 @@ the raw errno, since it can also indicate allocation failure.
 At the file-size limit (`RLIMIT_FSIZE`, or the file system's maximum), a
 `Write`, `CopyFileRange` or `Splice` into a file that crosses the limit
 can complete short at the limit (`Completed(n)`). FreeBSD ZFS can instead
-refuse the whole write with `EFBIG`. A transfer starting at or past
+refuse the whole write with `EFBIG`, and NetBSD FFS and DragonFly HAMMER2
+do (native NetBSD 11.1 and DragonFly 6.4.2 `tests/process/unix/limits.rs`). A transfer starting at or past
 it, or a `Fallocate` reaching past it, fails with `EFBIG`
 (`ERROR_FILE_TOO_LARGE` on Windows), which maps to `LimitReached` with
 `NoEffect` by default. FreeBSD reservations require the opt-in below. On Unix the kernel also raises `SIGXFSZ` at `RLIMIT_FSIZE`,
@@ -538,6 +681,17 @@ it supports (`docs/sockets.md`):
   zero iovecs. `SendMsg` passes one zero-length iovec for an empty
   payload so it sends an empty datagram on Darwin and Linux.
   Test: `datagram_messages::message_sends_one_datagram_and_returns_every_segment`.
+- **UDP send segmentation:** Linux before 4.18 skips `SOL_UDP` send
+  records in `ip_cmsg_send`, so a `UDP_SEGMENT` record would leave one
+  large datagram instead of a refusal. `SendSegmentation::Offload` probes
+  `getsockopt(SOL_UDP, UDP_SEGMENT)` before each send and refuses with
+  `Unsupported` without sending when the option is unknown. Windows
+  probes `getsockopt(IPPROTO_UDP, UDP_SEND_MSG_SIZE)` the same way.
+  FreeBSD and macOS have no per-send segment size and refuse.
+  Tests: `message::tests::offload_probe_refuses_without_the_option`,
+  `datagram_messages`, and `iocp_offloaded_udp_message_splits_into_datagrams`.
+  A Windows build without send offload is *unverified*.
+  [Linux `udp(7)`](https://man7.org/linux/man-pages/man7/udp.7.html)
 - **FreeBSD IPv4 UDP packet info:** `IP_SENDSRCADDR` accepts an address
   on a wildcard-bound socket. An explicitly bound socket can return
   `EINVAL` even when the address matches. `IP_RECVDSTADDR` returns four
@@ -691,8 +845,10 @@ destination. With `CONFIG_ANON_VMA_NAME`, Charon uses each reservation's
 reservation and return `LimitReached` with `NoEffect`. Without names,
 file maps require `Quirks::MAP_MAY_LOSE_GRANULES`.
 
-On macOS, FreeBSD and DragonFly BSD, both `MemMap` and `MemUnmap` require
-the flag. The pool checks that the target is a regular file open for
+On macOS, FreeBSD, DragonFly BSD, NetBSD and OpenBSD, both `MemMap` and
+`MemUnmap` require the flag. OpenBSD has no unified buffer cache: `read(2)`
+on the file sees bytes written through the mapping only after `MemUnmap`
+(probed on an OpenBSD 8.0 snapshot). The pool checks that the target is a regular file open for
 reading and writing before mapping it into a `KernelOnly` reservation.
 It restores anonymous, inaccessible pages on unmap. Fixed replacement can
 remove the old mapping before returning an error. See the
@@ -730,6 +886,7 @@ before registration retain their original mode.
 | FreeBSD | `fcntl(F_KINFO)` supplies `kf_sock_pcb`. Missing or forbidden lookup prevents changing a blocking socket. |
 | macOS | `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` supplies a salted 64-bit hash in `soi_so`. A hash collision could restore a live socket's mode prematurely. Sandbox restrictions can prevent lookup. |
 | Other Apple targets | Registering a blocking socket on kqueue is `Unsupported`. |
+| NetBSD, OpenBSD | Device and inode from `fstat`, which numbers Unix-domain sockets only (`unp_ino`). Registering a blocking internet socket is `Unsupported`. Native NetBSD 11.1 runs show distinct Unix socket inodes, a shared inode per duplicate and inode 0 for IPv4; OpenBSD is unverified. |
 
 Callers may supply already non-blocking sockets where lookup prevents a mode
 change. Native macOS and FreeBSD tests cover duplicate, distinct IPv4 and

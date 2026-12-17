@@ -143,6 +143,9 @@ The module column names the implementation under proof. Run
 
 | Module | Harness | Property |
 |---|---|---|
+| `buf.rs` | `iobuf_new_establishes_initialized_invariant` | Wrapping any source with arbitrary `usize` capacity and `initially_initialized` establishes `0 == len <= initialized <= capacity`, clamping `initialized` to `capacity` |
+| | `iobuf_transitions_preserve_initialized_invariant` | From any valid `IoBuf` (`0 <= len <= initialized <= capacity`, unbounded `usize`), every length, initialisation, lifecycle (`submit`, `cancel`, `complete`, `complete_with_len`, `unsent`, `unread`, `reset`) and buffer-set (`widen`/`narrow`) transition preserves the invariant without overflow and never shrinks `initialized`. Negative control: omitting `initialized` advancement in `IoBuf::complete_with_len` |
+| | `iobuf_cpu_writable_ops_preserve_initialized_invariant` | For `Heap` buffers up to 4 bytes (`try_heap` and `try_heap_zeroed`), `fill_from`, `put_slice`, `zero_init` and `zero_fill` stay within allocation bounds and preserve `0 <= len <= initialized <= capacity` |
 | `cookie.rs` | `user_cookies_round_trip` | Every kind, slot and generation comes back unchanged |
 | | `user_cookies_are_injective` | Equal cookies mean equal kind, slot and generation |
 | | `internal_cookies_are_disjoint` | No internal cookie equals a user cookie |
@@ -192,6 +195,8 @@ The module column names the implementation under proof. Run
 | | `tls13_header_round_trips_within_limits` | For any plaintext length up to `TLS_MAX_PLAINTEXT_LEN + 64`, `tls13_record_header` and `tls13_parse_header` accept iff `len <= TLS_MAX_PLAINTEXT_LEN` and round-trip the exact body length (`len + 17`). Negative control: admitting `TLS_MAX_PLAINTEXT_LEN + 1` |
 | | `tls13_strip_inner_plaintext_accepts_only_valid_content_type` | For any bounded inner plaintext buffer up to 16 bytes, `tls13_strip_inner_plaintext` strips trailing zeroes, rejects all-zero or unknown content types with `InvalidData`, and accepts only valid `TlsContentType` bytes. Negative control: accepting byte `0` as valid |
 | `sys/unix/tls.rs` | `tls_rx_control_decoder_validates_bounds_and_discriminant` | For arbitrary control-message lengths and payload bytes on Linux (`TLS_GET_RECORD_TYPE`) and FreeBSD (`struct tls_get_record`), `decode_rx_control` validates exact payload bounds and `TlsContentType` discriminant without out-of-bounds reads or invalid enum values. Negative control: accepting truncated payload length |
+| `sys/secondary.rs` | `secondary_registry_rejects_duplicates_and_stale_generations` | `ActiveRegistry` enforces bounded capacity (`Busy` without mutation), rejects duplicate admissions, delivers each cookie at most once, and rejects stale generations after slot reuse. Negative control: dropping generation match on completion |
+| `sys/secondary.rs` | `drain_gate_transitions_preserve_wakeup_invariant` | Every `DrainGate` transition sequence rings the notifier iff moving `Armed -> Notified`, a notify in `Idle` changes nothing, `arm` moves only `Idle -> Armed`, and `finish_drain` never sleeps while `DrainingDirty` is set. Negative control: allowing `finish_drain` to transition `DrainingDirty -> Armed` |
 | `stream.rs` | `pbuf_book_never_double_leases_or_overwrites` | For a 4-buffer `PbufBook` across any initial wrapping `u16` `ring_tail` and any sequence of `acquire`, `acquire_next`, and `release_slot` calls, buffers are never double-leased, slots never overwrite kernel-owned entries, and `ring_tail` wraps mod `u16` matching free-queue counts |
 | | `stream_cq_headroom_preserves_single_shot_budget` | For every `(single_shot, reserve, cq_entries)` triple in `u32`, `stream_cq_headroom` matches exact `u64` `single_shot * 3 + reserve + 2 <= cq_entries` without overflow and agrees with `max_single_shot_with_reserve` |
 | `bounce.rs` | `sequential_loss_is_never_no_effect` | For a `Sequential` source once Step 1 read bytes within `buf_cap`, `step` and `write_refused` never downgrade to `NoEffect` or silently emit a short `Completed`; every `PartialLoss` preserves `transferred + lost == read` and re-queued `StartWrite` strictly increases `written`. Negative control: returning `CancelEffect::NoEffect` on sequential reading cancel |
@@ -236,6 +241,13 @@ allocation).
 `sys::unix::message`. An accepted record fits the reported control
 bytes and advances by its aligned length, even if the final record lacks
 padding.
+
+`datagrams_partition_the_received_bytes` covers `net::Datagrams`. For
+received lengths up to 8 bytes and every segment size, the ranges start
+at zero, are contiguous and end at the received length. Each coalesced
+range has the segment size, except a shorter, nonempty last one. A single
+datagram is exactly one range, including an empty one. Its negative
+control drops the clamp to the segment size.
 
 `windows_handle_frame_widths_fit_the_room` checks the count and socket
 bitmap, aligned record offsets and exact frame length.

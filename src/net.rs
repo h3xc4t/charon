@@ -16,7 +16,98 @@ pub use handles::WinHandleReceive;
 #[cfg(any(unix, windows))]
 pub use handles::{HandleBuf, HandleReceipt};
 
+use crate::buf::{IoBuf, KernelSource};
 use crate::error::Error;
+use crate::op::{MAX_IOV, SyscallOp};
+use crate::resource::{Datagram, Listener, Registered, Sequential};
+use crate::state::Unsubmitted;
+
+/// Network requests over engine-registered sockets.
+///
+/// Lower a request for immediate submission or graph construction. Stream
+/// transfers complete with the actual byte count. Datagram transfers
+/// preserve message boundaries and return the normal message metadata.
+/// The engine chooses an available backend that preserves the requested
+/// result, including any explicitly requested UDP segmentation mechanism.
+#[derive(Debug)]
+pub enum NetOp<'e, S: KernelSource> {
+    /// Connect a stream socket to an IP peer.
+    Connect {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The remote IP address and port.
+        peer: core::net::SocketAddr,
+    },
+    /// Accept one connection on a listening socket.
+    Accept {
+        /// The registered listener.
+        socket: Registered<'e, Listener>,
+    },
+    /// Send bytes on a connected stream socket.
+    Send {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The bytes to send.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Receive bytes on a connected stream socket.
+    Receive {
+        /// The registered stream socket.
+        socket: Registered<'e, Sequential>,
+        /// The writable buffer.
+        buf: IoBuf<S, Unsubmitted>,
+    },
+    /// Send a UDP message with the requested segmentation policy.
+    SendDatagram {
+        /// The registered UDP socket.
+        socket: Registered<'e, Datagram>,
+        /// The payload segments. An empty list sends an empty datagram.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The destination, or the connected peer when absent.
+        peer: Option<core::net::SocketAddr>,
+        /// Optional local source address and outgoing interface.
+        packet_info: Option<SendPacketInfo>,
+        /// Socket-default segmentation or an explicit kernel offload.
+        segmentation: SendSegmentation,
+    },
+    /// Receive UDP data and its datagram boundaries.
+    ReceiveDatagram {
+        /// The registered UDP socket.
+        socket: Registered<'e, Datagram>,
+        /// The writable payload segments.
+        bufs: heapless::Vec<IoBuf<S, Unsubmitted>, MAX_IOV>,
+        /// The requested receive control information.
+        control: ReceiveControl,
+    },
+}
+
+impl<'e, S: KernelSource> NetOp<'e, S> {
+    /// Lower to the engine operation without starting it or moving its
+    /// buffers into flight. The backend validates socket-specific options.
+    #[must_use]
+    pub fn lower(self) -> SyscallOp<'e, 'static, S> {
+        match self {
+            Self::Connect { socket, peer } => {
+                SyscallOp::Connect { target: socket.into(), address: SocketAddress::Ip(peer) }
+            }
+            Self::Accept { socket } => SyscallOp::Accept { target: socket.into(), setup: None },
+            Self::Send { socket, buf } => SyscallOp::Send { target: socket.into(), buf },
+            Self::Receive { socket, buf } => SyscallOp::Recv { target: socket.into(), buf },
+            Self::SendDatagram { socket, bufs, peer, packet_info, segmentation } => {
+                SyscallOp::SendMsg {
+                    target: socket.into(),
+                    bufs,
+                    destination: peer,
+                    packet_info,
+                    segmentation,
+                }
+            }
+            Self::ReceiveDatagram { socket, bufs, control } => {
+                SyscallOp::RecvMsg { target: socket.into(), bufs, control }
+            }
+        }
+    }
+}
 
 /// IPv4 or IPv6 source information for one UDP datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +116,24 @@ pub struct SendPacketInfo {
     pub source: core::net::IpAddr,
     /// Outgoing interface, if selected by the caller. FreeBSD IPv4 refuses it.
     pub interface: Option<core::num::NonZeroU32>,
+}
+
+/// Whether the kernel splits one UDP message send into datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SendSegmentation {
+    /// Follow the socket: one datagram, or datagrams of the
+    /// [`CommonSocketSetup::udp_gso_size`](crate::options::CommonSocketSetup::udp_gso_size)
+    /// or [`CommonConnectSetup::udp_gso_size`](crate::options::CommonConnectSetup::udp_gso_size)
+    /// it was created with.
+    Socket,
+    /// Ask the kernel to split the payload into datagrams of this size, the
+    /// last possibly shorter, overriding the socket's size for this send:
+    /// a `UDP_SEGMENT` record on Linux, `UDP_SEND_MSG_SIZE` on Windows.
+    /// Other targets refuse it with
+    /// [`ErrorKind::Unsupported`](crate::error::ErrorKind::Unsupported).
+    /// The kernel rejects the whole send, sending nothing, when the payload
+    /// needs more datagrams than it allows or the size does not fit the path.
+    Offload(core::num::NonZeroU16),
 }
 
 /// Which control data a UDP message receive requests.
@@ -69,7 +178,81 @@ pub struct ReceivedMessage {
     pub payload_truncated: bool,
     /// The control buffer's result, independently of payload truncation.
     pub control: ReceivedControl,
+    /// How the payload divides into datagrams.
+    pub segments: ReceivedSegments,
 }
+
+impl ReceivedMessage {
+    /// The byte range of each datagram in the first `bytes` received
+    /// bytes, in order: one range, possibly empty, for
+    /// [`Single`](ReceivedSegments::Single), and segment-size steps for
+    /// [`Coalesced`](ReceivedSegments::Coalesced), the last possibly
+    /// shorter. When [`payload_truncated`](Self::payload_truncated) is
+    /// set, the last range is a datagram cut short and any later ones were
+    /// discarded. `None` for [`Unknown`](ReceivedSegments::Unknown).
+    #[must_use]
+    pub fn datagrams(&self, bytes: u32) -> Option<Datagrams> {
+        let (size, empty) = match self.segments {
+            ReceivedSegments::Single => (bytes, bytes == 0),
+            ReceivedSegments::Coalesced(size) => (u32::from(size.get()), false),
+            ReceivedSegments::Unknown => return None,
+        };
+        Some(Datagrams { next: 0, end: bytes, size, empty })
+    }
+}
+
+/// How a received UDP payload divides into datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceivedSegments {
+    /// The payload is one datagram.
+    Single,
+    /// The kernel coalesced consecutive datagrams of one flow, each of
+    /// this size but the last, which may be shorter: `UDP_GRO` on Linux,
+    /// `UDP_COALESCED_INFO` on Windows, both enabled by
+    /// [`SocketFlags::UDP_GRO`](crate::options::SocketFlags::UDP_GRO) or
+    /// [`ConnectFlags::UDP_GRO`](crate::options::ConnectFlags::UDP_GRO).
+    Coalesced(core::num::NonZeroU16),
+    /// The kernel truncated or malformed the control data before a
+    /// segment record could be read, so the boundaries are lost. Only
+    /// Linux and Windows report it, when other control data enabled on
+    /// the socket overflows the engine's control buffer.
+    Unknown,
+}
+
+/// The datagram byte ranges of one receive, from
+/// [`ReceivedMessage::datagrams`].
+#[derive(Debug, Clone)]
+pub struct Datagrams {
+    next: u32,
+    end: u32,
+    size: u32,
+    /// One empty range is still owed: an empty datagram.
+    empty: bool,
+}
+
+impl Iterator for Datagrams {
+    type Item = core::ops::Range<u32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return core::mem::take(&mut self.empty).then_some(self.end..self.end);
+        }
+        let start = self.next;
+        let len = self.end.checked_sub(start)?.min(self.size);
+        self.next = start.checked_add(len)?;
+        Some(start..self.next)
+    }
+}
+
+impl core::iter::FusedIterator for Datagrams {}
+
+#[cfg(kani)]
+#[path = "../tests/kani/portable/net.rs"]
+mod proofs;
+
+#[cfg(test)]
+#[path = "../tests/unit/portable/net.rs"]
+mod portable_tests;
 
 /// Where a socket binds or connects to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -282,7 +465,7 @@ pub enum TlsDirection {
 }
 
 /// Kernel zero-copy receive mechanism requested for
-/// [`SyscallOp::RecvZeroCopy`](crate::op::SyscallOp::RecvZeroCopy).
+/// [`SyscallOp::RecvZeroCopy`].
 ///
 /// Models receive-side zero-copy primitives in current kernels without silently
 /// degrading to a copying receive. Submitting a mode whose kernel primitive

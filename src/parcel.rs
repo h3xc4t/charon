@@ -166,6 +166,7 @@ impl Contents {
         self,
         attachment: Attachment,
         mode: ModeChange,
+        secondary: crate::sys::secondary::RegistrationNamespace,
     ) -> RegisteredFile {
         let tls = core::cfg_select! {
             unix => { crate::sys::os::probe_descriptor_tls(std::os::fd::AsFd::as_fd(&self.descriptor)) }
@@ -176,6 +177,7 @@ impl Contents {
             medium: self.medium,
             direct: self.direct,
             tls,
+            secondary,
             descriptor: Arc::new(self.descriptor),
             attachment,
             mode,

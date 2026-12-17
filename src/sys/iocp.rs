@@ -90,7 +90,7 @@ use crate::timers::Timers;
 /// Completion key of packets for operations on associated handles.
 const IO_KEY: usize = 1;
 /// Completion key of wakeup packets.
-const WAKE_KEY: usize = 2;
+pub(crate) const WAKE_KEY: usize = 2;
 /// Completion key of the console handler's wakeups (`sys::console`). The
 /// driver needs no packet to find a signal (it checks the pending set on
 /// every poll while it has waits); the packet only ends a blocking wait.
@@ -769,7 +769,8 @@ impl<'env> Driver<'env> {
         Ok(())
     }
 
-    /// The registered, associated IP stream socket `target` names, with
+    /// The registered, associated IP stream socket `target` names (RIO
+    /// sockets included), with
     /// its domain, and the slot's `OVERLAPPED` and address room; `Err`
     /// is the start to return.
     fn socket_target<'t>(
@@ -780,9 +781,10 @@ impl<'env> Driver<'env> {
         (&'t Arc<OwnedDescriptor>, crate::op::SocketDomain, *mut OVERLAPPED, *mut AddressRoom),
         Start,
     > {
-        let Some(registered) =
-            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
-        else {
+        // A RIO socket keeps its port association for `ConnectEx`.
+        let Some(registered) = target.registered.filter(|registered| {
+            matches!(registered.attachment, Attachment::Associated | Attachment::Rio(_))
+        }) else {
             return Err(Start::Declined);
         };
         let Some(domain) = super::windows::ip_stream_domain(target.descriptor) else {
@@ -824,6 +826,13 @@ impl<'env> Driver<'env> {
     /// `AcceptEx` on a registered listener, into a socket of its domain
     /// created here; the packet reports it ([`Self::on_socket_call`]).
     fn start_accept(&mut self, cookie: CompletionCookie, target: super::Target<'_>) -> Start {
+        // A RIO socket never listens; only its `ConnectEx` runs here.
+        if target
+            .registered
+            .is_some_and(|registered| matches!(registered.attachment, Attachment::Rio(_)))
+        {
+            return Start::Declined;
+        }
         let (listener, domain, entry, room) = match self.socket_target(cookie, target) {
             Ok(found) => found,
             Err(start) => return start,
@@ -903,7 +912,7 @@ impl<'env> Driver<'env> {
         let Some(domain) = message::udp_domain(target.descriptor) else {
             return Start::Declined;
         };
-        if let Err(error) = operation.check(domain) {
+        if let Err(error) = operation.check(target.descriptor, domain) {
             return Start::Rejected(error);
         }
         let index = usize_from(cookie.slot().value());

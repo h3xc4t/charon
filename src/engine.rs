@@ -99,6 +99,7 @@ use crate::stream::{
 };
 use crate::sys::fcntl::FcntlOs;
 use crate::sys::pbuf::StreamBufPool;
+use crate::sys::secondary::{Drivers, RegistrationNamespace};
 use crate::sys::{
     Attachment, Driver as _, Event, HeldDescriptor, Medium, ModeChange, Moved, Notifier, Primary,
     RawBuf, RawBufs, RawRange, RegisteredFile, Request, Start, Target, Wait, ZeroRead,
@@ -1404,9 +1405,10 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
                     && matches!(out.cpu_view(), CpuView::ReadWrite)
                 {
                     let (ptr, cap, _) = out.raw_parts();
-                    // SAFETY: backend finished with `out`, which allows CPU writes
-                    // across `cap` bytes; wipe any partial/unauthenticated bytes.
-                    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
+                    // SAFETY: backend finished with `out`, which allows
+                    // exclusive CPU writes across `cap` bytes and has at least
+                    // `initialized_len()` leading bytes initialised.
+                    unsafe { zeroize_uninit_buf(ptr, cap, out.initialized_len()) };
                 }
                 Done::TlsRecord {
                     // SAFETY: forwarded from the caller.
@@ -1457,6 +1459,30 @@ impl<S: KernelSource, P: Phase> Held<S, P> {
             None
         }
     }
+}
+
+/// Volatile-zeroes `cap` exclusively writable bytes at `ptr` whose tail
+/// `init..cap` may still be uninitialised, without ever forming `&mut [u8]`
+/// over uninitialised memory.
+///
+/// # Safety
+///
+/// `ptr` must point to `cap` exclusively writable bytes (no kernel or other
+/// Rust reference may access them), and the first `init.min(cap)` bytes must
+/// already be initialised.
+#[cfg(feature = "crypto")]
+unsafe fn zeroize_uninit_buf(ptr: NonNull<u8>, cap: usize, init: usize) {
+    let init = init.min(cap);
+    let uninit_tail = cap.saturating_sub(init);
+    if uninit_tail > 0 {
+        // SAFETY: `init <= cap` stays within the `cap`-byte allocation.
+        let tail_ptr = unsafe { ptr.as_ptr().add(init) };
+        // SAFETY: `tail_ptr` is exclusively writable for `uninit_tail` bytes;
+        // writing zeroes initialises `init..cap` before forming `&mut [u8]`.
+        unsafe { tail_ptr.write_bytes(0, uninit_tail) };
+    }
+    // SAFETY: `ptr` is exclusively writable and now initialised across `0..cap`.
+    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) }.zeroize();
 }
 
 const fn apply_event_payload<S: KernelSource>(
@@ -1592,14 +1618,15 @@ struct HandoffPool {
 }
 
 impl HandoffPool {
-    fn new(count: u32, buffer_size: u32) -> Self {
+    fn new(count: u32, buffer_size: u32) -> Result<Self, Error> {
         let total = usize_from(count);
         let cap = usize_from(buffer_size);
-        let mut free = Vec::with_capacity(total);
+        let mut free = Vec::new();
+        free.try_reserve_exact(total).map_err(|_| Error::new(ErrorKind::OutOfMemory))?;
         for _ in 0..total {
-            free.push(Heap::new(cap));
+            free.push(Heap::try_new(cap)?);
         }
-        Self { free, buffer_size, total }
+        Ok(Self { free, buffer_size, total })
     }
 
     const fn available(&self) -> usize {
@@ -2516,9 +2543,8 @@ pub struct RejectedGraph<'e, S: KernelSource> {
     pub graph: OpGraph<'e, S>,
 }
 
-/// A completion engine: one primary backend (io_uring or epoll on Linux,
-/// kqueue on macOS and FreeBSD, an I/O completion port on Windows) plus
-/// the blocking pool.
+/// A completion engine with one wait target, optional coexisting kernel
+/// backends, and optional inline, worker-pool and CPU routes.
 ///
 /// Not `Send` or `Sync`: one engine belongs to one thread.
 #[derive(Debug)]
@@ -2550,7 +2576,7 @@ pub struct Engine<'env, S: KernelSource> {
     active: BackendMask,
     /// Present if `Inline` is allowed.
     inline: Option<Inline>,
-    primary: Primary<'env>,
+    drivers: Drivers<'env>,
     pool: Option<Pool>,
     /// Present if `CpuBound` is allowed (`rayon` feature).
     cpu: Option<CpuPool>,
@@ -2725,7 +2751,8 @@ impl<S: KernelSource> Engine<'_, S> {
         }
         let limit = config.capacity.clamp(1, CompletionCookie::MAX_SLOT.saturating_add(1));
         let shared = pool::Shared::new(Primary::notifier(allowed)?);
-        let primary = Primary::open(config, usize_from(limit), shared.notifier(), pcb);
+        let drivers = Drivers::open(config, usize_from(limit), shared.notifier(), pcb)?;
+        let primary = drivers.primary();
         let stream_pool = (config.stream_buffers > 0 && primary.pbuf_bgid().is_none())
             .then(|| StreamBufPool::new(config.stream_buffers, config.stream_buffer_size))
             .transpose()?;
@@ -2751,7 +2778,7 @@ impl<S: KernelSource> Engine<'_, S> {
             shared: &shared,
             pcb,
         };
-        thread::scope(move |scope| parts.run(scope, primary, f))
+        thread::scope(move |scope| parts.run(scope, drivers, f))
     }
 }
 
@@ -2788,10 +2815,10 @@ impl<'env> Parts<'env> {
     fn run<'scope, S: KernelSource, R>(
         self,
         scope: &'scope Scope<'scope, 'env>,
-        primary: Primary<'env>,
+        drivers: Drivers<'env>,
         f: impl FnOnce(&mut Engine<'_, S>) -> R,
     ) -> Result<R, Error> {
-        let mut active = primary.backend().map_or(BackendMask::empty(), Backend::mask);
+        let mut active = drivers.active();
         let inline = self.inline.then(|| Inline::new(usize_from(self.capacity)));
         if inline.is_some() {
             active |= BackendMask::INLINE;
@@ -2800,6 +2827,7 @@ impl<'env> Parts<'env> {
             #[cfg(windows)]
             self.pcb.winsock().start().ok();
         }
+        let handoff_pool = HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size)?;
         let (wake_sender, wake) = crossbeam_channel::bounded(1);
         let remote = Arc::new(RemoteShared::new(self.shared.notifier().try_clone()?, wake_sender));
         let cap_usize = usize_from(self.capacity);
@@ -2826,7 +2854,7 @@ impl<'env> Parts<'env> {
             files: Slots::new(self.files),
             reservations: Slots::new(self.reservations),
             graphs: Slots::new(self.graphs),
-            handoff_pool: HandoffPool::new(self.handoff_buffers, self.handoff_buffer_size),
+            handoff_pool,
             stream_pool: self.stream_pool,
             stream_buffers: self.stream_buffers,
             stream_buffer_size: self.stream_buffer_size,
@@ -2835,7 +2863,7 @@ impl<'env> Parts<'env> {
             repeaters: (self.repeaters > 0).then(|| Slots::new(self.repeaters)),
             active,
             inline,
-            primary,
+            drivers,
             pool,
             cpu,
             incoming: VecDeque::with_capacity(cap_usize),
@@ -2872,12 +2900,38 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         self.handoff_pool.buffer_size()
     }
 
-    /// The backends this engine routes to: its primary backend, if one
-    /// passed its probe, `Inline` and `CpuBound` (`rayon` feature) if
-    /// allowed, and the blocking pool, if it has workers.
+    /// Enabled backends that opened and can receive work, including every
+    /// secondary whose wakeup was attached at startup.
     #[must_use]
     pub const fn active_backends(&self) -> BackendMask {
         self.active
+    }
+
+    /// Installs a prototype secondary driver for coexistence tests,
+    /// returning its controller if the simulated probe succeeds.
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+    pub(crate) fn install_prototype_secondary(
+        &mut self,
+        spec: crate::sys::secondary::prototype::Spec,
+    ) -> Option<crate::sys::secondary::prototype::Controller> {
+        use crate::sys::secondary::{BridgeWake, prototype::Wake};
+        let wake =
+            BridgeWake::new(self.remote.notifier.try_clone().ok()?, self.remote.pool.clone());
+        self.install_prototype(spec, Wake::Direct(wake), None)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
+    fn install_prototype(
+        &mut self,
+        spec: crate::sys::secondary::prototype::Spec,
+        wake: crate::sys::secondary::prototype::Wake,
+        bridge: Option<crate::sys::secondary::WaitBridge<'env>>,
+    ) -> Option<crate::sys::secondary::prototype::Controller> {
+        let (driver, controller) = crate::sys::secondary::prototype::Driver::open(spec, wake)?;
+        let backend = driver.backend();
+        self.drivers.push_prototype(driver, bridge)?;
+        self.active |= backend.mask();
+        Some(controller)
     }
 
     /// The CPU instruction sets and kernel offloads of this process,
@@ -2916,19 +2970,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return false;
         }
         if kind == SyscallOpKind::AcceptMultishot {
-            return self.primary.supports(SyscallOpKind::AcceptMultishot)
-                || self.primary.supports(SyscallOpKind::Accept);
+            return self.drivers.primary().supports(SyscallOpKind::AcceptMultishot)
+                || self.drivers.primary().supports(SyscallOpKind::Accept);
         }
         if kind == SyscallOpKind::RecvMultishot {
-            return (self.primary.supports(SyscallOpKind::RecvMultishot)
-                && self.primary.pbuf_bgid().is_some())
-                || (self.stream_pool.is_some() && self.primary.supports(SyscallOpKind::Recv));
+            return (self.drivers.primary().supports(SyscallOpKind::RecvMultishot)
+                && self.drivers.primary().pbuf_bgid().is_some())
+                || (self.stream_pool.is_some()
+                    && self.drivers.primary().supports(SyscallOpKind::Recv));
         }
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
-            Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
-            Lane::Primary => self.primary.supports(kind),
-            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
-            Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
+        candidates(kind, self.active).any(|backend| {
+            match Lane::of(backend, self.drivers.has_secondary(backend)) {
+                Lane::Inline => self.inline.as_ref().is_some_and(|inline| inline.supports(kind)),
+                Lane::Primary => self.drivers.primary().supports(kind),
+                Lane::Secondary => {
+                    self.drivers.secondary(backend).is_some_and(|driver| driver.supports(kind))
+                }
+                Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)),
+                Lane::Cpu => self.cpu.as_ref().is_some_and(|cpu| cpu.supports(kind)),
+            }
         })
     }
 
@@ -2938,7 +2998,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if self.stream_cq_reserve == 0 {
             return true;
         }
-        let Some(cq_entries) = self.primary.cq_entries() else {
+        let Some(cq_entries) = self.drivers.primary().cq_entries() else {
             return true;
         };
         // Reserved slots will hold operations of an admitted repeater.
@@ -3024,7 +3084,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), None, Primary::register)
+        self.register_owned(descriptor.into(), None, primary_attach)
             .map(|(id, kind)| Resource::new(id, kind))
     }
 
@@ -3040,8 +3100,137 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: impl Into<OwnedDescriptor>,
     ) -> Result<Registered<'env, K>, (Error, OwnedDescriptor)> {
-        self.register_owned(descriptor.into(), Some(K::KIND), Primary::register)
+        self.register_owned(descriptor.into(), Some(K::KIND), primary_attach)
             .map(|(id, _)| Registered::new(id))
+    }
+
+    /// Like [`register`](Self::register), for an overlapped disk file whose
+    /// positioned `Read`, `Write`, `ReadDirect` and `WriteDirect` should run
+    /// through IoRing ([`Backend::WinIoRing`]).
+    ///
+    /// IoRing refuses handles associated with a completion port, so when the
+    /// engine runs IoRing this leaves the file unassociated. IOCP then
+    /// declines every operation on it and the blocking pool serves what
+    /// IoRing does not: `FsSync`, the vectored kinds and the rest. Without
+    /// an active IoRing driver, or for any other handle, this is
+    /// [`register`](Self::register). A [`parcel`] adopted elsewhere is
+    /// associated again there.
+    ///
+    /// Whether the IoRing submission returns before the transfer completes
+    /// depends on the storage stack; charon has measured no speed-up.
+    ///
+    /// # Errors
+    ///
+    /// As for [`register`](Self::register).
+    #[cfg(windows)]
+    pub fn register_for_ioring(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        let descriptor = descriptor.into();
+        let unassociated = self.drivers.has_secondary(Backend::WinIoRing)
+            && crate::sys::ioring::Driver::eligible(&descriptor, Attachment::Plain);
+        let attach = |drivers: &mut Drivers<'env>, slot, descriptor: &OwnedDescriptor| {
+            if unassociated {
+                Ok(Attachment::Plain)
+            } else {
+                primary_attach(drivers, slot, descriptor)
+            }
+        };
+        self.register_owned(descriptor, None, attach).map(|(id, kind)| Resource::new(id, kind))
+    }
+
+    /// Registers a TCP stream socket created with `WSA_FLAG_REGISTERED_IO`,
+    /// connected or not, so that its `Send` and `Recv` run through
+    /// Registered I/O ([`Backend::WinRio`]).
+    ///
+    /// The socket is associated with the completion port, which serves its
+    /// `Connect` (`ConnectEx`) and `Shutdown`. RIO serves `Send` and `Recv`
+    /// whose buffers lie in a slab registered with
+    /// [`register_slab`](Self::register_slab); anything else on the socket
+    /// is [`ErrorKind::Unsupported`], since such a socket refuses ordinary
+    /// transfers. A send reserves its whole slab: it waits, with
+    /// [`ErrorKind::Busy`], until nothing else is in flight on that slab,
+    /// and a receive waits for sends.
+    ///
+    /// The registration cannot be undone: [`unregister`](Self::unregister)
+    /// and [`detach`](Self::detach) are [`ErrorKind::Unsupported`], and
+    /// [`unregister_rio`](Self::unregister_rio) closes the socket.
+    /// Cancelling any of its operations, explicitly, by dropping a task's
+    /// future or at teardown, also closes the socket and ends this
+    /// registration: its other operations then end with an error, and its
+    /// id is stale. While an operation of another backend
+    /// (a `Connect`) holds the socket, the close waits for that to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the descriptor, unchanged, if the engine runs no RIO driver,
+    /// the socket is not an IPv4 or IPv6 TCP stream, or it lacks
+    /// `WSA_FLAG_REGISTERED_IO` ([`ErrorKind::Unsupported`]); if it listens
+    /// ([`ErrorKind::InvalidInput`]); if the table or the completion queue
+    /// is full ([`ErrorKind::Busy`]: each socket takes 8 entries of a queue
+    /// twice the engine's capacity, and a closed socket's entries come
+    /// back shortly after the close); or as for
+    /// [`register`](Self::register).
+    #[cfg(windows)]
+    pub fn register_for_rio(
+        &mut self,
+        descriptor: impl Into<OwnedDescriptor>,
+    ) -> Result<Resource<'env>, (Error, OwnedDescriptor)> {
+        let descriptor = descriptor.into();
+        if !self.drivers.has_secondary(Backend::WinRio)
+            || !crate::sys::rio::Driver::eligible(&descriptor)
+        {
+            return Err((Error::new(ErrorKind::Unsupported), descriptor));
+        }
+        let attach = |drivers: &mut Drivers<'env>, slot, descriptor: &OwnedDescriptor| {
+            let associated = drivers.primary_mut().register(slot, descriptor)?;
+            let created = drivers
+                .rio_mut()
+                .ok_or(Error::new(ErrorKind::Unsupported))
+                .and_then(|rio| rio.attach(descriptor));
+            // The request queue is the last step: undo the association if
+            // it fails, so the socket goes back as it came.
+            created.inspect_err(|_| {
+                drivers.primary_mut().unregister(associated, descriptor).ok();
+            })
+        };
+        let (id, kind) = self.register_owned(descriptor, Some(ResourceKind::Sequential), attach)?;
+        Ok(Resource::new(id, kind))
+    }
+
+    /// Closes a socket registered with
+    /// [`register_for_rio`](Self::register_for_rio) once none of its
+    /// operations is in flight.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::BadDescriptor`] if `id` is not registered (any more),
+    /// [`ErrorKind::InvalidInput`] if it was not registered for RIO, and
+    /// [`ErrorKind::Busy`] while an operation names it.
+    #[cfg(windows)]
+    pub fn unregister_rio(&mut self, id: impl Into<ResourceId<'env>>) -> Result<(), Error> {
+        let id = id.into();
+        let registered = self
+            .files
+            .get_mut(id.index, id.generation)
+            .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+        matches!(registered.attachment, Attachment::Rio(_))
+            .ok_or(Error::new(ErrorKind::InvalidInput))?;
+        (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
+            .ok_or(Error::new(ErrorKind::Busy))?;
+        self.close_rio(id.index, id.generation);
+        Ok(())
+    }
+
+    /// Ends a RIO registration and closes its socket: now if the engine
+    /// holds the only reference, else when the operation holding the other
+    /// ends. The socket's RIO operations then complete with an error.
+    #[cfg(windows)]
+    fn close_rio(&mut self, index: u32, generation: u16) {
+        // Dropping the registration drops the engine's reference; the
+        // last reference closes the socket, exactly once.
+        drop(self.files.remove(index, generation));
     }
 
     /// Register a listening IPv4 or IPv6 TCP socket in an empty Linux
@@ -3132,7 +3321,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err((Error::new(ErrorKind::Busy), connection));
         };
         let (id, _) =
-            self.register_owned(connection, Some(ResourceKind::Sequential), Primary::register)?;
+            self.register_owned(connection, Some(ResourceKind::Sequential), primary_attach)?;
         if let Some(file) = self.files.get_mut(id.index, id.generation) {
             file.load = Load::Connection { index: listener.index, generation: listener.generation };
         }
@@ -3167,7 +3356,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         descriptor: OwnedDescriptor,
         expected: Option<ResourceKind>,
-        attach: impl FnOnce(&mut Primary<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
+        attach: impl FnOnce(&mut Drivers<'env>, u32, &OwnedDescriptor) -> Result<Attachment, Error>,
     ) -> Result<(ResourceId<'env>, ResourceKind), (Error, OwnedDescriptor)> {
         let borrowed = core::cfg_select! {
             unix => { std::os::fd::AsFd::as_fd(&descriptor) }
@@ -3201,11 +3390,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(vacant) = self.files.vacant() else {
             return Err((Error::new(ErrorKind::Busy), descriptor));
         };
-        let mode = match self.primary.adopt_mode(&descriptor, kind, self.pcb) {
+        let mode = match self.drivers.primary().adopt_mode(&descriptor, kind, self.pcb) {
             Ok(mode) => mode,
             Err(error) => return Err((error, descriptor)),
         };
-        let attachment = match attach(&mut self.primary, vacant.key().0, &descriptor) {
+        let attachment = match attach(&mut self.drivers, vacant.key().0, &descriptor) {
             Ok(attachment) => attachment,
             Err(error) => {
                 // Handed back as it came. Should restoring fail, the
@@ -3216,11 +3405,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let inline = RegisteredFile::classify(&descriptor);
         let tls = crate::sys::os::probe_descriptor_tls(borrowed);
+        let mut secondary = RegistrationNamespace::empty();
+        self.drivers.register_file(&descriptor, direct, attachment, &mut secondary);
         let (index, generation) = vacant.insert(RegisteredFile {
             inline,
             medium,
             direct,
             tls,
+            secondary,
             descriptor: Arc::new(descriptor),
             attachment,
             mode,
@@ -3284,7 +3476,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<KernelTls, Error> {
         let id = stream.id();
         self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
@@ -3326,10 +3518,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A staged operation reaches the kernel, which then takes its own
         // reference to the file, only when it is handed over. Hand it over
         // before the engine may close the descriptor.
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
+        refuse_rio(registered.attachment)?;
         // Exclusive now means exclusive below: only the engine clones the
         // `Arc`, and it is not doing so concurrently.
         Arc::get_mut(&mut registered.descriptor).ok_or(Error::new(ErrorKind::Busy))?;
@@ -3338,7 +3531,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // completion ports, which change no mode, so nothing restored ever
         // needs making again.
         registered.mode.undo(&registered.descriptor, self.pcb)?;
-        self.primary.unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.unregister_file(&registered.descriptor, &mut registered.secondary);
         let registered =
             self.files.remove(id.index, id.generation).ok_or(Error::new(ErrorKind::Busy))?;
         #[cfg(target_os = "linux")]
@@ -3375,15 +3569,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let id = id.id();
         self.files.get(id.index, id.generation).ok_or(Error::new(ErrorKind::BadDescriptor))?;
         // As in `unregister`: staged operations reach the kernel first.
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let Some(registered) = self.files.get_mut(id.index, id.generation) else {
             return Err(Error::new(ErrorKind::BadDescriptor));
         };
+        refuse_rio(registered.attachment)?;
         // io_uring's operations hold the kernel's reference, not the
         // engine's, so the count is what sees them.
         (registered.flights == 0 && Arc::get_mut(&mut registered.descriptor).is_some())
             .ok_or(Error::new(ErrorKind::Busy))?;
-        self.primary.unregister(registered.attachment, &registered.descriptor)?;
+        self.drivers.primary_mut().unregister(registered.attachment, &registered.descriptor)?;
         Ok(parcel::Descriptor::new(self.take_detached_contents(id), pcb))
     }
 
@@ -3431,23 +3626,32 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let mode = if carried {
             contents.mode
         } else {
-            match self.primary.adopt_mode(&contents.descriptor, kind, self.pcb) {
+            match self.drivers.primary().adopt_mode(&contents.descriptor, kind, self.pcb) {
                 Ok(mode) => mode,
                 Err(error) => return Err((error, contents)),
             }
         };
-        let attachment = match self.primary.register(vacant.key().0, &contents.descriptor) {
-            Ok(attachment) => attachment,
-            Err(error) => {
-                // Only what this adoption set is undone; a count the
-                // parcel carried goes back with it.
-                if !carried {
-                    mode.undo(&contents.descriptor, self.pcb).ok();
+        let attachment =
+            match self.drivers.primary_mut().register(vacant.key().0, &contents.descriptor) {
+                Ok(attachment) => attachment,
+                Err(error) => {
+                    // Only what this adoption set is undone; a count the
+                    // parcel carried goes back with it.
+                    if !carried {
+                        mode.undo(&contents.descriptor, self.pcb).ok();
+                    }
+                    return Err((error, contents));
                 }
-                return Err((error, contents));
-            }
-        };
-        let (index, generation) = vacant.insert(contents.into_registration(attachment, mode));
+            };
+        let mut secondary = RegistrationNamespace::empty();
+        self.drivers.register_file(
+            &contents.descriptor,
+            contents.direct,
+            attachment,
+            &mut secondary,
+        );
+        let (index, generation) =
+            vacant.insert(contents.into_registration(attachment, mode, secondary));
         Ok(ResourceId::new(index, generation))
     }
 
@@ -3462,6 +3666,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// Returns the operation intact with [`ErrorKind::InvalidInput`] if
     /// it names a registered descriptor or a reservation's range.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_op(
         &self,
         op: SyscallOp<'env, 'static, S>,
@@ -3497,6 +3705,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// Returns the operation and leaves the registration intact on
     /// rejection. Other registered descriptors and reservation ranges
     /// are refused. Descriptor and block checks are as for [`Self::detach`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_bundle<'p, K: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3562,6 +3774,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// registration keeps its ID on the pool route. On io_uring a failed
     /// fixed-file update can leave an earlier registration using its ordinary
     /// descriptor under the same ID.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn detach_pair<'p, A: Kind, B: Kind>(
         &mut self,
         pcb: &'p ProcessControlBlock,
@@ -3600,12 +3816,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         ids: [ResourceId<'env>; 2],
     ) -> Result<[parcel::Contents; 2], Error> {
         core::ptr::eq(pcb, self.pcb).ok_or(Error::new(ErrorKind::InvalidInput))?;
-        self.primary.flush()?;
+        self.drivers.primary_mut().flush()?;
         let [first, second] = ids.map(|id| -> Result<_, Error> {
             let file = self
                 .files
                 .get_mut(id.index, id.generation)
                 .ok_or(Error::new(ErrorKind::BadDescriptor))?;
+            refuse_rio(file.attachment)?;
             (file.flights == 0 && Arc::get_mut(&mut file.descriptor).is_some())
                 .ok_or(Error::new(ErrorKind::Busy))?;
             Ok(file.attachment)
@@ -3618,7 +3835,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let Some(file) = self.files.get_mut(id.index, id.generation) else {
                 parcel_commit_lost();
             };
-            let Err(error) = self.primary.unregister(attachment, &file.descriptor) else {
+            let Err(error) = self.drivers.primary_mut().unregister(attachment, &file.descriptor)
+            else {
                 // io_uring can keep using this registration's ordinary descriptor
                 // if clearing the next fixed slot fails. Both IDs stay live until
                 // every native update succeeds.
@@ -3650,7 +3868,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         #[cfg(windows)]
         if attachment == Attachment::Associated
             && let Some(file) = self.files.get_mut(id.index, id.generation)
-            && let Ok(restored) = self.primary.register(id.index, &file.descriptor)
+            && let Ok(restored) = self.drivers.primary_mut().register(id.index, &file.descriptor)
         {
             file.attachment = restored;
         }
@@ -3659,9 +3877,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     fn take_detached_contents(&mut self, id: ResourceId<'env>) -> parcel::Contents {
-        let Some(file) = self.files.remove(id.index, id.generation) else {
+        let Some(mut file) = self.files.remove(id.index, id.generation) else {
             parcel_commit_lost();
         };
+        self.drivers.unregister_file(&file.descriptor, &mut file.secondary);
         #[cfg(target_os = "linux")]
         self.uncount(&file.load);
         let Some(descriptor) = Arc::into_inner(file.descriptor) else {
@@ -3709,10 +3928,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let [first, second] =
             [(first, attachments[0]), (second, attachments[1])].map(|(contents, attachment)| {
+                let mut secondary = RegistrationNamespace::empty();
+                self.drivers.register_file(
+                    &contents.descriptor,
+                    contents.direct,
+                    attachment,
+                    &mut secondary,
+                );
                 let Some(vacant) = self.files.vacant() else { parcel_commit_lost() };
                 let mode = contents.mode;
                 let (index, generation) =
-                    vacant.insert(contents.into_registration(attachment, mode));
+                    vacant.insert(contents.into_registration(attachment, mode, secondary));
                 ResourceId::new(index, generation)
             });
         Ok(parcel::AdoptedPair {
@@ -3736,12 +3962,12 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             parcel_commit_lost();
         };
         if let Some(attachments) =
-            self.primary.associate_pair([&first.descriptor, &second.descriptor])?
+            self.drivers.primary().associate_pair([&first.descriptor, &second.descriptor])?
         {
             return Ok(attachments);
         }
         let prepare = |contents: &parcel::Contents, kind| {
-            contents.mode == ModeChange::Kept && self.primary.may_adopt_mode(kind)
+            contents.mode == ModeChange::Kept && self.drivers.primary().may_adopt_mode(kind)
         };
         let change = match (prepare(first, A::KIND), prepare(second, B::KIND)) {
             (false, false) => None,
@@ -3761,7 +3987,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
         };
         if let Some((contents, kind)) = change {
-            contents.mode = self.primary.adopt_mode(&contents.descriptor, kind, self.pcb)?;
+            contents.mode =
+                self.drivers.primary().adopt_mode(&contents.descriptor, kind, self.pcb)?;
         }
         Ok([Attachment::Plain; 2])
     }
@@ -3782,6 +4009,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// descriptor to spare for the duplicate a backend keeps
     /// ([`ErrorKind::LimitReached`]), or the chosen backend refuses it
     /// right now.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn submit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -3806,6 +4037,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// # Errors
     ///
     /// As for [`submit`](Self::submit).
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn queue(
         &mut self,
         op: SyscallOp<'env, 'static, S>,
@@ -3821,7 +4056,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// operations ([`ErrorKind::Busy`]). What it did not take stays staged
     /// and is retried with the next kernel entry.
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.primary.flush()
+        self.drivers.primary_mut().flush()
     }
 
     /// Starts `ops` as one linked chain: each starts only after the one
@@ -3861,8 +4096,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ) -> Result<[Ticket<'env, Running>; N], RejectedChain<'env, S, N>> {
         // A kernel link cannot wait for a retried signal read or for the
         // engine to apply connect setup after the connect completes.
-        if !self.primary.links()
-            || !ops.iter().all(|op| self.primary.supports(op.kind()))
+        if !self.drivers.primary().links()
+            || !ops.iter().all(|op| self.drivers.primary().supports(op.kind()))
             || ops.iter().any(|op| op.kind() == SyscallOpKind::SignalWait || has_connect_setup(op))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3870,16 +4105,21 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(deadlines) = deadlines(&ops) else {
             return Err(RejectedChain { error: Error::new(ErrorKind::InvalidInput), ops });
         };
-        let requests =
-            match describe_all(&ops, &self.files, &self.reservations, &self.primary, self.pcb) {
-                Ok(requests) => requests,
-                Err(error) => return Err(RejectedChain { error, ops }),
-            };
+        let requests = match describe_all(
+            &ops,
+            &self.files,
+            &self.reservations,
+            self.drivers.primary(),
+            self.pcb,
+        ) {
+            Ok(requests) => requests,
+            Err(error) => return Err(RejectedChain { error, ops }),
+        };
         // A deadline the kernel would never arm is refused, not accepted
         // as a bound that does not hold.
         let mut bounded = deadlines.iter().zip(&requests);
         if bounded.any(|(deadline, request)| {
-            *deadline == Deadline::Linked && !self.primary.bounds(request)
+            *deadline == Deadline::Linked && !self.drivers.primary().bounds(request)
         }) || requests.iter().any(|request| primary_refused(self.quirks, request))
         {
             return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3893,7 +4133,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return Err(RejectedChain { error: Error::new(ErrorKind::Busy), ops });
         }
         let backend = Backend::LinuxIoUring;
-        match self.primary.start_chain(cookies.iter().copied().zip(requests.iter())) {
+        match self.drivers.primary_mut().start_chain(cookies.iter().copied().zip(requests.iter())) {
             Start::Accepted => {}
             Start::Declined => {
                 return Err(RejectedChain { error: Error::new(ErrorKind::Unsupported), ops });
@@ -3943,6 +4183,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if ops.iter().any(|op| op.kind() == SyscallOpKind::LinkTimeout) {
             return self.submit_chain(ops);
         }
+        #[allow(
+            clippy::result_large_err,
+            reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+        )]
         let Ok(graph) = OpGraph::build(|builder| {
             let mut previous = None;
             for op in ops {
@@ -4721,9 +4965,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn graph_ktls_masks(&self, graph: &OpGraph<'env, S>) -> KtlsMask {
         let can_tx = cfg!(any(target_os = "linux", target_os = "freebsd"))
-            && self.primary.supports(SyscallOpKind::SendMsg);
+            && self.drivers.primary().supports(SyscallOpKind::SendMsg);
         let can_rx = cfg!(any(target_os = "linux", target_os = "freebsd"))
-            && self.primary.supports(SyscallOpKind::RecvMsg);
+            && self.drivers.primary().supports(SyscallOpKind::RecvMsg);
         if !can_tx && !can_rx {
             return KtlsMask::NONE;
         }
@@ -4968,7 +5212,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 (prod, cons)
         {
             if !cfg!(any(target_os = "linux", target_os = "freebsd"))
-                || !self.primary.supports(SyscallOpKind::SendMsg)
+                || !self.drivers.primary().supports(SyscallOpKind::SendMsg)
             {
                 return Err(Error::new(ErrorKind::Unsupported));
             }
@@ -4995,7 +5239,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 (prod, cons)
         {
             if !cfg!(any(target_os = "linux", target_os = "freebsd"))
-                || !self.primary.supports(SyscallOpKind::RecvMsg)
+                || !self.drivers.primary().supports(SyscallOpKind::RecvMsg)
             {
                 return Err(Error::new(ErrorKind::Unsupported));
             }
@@ -5029,7 +5273,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                     .ok_or(Error::new(ErrorKind::BadDescriptor))?;
             }
             None => {
-                describe(op, &self.files, &self.reservations, &self.primary, self.pcb)?;
+                describe(op, &self.files, &self.reservations, self.drivers.primary(), self.pcb)?;
             }
         }
         Ok(())
@@ -5144,29 +5388,38 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     fn can_route_end(&self, target: Target<'_>, seekable: bool, flow: Flow, len: u32) -> bool {
         let kind = end_op_kind(medium(target), seekable, flow);
-        candidates(kind, self.active).any(|backend| match Lane::of(backend) {
-            Lane::Inline => {
-                self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
-                    && !seekable
-                    && target.registered.is_some_and(|registered| registered.inline)
-                    && len <= crate::inline::MAX_BYTES
-            }
-            Lane::Primary => {
-                if !self.primary.supports(kind) {
-                    return false;
+        let may_use_readiness = !seekable && !target.registered.is_some_and(|r| r.inline);
+        candidates(kind, self.active).any(|backend| {
+            match Lane::of(backend, self.drivers.has_secondary(backend)) {
+                Lane::Inline => {
+                    self.inline.as_ref().is_some_and(|inline| inline.supports(kind))
+                        && !seekable
+                        && target.registered.is_some_and(|registered| registered.inline)
+                        && len <= crate::inline::MAX_BYTES
                 }
-                if backend.mask().intersects(BackendMask::ALL_READINESS) {
-                    !seekable && !target.registered.is_some_and(|registered| registered.inline)
-                } else {
-                    true
+                Lane::Primary => {
+                    self.drivers.primary().supports(kind)
+                        && (!backend.mask().intersects(BackendMask::ALL_READINESS)
+                            || may_use_readiness)
                 }
+                Lane::Secondary => {
+                    self.drivers.secondary(backend).is_some_and(|driver| driver.supports(kind))
+                        && !target.registered.is_some_and(|r| r.secondary.is_declined(backend))
+                        && (backend != Backend::LinuxEpoll || may_use_readiness)
+                }
+                Lane::Pool => {
+                    self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable
+                }
+                // A bounce's ends read or write a descriptor; rayon takes none.
+                Lane::Cpu => false,
             }
-            Lane::Pool => self.pool.as_ref().is_some_and(|pool| pool.supports(kind)) && seekable,
-            // A bounce's ends read or write a descriptor; rayon takes none.
-            Lane::Cpu => false,
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -5192,8 +5445,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return self.admit_bounce(op, plan, entry);
             }
         }
-        let request = match describe(&op, &self.files, &self.reservations, &self.primary, self.pcb)
-        {
+        let request = match describe(
+            &op,
+            &self.files,
+            &self.reservations,
+            self.drivers.primary(),
+            self.pcb,
+        ) {
             Ok(request) => request,
             Err(error) => return Err(Rejected { error, op }),
         };
@@ -5210,15 +5468,25 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let cookie = CompletionCookie::for_slot(kind, slot, generation);
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
         };
         match lanes.offer_all(self.active, cookie, &request, entry) {
             Ok(backend) => {
-                // Setup runs on the engine after the backend finishes connecting.
-                let hold = [has_connect_setup(&op).then(|| registration(&request)).flatten(), None];
+                // A secondary holds no reference of its own, so the flight
+                // holds every registered file the request names until
+                // terminal completion. Setup runs on the engine after the
+                // backend finishes connecting, so a connect holds its socket.
+                // RIO needs no hold: its request queue outlives the
+                // operation, and cancelling closes the socket.
+                let hold = if holds_files(&self.drivers, backend) {
+                    registered_files(&request)
+                        .map(|file| file.map(|registered| Arc::clone(&registered.descriptor)))
+                } else {
+                    [has_connect_setup(&op).then(|| registration(&request)).flatten(), None]
+                };
                 begin_change(&self.reservations, &op);
                 let on = count_flights(&mut self.files, &op);
                 let phase = FlightPhase::Running(Held::submit(op));
@@ -5232,6 +5500,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn admit_bounce<'fd>(
         &mut self,
         op: SyscallOp<'env, 'fd, S>,
@@ -5263,7 +5535,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         };
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5332,6 +5604,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let Some(flight) = self.slots.get(index, generation) else {
             return;
         };
+        #[cfg(windows)]
+        let on = flight.on;
         let backend = match (&flight.phase, flight.backend) {
             (
                 FlightPhase::FusedPartner { carrier }
@@ -5358,10 +5632,23 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 return;
             }
         };
-        match Lane::of(backend) {
+        match Lane::of(backend, self.drivers.has_secondary(backend)) {
             // An inline operation has finished already.
             Lane::Inline => {}
-            Lane::Primary => self.primary.cancel(cookie),
+            Lane::Primary => self.drivers.primary_mut().cancel(cookie),
+            Lane::Secondary => {
+                if let Some(driver) = self.drivers.secondary_mut(backend) {
+                    driver.cancel(cookie);
+                }
+                // RIO cannot cancel one request; closing the socket ends
+                // them all.
+                #[cfg(windows)]
+                if backend == Backend::WinRio
+                    && let [Some(id), _] = on
+                {
+                    self.close_rio(id.index, id.generation);
+                }
+            }
             Lane::Pool => {
                 if let Some(pool) = &mut self.pool {
                     pool.cancel(cookie);
@@ -5467,7 +5754,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         else {
             return;
         };
-        self.primary.cancel(cookie);
+        self.drivers.primary_mut().cancel(cookie);
         self.slots.update(index, generation, |flight| Flight {
             phase: match flight.phase {
                 FlightPhase::Running(held) => FlightPhase::Canceling(held.cancel()),
@@ -5486,13 +5773,14 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         // A repeater's sinks pass its order gate one by one: a kernel link
         // would start them past it.
         let repeated = self.graphs.get(key.0, key.1).is_some_and(|record| record.repeat.is_some());
-        if repeated || !self.primary.links() || self.primary.max_chain_len() < 2 {
+        if repeated || !self.drivers.primary().links() || self.drivers.primary().max_chain_len() < 2
+        {
             return self.start_member(key, head);
         }
         let has_copy = self.supports(SyscallOpKind::CopyFileRange);
         let has_splice = self.supports(SyscallOpKind::Splice);
         let has_inline = self.inline.is_some();
-        let limit = self.primary.max_chain_len().min(MAX_NODES);
+        let limit = self.drivers.primary().max_chain_len().min(MAX_NODES);
         let mut chain_nodes: heapless::Vec<usize, MAX_NODES> = heapless::Vec::new();
         let mut chain_items: heapless::Vec<(CompletionCookie, Request<'_>, Expect), MAX_NODES> =
             heapless::Vec::new();
@@ -5506,7 +5794,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 &self.files,
                 &self.reservations,
                 &self.graphs,
-                &self.primary,
+                self.drivers.primary(),
                 self.pcb,
                 &self.slots,
                 has_inline,
@@ -5532,7 +5820,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return self.start_member(key, head);
         }
         let start = self
-            .primary
+            .drivers
+            .primary_mut()
             .start_chain(chain_items.iter().map(|(cookie, request, _)| (*cookie, request)));
         if !matches!(start, Start::Accepted) {
             drop(chain_items);
@@ -5589,7 +5878,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             match buf.memory {
                 GraphMemory::Heap(heap) => self.handoff_pool.give_back(heap),
                 GraphMemory::Stream { lease: Some(lease), .. } => {
-                    lease.release(self.stream_pool.as_ref(), &self.primary);
+                    lease.release(self.stream_pool.as_ref(), self.drivers.primary());
                 }
                 GraphMemory::Stream { lease: None, .. } => {}
             }
@@ -5692,7 +5981,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             &self.files,
             &self.reservations,
             &self.graphs,
-            &self.primary,
+            self.drivers.primary(),
             self.pcb,
             has_copy,
             has_splice,
@@ -5702,7 +5991,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         )?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5715,8 +6004,9 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         {
             begin_change(&self.reservations, sys_op);
         }
-        let keep_hold =
-            matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
+        // As in `submit`: a secondary and a connect's setup keep the hold.
+        let keep_hold = holds_files(&self.drivers, backend)
+            || matches!(op, PlannedOp::Direct(GraphOp::Syscall(op)) if has_connect_setup(op));
         self.slots.update(index, generation, |flight| Flight {
             backend: Some(backend),
             hold: if keep_hold { flight.hold } else { [None, None] },
@@ -5762,7 +6052,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let request = bounce_read_request(&self.files, plan, raw)?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -5907,7 +6197,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return result;
         }
         if let Some(lease) = lease {
-            lease.release(self.stream_pool.as_ref(), &self.primary);
+            lease.release(self.stream_pool.as_ref(), self.drivers.primary());
         }
         Err(Error::new(ErrorKind::InvalidInput))
     }
@@ -5937,7 +6227,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if let Some(inline) = &mut self.inline {
             inline.poll(&mut self.incoming, Wait::No).ok();
         }
-        self.primary.poll(&mut self.incoming, Wait::No).ok();
+        self.drivers.primary_mut().poll(&mut self.incoming, Wait::No).ok();
+        self.drivers.poll_secondaries(&mut self.incoming);
         if let Some(pool) = &mut self.pool {
             pool.poll(&mut self.incoming, Wait::No).ok();
         }
@@ -6000,14 +6291,16 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     /// and `CpuBound` and the wakeup channel. `false` if no backend could
     /// ever report anything.
     fn wait_any(&mut self) -> Result<bool, Error> {
+        self.drivers.check_wait()?;
         // Taken after the select, which borrows the pool's channel.
         let mut from_pool = None;
-        if self.primary.backend().is_some() {
-            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+        if self.drivers.primary().backend().is_some() {
+            self.drivers.primary_mut().poll(&mut self.incoming, Wait::Yes)?;
         } else {
             match (&mut self.pool, &mut self.cpu) {
                 (Some(pool), None) => pool.wait(&mut self.incoming, &self.wake)?,
-                (None, None) => return Ok(false),
+                (None, None) if !self.drivers.has_secondaries() => return Ok(false),
+                (None, None) => self.wake.recv().map_err(|_| Error::new(ErrorKind::Other))?,
                 (pool, Some(cpu)) => {
                     let never = crossbeam_channel::never();
                     let results = pool.as_ref().map_or(&never, |pool| pool.results());
@@ -6047,7 +6340,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if self.has_task_waiter() {
             return Err(Error::new(ErrorKind::Busy));
         }
-        let source = self.primary.wait_source(&self.wake)?;
+        let source = self.drivers.primary().wait_source(&self.wake)?;
         let waiter = crate::task::readiness::Waiter::new(source)?;
         let waker = waiter.waker();
         self.task_waiter = Some(waiter);
@@ -6067,7 +6360,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     }
 
     pub(crate) fn arm_task_waiter(&mut self) -> Result<(), Error> {
-        let timeout = self.primary.readiness_timeout();
+        self.drivers.check_wait()?;
+        let timeout = self.drivers.primary_mut().readiness_timeout();
         self.task_waiter.as_mut().ok_or(Error::new(ErrorKind::Other))?.arm(timeout)
     }
 
@@ -6087,7 +6381,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
 
     #[cfg(windows)]
     pub(crate) fn receive_task_packet(&mut self, packet: &crate::sys::iocp::PortPacket) {
-        self.primary.receive_packet(packet, &mut self.incoming);
+        self.drivers.primary_mut().receive_packet(packet, &mut self.incoming);
         self.sort_incoming();
     }
 
@@ -6124,8 +6418,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         target: TargetDescriptor<'env, 'fd>,
         setup: Option<AcceptSetup>,
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
-        let try_native = self.primary.supports(SyscallOpKind::AcceptMultishot);
-        if !try_native && !self.primary.supports(SyscallOpKind::Accept) {
+        let try_native = self.drivers.primary().supports(SyscallOpKind::AcceptMultishot);
+        if !try_native && !self.drivers.primary().supports(SyscallOpKind::Accept) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         let resolved = resolve(&self.files, target)?;
@@ -6151,7 +6445,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if try_native {
             let cookie =
                 CompletionCookie::for_slot(SyscallOpKind::AcceptMultishot, slot, generation);
-            match self.primary.start(cookie, &Request::AcceptMultishot { target: stream_target }) {
+            match self
+                .drivers
+                .primary_mut()
+                .start(cookie, &Request::AcceptMultishot { target: stream_target })
+            {
                 Start::Accepted => mode = Some(StreamMode::NativeAccept),
                 Start::Declined => {}
                 Start::Rejected(error) => return Err(error),
@@ -6159,7 +6457,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         }
         if mode.is_none() {
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
-            match self.primary.start(cookie, &Request::Accept { target: stream_target }) {
+            match self
+                .drivers
+                .primary_mut()
+                .start(cookie, &Request::Accept { target: stream_target })
+            {
                 Start::Accepted => mode = Some(StreamMode::FallbackAccept { in_flight: true }),
                 Start::Declined => return Err(Error::new(ErrorKind::Unsupported)),
                 Start::Rejected(error) => return Err(error),
@@ -6194,7 +6496,8 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     ///
     /// # Errors
     ///
-    /// * [`ErrorKind::Unsupported`] if no active primary supports receives.
+    /// * [`ErrorKind::Unsupported`] if no active primary supports receives,
+    ///   or `target` was registered with `Engine::register_for_rio`.
     /// * [`ErrorKind::InvalidInput`] if [`Config::stream_buffers`] is `0`.
     /// * [`ErrorKind::BadDescriptor`] if `target` names an unregistered descriptor.
     /// * [`ErrorKind::Busy`] if the slot table, stream buffer pool, or CQ headroom
@@ -6203,13 +6506,17 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         &mut self,
         target: TargetDescriptor<'env, 'fd>,
     ) -> Result<StreamTicket<'env, StreamRunning>, Error> {
-        let try_native = self.primary.supports(SyscallOpKind::RecvMultishot)
-            && self.primary.pbuf_bgid().is_some();
-        if !try_native && !self.primary.supports(SyscallOpKind::Recv) {
+        let try_native = self.drivers.primary().supports(SyscallOpKind::RecvMultishot)
+            && self.drivers.primary().pbuf_bgid().is_some();
+        if !try_native && !self.drivers.primary().supports(SyscallOpKind::Recv) {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         (self.stream_buffers != 0).ok_or(Error::new(ErrorKind::InvalidInput))?;
         let resolved = resolve(&self.files, target)?;
+        // RIO serves no stream: its receives need slab buffers.
+        if let Some(registered) = resolved.registered {
+            refuse_rio(registered.attachment)?;
+        }
         self.has_cq_headroom(0, 1).ok_or(Error::new(ErrorKind::Busy))?;
         let (index, generation) = {
             let Some(vacant) = self.slots.vacant() else {
@@ -6229,12 +6536,13 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             TargetDescriptor::Borrowed(_) => None,
         };
         let mut mode = None;
-        if try_native && let Some(bgid) = self.primary.pbuf_bgid() {
+        if try_native && let Some(bgid) = self.drivers.primary().pbuf_bgid() {
             let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
             let stream_target = Target { descriptor: held.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
             match self
-                .primary
+                .drivers
+                .primary_mut()
                 .start(cookie, &Request::RecvMultishot { target: stream_target, bgid })
             {
                 Start::Accepted => mode = Some(StreamMode::NativeRecv),
@@ -6319,7 +6627,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             items_delivered: 0,
             pending_error: None,
         });
-        let backend = self.primary.backend();
+        let backend = self.drivers.primary().backend();
         vacant.insert(Flight { backend, phase, hold: [None, None], on, graph: None });
         self.active_streams = self.active_streams.saturating_add(1);
         Ok(StreamTicket::new(key.0, key.1, kind))
@@ -6345,7 +6653,11 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let registered = reg_id.and_then(|id| self.files.get(id.index, id.generation));
         let stream_target = Target { descriptor: held.borrow(), registered };
         let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-        match self.primary.start(cookie, &Request::Recv { target: stream_target, buf: raw }) {
+        match self
+            .drivers
+            .primary_mut()
+            .start(cookie, &Request::Recv { target: stream_target, buf: raw })
+        {
             Start::Accepted => {
                 Ok(StreamMode::FallbackRecv { staged_buf: Some(buf_id), needs_rearm: false })
             }
@@ -6372,10 +6684,10 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             if !self.has_deliverable_stream_event() && !self.has_unclaimed_stream() {
                 return Ok(None);
             }
-            if self.primary.backend().is_none() {
+            if self.drivers.primary().backend().is_none() {
                 return Ok(None);
             }
-            self.primary.poll(&mut self.incoming, Wait::Yes)?;
+            self.drivers.primary_mut().poll(&mut self.incoming, Wait::Yes)?;
             self.sort_incoming();
         }
     }
@@ -6461,7 +6773,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         match buffer {
             #[cfg(target_os = "linux")]
             ReceivedBuffer::Ring { buf_id, len }
-                if let Some(ring) = self.primary.pbuf_ring()
+                if let Some(ring) = self.drivers.primary().pbuf_ring()
                     // SAFETY: the kernel selected `buf_id` in this slot's CQE
                     // with `len` received bytes and has not received it back.
                     && let Ok(leased) = unsafe { ring.checkout(buf_id, len) } =>
@@ -6517,7 +6829,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if needs_synthetic_cancel {
             self.stream_ready.push_back(Event::canceled(cookie));
         } else {
-            self.primary.cancel(cookie);
+            self.drivers.primary_mut().cancel(cookie);
         }
     }
 
@@ -6569,7 +6881,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         match started {
             Start::Accepted
@@ -6615,7 +6927,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
     )]
     fn recycle_ring_buf(&self, buf_id: u16) {
         #[cfg(target_os = "linux")]
-        if let Some(ring) = self.primary.pbuf_ring()
+        if let Some(ring) = self.drivers.primary().pbuf_ring()
             // SAFETY: `buf_id` arrived in an `io_uring` CQE with no data to
             // hand out; dropping the lease immediately returns `buf_id` to
             // the kernel ring.
@@ -6838,7 +7150,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             return;
         };
         let cookie = CompletionCookie::for_slot(SyscallOpKind::RecvMultishot, slot, generation);
-        let started = match self.primary.pbuf_bgid() {
+        let started = match self.drivers.primary().pbuf_bgid() {
             Some(bgid) => {
                 let Some(flight) = self.slots.get(index, generation) else {
                     return;
@@ -6849,7 +7161,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 let registered =
                     state.registered.and_then(|id| self.files.get(id.index, id.generation));
                 let target = Target { descriptor: state.target.borrow(), registered };
-                self.primary.start(cookie, &Request::RecvMultishot { target, bgid })
+                self.drivers.primary_mut().start(cookie, &Request::RecvMultishot { target, bgid })
             }
             None => Start::Declined,
         };
@@ -6935,7 +7247,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|rid| self.files.get(rid.index, rid.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Accept { target })
+            self.drivers.primary_mut().start(cookie, &Request::Accept { target })
         };
         let in_flight = matches!(started, Start::Accepted);
         if let Some(flight) = self.slots.get_mut(index, generation)
@@ -7059,7 +7371,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             let registered =
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         match started {
             Start::Accepted => {
@@ -7094,7 +7406,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Accept, slot, generation);
-            self.primary.start(cookie, &Request::Accept { target })
+            self.drivers.primary_mut().start(cookie, &Request::Accept { target })
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
@@ -7134,7 +7446,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
                 state.registered.and_then(|id| self.files.get(id.index, id.generation));
             let target = Target { descriptor: state.target.borrow(), registered };
             let cookie = CompletionCookie::for_slot(SyscallOpKind::Recv, slot, generation);
-            self.primary.start(cookie, &Request::Recv { target, buf: raw })
+            self.drivers.primary_mut().start(cookie, &Request::Recv { target, buf: raw })
         };
         if matches!(started, Start::Accepted)
             && let Some(flight) = self.slots.get_mut(index, generation)
@@ -7507,7 +7819,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         let request = bounce_write_request(&self.files, dest, written, sub_buf)?;
         let mut lanes = Lanes {
             inline: self.inline.as_mut(),
-            primary: &mut self.primary,
+            drivers: &mut self.drivers,
             pool: self.pool.as_mut(),
             cpu: self.cpu.as_mut(),
             quirks: self.quirks,
@@ -7563,7 +7875,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
             }
             // Only operations no cancel can end are left: wait for them no
             // longer than the user allowed.
-            let held = usize_from(self.primary.unreleased()) == self.slots.len();
+            let held = usize_from(self.drivers.primary().unreleased()) == self.slots.len();
             match deadline.filter(|_| held) {
                 Some(deadline) => self.wait_held(deadline)?,
                 // A completion drained is dropped; `None` means the table is
@@ -7602,7 +7914,7 @@ impl<'env, S: KernelSource> Engine<'env, S> {
         if left.is_zero() {
             return Err(Error::new(ErrorKind::TimedOut));
         }
-        self.primary.poll_for(&mut self.incoming, left)?;
+        self.drivers.primary_mut().poll_for(&mut self.incoming, left)?;
         self.sort_incoming();
         Ok(())
     }
@@ -7615,6 +7927,9 @@ impl<S: KernelSource> Engine<'_, S> {
     /// then skip per-operation page pinning (`READ_FIXED`/`WRITE_FIXED`,
     /// `READV_FIXED`/`WRITEV_FIXED`).
     /// Unpinned, the slab still works as ordinary memory on every backend.
+    /// With a RIO driver, Windows also registers it with
+    /// `RIORegisterBuffer`, so that sockets registered with
+    /// `register_for_rio` can send and receive through it.
     ///
     /// The slab is borrowed for as long as the engine's slices are, so it
     /// outlives the registration, which lasts as long as the engine.
@@ -7639,7 +7954,11 @@ impl<S: KernelSource> Engine<'_, S> {
         if self.would_pin_dont_need(base, len) {
             return Err(Error::new(ErrorKind::Busy));
         }
-        let pinned = self.primary.pin(base, len);
+        #[cfg(windows)]
+        if let Some(rio) = self.drivers.rio_mut() {
+            rio.register_buffer(base, len)?;
+        }
+        let pinned = self.drivers.primary_mut().pin(base, len);
         // Pinning charges the pages to the locked-memory limit
         // (`RLIMIT_MEMLOCK`); `ENOMEM` is that limit, and nothing was
         // registered (`tests/process/portable/limits.rs`).
@@ -7660,7 +7979,7 @@ impl<S: KernelSource> Engine<'_, S> {
     /// io_uring pins.
     #[cfg(target_os = "linux")]
     fn would_pin_dont_need(&self, base: NonNull<u8>, len: usize) -> bool {
-        if !matches!(self.primary, Primary::Uring(_)) {
+        if !matches!(self.drivers.primary(), Primary::Uring(_)) {
             return false;
         }
         let start = base.as_ptr().addr();
@@ -7727,11 +8046,19 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
             // them.
             self.slots.leak();
             self.graphs.leak();
+        } else {
+            // Nothing is in flight: release what the secondary registered,
+            // as `unregister` would.
+            for (_, _, registered) in self.files.iter() {
+                let mut namespace = registered.secondary;
+                self.drivers.unregister_file(&registered.descriptor, &mut namespace);
+            }
         }
         // Before any field drops: `CpuPool`'s and `Pool`'s `Drop` wait for
         // every copy rayon and every job the workers still run, whose
         // buffers (handoff ones included) must outlive them even when the
         // drain failed and leaked them.
+        self.drivers.stop_bridges();
         self.cpu = None;
         self.pool = None;
         // Duplicates the caller kept see the mode registration found.
@@ -7745,7 +8072,7 @@ impl<S: KernelSource> Drop for Engine<'_, S> {
 /// The engine's drivers, borrowed for one offer.
 struct Lanes<'a, 'env> {
     inline: Option<&'a mut Inline>,
-    primary: &'a mut Primary<'env>,
+    drivers: &'a mut Drivers<'env>,
     pool: Option<&'a mut Pool>,
     cpu: Option<&'a mut CpuPool>,
     quirks: Quirks,
@@ -7760,16 +8087,23 @@ impl Lanes<'_, '_> {
         request: &Request<'_>,
         entry: Entry,
     ) -> Start {
-        match Lane::of(backend) {
+        match Lane::of(backend, self.drivers.has_secondary(backend)) {
             Lane::Inline => self
                 .inline
                 .as_deref_mut()
                 .map_or(Start::Declined, |inline| inline.start(cookie, request)),
-            Lane::Primary if primary_refused(self.quirks, request) => Start::Declined,
+            Lane::Primary | Lane::Secondary if primary_refused(self.quirks, request) => {
+                Start::Declined
+            }
             Lane::Primary => match entry {
-                Entry::Now => self.primary.start(cookie, request),
-                Entry::Staged => self.primary.stage(cookie, request),
+                Entry::Now => self.drivers.primary_mut().start(cookie, request),
+                Entry::Staged => self.drivers.primary_mut().stage(cookie, request),
             },
+            Lane::Secondary => {
+                self.drivers.secondary_mut(backend).map_or(Start::Declined, |driver| {
+                    driver.start(cookie, request, secondary_registration(request))
+                })
+            }
             Lane::Pool => {
                 self.pool.as_deref_mut().map_or(Start::Declined, |pool| pool.start(cookie, request))
             }
@@ -7788,6 +8122,7 @@ impl Lanes<'_, '_> {
         entry: Entry,
     ) -> Result<Backend, Error> {
         let mut error = Error::new(ErrorKind::Unsupported);
+        let active = rio_route(request, active);
         for backend in candidates(request.kind(), active) {
             match self.offer(backend, cookie, request, entry) {
                 Start::Accepted => return Ok(backend),
@@ -7800,6 +8135,36 @@ impl Lanes<'_, '_> {
         }
         Err(error)
     }
+}
+
+/// The backends that may serve `request`. On a RIO socket `Send` and `Recv`
+/// run on RIO alone, `Connect`, `Shutdown`, `SetOption` and `Bind` on the
+/// others, and nothing else runs: the socket refuses ordinary transfers
+/// with a raw `WSAENOTSOCK`, so they are refused before any syscall.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::missing_const_for_fn, reason = "the Windows check is not const")
+)]
+fn rio_route(request: &Request<'_>, active: BackendMask) -> BackendMask {
+    #[cfg(windows)]
+    if registered_files(request)
+        .iter()
+        .flatten()
+        .any(|file| matches!(file.attachment, Attachment::Rio(_)))
+    {
+        use SyscallOpKind as K;
+        let rio = Backend::WinRio.mask();
+        let kind = request.kind();
+        if matches!(kind, K::Send | K::Recv) {
+            return active.intersection(rio);
+        }
+        if matches!(kind, K::Connect | K::Shutdown | K::SetOption | K::Bind) {
+            return active.difference(rio);
+        }
+        return BackendMask::empty();
+    }
+    let _ = request;
+    active
 }
 
 /// Whether the primary must decline `request` without the quirk that
@@ -7841,12 +8206,16 @@ enum Entry {
 enum Lane {
     Inline,
     Primary,
+    Secondary,
     Pool,
     Cpu,
 }
 
 impl Lane {
-    const fn of(backend: Backend) -> Self {
+    const fn of(backend: Backend, secondary: bool) -> Self {
+        if secondary {
+            return Self::Secondary;
+        }
         let bit = backend.mask();
         if bit.contains(BackendMask::INLINE) {
             Self::Inline
@@ -7858,6 +8227,38 @@ impl Lane {
             Self::Primary
         }
     }
+}
+
+/// [`ErrorKind::Unsupported`] for a RIO socket, which the engine never
+/// gives back: its request queue lives as long as the socket.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::unnecessary_wraps, reason = "only Windows has RIO sockets")
+)]
+const fn refuse_rio(attachment: Attachment) -> Result<(), Error> {
+    #[cfg(windows)]
+    if let Attachment::Rio(_) = attachment {
+        return Err(Error::new(ErrorKind::Unsupported));
+    }
+    let _ = attachment;
+    Ok(())
+}
+
+/// Whether an operation `backend` accepted holds the registered files it
+/// names: a secondary keeps no reference of its own. A RIO operation holds
+/// none, so the registration stays the only owner and cancelling can close
+/// the socket.
+fn holds_files(drivers: &Drivers<'_>, backend: Backend) -> bool {
+    drivers.has_secondary(backend) && backend != Backend::WinRio
+}
+
+/// The primary's part of an ordinary registration.
+fn primary_attach(
+    drivers: &mut Drivers<'_>,
+    slot: u32,
+    descriptor: &OwnedDescriptor,
+) -> Result<Attachment, Error> {
+    drivers.primary_mut().register(slot, descriptor)
 }
 
 /// Resolves what an operation acts on.
@@ -7986,23 +8387,37 @@ fn uncount_flights(files: &mut Slots<RegisteredFile>, on: [Option<ResourceId<'st
     }
 }
 
+/// The secondary registrations of every registered file a request names:
+/// a backend counts as registered only on all of them and as declined on
+/// any of them.
+const fn secondary_registration(request: &Request<'_>) -> RegistrationNamespace {
+    match registered_files(request) {
+        [Some(target), Some(input)] => target.secondary.both(input.secondary),
+        [Some(file), None] | [None, Some(file)] => file.secondary,
+        [None, None] => RegistrationNamespace::empty(),
+    }
+}
+
 /// The registration a request's target belongs to, if any.
 fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
+    let [target, _] = registered_files(request);
+    target.map(|registered| Arc::clone(&registered.descriptor))
+}
+
+/// The registered files a request names, if any: its target, and the input
+/// of a two-file request.
+const fn registered_files<'a>(request: &'a Request<'a>) -> [Option<&'a RegisteredFile>; 2] {
     match *request {
         #[cfg(any(unix, windows))]
         Request::SendHandles { target, .. } | Request::RecvHandles { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
+            [target.registered, None]
         }
         #[cfg(all(windows, charon_hazmat))]
-        Request::DeviceIoControl { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        Request::DeviceIoControl { target, .. } => [target.registered, None],
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        Request::TlsSend { target, .. } | Request::TlsRecv { target, .. } => [target.registered, None],
         #[cfg(feature = "crypto")]
-        Request::Crypto(_) => None,
+        Request::Crypto(_) => [None, None],
         Request::Read { target, .. }
         | Request::Write { target, .. }
         | Request::ReadDirect { target, .. }
@@ -8030,14 +8445,12 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::RawFcntl { target, .. }
         | Request::RawIoctl { target, .. }
         | Request::RawUringCmd { target, .. }
-        | Request::Fallocate { target, .. }
-        // io_uring holds its own reference to the input.
-        | Request::Splice { to: target, .. }
-        | Request::Tee { to: target, .. }
-        // The pool holds its own references to both files.
-        | Request::CopyFileRange { to: target, .. } => {
-            target.registered.map(|registered| Arc::clone(&registered.descriptor))
-        }
+        | Request::Fallocate { target, .. } => [target.registered, None],
+        // io_uring and the pool hold their own reference to the input; a
+        // secondary holds none.
+        Request::Splice { from, to, .. }
+        | Request::Tee { from, to, .. }
+        | Request::CopyFileRange { from, to, .. } => [to.registered, from.registered],
         // io_uring and the pool hold their own references to directories.
         Request::Socket { .. }
         | Request::OpenAt { .. }
@@ -8053,7 +8466,7 @@ fn registration(request: &Request<'_>) -> Option<Arc<OwnedDescriptor>> {
         | Request::LinkTimeout { .. }
         // The engine owns the signalfd, in the operation's slot.
         | Request::SignalWait { .. }
-        | Request::ResolveDns { .. } => None,
+        | Request::ResolveDns { .. } => [None, None],
     }
 }
 
@@ -8150,11 +8563,12 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             message: crate::sys::RecvMsg { bufs: raw_bufs(bufs, Flow::In)?, control },
         },
-        SyscallOp::SendMsg { target, ref bufs, destination, packet_info }
-        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info } => {
+        SyscallOp::SendMsg { target, ref bufs, destination, packet_info, segmentation }
+        | SyscallOp::SendMsgZeroCopy { target, ref bufs, destination, packet_info, segmentation } =>
+        {
             let raw = if bufs.is_empty() { None } else { Some(raw_bufs(bufs, Flow::Out)?) };
             let target = resolve(files, target)?;
-            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info };
+            let message = crate::sys::SendMsg { bufs: raw, destination, packet_info, segmentation };
             if matches!(op, SyscallOp::SendMsgZeroCopy { .. }) {
                 Request::SendMsgZeroCopy { target, message }
             } else {
@@ -8269,7 +8683,18 @@ fn describe<'a, S: KernelSource>(
             target: resolve(files, target)?,
             cmd_op: cmd.cmd_op,
             cmd: cmd.cmd,
-            buf: buf.as_ref().map(|buf| raw(buf, Flow::In)).transpose()?,
+            buf: buf
+                .as_ref()
+                .map(|buf| {
+                    // The driver may read past `len` and its writes never
+                    // advance `initialized`, so only a fully initialised
+                    // buffer keeps stale heap bytes away from it.
+                    if buf.initialized() < buf.capacity() {
+                        return Err(Error::new(ErrorKind::InvalidInput));
+                    }
+                    raw(buf, Flow::In)
+                })
+                .transpose()?,
         },
         SyscallOp::Fallocate { target, offset, len, mode } => {
             // The kernel takes signed offsets and lengths.
@@ -10525,6 +10950,10 @@ const fn advised<S: KernelSource>(
 ) -> Result<RawBuf, Error> {
     Err(Error::new(ErrorKind::Unsupported))
 }
+
+#[cfg(all(test, any(target_os = "linux", kqueue, windows), not(miri)))]
+#[path = "../tests/support/portable/engine.rs"]
+mod portable_test_support;
 
 #[cfg(all(test, any(target_os = "linux", kqueue), not(miri)))]
 #[path = "../tests/support/unix/engine.rs"]

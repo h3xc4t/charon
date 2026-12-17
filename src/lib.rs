@@ -63,13 +63,17 @@ pub mod parcel;
 pub mod path;
 mod pool;
 pub mod process;
+#[cfg(all(
+    feature = "quic",
+    any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows)
+))]
+pub mod quic;
 pub mod quirks;
 pub mod resource;
 pub mod slab;
 mod slots;
 pub mod state;
 pub mod stream;
-#[cfg(any(windows, test, kani, loom))]
 mod sync;
 mod sys;
 pub mod task;

@@ -576,7 +576,8 @@ pub struct SignalInfo {
     /// The signal.
     pub signal: AnySignal,
     /// Who sent it and how, where the backend's kernel reports it: `None`
-    /// where it does not (the macOS opt-in route, Windows console events),
+    /// where it does not (the macOS opt-in route, Windows console events,
+    /// DragonFly `kill(2)`),
     /// so a missing sender never reads as a `kill(2)` from process zero.
     pub origin: Option<SignalOrigin>,
 }
@@ -960,7 +961,9 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         offset: Option<u64>,
     },
     /// Write the first `buf.len()` bytes. A write that crosses the
-    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit; one
+    /// file-size limit (`RLIMIT_FSIZE`) completes short at the limit
+    /// (FreeBSD ZFS, NetBSD FFS and DragonFly HAMMER2 may fail it whole, like
+    /// a write past it); one
     /// starting at or past it fails with [`ErrorKind::LimitReached`] and
     /// [`FailureEffect::NoEffect`], or on Unix may end the process with
     /// `SIGXFSZ` unless
@@ -1084,7 +1087,10 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         /// Where the bytes go.
         buf: IoBuf<S, Unsubmitted>,
     },
-    /// Receive one IPv4 or IPv6 UDP datagram into the buffers in order.
+    /// Receive one IPv4 or IPv6 UDP datagram, or one coalesced batch when
+    /// UDP receive coalescing is enabled, into the buffers in order.
+    /// [`ReceivedMessage::datagrams`](crate::net::ReceivedMessage::datagrams)
+    /// splits a batch back into its datagrams.
     /// A successful result counts the bytes copied, including zero for
     /// an empty datagram, and reports payload and control truncation separately.
     ///
@@ -1124,6 +1130,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
     },
     #[cfg(any(unix, windows))]
     /// Send a marker and copies of the handles over a connected Unix socket.
@@ -1194,6 +1202,8 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
         destination: Option<core::net::SocketAddr>,
         /// Optional source address and interface control.
         packet_info: Option<crate::net::SendPacketInfo>,
+        /// Whether the kernel splits the payload into datagrams.
+        segmentation: crate::net::SendSegmentation,
     },
     /// Receive on a socket without copying out of kernel buffers using the
     /// requested [`RecvZeroCopyMode`](crate::net::RecvZeroCopyMode).
@@ -1573,8 +1583,11 @@ pub enum SyscallOp<'e, 'fd, S: KernelSource> {
     /// [`ErrorKind::Unsupported`] and returns the operation intact.
     ///
     /// `buf`, if any, goes in the entry's `addr` and `len`, which the
-    /// command may read and write; it must be writable
-    /// ([`ErrorKind::InvalidInput`] otherwise). The engine keeps it until
+    /// command may read and write across its whole capacity; it must be
+    /// writable and fully initialised (`initialized() == capacity()`, for
+    /// example from [`IoBuf::try_heap_zeroed`](crate::buf::IoBuf::try_heap_zeroed)
+    /// or after [`zero_init`](crate::buf::IoBuf::zero_init)), and
+    /// [`ErrorKind::InvalidInput`] otherwise. The engine keeps it until
     /// the terminal completion and hands it back with its `len` unchanged.
     /// The outcome's count is the command's result, as for
     /// [`RawFcntl`](Self::RawFcntl). A failure and a cancellation are
@@ -2298,17 +2311,35 @@ impl<'e, 'fd, S: KernelSource> SyscallOp<'e, 'fd, S> {
                 };
                 SyscallOp::RecvMsg { target: t, bufs, control }
             }
-            Self::SendMsg { target, bufs, destination, packet_info } => {
+            Self::SendMsg { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsg { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsg {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsg { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsg { target: t, bufs, destination, packet_info, segmentation }
             }
-            Self::SendMsgZeroCopy { target, bufs, destination, packet_info } => {
+            Self::SendMsgZeroCopy { target, bufs, destination, packet_info, segmentation } => {
                 let Some(t) = mapped_target(target, &map) else {
-                    return Err(Self::SendMsgZeroCopy { target, bufs, destination, packet_info });
+                    return Err(Self::SendMsgZeroCopy {
+                        target,
+                        bufs,
+                        destination,
+                        packet_info,
+                        segmentation,
+                    });
                 };
-                SyscallOp::SendMsgZeroCopy { target: t, bufs, destination, packet_info }
+                SyscallOp::SendMsgZeroCopy {
+                    target: t,
+                    bufs,
+                    destination,
+                    packet_info,
+                    segmentation,
+                }
             }
             #[cfg(any(unix, windows))]
             Self::SendHandles {

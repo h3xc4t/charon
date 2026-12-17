@@ -232,3 +232,37 @@ fn unstarted_nodes_have_no_effect() {
     };
     core::assert_matches!(unstarted(fused_splice), Done::Handoff);
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn zeroize_uninit_buf_wipes_uninitialized_and_partial_buffers() {
+    let mut uninit = IoBuf::try_heap(16).expect("uninit");
+    let (ptr, cap, _) = uninit.raw_parts();
+    // SAFETY: `uninit` is exclusively owned for `cap` bytes with 0 initialised.
+    unsafe { zeroize_uninit_buf(ptr, cap, uninit.initialized_len()) };
+    // SAFETY: `zeroize_uninit_buf` wrote zeroes across all `cap` bytes.
+    unsafe { uninit.assume_init_to(cap) };
+    assert_eq!(uninit.initialized_slice(), &[0_u8; 16]);
+
+    let mut partial = IoBuf::try_heap(16).expect("partial");
+    partial.fill_from(b"secret");
+    let (ptr, cap, _) = partial.raw_parts();
+    // SAFETY: `partial` is exclusively owned for `cap` bytes with 6 initialised.
+    unsafe { zeroize_uninit_buf(ptr, cap, partial.initialized_len()) };
+    // SAFETY: `zeroize_uninit_buf` wrote zeroes across all `cap` bytes.
+    unsafe { partial.assume_init_to(cap) };
+    assert_eq!(partial.initialized_slice(), &[0_u8; 16]);
+}
+
+#[test]
+fn handoff_pool_allocates_uninitialized_buffers_fallibly() {
+    let mut pool = HandoffPool::new(2, 64).expect("pool");
+    assert_eq!(pool.total(), 2);
+    assert_eq!(pool.available(), 2);
+    assert_eq!(pool.buffer_size(), 64);
+    let first = pool.take().expect("first");
+    assert_eq!(first.capacity(), 64);
+    assert_eq!(first.initially_initialized(), 0);
+    pool.give_back(first);
+    assert_eq!(pool.available(), 2);
+}

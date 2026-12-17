@@ -250,6 +250,10 @@ pub(crate) enum FcntlOs {
     FreeBsd,
     /// DragonFly BSD.
     DragonFly,
+    /// NetBSD.
+    NetBsd,
+    /// OpenBSD.
+    OpenBsd,
     /// macOS and the other Apple systems.
     Apple,
     /// Any other system: no closed command table is defined.
@@ -258,8 +262,15 @@ pub(crate) enum FcntlOs {
 
 impl FcntlOs {
     /// Every [`FcntlOs`] variant.
-    pub(crate) const ALL: [Self; 5] =
-        [Self::Linux, Self::FreeBsd, Self::DragonFly, Self::Apple, Self::Other];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Linux,
+        Self::FreeBsd,
+        Self::DragonFly,
+        Self::NetBsd,
+        Self::OpenBsd,
+        Self::Apple,
+        Self::Other,
+    ];
 
     /// The system this crate is built for.
     pub(crate) const CURRENT: Self = if cfg!(target_os = "linux") {
@@ -268,6 +279,10 @@ impl FcntlOs {
         Self::FreeBsd
     } else if cfg!(target_os = "dragonfly") {
         Self::DragonFly
+    } else if cfg!(target_os = "netbsd") {
+        Self::NetBsd
+    } else if cfg!(target_os = "openbsd") {
+        Self::OpenBsd
     } else if cfg!(target_vendor = "apple") {
         Self::Apple
     } else {
@@ -911,6 +926,129 @@ pub(crate) mod dragonfly {
     };
 }
 
+/// NetBSD `fcntl(2)` command numbers and argument sizes from
+/// `sys/fcntl.h`, checked against `libc` on that target.
+pub(crate) mod netbsd {
+    /// `F_DUPFD`.
+    pub(crate) const F_DUPFD: i32 = 0;
+    /// `F_GETFD`.
+    pub(crate) const F_GETFD: i32 = 1;
+    /// `F_SETFD`.
+    pub(crate) const F_SETFD: i32 = 2;
+    /// `F_GETFL`.
+    pub(crate) const F_GETFL: i32 = 3;
+    /// `F_SETFL`.
+    pub(crate) const F_SETFL: i32 = 4;
+    /// `F_GETOWN`.
+    pub(crate) const F_GETOWN: i32 = 5;
+    /// `F_SETOWN`.
+    pub(crate) const F_SETOWN: i32 = 6;
+    /// `F_GETLK`.
+    pub(crate) const F_GETLK: i32 = 7;
+    /// `F_SETLK`.
+    pub(crate) const F_SETLK: i32 = 8;
+    /// `F_SETLKW`.
+    pub(crate) const F_SETLKW: i32 = 9;
+    /// `F_DUPFD_CLOEXEC`.
+    pub(crate) const F_DUPFD_CLOEXEC: i32 = 12;
+    /// `F_GETNOSIGPIPE`.
+    pub(crate) const F_GETNOSIGPIPE: i32 = 13;
+    /// `F_SETNOSIGPIPE`.
+    pub(crate) const F_SETNOSIGPIPE: i32 = 14;
+    /// `F_GETPATH`.
+    pub(crate) const F_GETPATH: i32 = 15;
+    /// `O_NONBLOCK`.
+    pub(crate) const O_NONBLOCK: usize = 0x4;
+    /// `O_APPEND`.
+    pub(crate) const O_APPEND: usize = 0x8;
+    /// `O_ASYNC`.
+    pub(crate) const O_ASYNC: usize = 0x40;
+    /// `O_DIRECT`.
+    pub(crate) const O_DIRECT: usize = 0x0008_0000;
+    /// Size of `struct flock`.
+    pub(crate) const FLOCK_SIZE: usize = 24;
+    /// `MAXPATHLEN` buffer required by `F_GETPATH`.
+    pub(crate) const MAXPATHLEN: usize = 1024;
+
+    #[cfg(target_os = "netbsd")]
+    const _: () = {
+        assert!(F_DUPFD == libc::F_DUPFD);
+        assert!(F_GETFD == libc::F_GETFD);
+        assert!(F_SETFD == libc::F_SETFD);
+        assert!(F_GETFL == libc::F_GETFL);
+        assert!(F_SETFL == libc::F_SETFL);
+        assert!(F_GETOWN == libc::F_GETOWN);
+        assert!(F_SETOWN == libc::F_SETOWN);
+        assert!(F_GETLK == libc::F_GETLK);
+        assert!(F_SETLK == libc::F_SETLK);
+        assert!(F_SETLKW == libc::F_SETLKW);
+        assert!(F_DUPFD_CLOEXEC == libc::F_DUPFD_CLOEXEC);
+        assert!(F_GETNOSIGPIPE == libc::F_GETNOSIGPIPE);
+        assert!(F_SETNOSIGPIPE == libc::F_SETNOSIGPIPE);
+        assert!(F_GETPATH == libc::F_GETPATH);
+        assert!(O_NONBLOCK == crate::num::usize_from(libc::O_NONBLOCK.cast_unsigned()));
+        assert!(O_APPEND == crate::num::usize_from(libc::O_APPEND.cast_unsigned()));
+        assert!(O_ASYNC == crate::num::usize_from(libc::O_ASYNC.cast_unsigned()));
+        assert!(O_DIRECT == crate::num::usize_from(libc::O_DIRECT.cast_unsigned()));
+        assert!(FLOCK_SIZE == size_of::<libc::flock>());
+        assert!(MAXPATHLEN == crate::num::usize_from(libc::PATH_MAX.cast_unsigned()));
+    };
+}
+
+/// OpenBSD `fcntl(2)` command numbers and argument sizes from
+/// `sys/fcntl.h`, checked against `libc` on that target.
+pub(crate) mod openbsd {
+    /// `F_DUPFD`.
+    pub(crate) const F_DUPFD: i32 = 0;
+    /// `F_GETFD`.
+    pub(crate) const F_GETFD: i32 = 1;
+    /// `F_SETFD`.
+    pub(crate) const F_SETFD: i32 = 2;
+    /// `F_GETFL`.
+    pub(crate) const F_GETFL: i32 = 3;
+    /// `F_SETFL`.
+    pub(crate) const F_SETFL: i32 = 4;
+    /// `F_GETOWN`.
+    pub(crate) const F_GETOWN: i32 = 5;
+    /// `F_SETOWN`.
+    pub(crate) const F_SETOWN: i32 = 6;
+    /// `F_GETLK`.
+    pub(crate) const F_GETLK: i32 = 7;
+    /// `F_SETLK`.
+    pub(crate) const F_SETLK: i32 = 8;
+    /// `F_SETLKW`.
+    pub(crate) const F_SETLKW: i32 = 9;
+    /// `F_DUPFD_CLOEXEC`.
+    pub(crate) const F_DUPFD_CLOEXEC: i32 = 10;
+    /// `O_NONBLOCK`.
+    pub(crate) const O_NONBLOCK: usize = 0x4;
+    /// `O_APPEND`.
+    pub(crate) const O_APPEND: usize = 0x8;
+    /// `O_ASYNC`.
+    pub(crate) const O_ASYNC: usize = 0x40;
+    /// Size of `struct flock`.
+    pub(crate) const FLOCK_SIZE: usize = 24;
+
+    #[cfg(target_os = "openbsd")]
+    const _: () = {
+        assert!(F_DUPFD == libc::F_DUPFD);
+        assert!(F_GETFD == libc::F_GETFD);
+        assert!(F_SETFD == libc::F_SETFD);
+        assert!(F_GETFL == libc::F_GETFL);
+        assert!(F_SETFL == libc::F_SETFL);
+        assert!(F_GETOWN == libc::F_GETOWN);
+        assert!(F_SETOWN == libc::F_SETOWN);
+        assert!(F_GETLK == libc::F_GETLK);
+        assert!(F_SETLK == libc::F_SETLK);
+        assert!(F_SETLKW == libc::F_SETLKW);
+        assert!(F_DUPFD_CLOEXEC == libc::F_DUPFD_CLOEXEC);
+        assert!(O_NONBLOCK == crate::num::usize_from(libc::O_NONBLOCK.cast_unsigned()));
+        assert!(O_APPEND == crate::num::usize_from(libc::O_APPEND.cast_unsigned()));
+        assert!(O_ASYNC == crate::num::usize_from(libc::O_ASYNC.cast_unsigned()));
+        assert!(FLOCK_SIZE == size_of::<libc::flock>());
+    };
+}
+
 /// Apple (`macOS` and siblings) `fcntl(2)` command numbers and argument sizes.
 pub(crate) mod apple {
     /// `F_DUPFD`.
@@ -1304,6 +1442,54 @@ pub(crate) const DRAGONFLY_COMMANDS: &[FcntlEntry] = &[
     allowed(dragonfly::F_GETPATH, FcntlArgShape::WritePtr(dragonfly::MAXPATHLEN), false),
 ];
 
+/// Closed NetBSD `fcntl(2)` command table. `F_CLOSEM` (closes descriptors
+/// the engine may own) and `F_MAXFD` are left out.
+pub(crate) const NETBSD_COMMANDS: &[FcntlEntry] = &[
+    guarded(netbsd::F_DUPFD, FcntlArgShape::Int, GuardRule::Always),
+    allowed(netbsd::F_GETFD, FcntlArgShape::Void, false),
+    guarded(netbsd::F_SETFD, FcntlArgShape::Int, GuardRule::Always),
+    allowed(netbsd::F_GETFL, FcntlArgShape::Void, false),
+    guarded(
+        netbsd::F_SETFL,
+        FcntlArgShape::Int,
+        GuardRule::SetFlags {
+            keep: netbsd::O_NONBLOCK,
+            forbid: netbsd::O_APPEND | netbsd::O_DIRECT | netbsd::O_ASYNC,
+        },
+    ),
+    allowed(netbsd::F_GETOWN, FcntlArgShape::Void, false),
+    guarded(netbsd::F_SETOWN, FcntlArgShape::Int, GuardRule::Always),
+    allowed(netbsd::F_GETLK, FcntlArgShape::ReadWritePtr(netbsd::FLOCK_SIZE), false),
+    allowed(netbsd::F_SETLK, FcntlArgShape::ReadPtr(netbsd::FLOCK_SIZE), false),
+    allowed(netbsd::F_SETLKW, FcntlArgShape::ReadPtr(netbsd::FLOCK_SIZE), true),
+    guarded(netbsd::F_DUPFD_CLOEXEC, FcntlArgShape::Int, GuardRule::Always),
+    allowed(netbsd::F_GETNOSIGPIPE, FcntlArgShape::Void, false),
+    guarded(netbsd::F_SETNOSIGPIPE, FcntlArgShape::Int, GuardRule::Always),
+    allowed(netbsd::F_GETPATH, FcntlArgShape::WritePtr(netbsd::MAXPATHLEN), false),
+];
+
+/// Closed OpenBSD `fcntl(2)` command table.
+pub(crate) const OPENBSD_COMMANDS: &[FcntlEntry] = &[
+    guarded(openbsd::F_DUPFD, FcntlArgShape::Int, GuardRule::Always),
+    allowed(openbsd::F_GETFD, FcntlArgShape::Void, false),
+    guarded(openbsd::F_SETFD, FcntlArgShape::Int, GuardRule::Always),
+    allowed(openbsd::F_GETFL, FcntlArgShape::Void, false),
+    guarded(
+        openbsd::F_SETFL,
+        FcntlArgShape::Int,
+        GuardRule::SetFlags {
+            keep: openbsd::O_NONBLOCK,
+            forbid: openbsd::O_APPEND | openbsd::O_ASYNC,
+        },
+    ),
+    allowed(openbsd::F_GETOWN, FcntlArgShape::Void, false),
+    guarded(openbsd::F_SETOWN, FcntlArgShape::Int, GuardRule::Always),
+    allowed(openbsd::F_GETLK, FcntlArgShape::ReadWritePtr(openbsd::FLOCK_SIZE), false),
+    allowed(openbsd::F_SETLK, FcntlArgShape::ReadPtr(openbsd::FLOCK_SIZE), false),
+    allowed(openbsd::F_SETLKW, FcntlArgShape::ReadPtr(openbsd::FLOCK_SIZE), true),
+    guarded(openbsd::F_DUPFD_CLOEXEC, FcntlArgShape::Int, GuardRule::Always),
+];
+
 /// Closed Apple (`macOS` and siblings) `fcntl(2)` command table.
 pub(crate) const APPLE_COMMANDS: &[FcntlEntry] = &[
     guarded(apple::F_DUPFD, FcntlArgShape::Int, GuardRule::Always),
@@ -1348,6 +1534,8 @@ pub(crate) const fn entries_for(os: FcntlOs) -> &'static [FcntlEntry] {
         FcntlOs::Linux => LINUX_COMMANDS,
         FcntlOs::FreeBsd => FREEBSD_COMMANDS,
         FcntlOs::DragonFly => DRAGONFLY_COMMANDS,
+        FcntlOs::NetBsd => NETBSD_COMMANDS,
+        FcntlOs::OpenBsd => OPENBSD_COMMANDS,
         FcntlOs::Apple => APPLE_COMMANDS,
         FcntlOs::Other => &[],
     }
@@ -1362,6 +1550,8 @@ pub(crate) const fn o_nonblock(os: FcntlOs) -> Option<usize> {
         FcntlOs::Linux => Some(linux::O_NONBLOCK),
         FcntlOs::FreeBsd => Some(freebsd::O_NONBLOCK),
         FcntlOs::DragonFly => Some(dragonfly::O_NONBLOCK),
+        FcntlOs::NetBsd => Some(netbsd::O_NONBLOCK),
+        FcntlOs::OpenBsd => Some(openbsd::O_NONBLOCK),
         FcntlOs::Apple => Some(apple::O_NONBLOCK),
         FcntlOs::Other => None,
     }
@@ -1377,6 +1567,8 @@ pub(crate) const fn setfl_forbidden(os: FcntlOs) -> Option<usize> {
         FcntlOs::Linux => Some(linux::O_APPEND | linux::O_DIRECT | linux::O_ASYNC),
         FcntlOs::FreeBsd => Some(freebsd::O_APPEND | freebsd::O_DIRECT | freebsd::O_ASYNC),
         FcntlOs::DragonFly => Some(dragonfly::O_APPEND | dragonfly::O_DIRECT | dragonfly::O_ASYNC),
+        FcntlOs::NetBsd => Some(netbsd::O_APPEND | netbsd::O_DIRECT | netbsd::O_ASYNC),
+        FcntlOs::OpenBsd => Some(openbsd::O_APPEND | openbsd::O_ASYNC),
         FcntlOs::Apple => Some(apple::O_APPEND | apple::O_ASYNC),
         FcntlOs::Other => None,
     }

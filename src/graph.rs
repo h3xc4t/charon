@@ -1305,6 +1305,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     /// exceed [`MAX_EDGES`], and with [`ErrorKind::InvalidInput`] for a
     /// [`LinkTimeout`](SyscallOp::LinkTimeout), which bounds the one
     /// operation before it in a chain and has none in a graph.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn add(
         &mut self,
         op: SyscallOp<'e, 'static, S>,
@@ -1313,6 +1317,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
         self.add_syscall(op, after)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     fn add_syscall<P: PortKind>(
         &mut self,
         op: SyscallOp<'e, 'static, S>,
@@ -1345,6 +1353,10 @@ impl<'g, 'e, S: KernelSource> OpBuilder<'g, 'e, S> {
     ///
     /// As for [`Self::add`]. Graph admission requires exactly one open and
     /// one read for this handoff.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn open_seekable(
         &mut self,
         dir: Option<DirectoryDescriptor<'e, 'static>>,

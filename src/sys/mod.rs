@@ -5,9 +5,9 @@
 //! engine keeps alive until the driver reports the operation's terminal
 //! [`Event`].
 //!
-//! An engine has at most one *primary* driver, which owns the thread's wait
-//! (io_uring or epoll on Linux, kqueue on macOS and FreeBSD, an I/O
-//! completion port on Windows), plus optionally the blocking pool. Pool
+//! The primary owns the engine thread's wait (io_uring or epoll on Linux,
+//! kqueue on macOS and FreeBSD, an I/O completion port on Windows). Other
+//! drivers attach a kernel wakeup to it or use a scoped wait bridge. Pool
 //! workers wake the primary through its [`Notifier`].
 #![allow(unsafe_code, reason = "raw views of in-flight memory for drivers")]
 
@@ -37,7 +37,7 @@ pub(crate) use crate::path::{RawMetadata, RawPath};
 
 #[cfg(any(windows, test, kani, loom))]
 pub(crate) mod console;
-#[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", bsd_dstaddr))]
 mod control;
 #[cfg(target_os = "linux")]
 pub(crate) mod epoll;
@@ -46,8 +46,12 @@ pub(crate) mod fcntl;
 mod handle_wire;
 #[cfg(windows)]
 pub(crate) mod iocp;
+#[cfg(windows)]
+pub(crate) mod ioring;
 #[cfg(kqueue)]
 pub(crate) mod kqueue;
+#[cfg(target_os = "linux")]
+pub(crate) mod libaio;
 #[cfg(any(windows, test))]
 pub(crate) mod lookup;
 #[cfg(any(target_os = "linux", test, kani))]
@@ -55,8 +59,13 @@ pub(crate) mod maps;
 #[cfg(any(target_os = "linux", kqueue, test, kani))]
 pub(crate) mod modes;
 pub(crate) mod pbuf;
+#[cfg(posix_aio)]
+pub(crate) mod posix_aio;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod resolve;
+#[cfg(windows)]
+pub(crate) mod rio;
+pub(crate) mod secondary;
 #[cfg(any(target_os = "linux", kqueue))]
 pub(crate) mod signal;
 #[cfg(unix)]
@@ -258,7 +267,7 @@ impl Transfer {
     expect(dead_code, reason = "no readiness driver on this target")
 )]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")),
+    not(any(target_os = "linux", target_os = "macos", bsd_dstaddr)),
     expect(
         clippy::large_enum_variant,
         reason = "Copy readiness attempt kept inline without per-op heap allocation (AGENTS.md §0)"
@@ -270,10 +279,10 @@ pub(crate) enum Attempt {
     /// Move bytes across multiple buffers (`readv`/`writev`).
     Vectored { direction: Direction, bufs: RawBufs, offset: Option<u64> },
     /// Send a UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
     SendMsg(SendMsg),
     /// Receive one UDP datagram without blocking.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
     RecvMsg(RecvMsg),
     /// Send owned descriptors over a Unix socket.
     #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
@@ -314,9 +323,9 @@ impl Attempt {
             Self::TlsRecv { .. } => Direction::Read,
             Self::Accept => Direction::Read,
             Self::Connect => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
             Self::SendMsg(_) => Direction::Write,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
             Self::RecvMsg(_) => Direction::Read,
         }
     }
@@ -325,13 +334,14 @@ impl Attempt {
 /// The bounded data and metadata for a datagram send.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal, windows)),
+    not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal, windows)),
     expect(dead_code, reason = "other drivers decline SendMsg")
 )]
 pub(crate) struct SendMsg {
     pub(crate) bufs: Option<RawBufs>,
     pub(crate) destination: Option<core::net::SocketAddr>,
     pub(crate) packet_info: Option<crate::net::SendPacketInfo>,
+    pub(crate) segmentation: crate::net::SendSegmentation,
 }
 
 /// The buffers and control selection for a datagram receive.
@@ -339,7 +349,7 @@ pub(crate) struct SendMsg {
 pub(crate) struct RecvMsg {
     pub(crate) bufs: RawBufs,
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)),
+        not(any(target_os = "linux", target_os = "macos", bsd_dstaddr, windows)),
         expect(dead_code, reason = "this target has no native receive-message route")
     )]
     pub(crate) control: crate::net::ReceiveControl,
@@ -370,6 +380,8 @@ pub(crate) struct RegisteredFile {
     /// Direction-specific kernel TLS state probed on Linux/FreeBSD at
     /// registration and updated by `Engine::enable_ktls`.
     pub(crate) tls: crate::graph::KernelTls,
+    /// Per-descriptor secondary backend registration and capability-loss mask.
+    pub(crate) secondary: secondary::RegistrationNamespace,
     /// Its part in a reuseport shard's published connection count.
     #[cfg(target_os = "linux")]
     pub(crate) load: Load,
@@ -519,6 +531,12 @@ pub(crate) enum Attachment {
     /// association outlives the registration.
     #[cfg(windows)]
     Associated,
+    /// Associated with this engine's completion port, which serves only
+    /// its `Connect` and `Shutdown`, and with this RIO request queue, which
+    /// serves its `Send` and `Recv`. The queue lives as long as the socket,
+    /// so the engine closes the socket rather than give it back.
+    #[cfg(windows)]
+    Rio(windows_sys::Win32::Networking::WinSock::RIO_RQ),
     /// At this index of the io_uring fixed-file table, which holds its own
     /// reference to the file. Never negative: it goes in the entry's `fd`.
     #[cfg(target_os = "linux")]
@@ -974,10 +992,6 @@ pub(crate) enum Request<'a> {
         mode: crate::op::Allocation,
     },
     Splice {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(target_os = "linux"),
@@ -995,20 +1009,12 @@ pub(crate) enum Request<'a> {
         len: u32,
     },
     Tee {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(dead_code, reason = "only Linux backends run it")
-        )]
         from: Target<'a>,
         to: Target<'a>,
         /// Read by every engine, as `Splice`'s.
         len: u32,
     },
     CopyFileRange {
-        #[cfg_attr(
-            not(any(target_os = "linux", target_os = "freebsd")),
-            expect(dead_code, reason = "only Linux and FreeBSD run it")
-        )]
         from: Target<'a>,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "freebsd")),
@@ -1143,13 +1149,13 @@ impl<'a> Request<'a> {
             }
             Self::Recv { target, buf } => (target, Attempt::Transfer(Transfer::Recv, buf)),
             Self::Send { target, buf } => (target, Attempt::Transfer(Transfer::Send, buf)),
-            #[cfg(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal))]
             Self::SendMsg { target, message } => (target, Attempt::SendMsg(message)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", darwin_msg_nosignal)))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, darwin_msg_nosignal)))]
             Self::SendMsg { .. } => return None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", bsd_dstaddr, target_os = "macos"))]
             Self::RecvMsg { target, message } => (target, Attempt::RecvMsg(message)),
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", bsd_dstaddr, target_os = "macos")))]
             Self::RecvMsg { .. } => return None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::TlsSend { target, buf, content_type } => {
@@ -1646,10 +1652,28 @@ impl<'env> Primary<'env> {
                 use std::os::fd::AsFd as _;
                 Self::open_linux(config, capacity, eventfd.as_fd(), pcb.modes())
             }
+            // A kernel AIO secondary alone also creates the kqueue.
+            #[cfg(kqueue)]
+            Notifier::Kqueue(_)
+                if !config.backends.intersects(
+                    crate::backend::BackendMask::DARWIN_KQUEUE
+                        | crate::backend::BackendMask::BSD_KQUEUE,
+                ) =>
+            {
+                Self::None
+            }
             #[cfg(kqueue)]
             Notifier::Kqueue(kq) => {
                 use std::os::fd::AsFd as _;
                 Self::Kqueue(kqueue::Driver::new(kq.as_fd(), capacity, config.quirks, pcb.modes()))
+            }
+            // An IoRing or RIO secondary alone also creates the port; both
+            // need the IOCP primary.
+            #[cfg(windows)]
+            Notifier::Port(_)
+                if !config.backends.contains(crate::backend::BackendMask::WIN_IOCP) =>
+            {
+                Self::None
             }
             #[cfg(windows)]
             Notifier::Port(port) => {
@@ -1692,6 +1716,32 @@ impl<'env> Primary<'env> {
             return Self::Epoll(driver);
         }
         Self::None
+    }
+
+    /// Registers epoll's readiness fd with io_uring before the first ring
+    /// entry. Its eventfd and timerfd participate in the same readiness poll.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configure_linux_wake(
+        &mut self,
+        config: &crate::engine::Config,
+        capacity: usize,
+        pcb: &'env ProcessControlBlock,
+    ) -> Option<epoll::Driver<'env>> {
+        let Self::Uring(ring) = self else {
+            return None;
+        };
+        let epoll = (|| {
+            if !config.backends.contains(crate::backend::BackendMask::LINUX_EPOLL) {
+                return None;
+            }
+            let capacity = capacity.min(crate::num::usize_from(ring.capacity()));
+            let driver =
+                epoll::Driver::new_secondary(ring.eventfd(), capacity, pcb.modes()).ok()?;
+            ring.watch_epoll(driver.readiness_fd().ok()?);
+            Some(driver)
+        })();
+        ring.arm_wake();
+        epoll
     }
 
     /// Operations whose result has arrived but whose memory the kernel

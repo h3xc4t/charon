@@ -45,6 +45,7 @@ fn zero_copy_message_returns_segments_after_the_release_notification() {
                 bufs: [filled(b"st"), filled(b"yx")].into_iter().collect(),
                 destination: Some(destination),
                 packet_info: Some(SendPacketInfo { source: ip, interface: None }),
+                segmentation: crate::net::SendSegmentation::Socket,
             };
             if !engine.supports(SyscallOpKind::SendMsgZeroCopy) {
                 let rejected = engine.submit(op).expect_err("no zero-copy opcode");
@@ -90,6 +91,7 @@ fn a_ring_link_cannot_bypass_zero_copy_message_release() {
                     bufs: [filled(b"untouched")].into_iter().collect(),
                     destination: Some(destination),
                     packet_info: None,
+                    segmentation: crate::net::SendSegmentation::Socket,
                 },
                 SyscallOp::Timeout { duration: Duration::ZERO },
             ])

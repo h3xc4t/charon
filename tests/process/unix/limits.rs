@@ -103,6 +103,13 @@ pub(super) fn run_kqueue() {
         println!(
             "limits: writes at the file-size limit with both signal dispositions on {name} ... ok"
         );
+        // DragonFly 6.4.2 does not apply a lowered `RLIMIT_NOFILE` to `dup`
+        // or `open` in the running process (native probe), so these tests
+        // cannot reach the limit there.
+        if cfg!(target_os = "dragonfly") {
+            println!("limits: descriptor exhaustion on {name} ... skipped (no lowered limit)");
+            continue;
+        }
         descriptors(name, backends);
         failed_setups(name, backends);
         println!("limits: descriptor exhaustion and socket setup cleanup on {name} ... ok");
@@ -250,8 +257,11 @@ pub(super) fn write_at_limit(
         .expect("submit crossing write");
     let done = engine.wait().expect("wait").expect("in flight");
     let Done::Write(buf) = done.done else { panic!("{name}: write buffer back") };
-    let buf = if cfg!(target_os = "freebsd") && limited(done.outcome) {
-        // FreeBSD ZFS may refuse the entire write that crosses the limit.
+    let buf = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))
+        && limited(done.outcome)
+    {
+        // FreeBSD ZFS may, and NetBSD FFS and DragonFly HAMMER2 do, refuse the entire write
+        // that crosses the limit.
         assert_eq!(target.metadata().expect("meta").len(), 0, "{name} crossing write len");
         let mut buf = buf.reset();
         buf.fill_from(b"abcd");

@@ -8,8 +8,8 @@ the library is still imported as `charon`.
 
 | Workflow | Trigger | Does |
 |---|---|---|
-| `ci.yml` | push to `main` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles, docs, nightly doctests, Miri, loom; plus the MSRV, `cargo deny` and a publish dry run |
-| `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; requires a successful main CI run for the tagged commit; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
+| `ci.yml` | manual dispatch: `gh workflow run ci.yml --ref <branch>` | The AGENTS.md "Commands" list: fmt, clippy, `check-targets`, tests in both profiles, docs, nightly doctests, Miri, loom; plus the MSRV, `cargo deny` and a publish dry run |
+| `release.yml` | a tag `vX.Y.Z` or `vX.Y.Z-pre` | Checks that the tag matches `Cargo.toml`, is on `main` and has a changelog section; requires a successful CI run on `main` for the tagged commit; packages the crate; creates a GitHub Release with the changelog notes and the `.crate` (pre-release when the version has a `-`) |
 | `publish.yml` | by hand, with a tag | Checks that the GitHub Release exists, dry-runs, then uploads to crates.io through trusted publishing |
 
 One check stays off hosted runners and runs on development machines
@@ -28,9 +28,9 @@ None of this is in the repository; set it in the web interfaces.
    Add yourself as a required reviewer and limit deployments to tags
    (`v*`). `publish.yml` runs in it.
 2. **Branch protection** for `main`: require pull requests where supported.
-   Main-only CI starts after merge. Review local test evidence on the PR
-   before merging. Any branch rule that requires this workflow on the PR
-   head must be updated before adopting main-only CI.
+   CI runs only when dispatched. Review local test evidence, or a run
+   dispatched on the PR branch, before merging. A branch rule must not
+   require this workflow, which never starts by itself.
 3. **Tag protection** (Settings → Rules → Rulesets): only maintainers may
    create `v*` tags.
 4. **First publish, by hand.** crates.io's trusted publishing works only
@@ -58,8 +58,8 @@ None of this is in the repository; set it in the web interfaces.
    `[Unreleased]` section to `## [X.Y.Z] - YYYY-MM-DD` (add a new empty
    `[Unreleased]` above it). Raising `rust-version` gets its own changelog
    line.
-2. Run the AGENTS.md command list locally, merge the pull request, and wait
-   for CI on `main`.
+2. Run the AGENTS.md command list locally, merge the pull request, then dispatch
+   CI on `main` (`gh workflow run ci.yml --ref main`) and wait for it.
 3. Tag the merge commit and push the tag:
 
    ```sh

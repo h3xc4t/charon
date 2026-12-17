@@ -80,17 +80,17 @@ fn supported_kinds_follow_the_kqueue_configuration() {
                         && cfg!(any(not(target_vendor = "apple"), darwin_msg_nosignal)))
                     || (readiness
                         && kind == K::SendMsg
-                        && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
+                        && cfg!(any(bsd_dstaddr, darwin_msg_nosignal)))
                     || (readiness
                         && kind == K::RecvMsg
-                        && cfg!(any(target_os = "freebsd", target_os = "macos")))
+                        && cfg!(any(bsd_dstaddr, target_os = "macos")))
                     || (readiness
                         && kind == K::SendHandles
                         && cfg!(any(target_os = "freebsd", darwin_msg_nosignal)))
                     || (readiness && kind == K::RecvHandles && cfg!(target_os = "freebsd"))
                     || (readiness
                         && kind == K::SignalWait
-                        && (!cfg!(target_vendor = "apple")
+                        && (!cfg!(any(target_vendor = "apple", target_os = "openbsd"))
                             || quirks.contains(Quirks::SIGNAL_WAIT_MAY_BLOCK)))
                     || (readiness
                         && kind == K::WatchVnode
@@ -302,11 +302,17 @@ fn kqueue_file_mapping_round_trip() {
                 })
                 .expect("write through mapping");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(3));
-            assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
-            assert_eq!(&bytes, b"new");
+            // OpenBSD has no unified buffer cache: `pread` sees bytes written
+            // through a shared mapping only once it is unmapped.
+            if !cfg!(target_os = "openbsd") {
+                assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
+                assert_eq!(&bytes, b"new");
+            }
 
             let _ticket = engine.submit(unmap.op).expect("unmap");
             assert_eq!(only(engine).outcome, TerminalOutcome::Completed(0));
+            assert_eq!(rustix::io::pread(&file, &mut bytes, GRANULE).expect("read file"), 3);
+            assert_eq!(&bytes, b"new");
             assert!(reservation.take(0).is_none());
             assert!(reservation.take(1).is_none());
         })

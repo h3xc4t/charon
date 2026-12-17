@@ -107,7 +107,10 @@ fn sent_by_another_process(name: &str, engine: &mut Engine<'_, Heap>) {
     assert_eq!(info.signal, Signal::Terminate.into());
     #[cfg(target_os = "macos")]
     assert!(info.origin.is_none());
-    #[cfg(not(target_vendor = "apple"))]
+    // DragonFly records no sender for `kill(2)`.
+    #[cfg(target_os = "dragonfly")]
+    assert!(info.origin.is_none(), "{name}: no sender for {sender}");
+    #[cfg(not(any(target_vendor = "apple", target_os = "dragonfly")))]
     {
         let origin = info.origin.expect("backend reports the sender");
         #[cfg(target_os = "linux")]

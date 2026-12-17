@@ -120,6 +120,10 @@ impl<'e, 'env, S: KernelSource> Driver<'e, 'env, S> {
     /// # Errors
     ///
     /// As for [`Engine::submit`]: the operation comes back untouched.
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the operation intact without allocating on rejection; crosses 128 bytes on Windows and with crypto"
+    )]
     pub fn submit<'fd>(
         &self,
         op: SyscallOp<'env, 'fd, S>,

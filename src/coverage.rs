@@ -255,6 +255,9 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::RecvHandles,
             K::SignalWait,
         ])),
+        (Backend::LinuxLibaio, Os::Linux) => {
+            KindSet::of(&[K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        }
         // FreeBSD supplies the datagram and vnode routes.
         // The driver gates them on other BSD targets.
         (Backend::BsdKqueue, Os::Bsd) => READINESS.union(KindSet::of(&[
@@ -266,6 +269,26 @@ pub(crate) const fn lowered(backend: Backend, os: Os) -> KindSet {
             K::SignalWait,
             K::WatchVnode,
         ])),
+        // FreeBSD and macOS 26 and later: positioned transfers and `fsync`
+        // on registered regular files. Other BSD and Apple builds have no
+        // driver, and older macOS fails its probe.
+        (Backend::BsdKernelAio, Os::Bsd) | (Backend::DarwinPosixAio, Os::Apple) => KindSet::of(&[
+            K::Read,
+            K::Write,
+            K::ReadDirect,
+            K::WriteDirect,
+            K::FsSync,
+            K::AsyncCancel,
+        ]),
+        // Positioned transfers on overlapped disk files registered without
+        // completion-port association. A flush blocks inside `SubmitIoRing`,
+        // so `FsSync` stays with the pool.
+        (Backend::WinIoRing, Os::Windows) => {
+            KindSet::of(&[K::Read, K::Write, K::ReadDirect, K::WriteDirect, K::AsyncCancel])
+        }
+        // `Send` and `Recv` from registered slabs on TCP sockets registered
+        // with `register_for_rio`, which refuse ordinary transfers.
+        (Backend::WinRio, Os::Windows) => KindSet::of(&[K::Send, K::Recv]),
         (Backend::DarwinKqueue, Os::Apple) => READINESS.union(KindSet::of(&[
             K::Send,
             K::SendMsg,
@@ -380,9 +403,14 @@ const READINESS: KindSet = KindSet::of(&[
 pub const DRIVERS: BackendMask = BackendMask::INLINE
     .union(BackendMask::LINUX_IO_URING)
     .union(BackendMask::LINUX_EPOLL)
+    .union(BackendMask::LINUX_LIBAIO)
     .union(BackendMask::WIN_IOCP)
+    .union(BackendMask::WIN_IORING)
+    .union(BackendMask::WIN_RIO)
     .union(BackendMask::DARWIN_KQUEUE)
+    .union(BackendMask::DARWIN_POSIX_AIO)
     .union(BackendMask::BSD_KQUEUE)
+    .union(BackendMask::BSD_KERNEL_AIO)
     .union(BackendMask::CPU_BOUND)
     .union(BackendMask::BLOCKING_POOL);
 

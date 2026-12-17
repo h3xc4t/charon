@@ -246,6 +246,18 @@ impl<T> BySlot<T> {
         }
     }
 
+    /// The mutable state stored for exactly this cookie.
+    #[cfg_attr(
+        not(any(target_os = "linux", posix_aio, windows, test)),
+        expect(dead_code, reason = "only kernel AIO drivers mutate a pending slot by cookie")
+    )]
+    pub(crate) fn get_mut(&mut self, cookie: CompletionCookie) -> Option<&mut T> {
+        match self.entries.get_mut(Self::slot(cookie)) {
+            Some(Some((stored, value))) if *stored == cookie => Some(value),
+            Some(Some(_) | None) | None => None,
+        }
+    }
+
     /// Takes the state stored for exactly this cookie.
     pub(crate) fn remove(&mut self, cookie: CompletionCookie) -> Option<T> {
         let entry = self.entries.get_mut(Self::slot(cookie))?;
@@ -253,6 +265,20 @@ impl<T> BySlot<T> {
             return entry.take().map(|(_, value)| value);
         }
         None
+    }
+
+    /// Retains every slot at its current address if the kernel may still
+    /// reference one of its values.
+    #[cfg_attr(
+        not(any(target_os = "linux", posix_aio, windows)),
+        expect(
+            dead_code,
+            reason = "only kernel AIO, IoRing and RIO drivers need to leak active slots"
+        )
+    )]
+    pub(crate) fn leak(&mut self) {
+        let entries = core::mem::replace(&mut self.entries, Vec::new().into_boxed_slice());
+        let _entries = ManuallyDrop::new(entries);
     }
 
     /// The state in slot `index`, whatever its cookie. For kernel events

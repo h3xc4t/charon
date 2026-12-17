@@ -28,7 +28,7 @@ flat_enum! {
         LinuxIoUring,
         /// Linux `epoll`: readiness for sockets, pipes and the special fds.
         LinuxEpoll,
-        /// Linux native AIO (`io_submit`): `O_DIRECT` block I/O only.
+        /// Linux native AIO (`io_submit`): registered regular `O_DIRECT` files.
         LinuxLibaio,
         /// Windows `IoRing` (Windows 11 / Server 2022): batched storage I/O.
         WinIoRing,
@@ -44,11 +44,13 @@ flat_enum! {
         DarwinKqueue,
         /// Darwin Grand Central Dispatch I/O channels.
         DarwinDispatchIo,
-        /// Darwin kernel POSIX AIO.
+        /// Darwin kernel POSIX AIO with `EVFILT_AIO` completions (macOS 26
+        /// and later): registered regular files.
         DarwinPosixAio,
-        /// BSD `kqueue`, including `EVFILT_AIO` on FreeBSD.
+        /// BSD `kqueue`.
         BsdKqueue,
-        /// FreeBSD kernel AIO (`vfs.aio`).
+        /// FreeBSD kernel AIO (`aio_read`, `aio_write`, `aio_fsync`) with
+        /// `EVFILT_AIO` completions: registered regular files.
         BsdKernelAio,
         /// Solaris / illumos event ports.
         SolarisEventPorts,
@@ -172,13 +174,17 @@ impl BackendMask {
     /// them actually works in this process is decided by its runtime probe.
     pub const IMPLEMENTED: Self = {
         let primary = if cfg!(target_os = "linux") {
-            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL)
+            Self::LINUX_IO_URING.union(Self::LINUX_EPOLL).union(Self::LINUX_LIBAIO)
+        } else if cfg!(target_os = "macos") {
+            Self::DARWIN_KQUEUE.union(Self::DARWIN_POSIX_AIO)
         } else if cfg!(target_vendor = "apple") {
             Self::DARWIN_KQUEUE
+        } else if cfg!(target_os = "freebsd") {
+            Self::BSD_KQUEUE.union(Self::BSD_KERNEL_AIO)
         } else if cfg!(kqueue) {
             Self::BSD_KQUEUE
         } else if cfg!(windows) {
-            Self::WIN_IOCP
+            Self::WIN_IOCP.union(Self::WIN_IORING).union(Self::WIN_RIO)
         } else {
             Self::empty()
         };
@@ -186,11 +192,12 @@ impl BackendMask {
         primary.union(Self::INLINE).union(cpu).union(Self::BLOCKING_POOL)
     };
 
-    /// Backends that run beside the primary: `Inline`, `CpuBound` and the
+    /// Backends outside the kernel wait groups: `Inline`, `CpuBound` and the
     /// blocking pool. None owns the engine's wait.
     pub const AUXILIARY: Self = Self::INLINE.union(Self::CPU_BOUND).union(Self::BLOCKING_POOL);
 
-    /// Backends that own the engine's wait: at most one of them is active.
+    /// Kernel backend candidates. The engine selects one wait target and
+    /// can route work to multiple active candidates.
     pub const PRIMARY: Self = Self::all().difference(Self::AUXILIARY);
 }
 
@@ -239,11 +246,11 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         K::Readv | K::Writev => URING_OR_POOL.union(B::ALL_READINESS),
         K::ReadvFixed | K::WritevFixed => URING_OR_POOL,
         // libaio only works for O_DIRECT, so it appears only here.
-        K::ReadDirect | K::WriteDirect | K::ReadvDirect | K::WritevDirect => {
-            B::FILE_DATA.union(B::LINUX_LIBAIO)
-        }
+        K::ReadDirect | K::WriteDirect => B::FILE_DATA.union(B::LINUX_LIBAIO),
+        K::ReadvDirect | K::WritevDirect => B::FILE_DATA,
+        // An IoRing flush finishes inside `SubmitIoRing`, blocking the
+        // submitting thread, so IoRing has no usable route.
         K::FsSync => B::LINUX_IO_URING
-            .union(B::WIN_IORING)
             .union(B::WIN_IOCP)
             .union(B::DARWIN_POSIX_AIO)
             .union(B::BSD_KERNEL_AIO)
@@ -324,7 +331,7 @@ pub const fn capable(kind: SyscallOpKind) -> BackendMask {
         // Timers, signals and synchronisation.
         K::Timeout => B::INLINE // zero duration only
             .union(B::LINUX_IO_URING) // IORING_OP_TIMEOUT, no fd
-            .union(B::LINUX_EPOLL) // timer queue driving the wait timeout, no fd
+            .union(B::LINUX_EPOLL) // timer queue with wait timeout or timerfd
             .union(B::WIN_IOCP) // timer queue driving the wait timeout
             .union(B::DARWIN_KQUEUE) // EVFILT_TIMER
             .union(B::BSD_KQUEUE) // EVFILT_TIMER

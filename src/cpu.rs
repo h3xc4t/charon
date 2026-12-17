@@ -30,7 +30,7 @@ pub(crate) const INLINE_COPY_MAX: u32 = 4 * 1024;
 /// Largest AEAD / TLS record payload (bytes) run `Inline` during `submit`;
 /// larger ones go to `CpuBound` (`rayon` feature) or `BlockingPool`. Measured
 /// on Linux `x86_64` release builds (`measure_crypto_dispatch_thresholds` in
-/// `docs/roadmap/crypto-and-ktls.md`): up to 4 KiB stays inline (~3.5 us/op
+/// `docs/architecture.md`): up to 4 KiB stays inline (~3.5 us/op
 /// or less), while 8 KiB+ crosses over in favor of worker offload.
 #[cfg(feature = "crypto")]
 pub(crate) const INLINE_AEAD_MAX: u32 = 4 * 1024;
@@ -429,8 +429,9 @@ impl CpuCrypto {
 }
 
 /// # Safety
-/// `src` is valid for CPU reads of `src.len` bytes, `dst` is exclusively
-/// writable for `dst.len` bytes, and the two ranges are disjoint.
+/// `src` is valid for CPU reads of `src.len` initialised bytes, `dst` is
+/// exclusively writable for `dst.len` (possibly uninitialised) bytes, and the
+/// two ranges are disjoint.
 #[cfg(feature = "crypto")]
 unsafe fn run_aead_seal(
     key: &crate::crypto::AeadKey,
@@ -439,17 +440,24 @@ unsafe fn run_aead_seal(
     src: RawBuf,
     dst: RawBuf,
 ) -> Result<u32, Error> {
-    // SAFETY: caller guarantees `src` is readable for `src.len` bytes.
+    // SAFETY: caller guarantees `src` is readable and initialised for `src.len` bytes.
     let pt = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
-    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.ptr.as_ptr(), usize_from(dst.len)) };
-    let written = crate::crypto::aead_seal(key, nonce, aad, pt, out)?;
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len`
+    // bytes; `MaybeUninit<u8>` requires no prior initialisation.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::aead_seal_uninit(key, nonce, aad, pt, out)?;
     u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
 /// # Safety
-/// `src` is valid for CPU reads of `src.len` bytes, `dst` is exclusively
-/// writable for `dst.len` bytes, and the two ranges are disjoint.
+/// `src` is valid for CPU reads of `src.len` initialised bytes, `dst` is
+/// exclusively writable for `dst.len` (possibly uninitialised) bytes, and the
+/// two ranges are disjoint.
 #[cfg(feature = "crypto")]
 unsafe fn run_aead_open(
     key: &crate::crypto::AeadKey,
@@ -458,26 +466,33 @@ unsafe fn run_aead_open(
     src: RawBuf,
     dst: RawBuf,
 ) -> Result<u32, Error> {
-    // SAFETY: caller guarantees `src` is readable for `src.len` bytes.
+    // SAFETY: caller guarantees `src` is readable and initialised for `src.len` bytes.
     let ct = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
-    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.ptr.as_ptr(), usize_from(dst.len)) };
-    let written = crate::crypto::aead_open(key, nonce, aad, ct, out)?;
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len`
+    // bytes; `MaybeUninit<u8>` requires no prior initialisation.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let written = crate::crypto::aead_open_uninit(key, nonce, aad, ct, out)?;
     u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
 /// # Safety
-/// `buf` is valid for CPU reads of `buf.len` bytes.
+/// `buf` is valid for CPU reads of `buf.len` initialised bytes.
 #[cfg(feature = "crypto")]
 unsafe fn run_hash(algorithm: crate::crypto::HashAlgorithm, buf: RawBuf) -> crate::crypto::Digest {
-    // SAFETY: caller guarantees `buf` is readable for `buf.len` bytes.
+    // SAFETY: caller guarantees `buf` is readable and initialised for `buf.len` bytes.
     let data = unsafe { core::slice::from_raw_parts(buf.ptr.as_ptr(), usize_from(buf.len)) };
     crate::crypto::hash(algorithm, data)
 }
 
 /// # Safety
-/// `src` is valid for CPU reads of `src.len` bytes, `dst` is exclusively
-/// writable for `dst.len` bytes, and the two ranges are disjoint.
+/// `src` is valid for CPU reads of `src.len` initialised bytes, `dst` is
+/// exclusively writable for `dst.len` (possibly uninitialised) bytes, and the
+/// two ranges are disjoint.
 #[cfg(feature = "crypto")]
 unsafe fn run_tls_seal(
     cipher: &crate::crypto::TlsRecordCipher,
@@ -485,29 +500,72 @@ unsafe fn run_tls_seal(
     src: RawBuf,
     dst: RawBuf,
 ) -> Result<u32, Error> {
-    // SAFETY: caller guarantees `src` is readable for `src.len` bytes.
-    let pt = unsafe { core::slice::from_raw_parts(src.ptr.as_ptr(), usize_from(src.len)) };
-    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.ptr.as_ptr(), usize_from(dst.len)) };
-    let written = cipher.seal_record(content_type, pt, out)?;
+    use core::mem::MaybeUninit;
+
+    let pt_len = usize_from(src.len);
+    let wire_len = crate::crypto::tls13_wire_len(pt_len)?;
+    (usize_from(dst.len) >= wire_len).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let inner_len = pt_len.checked_add(1).ok_or(Error::new(ErrorKind::InvalidInput))?;
+    let base = dst.ptr.as_ptr();
+    // SAFETY: `TLS_HEADER_LEN <= wire_len <= dst.len`, so `base + TLS_HEADER_LEN`
+    // stays within `dst`.
+    let body_ptr = unsafe { base.add(crate::crypto::TLS_HEADER_LEN) };
+    // SAFETY: `src` and `dst` are disjoint; `pt_len` bytes are readable at `src`
+    // and exclusively writable at `body_ptr`.
+    unsafe { core::ptr::copy_nonoverlapping(src.ptr.as_ptr(), body_ptr, pt_len) };
+    // SAFETY: `pt_len < inner_len`, so `body_ptr + pt_len` lies inside `dst`.
+    let type_ptr = unsafe { body_ptr.add(pt_len) };
+    // SAFETY: `type_ptr` is uniquely writable inside `dst`.
+    unsafe { type_ptr.write(content_type.as_byte()) };
+    // SAFETY: `TLS_HEADER_LEN + inner_len <= wire_len <= dst.len`, so
+    // `body_ptr + inner_len` lies within `dst`.
+    let tag_ptr = unsafe { body_ptr.add(inner_len) };
+    // SAFETY: `base..body_ptr` is uniquely writable as `MaybeUninit<u8>` and
+    // disjoint from `ct_in_place` and `tag_dst`.
+    let hdr_dst = unsafe {
+        core::slice::from_raw_parts_mut(
+            base.cast::<MaybeUninit<u8>>(),
+            crate::crypto::TLS_HEADER_LEN,
+        )
+    };
+    // SAFETY: `body_ptr..tag_ptr` (`inner_len` bytes) was just initialised above
+    // (`pt` + `content_type`) and is disjoint from `hdr_dst` and `tag_dst`.
+    let ct_in_place = unsafe { core::slice::from_raw_parts_mut(body_ptr, inner_len) };
+    // SAFETY: `tag_ptr..base+wire_len` (`AEAD_TAG_LEN` bytes) is uniquely
+    // writable as `MaybeUninit<u8>` and disjoint from `hdr_dst` and `ct_in_place`.
+    let tag_dst = unsafe {
+        core::slice::from_raw_parts_mut(
+            tag_ptr.cast::<MaybeUninit<u8>>(),
+            crate::crypto::AEAD_TAG_LEN,
+        )
+    };
+    let written = cipher.seal_record_parts(pt_len, hdr_dst, ct_in_place, tag_dst)?;
     u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))
 }
 
 /// # Safety
-/// `wire` is an exclusively writable private handoff buffer of `wire.len`
-/// bytes, `dst` is exclusively writable for `dst.len` bytes, and they are disjoint.
+/// `wire` is an exclusively writable, initialised private handoff buffer of
+/// `wire.len` bytes, `dst` is exclusively writable for `dst.len` (possibly
+/// uninitialised) bytes, and they are disjoint.
 #[cfg(feature = "crypto")]
 unsafe fn run_tls_open(
     cipher: &crate::crypto::TlsRecordCipher,
     wire: RawBuf,
     dst: RawBuf,
 ) -> Result<(u32, crate::net::TlsContentType), Error> {
-    // SAFETY: caller guarantees `wire` is exclusively writable for `wire.len` bytes.
+    // SAFETY: caller guarantees `wire` is exclusively writable and initialised
+    // for `wire.len` bytes (filled by the preceding receive).
     let scratch =
         unsafe { core::slice::from_raw_parts_mut(wire.ptr.as_ptr(), usize_from(wire.len)) };
-    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len` bytes.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.ptr.as_ptr(), usize_from(dst.len)) };
-    let (written, content_type) = cipher.open_record_from_scratch(scratch, out)?;
+    // SAFETY: caller guarantees `dst` is exclusively writable for `dst.len`
+    // bytes; `MaybeUninit<u8>` requires no prior initialisation.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            dst.ptr.as_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            usize_from(dst.len),
+        )
+    };
+    let (written, content_type) = cipher.open_record_from_scratch_uninit(scratch, out)?;
     let len = u32::try_from(written).map_err(|_| Error::new(ErrorKind::InvalidInput))?;
     Ok((len, content_type))
 }
