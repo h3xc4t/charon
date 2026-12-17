@@ -638,6 +638,7 @@ impl Ring {
 const CANCEL: u8 = 0;
 const WAKE: u8 = 1;
 const PADDING: u8 = 2;
+const INOTIFY: u8 = 3;
 
 /// Most buffers the kernel lets one ring register (`IORING_MAX_REG_BUFFERS`).
 const MAX_BUFFERS: u32 = 1 << 14;
@@ -681,6 +682,10 @@ pub(crate) struct Driver<'env> {
     wake_epoll: Option<OwnedFd>,
     /// Whether the eventfd poll is pending in the kernel.
     wake_armed: bool,
+    inotify: Option<super::inotify::Inotify>,
+    inotify_armed: bool,
+    capacity: usize,
+    ready: VecDeque<Event>,
     /// One timeout per engine slot. The kernel reads it while preparing
     /// the entry, which for a staged entry happens at a later kernel entry,
     /// so it cannot live on the stack. Only shared references are taken;
@@ -734,7 +739,7 @@ pub(crate) struct Driver<'env> {
     #[cfg(test)]
     pub(crate) held_back: u32,
     #[cfg(test)]
-    pub(crate) declined: Option<SyscallOpKind>,
+    pub(crate) declined: coverage::KindSet,
     /// Signal waits submitted again after `EAGAIN`.
     #[cfg(test)]
     pub(crate) retried: u32,
@@ -775,6 +780,10 @@ impl<'env> Driver<'env> {
             eventfd,
             wake_epoll: None,
             wake_armed: false,
+            inotify: None,
+            inotify_armed: false,
+            capacity: usize_from(capacity),
+            ready: VecDeque::new(),
             timespecs: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             open_hows: (0..capacity).map(|_| UnsafeCell::default()).collect(),
             addresses: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
@@ -803,7 +812,7 @@ impl<'env> Driver<'env> {
             #[cfg(test)]
             held_back: 0,
             #[cfg(test)]
-            declined: None,
+            declined: coverage::KindSet::EMPTY,
             #[cfg(test)]
             retried: 0,
             #[cfg(test)]
@@ -885,6 +894,28 @@ impl<'env> Driver<'env> {
         self.wake_armed = unsafe { self.ring.push(sqe) }.is_ok();
     }
 
+    fn arm_inotify(&mut self) {
+        if self.inotify_armed {
+            return;
+        }
+        let Some(ref inotify) = self.inotify else {
+            return;
+        };
+        if inotify.is_empty() {
+            return;
+        }
+        let mut sqe = io_uring_sqe {
+            opcode: IoringOp::PollAdd,
+            fd: inotify.fd().as_raw_fd(),
+            ..Default::default()
+        };
+        sqe.op_flags.poll32_events = POLLIN;
+        sqe.user_data =
+            io_uring_user_data::from_u64(CompletionCookie::internal(INOTIFY).raw_value());
+        // SAFETY: the SQE contains no pointers.
+        self.inotify_armed = unsafe { self.ring.push(sqe) }.is_ok();
+    }
+
     /// Empties the eventfd so the next poll waits for a new wakeup.
     fn drain_wake(&self) {
         let mut count = [0_u8; 8];
@@ -912,7 +943,7 @@ impl<'env> Driver<'env> {
     )]
     fn prepare(&self, cookie: CompletionCookie, request: &Request<'_>) -> Result<Prepared, Start> {
         #[cfg(test)]
-        (self.declined != Some(request.kind())).ok_or(Start::Declined)?;
+        (!self.declined.contains(request.kind())).ok_or(Start::Declined)?;
         self.supports(request.kind()).ok_or(Start::Declined)?;
         let mut sqe = io_uring_sqe::default();
         let mut dirs: Dirs = [None, None];
@@ -1833,6 +1864,24 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn start(&mut self, cookie: CompletionCookie, request: &Request<'_>) -> Start {
+        #[cfg(test)]
+        if self.declined.contains(request.kind()) {
+            return Start::Declined;
+        }
+        if let Request::WatchVnode { target, events } = *request {
+            let inotify = match self.inotify {
+                Some(ref mut inotify) => inotify,
+                None => match super::inotify::Inotify::new(self.capacity) {
+                    Ok(created) => self.inotify.insert(created),
+                    Err(err) => return Start::Rejected(err),
+                },
+            };
+            let result = inotify.start(cookie, target, events);
+            if matches!(result, Start::Accepted) {
+                self.arm_inotify();
+            }
+            return result;
+        }
         let prepared = match self.prepare(cookie, request) {
             Ok(prepared) => prepared,
             Err(start) => return start,
@@ -1865,6 +1914,10 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn cancel(&mut self, cookie: CompletionCookie) {
+        if let Some(event) = self.inotify.as_mut().and_then(|i| i.cancel(cookie)) {
+            self.ready.push_back(event);
+            return;
+        }
         // A signal wait that ended with `EAGAIN` before the cancel request
         // arrives must not be submitted again.
         if let Some(mut read) = self.waits.remove(cookie) {
@@ -1883,10 +1936,12 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn poll(&mut self, out: &mut VecDeque<Event>, wait: Wait) -> Result<(), Error> {
+        out.extend(self.ready.drain(..));
         self.arm_wake();
+        self.arm_inotify();
         // Staged entries go to the kernel with this entry at the latest.
         let pending = self.ring.pending();
-        if wait == Wait::Yes && self.ring.is_cq_empty() {
+        if wait == Wait::Yes && out.is_empty() && self.ring.is_cq_empty() {
             self.ring.enter(pending, 1)?;
         } else if pending > 0 || self.ring.cq_overflowed() {
             // Completions the kernel had to hold back are only moved into
@@ -1921,9 +1976,11 @@ impl Driver<'_> {
         if !self.ring.ext_arg {
             return self.poll(out, Wait::Yes);
         }
+        out.extend(self.ready.drain(..));
         self.arm_wake();
+        self.arm_inotify();
         let pending = self.ring.pending();
-        if self.ring.is_cq_empty() {
+        if out.is_empty() && self.ring.is_cq_empty() {
             self.ring.enter_for(pending, timeout)?;
         } else if pending > 0 || self.ring.cq_overflowed() {
             self.ring.enter(pending, 0)?;
@@ -1950,6 +2007,12 @@ impl Driver<'_> {
         let cookie = CompletionCookie::new_with_raw_value(user_data);
         if !cookie.is_internal() {
             out.extend(self.terminal(cookie, res, flags));
+        } else if cookie.kind_index() == INOTIFY {
+            self.inotify_armed = false;
+            if let Some(inotify) = &mut self.inotify {
+                inotify.drain(out);
+            }
+            self.arm_inotify();
         } else if cookie.kind_index() == WAKE {
             self.wake_armed = false;
             self.drain_wake();
@@ -2226,11 +2289,11 @@ const fn opcode(kind: SyscallOpKind) -> Option<IoringOp> {
         K::LinkTimeout => Some(IoringOp::LinkTimeout),
         K::MemAdvise => Some(IoringOp::Madvise),
         K::AsyncCancel => Some(IoringOp::AsyncCancel),
+        K::WatchVnode => Some(IoringOp::PollAdd),
         K::ReadFixed
         | K::WriteFixed
         | K::ReadvFixed
         | K::WritevFixed
-        | K::WatchVnode
         | K::RecvZeroCopy
         | K::MsgRing
         | K::FutexWait

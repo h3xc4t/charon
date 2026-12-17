@@ -514,8 +514,16 @@ pub(crate) struct Driver<'env> {
     routine_port: Option<Arc<OwnedHandle>>,
     /// Winsock's start-up, in the engine's control block.
     winsock: &'env lookup::Winsock,
+    /// Active directory watches (`ReadDirectoryChangesW`), by engine slot.
+    watches: BySlot<WatchSlot>,
     /// Results known without a packet (immediate failures, cancellations).
     ready: VecDeque<Event>,
+}
+
+struct WatchSlot {
+    events: crate::op::VnodeEvents,
+    // 4-byte aligned buffer kept alive until `ReadDirectoryChangesW` completes.
+    _buf: Box<[u32; 1024]>,
 }
 
 impl core::fmt::Debug for Driver<'_> {
@@ -534,6 +542,123 @@ enum TransferKind<'a> {
 }
 
 impl<'env> Driver<'env> {
+    /// Starts a directory watch on an IOCP-associated directory handle via
+    /// `ReadDirectoryChangesW`. Only `WRITE`, `ATTRIB` and `REVOKE` agree with
+    /// directory-change semantics; other events or non-directory handles are
+    /// refused before arming.
+    fn start_watch(
+        &mut self,
+        cookie: CompletionCookie,
+        target: super::Target<'_>,
+        events: crate::op::VnodeEvents,
+    ) -> Start {
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+            FileBasicInfo, GetFileInformationByHandleEx, ReadDirectoryChangesW,
+        };
+
+        use crate::op::VnodeEvents;
+
+        let Some(registered) =
+            target.registered.filter(|registered| registered.attachment == Attachment::Associated)
+        else {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        };
+        if !events
+            .difference(VnodeEvents::WRITE | VnodeEvents::ATTRIB | VnodeEvents::REVOKE)
+            .is_empty()
+        {
+            return Start::Rejected(Error::new(ErrorKind::Unsupported));
+        }
+        let handle = target.descriptor.as_raw_handle();
+        let mut basic = FILE_BASIC_INFO::default();
+        let basic_len = u32::try_from(size_of::<FILE_BASIC_INFO>()).unwrap_or(0);
+        // SAFETY: `handle` is borrowed live and `basic` is writable for `basic_len` bytes.
+        let got_info = unsafe {
+            GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut basic).cast(), basic_len)
+        };
+        if got_info == 0 || basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Start::Rejected(Error::new(ErrorKind::InvalidInput));
+        }
+        let mut filter = 0u32;
+        if events.contains(VnodeEvents::WRITE) {
+            filter |= FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        }
+        if events.contains(VnodeEvents::ATTRIB) {
+            filter |= FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY;
+        }
+        if filter == 0 {
+            filter = FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        }
+        let slot_index = usize_from(cookie.slot().value());
+        let Some(entry) = self.overlapped.get(slot_index) else {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        };
+        let mut buf = Box::new([0u32; 1024]);
+        let buf_ptr = buf.as_mut_ptr().cast();
+        let buf_len = u32::try_from(size_of::<[u32; 1024]>()).unwrap_or(4096);
+        if self.watches.insert(cookie, WatchSlot { events, _buf: buf }).is_err() {
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        if self.pending.insert(cookie, Arc::clone(&registered.descriptor)).is_err() {
+            let _ = self.watches.remove(cookie);
+            return Start::Rejected(Error::new(ErrorKind::Busy));
+        }
+        // SAFETY: the slot's entry is not in use and lies inside the array.
+        unsafe { entry.write(OVERLAPPED::default()) };
+        // SAFETY: `handle` is associated with `self.port`, `buf_ptr` lives in
+        // `self.watches` until the completion packet arrives, and `entry` lives
+        // in `self.overlapped`.
+        let ok = unsafe {
+            ReadDirectoryChangesW(handle, buf_ptr, buf_len, 0, filter, ptr::null_mut(), entry, None)
+        };
+        if ok != 0 {
+            return Start::Accepted;
+        }
+        // SAFETY: reading the thread's last Win32 error code.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            return Start::Accepted;
+        }
+        let _ = self.pending.remove(cookie);
+        let _ = self.watches.remove(cookie);
+        Start::Rejected(Error::from_win32(code))
+    }
+
+    fn on_watch(
+        cookie: CompletionCookie,
+        watch: &WatchSlot,
+        status: i32,
+        transferred: u32,
+    ) -> Event {
+        use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, STATUS_CANCELLED};
+
+        use crate::op::VnodeEvents;
+
+        if status == STATUS_CANCELLED {
+            return Event::canceled(cookie);
+        }
+        if status < 0 {
+            // SAFETY: pure translation of a returned NT status.
+            return Event::new(
+                cookie,
+                Err(Error::from_win32(unsafe { RtlNtStatusToDosError(status) })),
+            );
+        }
+        if transferred == 0 {
+            return Event::new(cookie, Ok(VnodeEvents::REVOKE.bits()));
+        }
+        let seen = watch.events.intersection(VnodeEvents::WRITE | VnodeEvents::ATTRIB);
+        let bits = if seen.is_empty() { VnodeEvents::REVOKE.bits() } else { seen.bits() };
+        Event::new(cookie, Ok(bits))
+    }
+
     fn start_transfer(
         &mut self,
         cookie: CompletionCookie,
@@ -704,6 +829,7 @@ impl<'env> Driver<'env> {
             lookups: RawArray::new(capacity),
             routine_port: None,
             winsock,
+            watches: BySlot::new(capacity),
             ready: VecDeque::with_capacity(capacity),
         }
     }
@@ -1407,6 +1533,10 @@ impl<'env> Driver<'env> {
             out.push_back(Event::new(cookie, Self::on_socket_call(call, &handle, status)));
             return;
         }
+        if let Some((_, watch)) = self.watches.remove_slot(index) {
+            out.push_back(Self::on_watch(cookie, &watch, status, packet.transferred));
+            return;
+        }
         if let Some((_, flight)) = self.handle_flights.remove_slot(index) {
             out.extend(self.handle_frame_packet(
                 cookie,
@@ -1562,6 +1692,7 @@ impl DriverTrait for Driver<'_> {
             Request::Connect { target, address: crate::net::SocketAddress::Ip(address) } => {
                 self.start_connect(cookie, target, address)
             }
+            Request::WatchVnode { target, events } => self.start_watch(cookie, target, events),
             #[cfg(feature = "crypto")]
             Request::Crypto(_) => Start::Declined,
             // Socket creation and path operations would need the pool;
@@ -1586,7 +1717,6 @@ impl DriverTrait for Driver<'_> {
             | Request::Bind { .. }
             | Request::Listen { .. }
             | Request::SetOption { .. }
-            | Request::WatchVnode { .. }
             | Request::OpenAt { .. }
             | Request::Close { .. }
             | Request::Statx { .. }
