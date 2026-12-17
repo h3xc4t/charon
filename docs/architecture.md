@@ -128,6 +128,11 @@ first: RIO alone for `Send` and `Recv`, the others for `Connect`,
 operations hold no reference to the registration, so cancelling one
 removes the registration and its last reference closes the socket, the
 only way to end a RIO request ([RIO](quirks.md#windows-rio)).
+IoRing and RIO run together beside IOCP. Each serves only the descriptors
+opted in to it, so their routes never overlap; start and cancel find the
+driver by backend. Both wake the port with the primary's wake key, and
+every collection drains both, so a wake for one re-arms the other's
+notification without losing it.
 Optional Rayon handles large memory copies ahead of the blocking pool. A failed
 environmental probe permits the next route. Reject an impossible
 configuration. `active_backends` and `supports` expose the result. The

@@ -36,7 +36,7 @@ fn with_rio(test: impl for<'s> Fn(&mut Engine<'_, SlabSlice<'s>>, &'s Slab)) {
     .expect("engine");
 }
 
-fn new_slab() -> Slab {
+pub(super) fn new_slab() -> Slab {
     Slab::new(GranuleOrder::new(12).expect("order"), 8, PageSize::Base).expect("slab")
 }
 
@@ -56,7 +56,7 @@ fn flagged(flags: u32) -> OwnedSocket {
 const RIO_FLAGS: u32 = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO;
 
 /// A flagged socket connected to a loopback peer, and the peer.
-fn rio_pair() -> (OwnedSocket, TcpStream) {
+pub(super) fn rio_pair() -> (OwnedSocket, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let socket = flagged(RIO_FLAGS);
     let port = listener.local_addr().expect("address").port();
@@ -78,18 +78,21 @@ fn rio_pair() -> (OwnedSocket, TcpStream) {
     (socket, peer)
 }
 
-fn slice<'s>(slab: &'s Slab, bytes: &[u8]) -> IoBuf<SlabSlice<'s>, Unsubmitted> {
+pub(super) fn slice<'s>(slab: &'s Slab, bytes: &[u8]) -> IoBuf<SlabSlice<'s>, Unsubmitted> {
     let mut buf = IoBuf::new(slab.take().expect("granule"));
     buf.fill_from(bytes);
     buf
 }
 
-fn on_rio<S: KernelSource>(engine: &Engine<'_, S>, ticket: &Ticket<'_, Running>) -> bool {
+pub(super) fn on_rio<S: KernelSource>(
+    engine: &Engine<'_, S>,
+    ticket: &Ticket<'_, Running>,
+) -> bool {
     engine.backend_of(ticket.cookie()) == Some(Backend::WinRio)
 }
 
 /// Reads exactly `len` bytes on the peer.
-fn peer_reads(peer: &mut TcpStream, len: usize) -> Vec<u8> {
+pub(super) fn peer_reads(peer: &mut TcpStream, len: usize) -> Vec<u8> {
     let mut got = vec![0; len];
     peer.read_exact(&mut got).expect("peer read");
     got
@@ -97,7 +100,7 @@ fn peer_reads(peer: &mut TcpStream, len: usize) -> Vec<u8> {
 
 /// What the peer sees once the registered socket closed: end of stream
 /// or a reset, never data and never a timeout.
-fn peer_sees_close(peer: &mut TcpStream) {
+pub(super) fn peer_sees_close(peer: &mut TcpStream) {
     let mut byte = [0; 1];
     match peer.read(&mut byte) {
         Ok(read) => assert_eq!(read, 0, "data after close"),

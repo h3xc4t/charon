@@ -200,6 +200,15 @@ syscall. RIO cannot cancel a request, so cancelling closes the socket
 ([RIO](quirks.md#windows-rio)). Other sockets keep the IOCP routes.
 Native runs cover Windows Server 2025 (build 26100).
 
+Both secondaries run in one engine with IOCP. Neither takes a descriptor
+by default: a file opts in with `register_for_ioring` and a socket with
+`register_for_rio`, and every other descriptor keeps the IOCP and pool
+routes. `tests/kernel/windows/engine/coexistence.rs` covers each
+secondary's own descriptors, a graph across IOCP, IoRing and RIO,
+cancelling on one beside the other, teardown with both in flight, a
+parked task waking for both, and engines without IOCP. Native runs cover
+Windows Server 2025 (build 26100).
+
 The [Darwin file I/O reference](darwin-file-io.md) records the planned
 vectored, grouped and signal-based routes for older macOS.
 
