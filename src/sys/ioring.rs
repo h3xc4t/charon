@@ -561,6 +561,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }

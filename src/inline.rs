@@ -100,6 +100,7 @@ impl Inline {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }
@@ -349,6 +350,7 @@ impl Driver for Inline {
             | Request::Accept { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Shutdown { .. }
             | Request::OpenAt { .. }

@@ -1635,6 +1635,14 @@ impl DriverTrait for Driver<'_> {
     }
 
     fn supports(&self, kind: SyscallOpKind) -> bool {
+        if matches!(
+            kind,
+            SyscallOpKind::AcceptMultishot
+                | SyscallOpKind::RecvMultishot
+                | SyscallOpKind::ReadMultishot
+        ) {
+            return false;
+        }
         #[cfg(charon_hazmat)]
         if kind == SyscallOpKind::RawIoctl {
             return self.control_event.is_some();
@@ -1713,6 +1721,7 @@ impl DriverTrait for Driver<'_> {
             | Request::Socket { .. }
             | Request::AcceptMultishot { .. }
             | Request::RecvMultishot { .. }
+            | Request::ReadMultishot { .. }
             | Request::Connect { .. }
             | Request::Bind { .. }
             | Request::Listen { .. }
